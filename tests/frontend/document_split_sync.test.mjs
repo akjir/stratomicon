@@ -21,11 +21,51 @@ import {
     createMockDocumentFromIndexHtml,
     createMockGlobalObject,
     flushMicrotasks,
-    waitForCondition,
 } from "./helpers/mock_dom.mjs";
 
-function waitMs(durationMs) {
-    return new Promise((resolve) => setTimeout(resolve, durationMs));
+function createVirtualClock() {
+    let nowMs = 0;
+    let nextId = 1;
+    /** @type {Map<number, { callback: () => void, dueMs: number }>} */
+    const entries = new Map();
+    return {
+        advance(deltaMs) {
+            nowMs += Math.max(0, Number(deltaMs) || 0);
+            while (true) {
+                let earliestId = null;
+                let earliestDue = Number.POSITIVE_INFINITY;
+                for (const [id, entry] of entries.entries()) {
+                    if (entry.dueMs <= nowMs && entry.dueMs < earliestDue) {
+                        earliestDue = entry.dueMs;
+                        earliestId = id;
+                    }
+                }
+                if (earliestId === null) {
+                    break;
+                }
+                const entry = entries.get(earliestId);
+                entries.delete(earliestId);
+                entry?.callback();
+            }
+        },
+        clearTimeout(id) {
+            entries.delete(id);
+        },
+        setTimeout(callback, delayMs = 0) {
+            const id = nextId;
+            nextId += 1;
+            const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+            entries.set(id, { callback, dueMs: nowMs + safeDelay });
+            return /** @type {any} */ (id);
+        },
+    };
+}
+
+function createClockGlobal(clock) {
+    return createMockGlobalObject({
+        clearTimeout: clock.clearTimeout,
+        setTimeout: clock.setTimeout,
+    });
 }
 
 function createObservedTransport(options = {}) {
@@ -71,7 +111,8 @@ function createObservedTransport(options = {}) {
 
 test("split views on the same document share one DocumentInstance without duplicate getEntity and sync edits/saves", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
-    const globalObject = createMockGlobalObject();
+    const clock = createVirtualClock();
+    const globalObject = createClockGlobal(clock);
     const transport = createObservedTransport();
     const app = mountApp({
         autoSaveDebounceMs: 8,
@@ -127,10 +168,7 @@ test("split views on the same document share one DocumentInstance without duplic
         );
 
         // Wait for debounced autosave -> persists once, updates revision for both views, zero catalog reload.
-        await waitForCondition(() => transport.calls.saveEntity.length >= 1, {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(10);
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
@@ -180,7 +218,8 @@ test("split views on the same document share one DocumentInstance without duplic
 
 test("external event while Dirty puts both split views into Conflict and single Reload clears both", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
-    const globalObject = createMockGlobalObject();
+    const clock = createVirtualClock();
+    const globalObject = createClockGlobal(clock);
     const transport = createObservedTransport();
     const app = mountApp({
         autoSaveDebounceMs: 500,
@@ -214,7 +253,7 @@ test("external event while Dirty puts both split views into Conflict and single 
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(115);
+        clock.advance(115);
         await flushMicrotasks();
         assert.equal(
             transport.counts.getEntity,
@@ -297,7 +336,8 @@ test("external event while Dirty puts both split views into Conflict and single 
 
 test("typing during in-flight Saving transitions Saving -> Dirty, preserves input, and chains follow-up save with updated revision", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
-    const globalObject = createMockGlobalObject();
+    const clock = createVirtualClock();
+    const globalObject = createClockGlobal(clock);
     const baseTransport = createObservedTransport();
     let releaseFirstSave = null;
     let interceptFirstSave = true;
@@ -355,10 +395,7 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
         // Edit 1 starts Saving after 25ms debounce.
         textarea.value = "First edit in flight";
         textarea.dispatchEvent({ type: "input" });
-        await waitForCondition(() => typeof releaseFirstSave === "function", {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(10);
         await flushMicrotasks();
         assert.equal(typeof releaseFirstSave, "function", "first autosave must be in flight");
 
@@ -377,10 +414,8 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
         );
 
         // Wait for follow-up autosave to commit Edit 2 using Save 1's fresh revision.
-        await waitForCondition(() => baseTransport.calls.saveEntity.length >= 2, {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(10);
+        await flushMicrotasks();
         await flushMicrotasks();
         assert.equal(
             baseTransport.calls.saveEntity.length,
@@ -414,7 +449,8 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
 
 test("closing one split view keeps the other active and closing the last view or switching vaults cleans up timers", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
-    const globalObject = createMockGlobalObject();
+    const clock = createVirtualClock();
+    const globalObject = createClockGlobal(clock);
     const transport = createObservedTransport();
     const app = mountApp({
         autoSaveDebounceMs: 60,
@@ -452,7 +488,7 @@ test("closing one split view keeps the other active and closing the last view or
         assert.equal(documentObject.querySelectorAll(".tile-window").length, 1);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
-        await waitMs(125);
+        clock.advance(125);
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -470,7 +506,7 @@ test("closing one split view keeps the other active and closing the last view or
             source: "ui",
             vaultEpoch: 2,
         });
-        await waitMs(125);
+        clock.advance(125);
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -663,11 +699,12 @@ test("split-view revert, cancel, raw-text dirty sync, scroll preservation, and c
 
 test("split-view autosave timer survives sibling close/tab switch and resolves active editing pane at fire time", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
+    const clock = createVirtualClock();
     const transport = createObservedTransport();
     const app = mountApp({
         autoSaveDebounceMs: 12,
         documentObject,
-        globalObject: createMockGlobalObject(),
+        globalObject: createClockGlobal(clock),
         transport,
     });
 
@@ -709,10 +746,8 @@ test("split-view autosave timer survives sibling close/tab switch and resolves a
         await flushMicrotasks();
 
         // Wait past debounce: Window 1's shared autosave timer MUST still fire and persist!
-        await waitForCondition(() => transport.calls.saveEntity.length >= savesBefore + 1, {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(15);
+        await flushMicrotasks();
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -756,10 +791,8 @@ test("split-view autosave timer survives sibling close/tab switch and resolves a
         firstWindowCloseBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        await waitForCondition(() => transport.calls.saveEntity.length >= savesBeforePart2 + 1, {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(15);
+        await flushMicrotasks();
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -916,10 +949,11 @@ test("in-flight saves settle shared DocumentInstance even when origin pane switc
             return base.saveRawNomFile(relativePath, rawNom, expectedRevision);
         },
     };
+    const clock = createVirtualClock();
     const app = mountApp({
         autoSaveDebounceMs: 15,
         documentObject,
-        globalObject: createMockGlobalObject(),
+        globalObject: createClockGlobal(clock),
         transport,
     });
 
@@ -945,10 +979,7 @@ test("in-flight saves settle shared DocumentInstance even when origin pane switc
         const win1Textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
         win1Textarea.value = "Inline autosave while origin pane switches";
         win1Textarea.dispatchEvent({ type: "input" });
-        await waitForCondition(() => releaseSaves.length >= 1, {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(20);
         await flushMicrotasks();
         assert.equal(releaseSaves.length, 1, "inline autosave must be in flight");
 
@@ -1007,12 +1038,13 @@ test("invalid->valid .nom reload rekeys shared DocumentInstance in place so sibl
     const brokenRaw =
         "NOM 1.0.0\n\ndocument 8bRoKeN001 {\n    doc_spec 0.1.0\n    BROKEN_SYNTAX\n}\n";
     const documentObject = createMockDocumentFromIndexHtml();
+    const clock = createVirtualClock();
     const transport = createObservedTransport({
         invalidNomFiles: [{ rawNom: brokenRaw, relativePath: "projects/Broken.nom" }],
     });
     const app = mountApp({
         documentObject,
-        globalObject: createMockGlobalObject(),
+        globalObject: createClockGlobal(clock),
         transport,
     });
 
@@ -1068,7 +1100,8 @@ test("invalid->valid .nom reload rekeys shared DocumentInstance in place so sibl
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(115);
+        clock.advance(115);
+        await flushMicrotasks();
         await flushMicrotasks();
 
         assert.equal(
@@ -1088,11 +1121,12 @@ test("invalid->valid .nom reload rekeys shared DocumentInstance in place so sibl
 
 test("raw-only local edits and background link refreshes do not rebuild sibling Display block DOM nodes", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
+    const clock = createVirtualClock();
     const transport = createObservedTransport();
     const app = mountApp({
         autoSaveDebounceMs: 2500,
         documentObject,
-        globalObject: createMockGlobalObject(),
+        globalObject: createClockGlobal(clock),
         transport,
     });
 
@@ -1150,7 +1184,8 @@ test("raw-only local edits and background link refreshes do not rebuild sibling 
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(115);
+        clock.advance(115);
+        await flushMicrotasks();
         await flushMicrotasks();
 
         const cardAfterLinkRefresh = documentObject

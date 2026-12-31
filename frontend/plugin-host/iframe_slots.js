@@ -78,13 +78,21 @@ export function activateSandboxedExternalPluginWithMount(
 ) {
     const { documentObject, globalObject, on, state } = context;
     const shellApi = createShellApiForPlugin(plugin, registrationDisposers, abortController.signal);
-    const scopedTransport = createScopedPluginTransport(state.transport, plugin);
+    const getLivePluginDescriptor = () => state.pluginDescriptors.get(plugin.id) ?? null;
+    const scopedTransport = createScopedPluginTransport(
+        state.transport,
+        plugin,
+        getLivePluginDescriptor
+    );
     const scopedSettings = createScopedPluginSettingsApi(scopedTransport, plugin, {
         getVaultEpoch: () => state.activeVaultEpoch,
         onShellEvent: typeof on === "function" ? on : null,
         signal: abortController.signal,
     });
-    const scopedFiles = createScopedPluginFilesApi(scopedTransport, plugin);
+    const scopedFiles = createScopedPluginFilesApi(scopedTransport, plugin, {
+        globalObject,
+        signal: abortController.signal,
+    });
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
     const scopedState = context.sessionStateController
         ? context.sessionStateController.createPluginStateApi(
@@ -93,7 +101,6 @@ export function activateSandboxedExternalPluginWithMount(
               isContextAlive
           )
         : null;
-    const getLivePluginDescriptor = () => state.pluginDescriptors.get(plugin.id) ?? plugin;
     const scopedSecrets = createScopedPluginSecretsApi(
         state.transport,
         plugin,
@@ -104,6 +111,57 @@ export function activateSandboxedExternalPluginWithMount(
         plugin,
         getLivePluginDescriptor
     );
+
+    /** @type {Map<string, { rawRevoke: Function, rawSystemFile: unknown, revoke: () => void }>} */
+    const systemFileGrantByWindowId = new Map();
+    const invokeSystemFileRevoke = (rawSystemFile) => {
+        if (typeof rawSystemFile?.revoke !== "function") {
+            return;
+        }
+        try {
+            void Promise.resolve(rawSystemFile.revoke()).catch(() => {});
+        } catch {
+            // Isolate system file grant revocation errors.
+        }
+    };
+    const revokeSystemFilesForWindow = (windowId) => {
+        const grant = systemFileGrantByWindowId.get(windowId);
+        if (!grant) {
+            return;
+        }
+        systemFileGrantByWindowId.delete(windowId);
+        try {
+            grant.revoke();
+        } catch {
+            // Isolate system file grant revocation errors on window unmount.
+        }
+    };
+    const revokeAllSystemFiles = () => {
+        for (const windowId of [...systemFileGrantByWindowId.keys()]) {
+            revokeSystemFilesForWindow(windowId);
+        }
+    };
+    const trackSystemFileRevoker = (windowId, rawSystemFile) => {
+        if (typeof rawSystemFile?.revoke !== "function") {
+            return;
+        }
+        const existing = systemFileGrantByWindowId.get(windowId);
+        if (
+            existing !== undefined &&
+            (existing.rawSystemFile === rawSystemFile ||
+                existing.rawRevoke === rawSystemFile.revoke)
+        ) {
+            return;
+        }
+        if (existing !== undefined) {
+            revokeSystemFilesForWindow(windowId);
+        }
+        systemFileGrantByWindowId.set(windowId, {
+            rawRevoke: rawSystemFile.revoke,
+            rawSystemFile,
+            revoke: () => invokeSystemFileRevoke(rawSystemFile),
+        });
+    };
 
     /** @type {Set<SandboxedIframeMountHandle>} */
     const activeHandles = new Set();
@@ -414,18 +472,23 @@ export function activateSandboxedExternalPluginWithMount(
         activeHandles,
         context,
         documentObject,
+        getLivePluginDescriptor,
+        invokeSystemFileRevoke,
         mountSlotFrame,
         nextFocusTimestamp,
         plugin,
         primaryWindowTypeId,
         registerWindowType,
         registrationDisposers,
+        revokeSystemFilesForWindow,
         shellApi,
+        trackSystemFileRevoker,
         uiSlots,
         windowHandlesById,
     });
 
     const disposeAll = () => {
+        revokeAllSystemFiles();
         for (const [registryKey, entry] of [...sharedCommandState.entries.entries()]) {
             sharedCommandState.entries.delete(registryKey);
             if (typeof entry.disposeHost === "function") {
@@ -546,7 +609,7 @@ export function attachSandboxHostObservers(args) {
     } = args;
     const allowsSessionStateLifecycle = surface === "window" || surface === "background";
     const resolveLivePlugin = () =>
-        typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? plugin) : plugin;
+        typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? null) : plugin;
 
     if (typeof onShellEvent === "function") {
         hostCleanups.push(
@@ -606,8 +669,11 @@ export function attachSandboxHostObservers(args) {
                 : []),
             onShellEvent("clipboard:changed", (payload) => {
                 const livePlugin = resolveLivePlugin();
+                if (!livePlugin || !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin))) {
+                    return;
+                }
                 const perms = resolvePluginEventPermissions(livePlugin);
-                const isCore = livePlugin?.origin === "core";
+                const isCore = livePlugin.origin === "core";
                 if (
                     perms.permissions.has("clipboard:read") &&
                     (isCore || perms.approvedHost.has("clipboard:read"))
@@ -617,11 +683,16 @@ export function attachSandboxHostObservers(args) {
             }),
             onShellEvent("clipboard:consumed", (payload) => {
                 const livePlugin = resolveLivePlugin();
-                if (payload?.sourcePluginId !== livePlugin?.id) {
+                if (
+                    !livePlugin ||
+                    !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin)) ||
+                    typeof livePlugin.id !== "string" ||
+                    payload?.sourcePluginId !== livePlugin.id
+                ) {
                     return;
                 }
                 const perms = resolvePluginEventPermissions(livePlugin);
-                const isCore = livePlugin?.origin === "core";
+                const isCore = livePlugin.origin === "core";
                 const canObserve =
                     (perms.permissions.has("clipboard:write") &&
                         (isCore || perms.approvedHost.has("clipboard:write"))) ||
@@ -633,11 +704,16 @@ export function attachSandboxHostObservers(args) {
             }),
             onShellEvent("clipboard:cut-changed", (payload) => {
                 const livePlugin = resolveLivePlugin();
-                if (payload?.sourcePluginId !== livePlugin?.id) {
+                if (
+                    !livePlugin ||
+                    !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin)) ||
+                    typeof livePlugin.id !== "string" ||
+                    payload?.sourcePluginId !== livePlugin.id
+                ) {
                     return;
                 }
                 const perms = resolvePluginEventPermissions(livePlugin);
-                const isCore = livePlugin?.origin === "core";
+                const isCore = livePlugin.origin === "core";
                 const canObserve =
                     (perms.permissions.has("clipboard:write") &&
                         (isCore || perms.approvedHost.has("clipboard:write"))) ||
@@ -1014,44 +1090,31 @@ function registerManifestSlotsInSandbox(args) {
         activeHandles,
         context,
         documentObject,
+        getLivePluginDescriptor,
+        invokeSystemFileRevoke,
         mountSlotFrame,
         nextFocusTimestamp,
         plugin,
         primaryWindowTypeId,
         registerWindowType,
         registrationDisposers,
+        revokeSystemFilesForWindow,
         shellApi,
+        trackSystemFileRevoker,
         uiSlots,
         windowHandlesById,
     } = args;
-    /** @type {Map<string, Array<() => void>>} */
-    const systemFileRevokersByWindowId = new Map();
-    const revokeSystemFilesForWindow = (windowId) => {
-        const revokers = systemFileRevokersByWindowId.get(windowId);
-        if (!revokers) {
-            return;
+    const hasLiveClipboardPermission = (permission) => {
+        const livePlugin = getLivePluginDescriptor();
+        if (!livePlugin || !isPluginActive(livePlugin)) {
+            return false;
         }
-        systemFileRevokersByWindowId.delete(windowId);
-        for (const revokeFn of revokers) {
-            try {
-                revokeFn();
-            } catch {
-                // Isolate system file grant revocation errors on window unmount.
-            }
-        }
-    };
-    const trackSystemFileRevoker = (windowId, rawSystemFile) => {
-        if (typeof rawSystemFile?.revoke !== "function") {
-            return;
-        }
-        let revokers = systemFileRevokersByWindowId.get(windowId);
-        if (!revokers) {
-            revokers = [];
-            systemFileRevokersByWindowId.set(windowId, revokers);
-        }
-        revokers.push(() => {
-            void Promise.resolve(rawSystemFile.revoke()).catch(() => {});
-        });
+        const perms = resolvePluginEventPermissions(livePlugin);
+        const isCorePlugin = livePlugin.origin === "core";
+        return (
+            perms.permissions.has(permission) &&
+            (isCorePlugin || perms.approvedHost.has(permission))
+        );
     };
     let hasMountableUiSlot = false;
 
@@ -1138,39 +1201,68 @@ function registerManifestSlotsInSandbox(args) {
                                 ) {
                                     return;
                                 }
-                                const perms = resolvePluginEventPermissions(plugin);
-                                const isCorePlugin = plugin?.origin === "core";
-                                const canRead =
-                                    perms.permissions.has("clipboard:read") &&
-                                    (isCorePlugin || perms.approvedHost.has("clipboard:read"));
-                                const canWrite =
-                                    perms.permissions.has("clipboard:write") &&
-                                    (isCorePlugin || perms.approvedHost.has("clipboard:write"));
+                                const canRead = hasLiveClipboardPermission("clipboard:read");
+                                const canWrite = hasLiveClipboardPermission("clipboard:write");
                                 disposeClipboardTarget = windowShell.registerClipboardTarget({
                                     accepts: Array.isArray(config.accepts) ? config.accepts : [],
                                     onCopy:
                                         config.hasCopy && canWrite
-                                            ? () => mounted.handle.requestClipboardTarget("copy", {})
+                                            ? () => {
+                                                  if (!hasLiveClipboardPermission("clipboard:write")) {
+                                                      return Promise.resolve(null);
+                                                  }
+                                                  return mounted.handle.requestClipboardTarget(
+                                                      "copy",
+                                                      {}
+                                                  );
+                                              }
                                             : undefined,
                                     onCut:
                                         config.hasCut && canWrite
-                                            ? () => mounted.handle.requestClipboardTarget("cut", {})
+                                            ? () => {
+                                                  if (!hasLiveClipboardPermission("clipboard:write")) {
+                                                      return Promise.resolve(null);
+                                                  }
+                                                  return mounted.handle.requestClipboardTarget(
+                                                      "cut",
+                                                      {}
+                                                  );
+                                              }
                                             : undefined,
                                     onPaste:
                                         config.hasPaste && canRead
-                                            ? (payload, surfaceContext) =>
-                                                  mounted.handle.requestClipboardTarget("paste", {
-                                                      payload,
-                                                      surfaceContext,
-                                                  })
+                                            ? (payload, surfaceContext) => {
+                                                  if (!hasLiveClipboardPermission("clipboard:read")) {
+                                                      return Promise.resolve({
+                                                          accepted: false,
+                                                          consumeCut: false,
+                                                          effect: "none",
+                                                          message: null,
+                                                      });
+                                                  }
+                                                  return mounted.handle.requestClipboardTarget(
+                                                      "paste",
+                                                      {
+                                                          payload,
+                                                          surfaceContext,
+                                                      }
+                                                  );
+                                              }
                                             : undefined,
                                     onProbe:
                                         config.hasProbe && canRead
-                                            ? (info, surfaceContext) =>
-                                                  mounted.handle.requestClipboardTarget("probe", {
-                                                      info,
-                                                      surfaceContext,
-                                                  })
+                                            ? (info, surfaceContext) => {
+                                                  if (!hasLiveClipboardPermission("clipboard:read")) {
+                                                      return Promise.resolve(false);
+                                                  }
+                                                  return mounted.handle.requestClipboardTarget(
+                                                      "probe",
+                                                      {
+                                                          info,
+                                                          surfaceContext,
+                                                      }
+                                                  );
+                                              }
                                             : undefined,
                                     priority: config.priority,
                                 });
@@ -1316,27 +1408,45 @@ function registerManifestSlotsInSandbox(args) {
                     };
                 },
                 onOpenEntity(payload) {
+                    if (typeof payload?.windowId === "string") {
+                        revokeSystemFilesForWindow(payload.windowId);
+                    }
                     windowHandlesById
                         .get(payload.windowId)
                         ?.handle.sendEvent("shell:open-entity", payload);
                 },
                 onOpenLink(payload) {
+                    if (typeof payload?.windowId === "string") {
+                        revokeSystemFilesForWindow(payload.windowId);
+                    }
                     windowHandlesById
                         .get(payload.windowId)
                         ?.handle.sendEvent("shell:open-link", payload);
                 },
                 onOpenSystemFile(payload) {
-                    if (payload && typeof payload.windowId === "string") {
-                        trackSystemFileRevoker(payload.windowId, payload.systemFile);
+                    const targetWindowId =
+                        typeof payload?.windowId === "string" ? payload.windowId : "";
+                    const targetEntry =
+                        targetWindowId.length > 0
+                            ? (windowHandlesById.get(targetWindowId) ?? null)
+                            : null;
+                    if (targetEntry === null) {
+                        invokeSystemFileRevoke(payload?.systemFile);
+                        return;
                     }
-                    windowHandlesById
-                        .get(payload.windowId)
-                        ?.handle.sendEvent(
-                            "shell:open-system-file",
-                            sanitizeOpenSystemFilePayload(payload)
-                        );
+                    trackSystemFileRevoker(targetWindowId, payload.systemFile);
+                    const delivered = targetEntry.handle.sendEvent(
+                        "shell:open-system-file",
+                        sanitizeOpenSystemFilePayload(payload)
+                    );
+                    if (!delivered) {
+                        revokeSystemFilesForWindow(targetWindowId);
+                    }
                 },
                 onOpenVaultFile(payload) {
+                    if (typeof payload?.windowId === "string") {
+                        revokeSystemFilesForWindow(payload.windowId);
+                    }
                     windowHandlesById
                         .get(payload.windowId)
                         ?.handle.sendEvent("shell:open-vault-file", payload);

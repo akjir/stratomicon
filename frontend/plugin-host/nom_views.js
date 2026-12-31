@@ -7,6 +7,7 @@
 
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
 import {
+    TransportError,
     appendPackageVersionQuery,
     createPluginLogApi,
     defaultDynamicImport,
@@ -46,7 +47,7 @@ export { purgePluginStylesheets };
  * @param {HTMLElement} container Host mount container element.
  * @param {ResolvedNomHandlerMatch} match Resolved handler specification paired with its verified plugin descriptor.
  * @param {NomHandlerViewContext} nomContext Entity or block AST, schema rules, diagnostics, and edit callbacks.
- * @param {MountNomPluginElementOptions} hostOptions Host transport, module importer, and staleness guards.
+ * @param {MountNomPluginElementOptions & { isModalOpen?: () => boolean, onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null }} hostOptions Host transport, module importer, and staleness guards.
  * @returns {Promise<MountedNomPluginViewHandle | null>}
  */
 export async function mountNomPluginElement(container, match, nomContext, hostOptions) {
@@ -160,7 +161,18 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     if (loadedModule === undefined) {
         try {
             loadedModule = await importModule(entryUrl);
-        } catch {
+        } catch (error) {
+            const scopedLog = createPluginLogApi(hostOptions.transport ?? null, match.plugin.id);
+            const errorMessage =
+                error instanceof Error ? error.message : String(error ?? "Unknown import error");
+            void scopedLog.error(
+                "nom_view.import_failed",
+                {
+                    directive: match.handler.directive,
+                    tagName,
+                },
+                `Failed to import Core .nom handler module: ${errorMessage}`
+            );
             disposed = true;
             mountAbortController.abort();
             releaseStyle();
@@ -210,6 +222,7 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             hostOptions.clipboard ?? null,
             globalObject,
             {
+                getPluginDescriptor: hostOptions.getPluginDescriptor ?? null,
                 getVaultEpoch:
                     typeof hostOptions.getVaultEpoch === "function"
                         ? hostOptions.getVaultEpoch
@@ -224,6 +237,17 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         );
         applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
     } catch (error) {
+        const scopedLog = createPluginLogApi(hostOptions.transport ?? null, match.plugin.id);
+        const errorMessage =
+            error instanceof Error ? error.message : String(error ?? "Unknown mount error");
+        void scopedLog.error(
+            "nom_view.mount_failed",
+            {
+                directive: match.handler.directive,
+                tagName,
+            },
+            `Failed to mount Core .nom handler element: ${errorMessage}`
+        );
         dispose();
         throw error;
     }
@@ -341,7 +365,7 @@ function applyNomContextToElement(element, baseContext, nomContext) {
  * @param {MountNomPluginElementOptions["onShellEvent"]} [onShellEvent] Optional Shell event bus subscriber.
  * @param {Readonly<Partial<ShellClipboardApi>> | null} [clipboard] Optional plugin-scoped clipboard API.
  * @param {StratomiconGlobalObject} [globalObject] Optional runtime global scope for thumbnail observers/fetch.
- * @param {{ getVaultEpoch?: (() => number) | null, isCurrentEpoch?: (() => boolean) | null }} [epochOptions] Optional vault-epoch guards for config watches.
+ * @param {{ getPluginDescriptor?: (() => PluginDescriptor | null | undefined) | null, getVaultEpoch?: (() => number) | null, isCurrentEpoch?: (() => boolean) | null }} [epochOptions] Optional live descriptor resolver and vault-epoch guards for config watches.
  * @returns {Omit<NomPluginContext, "nom">}
  */
 function buildBasePluginContext(
@@ -353,7 +377,15 @@ function buildBasePluginContext(
     globalObject = globalThis,
     epochOptions = {}
 ) {
-    const scopedTransport = createScopedPluginTransport(transport, match.plugin);
+    const getPluginDescriptor =
+        typeof epochOptions?.getPluginDescriptor === "function"
+            ? epochOptions.getPluginDescriptor
+            : null;
+    const scopedTransport = createScopedPluginTransport(
+        transport,
+        match.plugin,
+        getPluginDescriptor
+    );
     return {
         clipboard,
         handler: freezeHandlerSpec(match.handler),
@@ -384,7 +416,7 @@ function buildBasePluginContext(
             return cleanup;
         },
         pluginId: match.plugin.id,
-        previews: createScopedPluginPreviewsApi(transport, match.plugin),
+        previews: createScopedPluginPreviewsApi(transport, match.plugin, getPluginDescriptor),
         resolveAssetUrl(assetPath) {
             if (typeof assetPath !== "string" || assetPath.length === 0) {
                 return null;
@@ -404,6 +436,7 @@ function buildBasePluginContext(
         }),
         signal,
         thumbnails: createScopedPluginThumbnailsApi(transport, match.plugin, {
+            getPluginDescriptor,
             globalObject,
             signal,
         }),
@@ -619,7 +652,7 @@ function isObservableNomEventTopic(topic) {
  * @param {HTMLElement} container Host mount container element.
  * @param {ResolvedNomHandlerMatch} match Resolved external handler match.
  * @param {NomHandlerViewContext} nomContext Initial `.nom` AST and callback context.
- * @param {MountNomPluginElementOptions} hostOptions Host transport and staleness guards.
+ * @param {MountNomPluginElementOptions & { isModalOpen?: () => boolean, onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null }} hostOptions Host transport and staleness guards.
  * @param {{ applySanitizer: (ctx: NomHandlerViewContext) => NomHandlerViewContext, documentObject: Document, entryPath: string, tagName: string }} resolved Pre-validated parameters.
  * @returns {MountedNomPluginViewHandle | null}
  */
@@ -656,8 +689,26 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
             isReadOnlyContext() ? false : currentNomContext?.onInputBlock?.(updatedBlock),
         onInputFile: (updatedFile) =>
             isReadOnlyContext() ? false : currentNomContext?.onInputFile?.(updatedFile),
-        onMutateBlock: (updatedBlock) => currentNomContext?.onMutateBlock?.(updatedBlock),
-        onMutateFile: (updatedFile) => currentNomContext?.onMutateFile?.(updatedFile),
+        onMutateBlock: (updatedBlock) => {
+            if (isReadOnlyContext()) {
+                throw new TransportError(
+                    "permission_denied",
+                    "Read-only .nom context does not permit block mutations.",
+                    "plugin-bridge/1"
+                );
+            }
+            return currentNomContext?.onMutateBlock?.(updatedBlock);
+        },
+        onMutateFile: (updatedFile) => {
+            if (isReadOnlyContext()) {
+                throw new TransportError(
+                    "permission_denied",
+                    "Read-only .nom context does not permit file mutations.",
+                    "plugin-bridge/1"
+                );
+            }
+            return currentNomContext?.onMutateFile?.(updatedFile);
+        },
         onNavigateEntity: (entityId, blockPath) =>
             currentNomContext?.onNavigateEntity?.(entityId, blockPath),
         onOpenExternalLink: (kind, target, openOptions) =>
@@ -680,11 +731,13 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         handshakeTimeoutMs: hostOptions.handshakeTimeoutMs,
         isAlive: () => !disposed,
         isCurrentEpoch: hostOptions.isCurrentEpoch,
+        isModalOpen: hostOptions.isModalOpen,
         isPluginActive: () =>
             typeof hostOptions.isPluginActive !== "function" ||
             Boolean(hostOptions.isPluginActive(match.plugin.id)),
         nomCallbacks,
         nomContext: sanitizedInitial,
+        onBridgeDiagnostic: hostOptions.onBridgeDiagnostic ?? null,
         onFocusFromSandbox: hostOptions.onFocusFromSandbox,
         onIframeMounted: hostOptions.onIframeMounted,
         onSandboxShortcut: hostOptions.onSandboxShortcut,

@@ -11,6 +11,7 @@ use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::has_nom_extension;
 
+use crate::logging::LogLevel;
 use crate::sync::conflict::{ConflictKind, SyncConflictBuilder, SyncConflictReport};
 use crate::sync::error::SyncError;
 use crate::sync::remote::{RemoteEtag, RemoteObjectMeta};
@@ -110,6 +111,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     remote_etag: check.remote_etag,
                     remote_path: check.remote_path,
                 });
+                record_corrupt_remote_nom_log(
+                    self.core_access,
+                    check.relative_path,
+                    &report.conflict_id,
+                    check.remote_bytes.len(),
+                )?;
                 self.record_conflict(report, None, check.local_bytes, Some(check.remote_bytes))?;
                 return Ok(RemoteIntegrityOutcome::CorruptRecorded);
             }
@@ -138,6 +145,20 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         }
 
         self.rollback_detected = true;
+        let layer = if etag_rolled_back {
+            "prior_etag"
+        } else {
+            "nom_timestamp"
+        };
+        let resolved_entity_id = check.entity_id.or_else(|| base_entry.entity_id.clone());
+        record_rollback_detected_log(
+            self.core_access,
+            layer,
+            Some(check.relative_path),
+            resolved_entity_id.as_deref(),
+            None,
+            None,
+        )?;
         if check.base_bytes.is_none() && owned_base_bytes.is_none() {
             owned_base_bytes = self.load_baseline_bytes(Some(base_entry))?;
         }
@@ -154,7 +175,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             conflict_copy_path: None,
             detected_at,
             detail,
-            entity_id: check.entity_id.or_else(|| base_entry.entity_id.clone()),
+            entity_id: resolved_entity_id,
             handler_id: SYNC_ENGINE_HANDLER_ID,
             kind: ConflictKind::SyncGenerationRollback,
             local_bytes: check.local_bytes,
@@ -197,6 +218,19 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             return Ok(false);
         }
         self.rollback_detected = true;
+        let layer = if etag_rolled_back {
+            "prior_etag"
+        } else {
+            "nom_timestamp"
+        };
+        record_rollback_detected_log(
+            self.core_access,
+            layer,
+            Some(base_path),
+            base_entry.entity_id.as_deref(),
+            None,
+            None,
+        )?;
         let base_bytes = self.load_baseline_bytes(Some(base_entry))?;
         let local_bytes = match actual_local_path {
             Some(local_path) => self.load_local_bytes_for_conflict(local_path)?,
@@ -502,6 +536,19 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             if etag_rolled_back || timestamp_rolled_back {
                 self.rollback_detected = true;
                 self.vault_rollback_detected = true;
+                let layer = if etag_rolled_back {
+                    "prior_etag"
+                } else {
+                    "nom_timestamp"
+                };
+                record_rollback_detected_log(
+                    self.core_access,
+                    layer,
+                    Some(&remote_path),
+                    base_entry.entity_id.as_deref(),
+                    None,
+                    None,
+                )?;
                 break;
             }
             self.trim_remote_cache_if_needed(None);
@@ -788,4 +835,52 @@ pub(super) fn is_nom_timestamp_rollback_with_baseline_bytes(
         }
     }
     false
+}
+
+/// Emits a redacted `Warn` diagnostic entry when a remote `.nom` payload fails syntax or
+/// structural validation and is quarantined instead of written locally.
+pub(super) fn record_corrupt_remote_nom_log<A: SyncCoreAccess>(
+    core_access: &mut A,
+    relative_path: &str,
+    conflict_id: &str,
+    remote_byte_len: usize,
+) -> Result<(), SyncError> {
+    core_access.with_core(|core| {
+        core.record_sync_log_lazy(LogLevel::Warn, "sync.remote.corrupt_nom", None, |fields| {
+            fields.insert("conflict_id".to_owned(), conflict_id.to_owned());
+            fields.insert("path".to_owned(), relative_path.to_owned());
+            fields.insert("remote_bytes".to_owned(), remote_byte_len.to_string());
+        });
+        Ok(())
+    })
+}
+
+/// Emits a redacted `Warn` diagnostic entry when Layer A (`sync_generation`), Layer B
+/// (`prior_etag`), or Layer C (`nom_timestamp`) rollback protection triggers.
+pub(super) fn record_rollback_detected_log<A: SyncCoreAccess>(
+    core_access: &mut A,
+    layer: &'static str,
+    relative_path: Option<&str>,
+    entity_id: Option<&str>,
+    baseline_generation: Option<u64>,
+    observed_generation: Option<u64>,
+) -> Result<(), SyncError> {
+    core_access.with_core(|core| {
+        core.record_sync_log_lazy(LogLevel::Warn, "sync.rollback.detected", None, |fields| {
+            fields.insert("layer".to_owned(), layer.to_owned());
+            if let Some(path) = relative_path {
+                fields.insert("path".to_owned(), path.to_owned());
+            }
+            if let Some(id) = entity_id {
+                fields.insert("entity_id".to_owned(), id.to_owned());
+            }
+            if let Some(baseline_gen) = baseline_generation {
+                fields.insert("baseline_generation".to_owned(), baseline_gen.to_string());
+            }
+            if let Some(observed_gen) = observed_generation {
+                fields.insert("observed_generation".to_owned(), observed_gen.to_string());
+            }
+        });
+        Ok(())
+    })
 }

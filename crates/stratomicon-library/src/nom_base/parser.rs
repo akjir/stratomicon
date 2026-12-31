@@ -971,7 +971,7 @@ mod tests {
             "task-tracker::task 8jKaCdOkD2 2026-12-05T12:10:00Z {\n",
             "    acme::meta \"alpha\" beta\n",
             "\n",
-            "    app-images::image intro 2026-12-05T11:30:00Z {\n",
+            "    app-media::image intro 2026-12-05T11:30:00Z {\n",
             "        src \"images/pic.png\"\n",
             "        sub_block item {\n",
             "            flag true\n",
@@ -984,7 +984,7 @@ mod tests {
         assert_eq!(parsed_qualified.entity.fields[0].name, "acme::meta");
         assert_eq!(
             parsed_qualified.entity.blocks[0].directive,
-            "app-images::image"
+            "app-media::image"
         );
         let serialized_qualified =
             crate::nom_base::serializer::serialize_nom_base(&parsed_qualified)

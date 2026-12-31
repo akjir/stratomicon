@@ -36,15 +36,21 @@ BASH_EXECUTABLE = resolve_bash_executable()
 class VerifySinceScopedTests(unittest.TestCase):
     """Verifies scripts/verify.sh automated impact scoping, modes, quiet output, and tsc checks."""
 
-    def setUp(self) -> None:
-        self._temp_dir = tempfile.TemporaryDirectory(prefix="stratomicon-verify-since-")
-        self.repo_dir = pathlib.Path(self._temp_dir.name).resolve()
+    _template_temp_dir: tempfile.TemporaryDirectory[str]
+    _template_repo_dir: pathlib.Path
 
-        run_cmd(["git", "init", "-b", "main"], cwd=self.repo_dir)
-        run_cmd(["git", "config", "user.name", "Test User"], cwd=self.repo_dir)
-        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=self.repo_dir)
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_temp_dir = tempfile.TemporaryDirectory(prefix="stratomicon-verify-tpl-")
+        template_repo = pathlib.Path(cls._template_temp_dir.name).resolve() / "repo"
+        template_repo.mkdir(parents=True, exist_ok=True)
+        cls._template_repo_dir = template_repo
 
-        scripts_dir = self.repo_dir / "scripts"
+        run_cmd(["git", "init", "-b", "main"], cwd=template_repo)
+        run_cmd(["git", "config", "user.name", "Test User"], cwd=template_repo)
+        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=template_repo)
+
+        scripts_dir = template_repo / "scripts"
         scripts_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(VERIFY_SCRIPT, scripts_dir / "verify.sh")
         shutil.copy2(IMPACT_SCRIPT, scripts_dir / "impact-scope.py")
@@ -57,7 +63,7 @@ class VerifySinceScopedTests(unittest.TestCase):
             newline="\n",
         )
         # Minimal Cargo workspace manifests so impact-scope.py resolves the Cargo DAG.
-        (self.repo_dir / "Cargo.toml").write_text(
+        (template_repo / "Cargo.toml").write_text(
             "[workspace]\n"
             'members = ["crates/stratomicon-plugin", "crates/stratomicon-core", "crates/stratomicon-protocol", "crates/stratomicon-server", "crates/stratomicon-app"]\n',
             encoding="utf-8",
@@ -70,7 +76,7 @@ class VerifySinceScopedTests(unittest.TestCase):
             ("stratomicon-server", 'stratomicon-protocol = { path = "../stratomicon-protocol" }\n'),
             ("stratomicon-app", 'stratomicon-server = { path = "../stratomicon-server" }\n'),
         ):
-            crate_dir = self.repo_dir / "crates" / crate_name
+            crate_dir = template_repo / "crates" / crate_name
             crate_dir.mkdir(parents=True, exist_ok=True)
             (crate_dir / "Cargo.toml").write_text(
                 f'[package]\nname = "{crate_name}"\nversion = "0.1.0"\n'
@@ -79,7 +85,7 @@ class VerifySinceScopedTests(unittest.TestCase):
                 newline="\n",
             )
 
-        tests_dir = self.repo_dir / "tests" / "frontend"
+        tests_dir = template_repo / "tests" / "frontend"
         tests_dir.mkdir(parents=True, exist_ok=True)
         (tests_dir / "sample_branch.test.mjs").write_text(
             'import test from "node:test";\n'
@@ -95,8 +101,8 @@ class VerifySinceScopedTests(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
-        (self.repo_dir / "tests" / "scripts").mkdir(parents=True, exist_ok=True)
-        (self.repo_dir / "tests" / "scripts" / "test_stub.py").write_text(
+        (template_repo / "tests" / "scripts").mkdir(parents=True, exist_ok=True)
+        (template_repo / "tests" / "scripts" / "test_stub.py").write_text(
             "import unittest\n"
             "class StubTest(unittest.TestCase):\n"
             "    def test_ok(self):\n"
@@ -104,11 +110,20 @@ class VerifySinceScopedTests(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
-        (self.repo_dir / "docs").mkdir(parents=True, exist_ok=True)
-        (self.repo_dir / "docs" / "note.md").write_text("# Note\n", encoding="utf-8", newline="\n")
+        (template_repo / "docs").mkdir(parents=True, exist_ok=True)
+        (template_repo / "docs" / "note.md").write_text("# Note\n", encoding="utf-8", newline="\n")
 
-        run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
-        run_cmd(["git", "commit", "-m", "Initial commit"], cwd=self.repo_dir)
+        run_cmd(["git", "add", "-A"], cwd=template_repo)
+        run_cmd(["git", "commit", "-m", "Initial commit"], cwd=template_repo)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_temp_dir.cleanup()
+
+    def setUp(self) -> None:
+        self._temp_dir = tempfile.TemporaryDirectory(prefix="stratomicon-verify-since-")
+        self.repo_dir = pathlib.Path(self._temp_dir.name).resolve() / "repo"
+        shutil.copytree(self._template_repo_dir, self.repo_dir)
 
     def tearDown(self) -> None:
         self._temp_dir.cleanup()

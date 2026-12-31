@@ -202,14 +202,20 @@ export function createHttpTransport(configuration) {
             return null;
         },
         subscribeEvents(handler, subscribeOptions = {}) {
+            const extendedOptions =
+                /** @type {SubscribeCoreEventsOptions & { initialVaultEpoch?: number, onDiagnostic?: (diagnostic: { eventName: string, fields: Record<string, boolean | number | string>, level: "debug" | "error" | "info" | "warn", message: string | null }) => void }} */ (
+                    subscribeOptions ?? {}
+                );
             return subscribeHttpCoreEvents({
                 baseUrl: normalizedBaseUrl,
                 fetchFunction,
                 handler,
                 options: {
-                    onConnectionStateChange: subscribeOptions?.onConnectionStateChange,
-                    retryDelayMs: subscribeOptions?.retryDelayMs,
-                    since: subscribeOptions?.since,
+                    initialVaultEpoch: extendedOptions.initialVaultEpoch,
+                    onConnectionStateChange: extendedOptions.onConnectionStateChange,
+                    onDiagnostic: extendedOptions.onDiagnostic,
+                    retryDelayMs: extendedOptions.retryDelayMs,
+                    since: extendedOptions.since,
                 },
             });
         },

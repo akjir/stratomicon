@@ -201,7 +201,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .expect("core plugins must load");
 
     // Verify Schema Introspection exposes app-docs's 7 STRAT-DOC blocks plus optional Core
-    // app-images's external-namespaced app-images::image block.
+    // app-media's external-namespaced app-media::image and app-media::video blocks.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
     assert!(registry.entity_rule("template").is_some());
@@ -213,8 +213,8 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     assert_eq!(
         doc_blocks,
         vec![
-            "app-images::image",
-            "app-images::video",
+            "app-media::image",
+            "app-media::video",
             "app-table::query",
             "app-table::table",
             "callout",
@@ -229,16 +229,16 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     let image_rule = registry
         .block_rules_for_entity("document")
         .into_iter()
-        .find(|rule| rule.directive() == "app-images::image")
-        .expect("app-images::image block rule must exist when app-images is active");
-    assert_eq!(image_rule.namespace(), "app-images");
+        .find(|rule| rule.directive() == "app-media::image")
+        .expect("app-media::image block rule must exist when app-media is active");
+    assert_eq!(image_rule.namespace(), "app-media");
     assert_eq!(image_rule.origin(), RulesetOrigin::External);
     let video_rule = registry
         .block_rules_for_entity("document")
         .into_iter()
-        .find(|rule| rule.directive() == "app-images::video")
-        .expect("app-images::video block rule must exist when app-images is active");
-    assert_eq!(video_rule.namespace(), "app-images");
+        .find(|rule| rule.directive() == "app-media::video")
+        .expect("app-media::video block rule must exist when app-media is active");
+    assert_eq!(video_rule.namespace(), "app-media");
     assert_eq!(video_rule.origin(), RulesetOrigin::External);
     for table_directive in ["app-table::table", "app-table::query"] {
         let table_rule = registry
@@ -264,7 +264,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             &[
                 "app-gallery",
                 "app-graph",
-                "app-images",
+                "app-media",
                 "app-pdf",
                 "app-table",
             ],
@@ -866,7 +866,7 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
                         span: None,
                     }),
                 ],
-                directive: "app-images::image".into(),
+                directive: "app-media::image".into(),
                 id: "imgBlk0001".into(),
                 modified: None,
                 span: None,
@@ -896,7 +896,7 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
             core.save_entity(&invalid_width, &created.revision),
             Err(CoreError::SchemaValidationFailed { .. })
         ),
-        "invalid width enum value must be rejected by rulesets/image.nom"
+        "invalid width enum value must be rejected by rulesets/media.nom"
     );
 
     core.rebuild_index().expect("rebuild index");
@@ -916,25 +916,25 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
         vec!["src", "alt", "caption", "align", "width", "backdrop", "x_custom"]
     );
 
-    // Disabling optional Core app-images removes app-images::image from CompiledRegistry,
-    // deactivates app-gallery, and preserves existing app-images::image blocks losslessly.
+    // Disabling optional Core app-media removes app-media::image and app-media::video from
+    // CompiledRegistry, deactivates app-gallery, and preserves existing blocks losslessly.
     let settings_file = vault_dir
         .join(".stratomicon")
         .join(LOCAL_SETTINGS_FILE_NAME);
     core.configure_settings_path(&settings_file)
         .expect("configure settings path");
-    let disabled_images = core
-        .set_plugin_enabled("app-images", false)
-        .expect("disabling optional app-images must succeed");
-    assert!(!disabled_images.active);
+    let disabled_media = core
+        .set_plugin_enabled("app-media", false)
+        .expect("disabling optional app-media must succeed");
+    assert!(!disabled_media.active);
     assert!(
         !core
             .ruleset_registry()
             .block_rules_for_entity("document")
             .into_iter()
-            .any(|rule| rule.directive() == "app-images::image"
-                || rule.directive() == "app-images::video"),
-        "disabling app-images must unload app-images::image and app-images::video rulesets"
+            .any(|rule| rule.directive() == "app-media::image"
+                || rule.directive() == "app-media::video"),
+        "disabling app-media must unload app-media::image and app-media::video rulesets"
     );
     let gallery_after = core
         .list_plugins()
@@ -945,14 +945,14 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
         gallery_after.status,
         stratomicon_core::PluginStatus::DisabledByDependency
     );
-    let reloaded_without_images = core.get_entity(&created.file.entity.id).expect(
-        "existing document with app-images::image must stay readable when app-images is disabled",
+    let reloaded_without_media = core.get_entity(&created.file.entity.id).expect(
+        "existing document with app-media::image must stay readable when app-media is disabled",
     );
     assert_eq!(
-        reloaded_without_images.file.entity.blocks[0].directive,
-        "app-images::image"
+        reloaded_without_media.file.entity.blocks[0].directive,
+        "app-media::image"
     );
-    assert!(reloaded_without_images.validation.is_conformant());
+    assert!(reloaded_without_media.validation.is_conformant());
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

@@ -25,24 +25,26 @@ mod vault;
 pub(crate) mod webdav_sync;
 mod workspace_state;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
 use stratomicon_library::NomUtcTimestamp;
-use stratomicon_plugin::{SkippedPluginCandidate, WasmEngine};
+use stratomicon_plugin::{PluginPermission, SkippedPluginCandidate, WasmEngine};
 
 use crate::clock::{SyncClock, SystemClock};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::index_health::IndexHealthSnapshot;
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::mutation::{MutationCoordinator, MutationOrigin};
 use crate::runtime::{
     CoreSession, CoreVaultPhase, RuntimeHealth, RuntimeMode, EXTERNAL_PLUGINS_SUBDIRECTORY,
     INTERNAL_METADATA_DIRECTORY,
 };
 use crate::services::{
-    ChangeGroupService, CoreReadHandle, LogService, PluginSecretService, PluginService,
-    VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
+    ChangeGroupService, CoreReadHandle, EventLogSink, LogService, PluginSecretService,
+    PluginService, VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
 use crate::settings::SettingsService;
 use crate::sync::credentials::{
@@ -76,6 +78,8 @@ pub struct CoreApi {
     sync_run_seq: u64,
     thumbnails: Arc<ThumbnailRuntime>,
     vault_session: VaultSession,
+    webdav_config_generation: u64,
+    webdav_config_in_progress: Arc<AtomicBool>,
     workspace: WorkspaceService,
 }
 
@@ -91,6 +95,10 @@ impl CoreApi {
     pub fn with_clock(mode: RuntimeMode, clock: Arc<dyn SyncClock>) -> Self {
         let read_handle = CoreReadHandle::new();
         let now_utc = clock.now_utc();
+        let logging = LogService::with_runtime_mode(mode);
+        let deferred_logs = logging.deferred_queue();
+        let plugins = PluginService::new(read_handle.clone()).with_log_queue(deferred_logs.clone());
+        let thumbnails = Arc::new(ThumbnailRuntime::with_log_queue(deferred_logs));
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
@@ -100,9 +108,9 @@ impl CoreApi {
             clock,
             events: EventBus::new(),
             host_secret_store: None,
-            logging: LogService::with_runtime_mode(mode),
+            logging,
             plugin_secrets: PluginSecretService::new(),
-            plugins: PluginService::new(read_handle.clone()),
+            plugins,
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
             settings: SettingsService::new(now_utc),
@@ -110,7 +118,9 @@ impl CoreApi {
             sync_in_progress: false,
             sync_last_error: None,
             sync_run_seq: 0,
-            thumbnails: Arc::new(ThumbnailRuntime::new()),
+            thumbnails,
+            webdav_config_generation: 0,
+            webdav_config_in_progress: Arc::new(AtomicBool::new(false)),
             workspace: WorkspaceService::new(),
         }
     }
@@ -124,6 +134,11 @@ impl CoreApi {
     ) -> Self {
         let read_handle = CoreReadHandle::new();
         let now_utc = clock.now_utc();
+        let logging = LogService::with_runtime_mode(mode);
+        let deferred_logs = logging.deferred_queue();
+        let plugins = PluginService::with_wasm_engine(read_handle.clone(), wasm_engine)
+            .with_log_queue(deferred_logs.clone());
+        let thumbnails = Arc::new(ThumbnailRuntime::with_log_queue(deferred_logs));
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
@@ -133,9 +148,9 @@ impl CoreApi {
             clock,
             events: EventBus::new(),
             host_secret_store: None,
-            logging: LogService::with_runtime_mode(mode),
+            logging,
             plugin_secrets: PluginSecretService::new(),
-            plugins: PluginService::with_wasm_engine(read_handle.clone(), wasm_engine),
+            plugins,
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
             settings: SettingsService::new(now_utc),
@@ -143,7 +158,9 @@ impl CoreApi {
             sync_in_progress: false,
             sync_last_error: None,
             sync_run_seq: 0,
-            thumbnails: Arc::new(ThumbnailRuntime::new()),
+            thumbnails,
+            webdav_config_generation: 0,
+            webdav_config_in_progress: Arc::new(AtomicBool::new(false)),
             workspace: WorkspaceService::new(),
         }
     }
@@ -182,12 +199,63 @@ impl CoreApi {
     /// Wipes any in-memory credential cache held by `WebDAV` and plugin secret providers on exit.
     pub fn wipe_credential_cache(&self) {
         self.sync_credentials.wipe_in_memory_cache();
+        self.plugin_secrets.wipe_in_memory_cache();
     }
 
     /// Wipes all in-memory credential caches including mutable plugin secret fallback storage.
     pub fn wipe_all_credential_caches(&mut self) {
-        self.sync_credentials.wipe_in_memory_cache();
-        self.plugin_secrets.wipe_in_memory_cache();
+        self.wipe_credential_cache();
+    }
+
+    /// Records a sanitized `WARN plugin.permission.denied` entry and emits `CoreEvent::LogsUpdated`.
+    pub(crate) fn log_plugin_permission_denied(
+        &mut self,
+        plugin_id: &str,
+        permission: PluginPermission,
+        operation: &str,
+        error: &CoreError,
+    ) {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        sink.record_log_lazy(
+            LogLevel::Warn,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugin.permission.denied",
+            Some(error.public_message()),
+            |fields| {
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+                fields.insert("operation".to_owned(), operation.to_owned());
+                fields.insert("permission".to_owned(), permission.as_str().to_owned());
+                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+            },
+        );
+    }
+
+    /// Records a sanitized `WARN plugin.permission.denied` entry from read-only (`&self`) paths.
+    pub(crate) fn log_plugin_permission_denied_readonly(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+        operation: &str,
+        error: &CoreError,
+    ) {
+        let _ = self.logging.record_readonly_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Plugin,
+            "plugin.permission.denied",
+            Some(error.public_message()),
+            |fields| {
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+                fields.insert("operation".to_owned(), operation.to_owned());
+                fields.insert("permission".to_owned(), permission.as_str().to_owned());
+                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+            },
+        );
     }
 
     /// Emits a domain event tagged with the active vault epoch and mutation source.
@@ -223,6 +291,7 @@ impl CoreApi {
         operation: impl FnOnce(&mut VaultSession, &mut VaultLifecycleDeps<'_>) -> T,
     ) -> T {
         let epoch_before = self.vault_session.vault_epoch();
+        let previous_vault_key = self.active_vault_credential_key().ok();
         let mut deps = VaultLifecycleDeps {
             active_source: self.active_source,
             change_groups: &mut self.change_groups,
@@ -235,11 +304,15 @@ impl CoreApi {
         };
         let result = operation(&mut self.vault_session, &mut deps);
         if self.vault_session.vault_epoch() != epoch_before {
+            if let Some(vault_key) = previous_vault_key {
+                self.plugin_secrets.wipe_vault_cache(&vault_key);
+            }
             self.active_sync_run_id = None;
             self.active_sync_started_at = None;
             self.active_sync_trigger = None;
             self.sync_in_progress = false;
             self.sync_last_error = None;
+            self.webdav_config_generation = self.webdav_config_generation.wrapping_add(1);
         }
         result
     }

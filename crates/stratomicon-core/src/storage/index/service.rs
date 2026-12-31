@@ -14,7 +14,10 @@ use std::sync::Arc;
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
-use stratomicon_library::{generate_unique_entity_id, is_valid_entity_id, PathExclusionSet};
+use stratomicon_library::{
+    generate_unique_entity_id, is_taggable_media_path, is_valid_entity_id, is_xmp_sidecar_path,
+    resolve_paired_media_for_xmp, PathExclusionSet,
+};
 use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 
 use crate::error::CoreError;
@@ -25,8 +28,8 @@ use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
 #[cfg(test)]
 use crate::runtime::INTERNAL_METADATA_DIRECTORY;
-use crate::runtime::{RelativeFolderPath, RelativeNomPath};
-use crate::storage::file_tags::PreparedVaultFileTags;
+use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
+use crate::storage::file_tags::{inspect_vault_image_tags_on_disk, PreparedVaultFileTags};
 use crate::storage::files::FileStore;
 
 use super::graph::{LinkGraph, LinkGraphRequest};
@@ -1459,16 +1462,38 @@ impl IndexService {
         }
 
         let mut validated_dirty_paths = BTreeSet::new();
+        let mut dirty_nom_paths = BTreeSet::new();
+        let mut dirty_media_paths = BTreeSet::new();
+        let mut dirty_sidecar_paths = BTreeSet::new();
         for raw_path in &ledger.dirty_paths {
-            let parsed = RelativeNomPath::parse(raw_path)?;
-            if parsed.as_str() != raw_path {
+            if let Ok(parsed) = RelativeNomPath::parse(raw_path) {
+                if parsed.as_str() != raw_path {
+                    return Err(CoreError::InvalidRelativeNomPath);
+                }
+                validated_dirty_paths.insert(raw_path.clone());
+                dirty_nom_paths.insert(raw_path.clone());
+            } else if is_taggable_media_path(raw_path) {
+                let parsed = RelativeVaultPath::parse(raw_path)?;
+                if parsed.as_str() != raw_path {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                validated_dirty_paths.insert(raw_path.clone());
+                dirty_media_paths.insert(raw_path.clone());
+            } else if is_xmp_sidecar_path(raw_path) {
+                let parsed = RelativeVaultPath::parse(raw_path)?;
+                if parsed.as_str() != raw_path {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                validated_dirty_paths.insert(raw_path.clone());
+                dirty_sidecar_paths.insert(raw_path.clone());
+            } else {
                 return Err(CoreError::InvalidRelativeNomPath);
             }
-            validated_dirty_paths.insert(parsed.as_str().to_owned());
         }
 
         let mut repaired_paths = BTreeSet::new();
-        let mut target_paths = BTreeSet::new();
+        let mut target_nom_paths = BTreeSet::new();
+        let mut target_media_paths = BTreeSet::new();
         for prefix in &validated_prefixes {
             match resolve_contained_vault_directory(
                 &canonical_root,
@@ -1481,13 +1506,23 @@ impl IndexService {
                         &folder_absolute,
                         self.exclusions.as_ref(),
                     )?;
-                    if discovered.is_empty() {
+                    let discovered_media =
+                        super::file_tags_index::discover_vault_images_and_sidecars_under(
+                            &self.vault_root,
+                            &folder_absolute,
+                            self.exclusions.as_ref(),
+                        )?;
+                    if discovered.is_empty() && discovered_media.is_empty() {
                         repaired_paths.insert(prefix.as_str().to_owned());
                     } else {
                         for entry in discovered {
                             let relative = entry.relative_path.as_str().to_owned();
                             repaired_paths.insert(relative.clone());
-                            target_paths.insert(relative);
+                            target_nom_paths.insert(relative);
+                        }
+                        for media_entry in discovered_media {
+                            repaired_paths.insert(media_entry.image_rel.clone());
+                            target_media_paths.insert(media_entry.image_rel);
                         }
                     }
                 }
@@ -1497,31 +1532,86 @@ impl IndexService {
                 Err(error) => return Err(error),
             }
         }
-        for relative_path in &validated_dirty_paths {
+        for relative_path in &dirty_nom_paths {
             repaired_paths.insert(relative_path.clone());
-            target_paths.insert(relative_path.clone());
+            target_nom_paths.insert(relative_path.clone());
+        }
+        for relative_path in &dirty_media_paths {
+            repaired_paths.insert(relative_path.clone());
+            target_media_paths.insert(relative_path.clone());
+        }
+        for sidecar_path in &dirty_sidecar_paths {
+            repaired_paths.insert(sidecar_path.clone());
+            let referencing = self
+                .require_index()?
+                .find_image_paths_referencing_sidecar(sidecar_path)?;
+            for image_path in referencing {
+                target_media_paths.insert(image_path);
+            }
         }
 
-        // Pass 1: Delete every stale indexed entity mapped under any dirty prefix or dirty path
-        // before inserting replacements so swapped or moved+recreated paths never drop entities.
+        // Pass 1: Delete every stale indexed entity and media tag row mapped under any dirty
+        // prefix or dirty path before inserting replacements.
         for prefix in &validated_prefixes {
             let _ = self
                 .require_index_mut()?
                 .delete_entities_in_folder(prefix.as_str())?;
+            self.require_index_mut()?
+                .delete_vault_file_tags_under_folder(prefix.as_str())?;
         }
-        for relative_path in &validated_dirty_paths {
+        for relative_path in &dirty_nom_paths {
             self.delete_indexed_entity_at_path(relative_path)?;
+        }
+        for relative_path in &dirty_media_paths {
+            self.require_index_mut()?
+                .delete_vault_file_tags(relative_path)?;
         }
 
         // Pass 2: Parse and upsert every live, strictly contained regular `.nom` target in order.
         let mut seen_canonical_paths = BTreeSet::new();
-        for relative_path in &target_paths {
+        for relative_path in &target_nom_paths {
             let _ = self.upsert_repaired_nom_path(
                 &canonical_root,
                 relative_path,
                 registry,
                 Some(&mut seen_canonical_paths),
             )?;
+        }
+
+        // Pass 3: Reconcile dirty media and sidecar XMP tags into `vault_file_metadata`/`vault_file_tags`.
+        if !target_media_paths.is_empty() || !dirty_sidecar_paths.is_empty() {
+            let repair_files = FileStore::open_with_exclusions(
+                &self.vault_root.to_string_lossy(),
+                &[],
+                Arc::clone(&self.exclusions),
+            )?;
+            for sidecar_path in &dirty_sidecar_paths {
+                if let Some(paired) = resolve_paired_media_for_xmp(sidecar_path, |candidate| {
+                    RelativeVaultPath::parse(candidate)
+                        .ok()
+                        .and_then(|rel| repair_files.resolve_contained_file(&rel).ok())
+                        .is_some()
+                }) {
+                    target_media_paths.insert(paired);
+                }
+            }
+            for media_path in &target_media_paths {
+                match inspect_vault_image_tags_on_disk(&repair_files, media_path) {
+                    Ok(prepared) => {
+                        self.require_index_mut()?
+                            .upsert_vault_file_tags(&prepared)?;
+                    }
+                    Err(
+                        CoreError::FileNotFound
+                        | CoreError::PathExcluded
+                        | CoreError::InvalidRelativeVaultPath,
+                    ) => {
+                        self.require_index_mut()?
+                            .delete_vault_file_tags(media_path)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
 
         for prefix in &validated_prefixes {

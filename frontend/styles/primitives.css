@@ -117,7 +117,10 @@
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--text);
-    font: inherit;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    transition: border-color 110ms ease, box-shadow 110ms ease;
 }
 
 .select-input {
@@ -137,7 +140,9 @@
     border-color: var(--accent);
 }
 
-.select-input:disabled {
+.text-input:disabled,
+.select-input:disabled,
+.text-area:disabled {
     opacity: 0.45;
     cursor: default;
 }
@@ -151,7 +156,7 @@
 .text-input:focus,
 .select-input:focus,
 .text-area:focus {
-    outline: none;
+    outline: 2px solid transparent;
     border-color: var(--accent);
     box-shadow: 0 0 0 2px var(--accent-soft);
 }
@@ -167,24 +172,31 @@
 }
 
 .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     padding: 6px 11px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
     background: var(--surface-alt);
     color: var(--text);
-    font: inherit;
+    font-family: var(--font-sans);
     font-size: 13px;
+    line-height: 1.4;
     cursor: pointer;
     white-space: nowrap;
-    transition: border-color 120ms ease, background-color 120ms ease;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
 }
 
 .btn-xs {
     padding: 3px 8px;
     font-size: 12px;
+    gap: 4px;
 }
 
 .btn:hover:not(:disabled) {
+    background: var(--surface-hover);
     border-color: var(--accent);
 }
 
@@ -198,7 +210,7 @@
     cursor: default;
 }
 
-.btn[aria-pressed="true"],
+.btn[aria-pressed="true"]:not(:disabled),
 .btn-primary {
     border-color: var(--accent);
     background: var(--accent-soft);
@@ -228,6 +240,7 @@ html[data-theme="light"] .btn-accent-solid:hover:not(:disabled) {
     border-color: var(--danger);
     color: var(--danger);
     background: var(--danger-soft);
+    font-weight: 600;
 }
 
 .btn.btn-danger:hover:not(:disabled),

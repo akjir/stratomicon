@@ -335,7 +335,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
-        core.read_plugin_asset("app-images", "ui/app-images.js"),
+        core.read_plugin_asset("app-media", "ui/app-media.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
@@ -363,7 +363,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         .expect("excluding only mandatory core plugins must keep optional core plugins");
     assert_eq!(
         optional_only_count, 5,
-        "optional core plugins (app-gallery, app-graph, app-images, app-pdf, app-table) must remain available"
+        "optional core plugins (app-gallery, app-graph, app-media, app-pdf, app-table) must remain available"
     );
     assert!(core
         .list_plugins()
@@ -401,11 +401,11 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     assert!(core
         .list_plugins()
         .iter()
-        .any(|entry| entry.id == "app-images"));
+        .any(|entry| entry.id == "app-log"));
     assert!(core
         .list_plugins()
         .iter()
-        .any(|entry| entry.id == "app-log"));
+        .any(|entry| entry.id == "app-media"));
     assert!(core
         .list_plugins()
         .iter()
@@ -732,8 +732,8 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root.join("plugins/core/app-docs/plugin.nom"),
         repo_root.join("plugins/core/app-gallery/plugin.nom"),
         repo_root.join("plugins/core/app-graph/plugin.nom"),
-        repo_root.join("plugins/core/app-images/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
+        repo_root.join("plugins/core/app-media/plugin.nom"),
         repo_root.join("plugins/core/app-pdf/plugin.nom"),
         repo_root.join("plugins/core/app-sync/plugin.nom"),
         repo_root.join("plugins/core/app-table/plugin.nom"),
@@ -3171,11 +3171,11 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         "pruning ribbon_order on plugin disable must emit app SettingsChanged"
     );
 
-    // 3. Disabling app-images cascades to app-gallery (DisabledByDependency) and prunes app-gallery.
+    // 3. Disabling app-media cascades to app-gallery (DisabledByDependency) and prunes app-gallery.
     let _ = core
-        .set_plugin_enabled("app-images", false)
-        .expect("disable app-images");
-    let expected_after_images = vec![
+        .set_plugin_enabled("app-media", false)
+        .expect("disable app-media");
+    let expected_after_media = vec![
         "window:mock-external:mock-external:mock-panel".to_owned(),
         "action:mock-external:quick-action".to_owned(),
         "window:app-docs:app-docs:documents".to_owned(),
@@ -3186,10 +3186,10 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
             Some("ribbon_order"),
             SettingsReadView::Effective
         )
-        .expect("read ribbon_order after disabling app-images")
+        .expect("read ribbon_order after disabling app-media")
         .value,
-        Some(SettingsValue::StringList(expected_after_images)),
-        "disabling app-images must also prune DisabledByDependency dependent app-gallery"
+        Some(SettingsValue::StringList(expected_after_media)),
+        "disabling app-media must also prune DisabledByDependency dependent app-gallery"
     );
 
     // 4. Disabling allow_external disables active mock-external and prunes both its window and action entries,

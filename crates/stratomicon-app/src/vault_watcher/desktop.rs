@@ -1170,7 +1170,7 @@ impl DesktopVaultWatcher {
         }
     }
 
-    /// Reloads `<vault>/.stratomicon/config.nom` via [`CoreBridge::reload_vault_shared_settings`]
+    /// Reloads `<vault>/.stratomicon/config.nom` via [`CoreBridge::reload_vault_shared_settings_for_epoch`]
     /// only when its bounded non-symlink SHA-256 digest changed externally since the last observed state.
     fn reload_vault_shared_if_changed(&self, worker: &mut WorkerState, target: &VaultWatchTarget) {
         if !self.is_watching_flag.load(Ordering::Acquire) || worker.sync_in_progress {
@@ -1183,19 +1183,10 @@ impl DesktopVaultWatcher {
         if current_digest == worker.last_vault_shared_digest {
             return;
         }
-        let live_epoch = self
-            .bridge
-            .vault_watch_target()
-            .ok()
-            .flatten()
-            .map(|live| live.vault_epoch);
-        if live_epoch != Some(target.vault_epoch) {
-            return;
-        }
         match self
             .bridge
             .with_source(MutationSource::FileWatcher)
-            .reload_vault_shared_settings()
+            .reload_vault_shared_settings_for_epoch(target.vault_epoch)
         {
             Ok(_) => {
                 worker.last_vault_shared_digest = current_digest;

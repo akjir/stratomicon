@@ -1,6 +1,6 @@
 [package]
 name = "stratomicon-pdf-toolkit"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.101.0"

@@ -1,11 +1,11 @@
 # Stratomicon Document and Template Entity Specification
 
-**Version:** 0.15.0
+**Version:** 0.16.0
 **Status:** Active (delivered by mandatory Core plugin `app-docs` on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), [STRAT-RULESET](strat-ruleset-spec.md), and [STRAT-PLUGIN](strat-plugin-spec.md); wire headers `doc_spec 0.1.0` and `template_spec 0.1.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directives:** `document`, `template`
 
-This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `document` and `template` entities, seven mandatory `namespace core` `app-docs` Top-Level building blocks (`text`, `heading`, `properties`, `list`, `callout`, `code`, `divider`), optional `document.aliases` lookup names, template default folder/title patterns and client-side placeholder expansion, fixed-block and locked-structure semantics over `NOM Base 1.0.0` header attributes (`fixed=top`, `fixed=bottom`, `fixed=lock`, `fixed=all`), canonical forward-link stub creation, minimal inline formatting (`bold`, `italic`, `strikethrough`, `highlight`, `code`, internal and external `links`), and strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>`) for optional Core domain blocks such as images (`app-images::image`) and static/query tables (`app-table::table`, `app-table::query`), while preserving `doc_spec 0.1.0` and `template_spec 0.1.0` entity wire headers.
+This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `document` and `template` entities, seven mandatory `namespace core` `app-docs` Top-Level building blocks (`text`, `heading`, `properties`, `list`, `callout`, `code`, `divider`), optional `document.aliases` lookup names, template default folder/title patterns and client-side placeholder expansion, fixed-block and locked-structure semantics over `NOM Base 1.0.0` header attributes (`fixed=top`, `fixed=bottom`, `fixed=lock`, `fixed=all`), canonical forward-link stub creation, minimal inline formatting (`bold`, `italic`, `strikethrough`, `highlight`, `code`, internal and external `links`), and strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>`) for optional Core domain blocks such as media (`app-media::image`, `app-media::video`) and static/query tables (`app-table::table`, `app-table::query`), while preserving `doc_spec 0.1.0` and `template_spec 0.1.0` entity wire headers.
 
 `STRAT-DOC` is delivered declaratively as a `STRAT-RULESET` schema file (`plugins/core/app-docs/rulesets/document.nom`, `ruleset_spec 0.5.0`) and vanilla Web Component UI handlers (`entity_handler` and `block_handler` under `STRAT-PLUGIN`, manifest `plugin_spec 0.4.0`) inside the mandatory Core plugin `app-docs`. `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type so external plugins have full architectural parity.
 
@@ -26,7 +26,7 @@ This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `d
   - [3.5 `callout` Block](#35-callout-block)
   - [3.6 `code` Block](#36-code-block)
   - [3.7 `divider` Block](#37-divider-block)
-  - [3.8 Optional Core Block Plugin Parity (`app-images`, `app-table`, `STRAT-DOC-012`)](#38-optional-core-block-plugin-parity-app-images-app-table-strat-doc-012)
+  - [3.8 Optional Core Block Plugin Parity (`app-media`, `app-table`, `STRAT-DOC-012`)](#38-optional-core-block-plugin-parity-app-media-app-table-strat-doc-012)
 - [4. Lossless Preservation, Inline Syntax, Instantiation, and Fixed Blocks](#4-lossless-preservation-inline-syntax-instantiation-and-fixed-blocks)
   - [4.1 Lossless Preservation, External Extension, and Disabled-Block Degradation (`STRAT-DOC-006`)](#41-lossless-preservation-external-extension-and-disabled-block-degradation-strat-doc-006)
   - [4.2 Minimal Inline Formatting, External Links, and Forward-Link Workflow (`STRAT-DOC-007`)](#42-minimal-inline-formatting-external-links-and-forward-link-workflow-strat-doc-007)
@@ -42,7 +42,7 @@ This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `d
   - [B.2 Canonical `document` Example](#b2-canonical-document-example)
   - [B.3 Canonical `template` Example](#b3-canonical-template-example)
   - [B.4 External Plugin Block Extension Example](#b4-external-plugin-block-extension-example)
-  - [B.5 Optional Core `app-images::image` Ruleset Example](#b5-optional-core-app-imagesimage-ruleset-example)
+  - [B.5 Optional Core `app-media::image` Ruleset Example](#b5-optional-core-app-mediaimage-ruleset-example)
   - [B.6 Optional Core `app-table::table` and `app-table::query` Examples](#b6-optional-core-app-tabletable-and-app-tablequery-examples)
   - [B.7 Fixed Template and Document Examples](#b7-fixed-template-and-document-examples)
 - [Appendix C: Backward Compatibility and Migration Notes *(Informative)*](#appendix-c-backward-compatibility-and-migration-notes-informative)
@@ -53,7 +53,7 @@ This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `d
 
 ### 1.1 Design Principles
 
-1. **Zero Core Hardcoding:** `document`, `template`, and the seven mandatory `app-docs` core default blocks are defined strictly via a `STRAT-RULESET` schema file and `STRAT-PLUGIN` UI handlers in `app-docs`. Optional domain blocks (`app-images::image`, `app-table::table`, `app-table::query`) live in Optional Core plugins under identical external-plugin parity. The core vault engine knows only `NOM Base 1.0.0` entities, regular files, and folders.
+1. **Zero Core Hardcoding:** `document`, `template`, and the seven mandatory `app-docs` core default blocks are defined strictly via a `STRAT-RULESET` schema file and `STRAT-PLUGIN` UI handlers in `app-docs`. Optional domain blocks (`app-media::image`, `app-media::video`, `app-table::table`, `app-table::query`) live in Optional Core plugins under identical external-plugin parity. The core vault engine knows only `NOM Base 1.0.0` entities, regular files, and folders.
 2. **Filename-Stem Titles:** Document and template display titles come strictly from the `.nom` filename stem (without `.nom`). Neither `document` nor `template` defines a `title` field. Moving or renaming a file changes its display title without breaking path-independent Base62 IDs or interlinks. Optional `document.aliases` provide secondary lookup names without replacing filename-stem titles.
 3. **Open Extensible Containers:** Both `document` and `template` declare `blocks open`, `unknown_blocks preserve`, and `unknown_fields preserve`. Any active Optional Core or External plugin MAY contribute qualified blocks (`<plugin_id>::<noun>`) and nested sub-blocks into documents and templates.
 4. **Minimal Inline Formatting:** Rich inline syntax stays strictly within the fixed minimal set (`**bold**`, `*italic*`, `~~strikethrough~~`, `==highlight==`, `` `code` ``, canonical `[[<node_address>[|<label>]]]` interlinks, and validated external `url`/`local_path` links), keeping stored `.nom` text separate from rendered display labels. Verbatim `code` blocks bypass inline display formatting.
@@ -206,17 +206,17 @@ Horizontal visual section divider (`sub_blocks closed`, `unknown_fields preserve
 - Declares zero required or named fields. Canonical serialization (`NOM-SER-002`) emits an empty Top-Level Block with zero body statements (`divider <block_id> <modified_utc> {` followed on the next line by a matching indented `}`).
 - Authoring UIs MUST render a semantic horizontal rule (`<hr>`) in resting Display and Edit modes using identical borderless vertical/horizontal metrics (zero layout shift), MUST preserve unrecognized extra fields losslessly (`NOM-EXT-001`), and SHOULD persist newly added zero-field closed blocks immediately without opening an empty inline text editor while still allowing click/keyboard selection in Edit mode to access block actions (`Up`, `Down`, `Remove`, `:blockId` copy link).
 
-### 3.8 Optional Core Block Plugin Parity (`app-images`, `app-table`, `STRAT-DOC-012`)
+### 3.8 Optional Core Block Plugin Parity (`app-media`, `app-table`, `STRAT-DOC-012`)
 
 Optional Core plugins (`origin core`, `required false`) that contribute `.nom` blocks MUST follow the exact same rules as External plugins ([`STRAT-PLUGIN`](strat-plugin-spec.md), [ADR-0001](../decisions/0001-plugin-tiers-and-vendored-assets.md)): their rulesets compile with `(RulesetOrigin::External, plugin_id)`, declare `namespace <plugin_id>`, and prefix all block directives as `<plugin_id>::<noun>`.
 
-- **`app-images::image` and `app-images::video` (`app-images`, `origin core`, `required false`):** Ships `plugins/core/app-images/rulesets/image.nom` (`namespace app-images`, `applies_to *`, `sub_blocks closed`, `unknown_fields preserve`, `max_stmts 16`) declaring two media blocks:
-  - `app-images::image` (`block_handler bh-image` -> `<stratomicon-image-block>`; fields `src`, `alt`, `caption`, `align`, `width`, `backdrop`): renders images strictly through `<img>` (never raw inline SVG DOM injection) in a Canonical Framed Block Card (`nom.onRegisterCardChrome("framed")`) with an existing-vault picker without inline import, resting `Open` via `shell.openVaultFile`, and lossless `NOM-EXT-001` preservation.
-  - `app-images::video` (`block_handler bh-video` -> `<stratomicon-video-block>`; fields `src`, `caption`, `align`, `width`, `backdrop`, `loop`, `muted`): renders supported vault videos (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`, `.mkv`) through `<video controls playsinline preload="metadata">` in a Canonical Framed Block Card with searchable vault video picker, resting `Open` via `shell.openVaultFile`, and lossless `NOM-EXT-001` preservation.
+- **`app-media::image` and `app-media::video` (`app-media`, `origin core`, `required false`):** Ships `plugins/core/app-media/rulesets/media.nom` (`namespace app-media`, `applies_to *`, `sub_blocks closed`, `unknown_fields preserve`, `max_stmts 16`) declaring two media blocks:
+  - `app-media::image` (`block_handler bh-image` -> `<stratomicon-image-block>`; fields `src`, `alt`, `caption`, `align`, `width`, `backdrop`): renders images strictly through `<img>` (never raw inline SVG DOM injection) in a Canonical Framed Block Card (`nom.onRegisterCardChrome("framed")`) with an existing-vault picker without inline import, resting `Open` via `shell.openVaultFile`, and lossless `NOM-EXT-001` preservation.
+  - `app-media::video` (`block_handler bh-video` -> `<stratomicon-video-block>`; fields `src`, `caption`, `align`, `width`, `backdrop`, `loop`, `muted`, `poster`, `start`, `end`): renders supported vault videos (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`, `.mkv`) inside a Canonical Framed Block Card as a lightweight click-to-load poster facade (using optional `poster` vault image or central `context.thumbnails` with zero eager `<video>` preloading), mounts `<video controls playsinline preload="metadata">` on user play click with optional `start`/`end` offset clamping (`0..=86400` seconds) and single-active-video playback per document, includes a searchable vault video picker, resting `Open` via `shell.openVaultFile`, and lossless `NOM-EXT-001` preservation.
 - **`app-table::table` and `app-table::query` (`app-table`, `origin core`, `required false`, zero WASM, zero `ui_slot`, `permissions file:read`):** Ships `plugins/core/app-table/rulesets/table.nom` (`namespace app-table`) declaring two `applies_to *` blocks (`sub_blocks closed`, `unknown_fields preserve`):
   - `app-table::table` (`block_handler bh-table` -> `<stratomicon-table-block>`): static Markdown/Obsidian-style table with optional `caption`, optional `header` (`cardinality 0 1`, `1..=64` cells; omitted for header-less tables such as two-column infoboxes), optional `align` (`left | center | right`, omitted when all columns are `left`), and `0..=512` `row` statements (`1..=64` cells). Cell strings support full `STRAT-DOC-007` inline formatting and canonical `[[...]]` interlinks, fresh unsaved empty blocks expand in Edit mode to `2` columns by (`1` header + `1` body row), and resting view renders a Canonical Framed Block Card (`nom.onRegisterCardChrome("framed")`) with one-click Markdown copy.
   - `app-table::query` (`block_handler bh-query` -> `<stratomicon-query-table-block>`): embedded live vault query table (`caption`, optional `view_ref` `<plugin_id>:<view_id>`, `target entities | blocks`, `entity_type`, `block_type`, `path_prefix`, `links_to`/`linked_from` supporting `self`/`$self` or 10-char Base62 entity IDs, `0..=16` `where` filters, `0..=32` `column` declarations with `<block_directive>.<field>` projection such as `properties.typ`, `0..=4` `sort` clauses, and `limit 1..=200`). Executes entity-blind `VaultQuery` (with `select_block_fields`) in resting view, renders clickable entity navigation, sorting, quick filter, pagination, and Markdown copy, and refreshes via lifecycle-scoped `NomPluginContext.onEvent`.
-- **Display Labels:** Authoring UIs (`app-docs`) strip the `<plugin_id>::` prefix in display labels (for example `"Image"` for `app-images::image`, `"Video"` for `app-images::video`, `"Table"` for `app-table::table`, `"Query"` for `app-table::query`) whenever unambiguous across active rules, appending `(<plugin_id>)` only when two active plugins share the same local noun.
+- **Display Labels:** Authoring UIs (`app-docs`) strip the `<plugin_id>::` prefix in display labels (for example `"Image"` for `app-media::image`, `"Video"` for `app-media::video`, `"Table"` for `app-table::table`, `"Query"` for `app-table::query`) whenever unambiguous across active rules, appending `(<plugin_id>)` only when two active plugins share the same local noun.
 
 ## 4. Lossless Preservation, Inline Syntax, Instantiation, and Fixed Blocks
 
@@ -225,8 +225,8 @@ Optional Core plugins (`origin core`, `required false`) that contribute `.nom` b
 1. **Unknown Fields:** Because `document`, `template`, and core blocks set `unknown_fields preserve`, authoring UIs MUST retain any unrecognized direct Entity fields and unrecognized direct Block fields verbatim (preserving exact `BareWord` vs. `QuotedString` token forms per `NOM-MODEL-003`) when editing known fields.
 2. **Unknown and Plugin Blocks:** Authoring UIs MUST preserve any unrecognized or external-plugin Top-Level Block (including its `<block_id>`, `<modified_utc>`, child fields, and recursive Nested Sub-Blocks up to `depth == 8`) across edits, reordering, and saves.
 3. **Disabled Optional Block Degradation (`NOM-EXT-001`, `STRAT-RULESET-016`):**
-   - When an optional Core or External block plugin (such as `app-images` or `app-table`) is disabled, its ruleset and `block_handler` are excluded from active compilation and the Add block bar.
-   - Existing `.nom` blocks using that directive (such as `app-images::image`) remain Layer-1-valid, indexed, and synced (`NOM-EXT-001`), and MUST be **strictly non-processable in visual Display mode**: the workspace displays a read-only notice card (`"Plugin disabled"` / `"Dependency missing"` with `"Open plugin settings"` and read-only field summary), refuses click-to-edit and programmatic `startInlineEdit`, and omits `"Edit block"` from the block context menu. Users may still inspect or edit the block losslessly in Raw `.nom` mode.
+   - When an optional Core or External block plugin (such as `app-media` or `app-table`) is disabled, its ruleset and `block_handler` are excluded from active compilation and the Add block bar.
+   - Existing `.nom` blocks using that directive (such as `app-media::image`) remain Layer-1-valid, indexed, and synced (`NOM-EXT-001`), and MUST be **strictly non-processable in visual Display mode**: the workspace displays a read-only notice card (`"Plugin disabled"` / `"Dependency missing"` with `"Open plugin settings"` and read-only field summary), refuses click-to-edit and programmatic `startInlineEdit`, and omits `"Edit block"` from the block context menu. Users may still inspect or edit the block losslessly in Raw `.nom` mode.
 
 ### 4.2 Minimal Inline Formatting, External Links, and Forward-Link Workflow (`STRAT-DOC-007`)
 
@@ -406,7 +406,7 @@ Every save of a `document` or `template` (or any other vault entity) passes thro
 | `STRAT-DOC-009` | Sync-Aware Authoring | [Section 5.1](#51-sync-aware-authoring-strat-doc-009) |
 | `STRAT-DOC-010` | Universal Disposable `SQLite` Index Parity | [Section 5.2](#52-universal-disposable-sqlite-index-parity-strat-doc-010) |
 | `STRAT-DOC-011` | Layered Validation Policy and Schema Introspection | [Section 5.3](#53-layered-validation-policy-and-schema-introspection-strat-doc-011) |
-| `STRAT-DOC-012` | Optional Core Block Plugin Parity | [Section 3.8](#38-optional-core-block-plugin-parity-app-images-app-table-strat-doc-012) |
+| `STRAT-DOC-012` | Optional Core Block Plugin Parity | [Section 3.8](#38-optional-core-block-plugin-parity-app-media-app-table-strat-doc-012) |
 | `STRAT-DOC-013` | Fixed Blocks and Locked Document Structure | [Section 4.4](#44-fixed-blocks-and-locked-document-structure-strat-doc-013) |
 | `STRAT-DOC-TRACE-001` | Normative Rule ID Index | [Appendix A](#appendix-a-normative-rule-id-index-strat-doc-trace-001) |
 
@@ -837,7 +837,7 @@ document 9kLmNpQrSt 2026-12-27T12:05:00Z {
 }
 ```
 
-### B.5 Optional Core `app-images::image` Ruleset Example
+### B.5 Optional Core `app-media::image` Ruleset Example
 
 ```text
 NOM 1.0.0
@@ -845,11 +845,11 @@ NOM 1.0.0
 ruleset 6iMgRmRs01 2026-12-27T00:00:00Z {
     ruleset_spec 0.5.0
     version 0.1.0
-    namespace app-images
-    description "Optional Core image embed block schema provided by app-images."
+    namespace app-media
+    description "Optional Core image embed block schema provided by app-media."
 
     block_rule blk-image 2026-12-27T00:00:00Z {
-        directive app-images::image
+        directive app-media::image
         applies_to *
         description "Embedded vault image block with alt text, caption, alignment, width preset, and preview backdrop."
         sub_blocks closed
@@ -1003,8 +1003,8 @@ document 9dOcLkEd01 2026-12-30T00:00:00Z fixed=all {
 - `divider`, optional `document.aliases`, and optional `template.default_folder` / `template.title_pattern` are strictly additive under `namespace core`.
 - Existing templates without `{{...}}` placeholders behave identically, and literal `{{...}}` tokens inside `code` blocks or unrecognized names remain unchanged.
 - **Pre-1.0 breaking replacement (`checklist` -> `list`):** `blk-checklist` and `<stratomicon-checklist-block>` are removed without a compatibility shim. Existing `.nom` files authored under earlier revisions containing `checklist <block_id> <utc> { item <bool> "<text>" }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`), rendering as unrecognized read-only blocks in visual Display mode until updated in Raw `.nom` mode to `list <block_id> <utc> { item 0 unchecked|checked "<text>" }`.
-- Existing `.nom` files containing legacy unprefixed `image <block_id> <utc> { ... }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`). They render as unrecognized read-only blocks in visual Display mode until updated to `app-images::image` in Raw `.nom` mode.
-- New image blocks inserted by `app-docs` (when `app-images` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-images::image` blocks.
+- Existing `.nom` files containing legacy unprefixed `image <block_id> <utc> { ... }` or pre-rename `app-images::image` / `app-images::video` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`). They render as unrecognized read-only blocks in visual Display mode until updated to `app-media::image` or `app-media::video` in Raw `.nom` mode.
+- New media blocks inserted by `app-docs` (when `app-media` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-media::image` and `app-media::video` blocks.
 - Forward-link stub creation uses standard `doc_spec 0.1.0` `document` entities and canonical `NOM-ADDR-001` interlinks, requiring zero `.nom` format or `SQLite` index migration.
 - Inline syntax remains 100% stored inside existing `NOM Base 1.0.0` quoted string fields with zero file format migration; vaults with existing `**[[...]]**`, `~~[[...]]~~`, or `==[[...]]==` links gain indexed backlinks and clean plain-text search automatically on save or SQLite index rebuild.
 - `STRAT-DOC-013` `fixed` attributes (`fixed=all`, `fixed=top`, `fixed=bottom`, `fixed=lock`) are strictly additive `NOM Base 1.0.0` header attributes with zero `doc_spec` / `template_spec` version bump and zero `SQLite` index migration; existing documents and templates without `fixed` attributes behave identically.

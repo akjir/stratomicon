@@ -75,8 +75,47 @@ function flushMicrotasks() {
     return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function createWindowFocusMockGlobal(doc) {
+function createVirtualClock() {
+    let nowMs = 0;
+    let nextId = 1;
+    /** @type {Map<number, { callback: () => void, dueMs: number }>} */
+    const entries = new Map();
+    return {
+        advance(deltaMs) {
+            nowMs += Math.max(0, Number(deltaMs) || 0);
+            while (true) {
+                let earliestId = null;
+                let earliestDue = Number.POSITIVE_INFINITY;
+                for (const [id, entry] of entries.entries()) {
+                    if (entry.dueMs <= nowMs && entry.dueMs < earliestDue) {
+                        earliestDue = entry.dueMs;
+                        earliestId = id;
+                    }
+                }
+                if (earliestId === null) {
+                    break;
+                }
+                const entry = entries.get(earliestId);
+                entries.delete(earliestId);
+                entry?.callback();
+            }
+        },
+        clearTimeout(id) {
+            entries.delete(id);
+        },
+        setTimeout(callback, delayMs = 0) {
+            const id = nextId;
+            nextId += 1;
+            const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+            entries.set(id, { callback, dueMs: nowMs + safeDelay });
+            return /** @type {any} */ (id);
+        },
+    };
+}
+
+function createWindowFocusMockGlobal(doc, clock = null) {
     return createMockGlobalObject({
+        ...(clock ? { clearTimeout: clock.clearTimeout, setTimeout: clock.setTimeout } : {}),
         document: doc,
         innerHeight: 800,
         innerWidth: 1280,
@@ -295,11 +334,11 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
     globalThis.HTMLElement = /** @type {any} */ (MockElement);
 
     try {
-        const { StratomiconImageViewer } = await import(
-            "../../plugins/core/app-images/ui/app-images.js?mock-element=1"
+        const { StratomiconMediaViewer } = await import(
+            "../../plugins/core/app-media/ui/app-media.js?mock-element=1"
         );
-        const viewer = new StratomiconImageViewer();
-        viewer.tagName = "STRATOMICON-IMAGE-VIEWER";
+        const viewer = new StratomiconMediaViewer();
+        viewer.tagName = "STRATOMICON-MEDIA-VIEWER";
         viewer.ownerDocument = doc;
         doc.body.appendChild(viewer);
 
@@ -313,7 +352,7 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
                 relativePath: "assets/diagram.svg",
                 sizeBytes: 2048,
             },
-            pluginId: "app-images",
+            pluginId: "app-media",
             signal: abortController.signal,
             transport: {
                 openFileExternally: async () => {
@@ -330,9 +369,11 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
         });
         await flushMicrotasks();
 
-        const img = viewer.querySelector("img.image-viewer-img");
-        assert.ok(img, "image viewer must render an <img> element even for .svg assets");
-        assert.equal(viewer.querySelectorAll("svg").length, 0, "image viewer must never inject inline <svg> DOM");
+        const img = viewer.querySelector("img.media-viewer-img");
+        const stage = viewer.querySelector(".media-viewer-stage");
+        assert.ok(img, "media viewer must render an <img> element even for .svg assets");
+        assert.ok(stage, "media viewer must render .media-viewer-stage");
+        assert.equal(stage.querySelectorAll("svg").length, 0, "media viewer stage must never inject inline <svg> DOM");
         assert.equal(img.src, "blob:mock-1", "image src must use a safe Blob URL");
         assert.equal(createdUrls.length, 1);
 
@@ -340,27 +381,38 @@ test("optional Core image plugin renders safe <img> with zoom, fit, 100%, checke
         img.naturalWidth = 640;
         img.naturalHeight = 480;
         img.dispatchEvent({ type: "load" });
-        const meta = viewer.querySelector(".image-viewer-meta-bar");
+        const meta = viewer.querySelector(".media-viewer-meta-bar");
         assert.ok(meta.textContent.includes("640 × 480"), "meta readout must include natural dimensions");
 
         // Zoom controls, 100%, fit, and backdrop cycle.
         viewer.querySelector('[data-action="actual"]').dispatchEvent({ type: "click" });
-        assert.equal(viewer.querySelector(".image-viewer-zoom-readout").textContent, "100%");
+        assert.equal(viewer.querySelector(".media-viewer-zoom-readout").textContent, "100%");
         assert.equal(img.style.width, "640px");
 
         viewer.querySelector('[data-action="zoom-in"]').dispatchEvent({ type: "click" });
-        assert.equal(viewer.querySelector(".image-viewer-zoom-readout").textContent, "125%");
+        assert.equal(viewer.querySelector(".media-viewer-zoom-readout").textContent, "125%");
         assert.equal(img.style.width, "800px");
 
         viewer.querySelector('[data-action="fit"]').dispatchEvent({ type: "click" });
-        assert.equal(viewer.querySelector(".image-viewer-zoom-readout").textContent, "Fit");
+        assert.equal(viewer.querySelector(".media-viewer-zoom-readout").textContent, "Fit");
 
-        const backdropBtn = viewer.querySelector('[data-action="backdrop"]');
+        const openMoreMenuItem = (actionName) => {
+            let item = viewer.querySelector(`[data-action="${actionName}"]`);
+            if (!item) {
+                viewer.querySelector('[data-action="more"]')?.dispatchEvent({ type: "click" });
+                item = doc.querySelector(`[data-action="${actionName}"]`);
+            }
+            return item;
+        };
+
+        const backdropBtn = openMoreMenuItem("backdrop");
+        assert.ok(backdropBtn, "media viewer must expose backdrop toggle control");
         backdropBtn.dispatchEvent({ type: "click" });
-        assert.equal(viewer.querySelector(".image-viewer-stage").dataset.checkerboard, "true");
-        assert.equal(backdropBtn.getAttribute("aria-pressed"), "true");
+        assert.equal(viewer.querySelector(".media-viewer-stage").dataset.checkerboard, "true");
 
-        viewer.querySelector('[data-action="open-external"]').dispatchEvent({ type: "click" });
+        const openExternalBtn = openMoreMenuItem("open-external");
+        assert.ok(openExternalBtn, "media viewer must expose open-external action");
+        openExternalBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(externalOpenedCount, 1, "Open externally button must invoke transport.openFileExternally()");
 
@@ -722,7 +774,8 @@ test("entity_patch_diff routes all 7 single-item mutations to granular Core patc
 
 test("Quick Switcher uses shell.showDialog across all vault files, Raw dirty switch prompts Save/Discard/Cancel, and Search/Outline/Autocomplete features work", async () => {
     const doc = createMockDocumentFromIndexHtml();
-    const globalObject = createWindowFocusMockGlobal(doc);
+    const clock = createVirtualClock();
+    const globalObject = createWindowFocusMockGlobal(doc, clock);
     const transport = createFakeTransport({
         includeRawTextFile: true,
         invalidNomFiles: [{ rawNom: "BROKEN_SYNTAX", relativePath: "bad.nom" }],
@@ -801,7 +854,8 @@ test("Quick Switcher uses shell.showDialog across all vault files, Raw dirty swi
         const searchInput = searchPane.querySelector(".search-drawer-input, #search-input");
         searchInput.value = "Welcome";
         searchInput.dispatchEvent({ type: "input" });
-        await new Promise((resolve) => setTimeout(resolve, 260));
+        clock.advance(260);
+        await flushMicrotasks();
         assert.ok(
             searchPane.querySelector("mark.search-match-highlight"),
             "Search drawer must safely wrap query matches in <mark class=\"search-match-highlight\">"
@@ -1270,7 +1324,7 @@ test("createUndoHistoryController serializes concurrent undo() calls FIFO, flush
                 inFlightSaves += 1;
                 maxConcurrentSaves = Math.max(maxConcurrentSaves, inFlightSaves);
                 const nextBody = nextFile.entity.blocks[0].children[0].arguments[0].value;
-                await new Promise((resolve) => setTimeout(resolve, 10));
+                await new Promise((resolve) => setTimeout(resolve, 1));
                 saveOrder.push(nextBody);
                 filesByEntity.set(nextFile.entity.id, JSON.parse(JSON.stringify(nextFile)));
                 inFlightSaves -= 1;
@@ -1343,6 +1397,7 @@ test("createUndoHistoryController serializes concurrent undo() calls FIFO, flush
 
 test("core_event_handlers deduplicates core:index:rebuilt and index:rebuilt into one catalog reload and one clean-pane reload", async (t) => {
     const runOrderCheck = async (order) => {
+        const clock = createVirtualClock();
         const listeners = new Map();
         let catalogReloadCount = 0;
         let getEntityCount = 0;
@@ -1378,6 +1433,7 @@ test("core_event_handlers deduplicates core:index:rebuilt and index:rebuilt into
             disposed: false,
             getPane: () => pane,
             getVisiblePanes: () => [pane],
+            globalObject: clock,
             ownedContainers: new Set(),
             shell: {
                 on(topic, handler) {
@@ -1409,7 +1465,7 @@ test("core_event_handlers deduplicates core:index:rebuilt and index:rebuilt into
             transport: {
                 async getEntity() {
                     getEntityCount += 1;
-                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    await flushMicrotasks();
                     return JSON.parse(JSON.stringify(pane.activeDetail));
                 },
             },
@@ -1429,7 +1485,7 @@ test("core_event_handlers deduplicates core:index:rebuilt and index:rebuilt into
                 isPaneNomDirty: () => false,
                 async refreshCatalogAndStats() {
                     catalogReloadCount += 1;
-                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    await flushMicrotasks();
                 },
                 setNotice() {},
             },
@@ -1455,7 +1511,8 @@ test("core_event_handlers deduplicates core:index:rebuilt and index:rebuilt into
             coreHandler({ event: { type: "index_rebuilt" }, seq: 8 });
             await shellPromise;
         }
-        await new Promise((resolve) => setTimeout(resolve, 90));
+        clock.advance(100);
+        await flushMicrotasks();
 
         assert.equal(
             catalogReloadCount,

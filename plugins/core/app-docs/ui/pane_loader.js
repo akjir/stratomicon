@@ -6,6 +6,7 @@
  * cancellation guards and scroll restoration for `app-base`.
  */
 
+import { logDocsDiagnostic } from "./app_docs_runtime.js";
 import {
     attachPaneToDocument,
     detachPaneFromDocument,
@@ -81,7 +82,11 @@ export function clearEmptyWindowWorkspaceState(runtime, controllers, paneId) {
     controllers.reactive.hideExternalChangeBanner(pane.paneId);
     if (pane.viewport) {
         pane.viewport.deleteConfirmGroup.hidden = true;
-        pane.viewport.deleteDocButton.hidden = false;
+        pane.viewport.workspaceActions.hidden = true;
+        if (pane.viewport.docMorePopover) {
+            pane.viewport.docMorePopover.hidden = true;
+        }
+        pane.viewport.docMoreButton?.setAttribute("aria-expanded", "false");
         pane.viewport.moveFileForm.hidden = true;
     }
     controllers.renderer.renderActiveWorkspace(pane.paneId);
@@ -154,7 +159,11 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
     syncPaneConflictBannerDom(pane);
     if (pane.viewport) {
         pane.viewport.deleteConfirmGroup.hidden = true;
-        pane.viewport.deleteDocButton.hidden = false;
+        pane.viewport.workspaceActions.hidden = true;
+        if (pane.viewport.docMorePopover) {
+            pane.viewport.docMorePopover.hidden = true;
+        }
+        pane.viewport.docMoreButton?.setAttribute("aria-expanded", "false");
         pane.viewport.moveFileForm.hidden = true;
     }
     uncollapseAncestorFolders(state.collapsedFolders, opened.relativePath);
@@ -504,6 +513,11 @@ export async function loadActiveViewFromBackend(
             });
         }
         if (isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+            logDocsDiagnostic(runtime, "error", "docs.load_failed", error, {
+                action: "load_entity",
+                entityId: requestedEntityId,
+                paneId: pane.paneId,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
     }
@@ -733,6 +747,11 @@ export async function loadVaultFileIntoActiveView(
                 });
             }
             if (isPaneLoadCurrent(runtime, pane, capturedGeneration, requestSequence)) {
+                logDocsDiagnostic(runtime, "error", "docs.load_failed", error, {
+                    action: "load_vault_file",
+                    paneId: pane.paneId,
+                    relativePath,
+                });
                 controllers.save.setNotice(formatErrorMessage(error), "error");
             }
         }
@@ -954,6 +973,11 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
         runtime.markSessionStateDirty();
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.load_failed", error, {
+                action: "open_vault_file",
+                paneId: targetPane?.paneId,
+                relativePath,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
     }
@@ -1014,7 +1038,11 @@ async function finalizeLoadedEntityPane(
     syncPaneConflictBannerDom(pane);
     if (pane.viewport) {
         pane.viewport.deleteConfirmGroup.hidden = true;
-        pane.viewport.deleteDocButton.hidden = false;
+        pane.viewport.workspaceActions.hidden = true;
+        if (pane.viewport.docMorePopover) {
+            pane.viewport.docMorePopover.hidden = true;
+        }
+        pane.viewport.docMoreButton?.setAttribute("aria-expanded", "false");
         pane.viewport.moveFileForm.hidden = true;
     }
     uncollapseAncestorFolders(state.collapsedFolders, detail.relativePath);
@@ -1086,6 +1114,10 @@ async function launchExternalVaultFile(runtime, opened) {
         await runtime.transport.openFileExternally(opened.relativePath);
         return { error: null, ok: true };
     } catch (error) {
+        logDocsDiagnostic(runtime, "warn", "docs.load_failed", error, {
+            action: "external_open",
+            relativePath: opened.relativePath,
+        });
         return { error, ok: false };
     }
 }

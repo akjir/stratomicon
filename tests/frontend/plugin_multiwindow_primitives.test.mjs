@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { activateSandboxedExternalPlugin } from "../../frontend/plugin-host/iframe_host.js";
 import { createShellHost } from "../../frontend/shell/host.js";
 import { createWindowShell } from "../../frontend/tiling/window_shell.js";
 import { normalizePluginDescriptor } from "../../frontend/transport/norm_config_plugins.js";
@@ -747,6 +748,174 @@ test("Part A: onOpenSystemFile queues pre-mount delivery to external sandbox vie
     assert.deepEqual(revokedTokens, [grantToken1]);
 });
 
+test("Part A: onOpenSystemFile revokes grants immediately for missing windows, on sequential replacement, and unconditionally on disposeAll", async (t) => {
+    const doc = createMockDocument();
+    const revokedGrantIds = [];
+    const extPlugin = {
+        active: true,
+        approvedHostPermissions: [],
+        enabled: true,
+        id: "ext-sys-grants",
+        name: "System Grants",
+        origin: "external",
+        permissions: [],
+        status: "active",
+        ui: { entry: "ui/viewer.js", styles: null, tagName: null },
+        uiSlots: [
+            {
+                default: false,
+                icon: "image",
+                id: "viewer",
+                order: 30,
+                placement: "none",
+                region: "window",
+                title: "Viewer",
+                windowMode: "multi",
+            },
+        ],
+    };
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-sys-grants": {
+                activate(context) {
+                    context.shell.mountWindowSlot("viewer", {
+                        mount() {
+                            return () => {};
+                        },
+                        onOpenSystemFile() {},
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+        testContext: t,
+    });
+    let registeredSlotCallbacks = null;
+    const disposers = new Set();
+    const abortController = new AbortController();
+    const activation = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: async () => "mock-sys-grants",
+            getWindowShell: () => ({ setExternalDrawerMirror() {} }),
+            globalObject: harness.globalObject,
+            isModalOpen: () => false,
+            on: () => () => {},
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors: new Map([[extPlugin.id, extPlugin]]),
+                restoreWorkspaceState: true,
+                transport: {
+                    kind: "tauri",
+                    resolvePluginAssetUrl: (id, p) => `mock-plugin://${id}/${p}`,
+                },
+                vaultSnapshot: { vaultPath: "/vault" },
+            },
+            workspaceStore: {
+                getWindow: () => null,
+                updateWindowDrawerState: () => {},
+            },
+        },
+        extPlugin,
+        () => ({
+            isModalOpen: () => false,
+            mountWindowSlot(_slotId, callbacks) {
+                registeredSlotCallbacks = callbacks;
+                return () => {};
+            },
+        }),
+        disposers,
+        abortController,
+        () => true
+    );
+    t.after(() => activation.dispose());
+
+    const makeGrant = (id) => ({
+        displayPath: `/tmp/${id}.webp`,
+        fileName: `${id}.webp`,
+        fileUrl: `stratomicon-plugin://localhost/system-file/${id}`,
+        mimeType: "image/webp",
+        revoke: async () => {
+            revokedGrantIds.push(id);
+        },
+    });
+
+    // 1. onOpenSystemFile targeting an unknown/closed windowId revokes immediately!
+    registeredSlotCallbacks.onOpenSystemFile({
+        newWindow: false,
+        systemFile: makeGrant("missing-win-grant"),
+        windowId: "non-existent-window",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(
+        revokedGrantIds,
+        ["missing-win-grant"],
+        "onOpenSystemFile for missing windowId must revoke grant immediately"
+    );
+
+    // 2. Mount window with grant-1, then deliver same grant-1 via initial onOpenSystemFile (stays active!),
+    //    then replace with grant-2 via sequential onOpenSystemFile -> grant-1 must revoke immediately!
+    const grant1 = makeGrant("grant-1");
+    const grant2 = makeGrant("grant-2");
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    registeredSlotCallbacks.mount({
+        container,
+        launchParams: { systemFile: grant1 },
+        windowId: "win-live-1",
+        windowShell: {
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 500, sizeClass: "wide", width: 700 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            setDirty() {},
+            setHeaderActions() {},
+            setHeaderBadge() {},
+            setIcon() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+        workspaceId: 1,
+    });
+    await settleSandboxMessages(15);
+
+    registeredSlotCallbacks.onOpenSystemFile({
+        newWindow: false,
+        systemFile: grant1,
+        windowId: "win-live-1",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(
+        revokedGrantIds,
+        ["missing-win-grant"],
+        "re-delivering the identical initial launch grant must not prematurely revoke it"
+    );
+
+    registeredSlotCallbacks.onOpenSystemFile({
+        newWindow: false,
+        systemFile: grant2,
+        windowId: "win-live-1",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(
+        revokedGrantIds,
+        ["missing-win-grant", "grant-1"],
+        "sequential onOpenSystemFile on the same window must revoke the replaced grant"
+    );
+
+    // 3. Unconditional disposeAll() revokes remaining active grant-2 even without calling window unmount.
+    activation.dispose();
+    await flushMicrotasks();
+    assert.deepEqual(
+        revokedGrantIds,
+        ["missing-win-grant", "grant-1", "grant-2"],
+        "disposeAll() must unconditionally revoke all tracked system-file grants"
+    );
+});
+
 // ---------------------------------------------------------------------------
 // Part B: Per-window state (`windowShell.registerStateProvider`)
 // ---------------------------------------------------------------------------
@@ -806,8 +975,8 @@ test("Part B: sandbox windowShell.registerStateProvider isolates per-window stat
         wasmEnabled: false,
     };
 
-    const makeHarness = () =>
-        createSandboxTestHarness({
+    const makeHarness = () => {
+        const inner = createSandboxTestHarness({
             modulesByPluginId: {
                 "ext-stateful": {
                     activate(context) {
@@ -870,6 +1039,16 @@ test("Part B: sandbox windowShell.registerStateProvider isolates per-window stat
             },
             testContext: t,
         });
+        return {
+            ...inner,
+            onSandboxIframeMounted(info) {
+                if (info?.initPayload && typeof info.initPayload === "object") {
+                    info.initPayload.stateSaveDebounceMs = 5;
+                }
+                inner.onSandboxIframeMounted(info);
+            },
+        };
+    };
 
     const transport1 = createSkeletonTransport({
         async listPlugins() {
@@ -966,8 +1145,16 @@ test("Part B: sandbox windowShell.registerStateProvider isolates per-window stat
         // Mutate Window 1 and Window 2 independently.
         windowControllers.get(win1Id).setState({ path: "/home/alpha", view: "grid" });
         windowControllers.get(win2Id).setState({ path: "/home/beta", view: "columns" });
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        await settleSandboxMessages(25);
+        await waitForSandboxCondition(() => {
+            const windows =
+                persistedByVault.get(vaultKey)?.plugins?.["ext-stateful"]?.data
+                    ?.__stratomiconWindowStates;
+            return (
+                windows?.[win1Id]?.data?.path === "/home/alpha" &&
+                windows?.[win2Id]?.data?.path === "/home/beta"
+            );
+        });
+        await settleSandboxMessages(10);
 
         // Window 1 forging windowId: win2Id in RPC params MUST write ONLY to host-pinned win1Id!
         await windowControllers.get(win1Id).bridge.request("windowShell.state.save", {
@@ -1033,13 +1220,24 @@ test("Part B: sandbox windowShell.registerStateProvider isolates per-window stat
 
         // Update win2 back to /home/beta for subsequent assertions.
         windowControllers.get(win2Id).setState({ path: "/home/beta", view: "columns" });
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        await settleSandboxMessages(25);
+        await waitForSandboxCondition(
+            () =>
+                persistedByVault.get(vaultKey)?.plugins?.["ext-stateful"]?.data
+                    ?.__stratomiconWindowStates?.[win2Id]?.data?.path === "/home/beta"
+        );
+        await settleSandboxMessages(10);
 
         // Close Window 1 via user closeWindow -> prunes ONLY Window 1 (even against late unmount flush!), keeps Window 2!
         await coreShell.closeWindow(win1Id);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        await settleSandboxMessages(30);
+        await waitForSandboxCondition(
+            () =>
+                !(
+                    win1Id in
+                    (persistedByVault.get(vaultKey)?.plugins?.["ext-stateful"]?.data
+                        ?.__stratomiconWindowStates ?? {})
+                )
+        );
+        await settleSandboxMessages(15);
         const savedAfterClose = persistedByVault.get(vaultKey).plugins["ext-stateful"]?.data;
         assert.equal(
             win1Id in (savedAfterClose?.__stratomiconWindowStates ?? {}),
@@ -1056,8 +1254,12 @@ test("Part B: sandbox windowShell.registerStateProvider isolates per-window stat
         const win3Id = coreShell.spawnWindow("ext-stateful:pane");
         await waitForSandboxCondition(() => windowControllers.has(win3Id));
         windowControllers.get(win3Id).setState({ path: "/home/gamma", view: "details" });
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        await settleSandboxMessages(25);
+        await waitForSandboxCondition(
+            () =>
+                persistedByVault.get(vaultKey)?.plugins?.["ext-stateful"]?.data
+                    ?.__stratomiconWindowStates?.[win3Id]?.data?.path === "/home/gamma"
+        );
+        await settleSandboxMessages(10);
 
         // Corrupt Window 3's persisted entry in store to verify per-window broken-restore isolation on session 2!
         persistedByVault.get(vaultKey).plugins["ext-stateful"].data.__stratomiconWindowStates[
@@ -1097,7 +1299,14 @@ test("Part B: sandbox windowShell.registerStateProvider isolates per-window stat
             );
             assert.equal(windowControllers.get(win3Id).getState().path, "/root");
 
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await waitForSandboxCondition(
+                () =>
+                    !(
+                        win3Id in
+                        (persistedByVault.get(vaultKey)?.plugins?.["ext-stateful"]?.data
+                            ?.__stratomiconWindowStates ?? {})
+                    )
+            );
             const afterPartialReset =
                 persistedByVault.get(vaultKey).plugins["ext-stateful"]?.data;
             assert.equal(
@@ -1260,12 +1469,20 @@ test("Part B: Core WindowShellApi exposes 19 methods including registerStateProv
     const w2 = coreApi.spawnWindow("core-multi:pane");
     coreControllers.get(w1).setCursor(42);
     coreControllers.get(w2).setCursor(99);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForSandboxCondition(
+        () =>
+            getPersisted().plugins["core-multi"]?.data?.__stratomiconWindowStates?.[w1]?.data
+                ?.cursor === 42 &&
+            getPersisted().plugins["core-multi"]?.data?.__stratomiconWindowStates?.[w2]?.data
+                ?.cursor === 99
+    );
     await flushMicrotasks();
 
     // Closing w1 prunes ONLY w1; w2 remains persisted for reload.
     await coreApi.closeWindow(w1);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForSandboxCondition(
+        () => !(w1 in (getPersisted().plugins["core-multi"]?.data?.__stratomiconWindowStates ?? {}))
+    );
     await flushMicrotasks();
     assert.equal(
         w1 in (getPersisted().plugins["core-multi"]?.data?.__stratomiconWindowStates ?? {}),

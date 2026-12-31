@@ -1058,6 +1058,7 @@ test("declarative_view_controller guards post-await vaultEpoch, handles vault op
     });
     const handle = mountDeclarativeView(container, spec, {
         documentObject,
+        filterDebounceMs: 0,
         getVaultEpoch: () => currentVaultEpoch,
         onEvent,
         onNotify: (message, tone) => notifications.push({ message, tone }),
@@ -2426,5 +2427,229 @@ test("declarative create_entity template rejects Windows reserved default_folder
         tagsField?.arguments.map((arg) => arg.value),
         ["daily"],
         "Expanded declarative tags must be deduplicated and stripped of blanks"
+    );
+});
+
+test("declarative view debounces quick-filter typing bursts into 1 body render, cancels on dispose, omits empty toolbar-left in windowShell, and passes size sm", async (t) => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    /** @type {Array<{ callback: Function, cleared: boolean, delay: number, id: number }>} */
+    const scheduledTimers = [];
+    let nextTimerId = 1;
+    const fakeGlobal = {
+        clearTimeout(id) {
+            const entry = scheduledTimers.find((item) => item.id === id);
+            if (entry) {
+                entry.cleared = true;
+            }
+        },
+        setTimeout(callback, delay) {
+            const id = nextTimerId;
+            nextTimerId += 1;
+            scheduledTimers.push({ callback, cleared: false, delay, id });
+            return id;
+        },
+    };
+
+    const transport = {
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [
+                    makeTaskHit("TaskA00001", "Alpha report", { status: "open" }, "sha256:r1"),
+                    makeTaskHit("TaskB00002", "Beta roadmap", { status: "done" }, "sha256:r2"),
+                ],
+                limit: 25,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 2,
+            };
+        },
+    };
+
+    const stateChanges = [];
+    const windowShellStub = {
+        onCaptureCloseState: () => () => {},
+        setHeaderBadge() {},
+        setSubtitle() {},
+    };
+    const handle = mountDeclarativeView(container, makeTableViewSpec(), {
+        documentObject,
+        globalObject: /** @type {any} */ (fakeGlobal),
+        onStateChange: (nextState) => stateChanges.push(nextState),
+        transport,
+        windowShell: /** @type {any} */ (windowShellStub),
+    });
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    assert.equal(
+        container.querySelector(".skit-toolbar-left") === null,
+        true,
+        "toolbar must not emit an empty .skit-toolbar-left node when hosted inside WindowShell"
+    );
+    const filterInput = container.querySelector(".dview-filter-input");
+    assert.ok(filterInput !== null);
+    assert.equal(
+        filterInput.classList.contains("skit-input-sm"),
+        true,
+        "declarative toolbar quick-filter input must apply size: 'sm' (.skit-input-sm)"
+    );
+
+    const bodyHost = container.querySelector(".dview-body-host");
+    assert.ok(bodyHost !== null);
+    let bodyRenderCount = 0;
+    const origReplaceChildren = bodyHost.replaceChildren.bind(bodyHost);
+    bodyHost.replaceChildren = (...nodes) => {
+        bodyRenderCount += 1;
+        return origReplaceChildren(...nodes);
+    };
+
+    // Burst typing 4 characters must coalesce into ONE 100ms debounce timer and 0 immediate body renders.
+    for (const partial of ["b", "be", "bet", "beta"]) {
+        filterInput.value = partial;
+        filterInput.dispatchEvent({ type: "input" });
+    }
+    assert.equal(bodyRenderCount, 0, "typing burst must debounce body renders");
+    assert.equal(handle.getState().quickFilterText, "beta", "quickFilterText state updates immediately");
+    assert.equal(stateChanges.at(-1)?.filterQuery, "beta", "onStateChange emits latest filter immediately");
+
+    const activeTimers = scheduledTimers.filter((entry) => !entry.cleared);
+    assert.equal(activeTimers.length, 1, "previous filter debounce timers must be cancelled");
+    assert.equal(activeTimers[0].delay, 100, "default filter debounce delay must be 100ms");
+
+    activeTimers[0].cleared = true;
+    activeTimers[0].callback();
+    assert.equal(bodyRenderCount, 1, "coalesced typing burst must trigger exactly 1 body render");
+    assert.equal(container.querySelectorAll(".dview-table-row").length, 1);
+
+    // Pending filter timer must be cancelled on dispose().
+    filterInput.value = "alpha";
+    filterInput.dispatchEvent({ type: "input" });
+    const pendingBeforeDispose = scheduledTimers.filter((entry) => !entry.cleared);
+    assert.equal(pendingBeforeDispose.length, 1);
+    handle.dispose();
+    assert.equal(pendingBeforeDispose[0].cleared, true, "dispose() must cancel pending filter debounce timer");
+});
+
+test("declarative view emits diagnostic events on failed query, OCC revision conflict, failed mutation, and failed entity creation", async (t) => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    /** @type {Array<{ eventName: string, fields: Record<string, unknown>, level: string }>} */
+    const diagnostics = [];
+    let queryAttempt = 0;
+    let fieldActionMode = "conflict";
+
+    const transport = {
+        async createEntity() {
+            const error = /** @type {Error & { code?: string }} */ (new Error("Disk full"));
+            error.code = "io_error";
+            throw error;
+        },
+        async queryVault() {
+            queryAttempt += 1;
+            if (queryAttempt === 1) {
+                const error = /** @type {Error & { code?: string }} */ (new Error("Query timeout"));
+                error.code = "query_timeout";
+                throw error;
+            }
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [makeTaskHit("TaskA00001", "Alpha task", { status: "open" }, "sha256:r1")],
+                limit: 25,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 1,
+            };
+        },
+        async setEntityField() {
+            if (fieldActionMode === "conflict") {
+                const conflict = /** @type {Error & { code?: string, status?: number }} */ (
+                    new Error("Revision mismatch")
+                );
+                conflict.code = "revision_conflict";
+                conflict.status = 409;
+                throw conflict;
+            }
+            const failure = /** @type {Error & { code?: string }} */ (new Error("Validation error"));
+            failure.code = "validation_failed";
+            throw failure;
+        },
+    };
+
+    const viewSpec = makeTableViewSpec({
+        actions: [
+            { kind: "create_entity", label: "New task" },
+            {
+                field: "status",
+                kind: "set_entity_field",
+                label: "Mark done",
+                value: { kind: "bare", value: "done" },
+            },
+        ],
+    });
+
+    const handle = mountDeclarativeView(container, viewSpec, {
+        documentObject,
+        filterDebounceMs: 0,
+        onDiagnostic: (level, eventName, fields) => {
+            diagnostics.push({ eventName, fields, level });
+        },
+        transport,
+    });
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    assert.equal(
+        diagnostics.some((entry) => entry.eventName === "declarative_view.query_failed" && entry.level === "error"),
+        true,
+        "failed queryVault must emit declarative_view.query_failed diagnostic"
+    );
+
+    await handle.refresh();
+    await flushMicrotasks();
+
+    const fieldButton = container.querySelector('[data-action="dview-set-field"]');
+    assert.ok(fieldButton !== null);
+    fieldButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(
+        diagnostics.some((entry) => entry.eventName === "declarative_view.occ_conflict" && entry.level === "warn"),
+        true,
+        "OCC conflict must emit declarative_view.occ_conflict warning"
+    );
+
+    fieldActionMode = "error";
+    const fieldButtonAfterReload = container.querySelector('[data-action="dview-set-field"]');
+    assert.ok(fieldButtonAfterReload !== null);
+    fieldButtonAfterReload.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        diagnostics.some((entry) => entry.eventName === "declarative_view.mutation_failed" && entry.level === "error"),
+        true,
+        "failed field mutation must emit declarative_view.mutation_failed error"
+    );
+
+    const createButton = container.querySelector('[data-action="dview-create-entity"]');
+    assert.ok(createButton !== null);
+    createButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        diagnostics.some(
+            (entry) => entry.eventName === "declarative_view.create_entity_failed" && entry.level === "error"
+        ),
+        true,
+        "failed createEntity must emit declarative_view.create_entity_failed error"
     );
 });

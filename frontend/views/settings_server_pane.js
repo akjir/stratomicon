@@ -6,16 +6,25 @@
  */
 
 /**
- * Creates the Local server settings pane controller with transport null checks and disposal guards.
+ * Creates the Local server settings pane controller with transport null checks, monotonic status
+ * generation guards, per-control in-flight locks, and disposal guards.
  * @param {{ documentObject?: Document | null, elements: Record<string, any>, formatError: (error: unknown) => string, onNotify: (message: string, tone?: string) => void, state: Record<string, any> }} context Pane dependencies.
  * @returns {{ handleSaveServerBindAddress: () => Promise<void>, handleToggleEmbeddedServer: () => Promise<void>, handleToggleRemoteVaultSwitch: (enabled: boolean) => Promise<void>, handleToggleServerAutoStart: (enabled: boolean) => Promise<void>, refreshServerStatus: () => Promise<void>, renderServerControls: () => void }}
  */
 export function createSettingsServerPaneController(context) {
     const { documentObject = null, elements, formatError, onNotify, state } = context;
+    let activeMutations = 0;
+    let savingAutoStart = false;
+    let savingBindAddress = false;
+    let savingRemoteVaultSwitch = false;
+    let statusGeneration = 0;
     let togglingServer = false;
 
     const resolveActiveDocument = () =>
         documentObject ?? elements.serverBindInput?.ownerDocument ?? null;
+
+    const resolveBindSubmitButton = () =>
+        elements.serverBindForm?.querySelector?.('button[type="submit"]') ?? null;
 
     const renderServerControls = () => {
         if (state.disposed) {
@@ -36,8 +45,16 @@ export function createSettingsServerPaneController(context) {
 
         elements.serverControlsSection.hidden = false;
         const isRunning = status.state === "running";
+        const isActiveBadge = isRunning || status.mode === "standalone";
         if (elements.serverStatusBadge) {
             elements.serverStatusBadge.textContent = formatServerStatusBadge(status, isRunning);
+            elements.serverStatusBadge.className = isActiveBadge
+                ? "skit-badge skit-badge-success pill"
+                : "skit-badge pill";
+            elements.serverStatusBadge.setAttribute(
+                "data-status-tone",
+                isActiveBadge ? "success" : "neutral"
+            );
         }
         if (elements.serverToggleButton) {
             elements.serverToggleButton.hidden = status.mode !== "embedded";
@@ -49,6 +66,7 @@ export function createSettingsServerPaneController(context) {
         }
         if (elements.serverAutoStartCheckbox) {
             elements.serverAutoStartCheckbox.checked = Boolean(status.autoStart);
+            elements.serverAutoStartCheckbox.disabled = savingAutoStart;
         }
         if (elements.serverRemoteVaultSwitchRow) {
             elements.serverRemoteVaultSwitchRow.hidden = status.mode !== "embedded";
@@ -57,6 +75,11 @@ export function createSettingsServerPaneController(context) {
             elements.serverRemoteVaultSwitchCheckbox.checked = Boolean(
                 status.allowRemoteVaultSwitch
             );
+            elements.serverRemoteVaultSwitchCheckbox.disabled = savingRemoteVaultSwitch;
+        }
+        const bindSubmitButton = resolveBindSubmitButton();
+        if (bindSubmitButton) {
+            bindSubmitButton.disabled = savingBindAddress;
         }
         if (
             elements.serverBindInput &&
@@ -76,18 +99,28 @@ export function createSettingsServerPaneController(context) {
         }
     };
 
-    const refreshServerStatus = async () => {
+    const refreshServerStatusInternal = async (allowDuringMutation) => {
         if (state.disposed) {
             return;
         }
+        if (!allowDuringMutation && activeMutations > 0) {
+            return;
+        }
         if (typeof state.transport?.getServerStatus !== "function") {
+            statusGeneration += 1;
             state.serverStatus = null;
             renderServerControls();
             return;
         }
+        statusGeneration += 1;
+        const requestGeneration = statusGeneration;
         try {
             const nextStatus = await state.transport.getServerStatus();
-            if (state.disposed) {
+            if (
+                state.disposed ||
+                requestGeneration !== statusGeneration ||
+                (!allowDuringMutation && activeMutations > 0)
+            ) {
                 return;
             }
             state.serverStatus = nextStatus;
@@ -99,13 +132,19 @@ export function createSettingsServerPaneController(context) {
                 elements.serverBindInput.value = state.serverStatus.bindAddress;
             }
         } catch {
-            if (state.disposed) {
+            if (
+                state.disposed ||
+                requestGeneration !== statusGeneration ||
+                (!allowDuringMutation && activeMutations > 0)
+            ) {
                 return;
             }
             state.serverStatus = null;
         }
         renderServerControls();
     };
+
+    const refreshServerStatus = () => refreshServerStatusInternal(false);
 
     const handleToggleEmbeddedServer = async () => {
         if (
@@ -125,6 +164,8 @@ export function createSettingsServerPaneController(context) {
             return;
         }
         togglingServer = true;
+        activeMutations += 1;
+        statusGeneration += 1;
         if (elements.serverToggleButton) {
             elements.serverToggleButton.disabled = true;
         }
@@ -135,6 +176,7 @@ export function createSettingsServerPaneController(context) {
             if (state.disposed) {
                 return;
             }
+            statusGeneration += 1;
             state.serverStatus = nextStatus;
             togglingServer = false;
             renderServerControls();
@@ -150,32 +192,55 @@ export function createSettingsServerPaneController(context) {
             }
         } finally {
             togglingServer = false;
-            if (!state.disposed && elements.serverToggleButton) {
-                elements.serverToggleButton.disabled = false;
+            activeMutations = Math.max(0, activeMutations - 1);
+            if (!state.disposed) {
+                renderServerControls();
             }
         }
     };
 
     const handleToggleServerAutoStart = async (enabled) => {
-        if (state.disposed || typeof state.transport?.settingsSet !== "function") {
+        if (
+            state.disposed ||
+            savingAutoStart ||
+            typeof state.transport?.settingsSet !== "function"
+        ) {
             return;
         }
+        const targetEnabled = Boolean(enabled);
+        const previousAutoStart = state.serverStatus ? Boolean(state.serverStatus.autoStart) : false;
+        savingAutoStart = true;
+        activeMutations += 1;
+        statusGeneration += 1;
+        if (state.serverStatus) {
+            state.serverStatus = { ...state.serverStatus, autoStart: targetEnabled };
+        }
+        renderServerControls();
         try {
             await state.transport.settingsSet({
                 bucket: "device",
                 key: "auto_start",
                 scope: { kind: "global", name: "server" },
-                value: Boolean(enabled),
+                value: targetEnabled,
             });
             if (state.disposed) {
                 return;
             }
-            await refreshServerStatus();
+            if (state.serverStatus) {
+                state.serverStatus = { ...state.serverStatus, autoStart: targetEnabled };
+            }
+            savingAutoStart = false;
+            activeMutations = Math.max(0, activeMutations - 1);
+            if (activeMutations === 0) {
+                await refreshServerStatusInternal(false);
+            } else {
+                renderServerControls();
+            }
             if (state.disposed) {
                 return;
             }
             onNotify(
-                enabled
+                targetEnabled
                     ? "Enabled automatic server startup."
                     : "Disabled automatic server startup.",
                 "success"
@@ -184,31 +249,78 @@ export function createSettingsServerPaneController(context) {
             if (state.disposed) {
                 return;
             }
+            if (state.serverStatus) {
+                state.serverStatus = { ...state.serverStatus, autoStart: previousAutoStart };
+            }
+            savingAutoStart = false;
+            activeMutations = Math.max(0, activeMutations - 1);
             onNotify(formatError(error), "error");
-            await refreshServerStatus();
+            if (activeMutations === 0) {
+                await refreshServerStatusInternal(false);
+            } else {
+                renderServerControls();
+            }
+        } finally {
+            if (savingAutoStart) {
+                savingAutoStart = false;
+                activeMutations = Math.max(0, activeMutations - 1);
+                if (!state.disposed) {
+                    renderServerControls();
+                }
+            }
         }
     };
 
     const handleToggleRemoteVaultSwitch = async (enabled) => {
-        if (state.disposed || typeof state.transport?.settingsSet !== "function") {
+        if (
+            state.disposed ||
+            savingRemoteVaultSwitch ||
+            typeof state.transport?.settingsSet !== "function"
+        ) {
             return;
         }
+        const targetEnabled = Boolean(enabled);
+        const previousAllowed = state.serverStatus
+            ? Boolean(state.serverStatus.allowRemoteVaultSwitch)
+            : false;
+        savingRemoteVaultSwitch = true;
+        activeMutations += 1;
+        statusGeneration += 1;
+        if (state.serverStatus) {
+            state.serverStatus = {
+                ...state.serverStatus,
+                allowRemoteVaultSwitch: targetEnabled,
+            };
+        }
+        renderServerControls();
         try {
             await state.transport.settingsSet({
                 bucket: "device",
                 key: "allow_remote_vault_switch",
                 scope: { kind: "global", name: "server" },
-                value: Boolean(enabled),
+                value: targetEnabled,
             });
             if (state.disposed) {
                 return;
             }
-            await refreshServerStatus();
+            if (state.serverStatus) {
+                state.serverStatus = {
+                    ...state.serverStatus,
+                    allowRemoteVaultSwitch: targetEnabled,
+                };
+            }
+            savingRemoteVaultSwitch = false;
+            activeMutations = Math.max(0, activeMutations - 1);
+            if (activeMutations === 0) {
+                await refreshServerStatusInternal(false);
+            } else {
+                renderServerControls();
+            }
             if (state.disposed) {
                 return;
             }
             onNotify(
-                enabled
+                targetEnabled
                     ? "Enabled remote vault switching via HTTP and MCP."
                     : "Disabled remote vault switching via HTTP and MCP.",
                 "success"
@@ -217,14 +329,35 @@ export function createSettingsServerPaneController(context) {
             if (state.disposed) {
                 return;
             }
+            if (state.serverStatus) {
+                state.serverStatus = {
+                    ...state.serverStatus,
+                    allowRemoteVaultSwitch: previousAllowed,
+                };
+            }
+            savingRemoteVaultSwitch = false;
+            activeMutations = Math.max(0, activeMutations - 1);
             onNotify(formatError(error), "error");
-            await refreshServerStatus();
+            if (activeMutations === 0) {
+                await refreshServerStatusInternal(false);
+            } else {
+                renderServerControls();
+            }
+        } finally {
+            if (savingRemoteVaultSwitch) {
+                savingRemoteVaultSwitch = false;
+                activeMutations = Math.max(0, activeMutations - 1);
+                if (!state.disposed) {
+                    renderServerControls();
+                }
+            }
         }
     };
 
     const handleSaveServerBindAddress = async () => {
         if (
             state.disposed ||
+            savingBindAddress ||
             !elements.serverBindInput ||
             typeof state.transport?.settingsSet !== "function"
         ) {
@@ -235,6 +368,10 @@ export function createSettingsServerPaneController(context) {
             onNotify("Server bind address must not be empty.", "error");
             return;
         }
+        savingBindAddress = true;
+        activeMutations += 1;
+        statusGeneration += 1;
+        renderServerControls();
         try {
             await state.transport.settingsSet({
                 bucket: "device",
@@ -245,13 +382,33 @@ export function createSettingsServerPaneController(context) {
             if (state.disposed) {
                 return;
             }
-            await refreshServerStatus();
+            if (state.serverStatus) {
+                state.serverStatus = { ...state.serverStatus, bindAddress: candidate };
+            }
+            savingBindAddress = false;
+            activeMutations = Math.max(0, activeMutations - 1);
+            if (activeMutations === 0) {
+                await refreshServerStatusInternal(false);
+            } else {
+                renderServerControls();
+            }
             if (!state.disposed) {
                 onNotify("Saved server bind address.", "success");
             }
         } catch (error) {
+            savingBindAddress = false;
+            activeMutations = Math.max(0, activeMutations - 1);
             if (!state.disposed) {
+                renderServerControls();
                 onNotify(formatError(error), "error");
+            }
+        } finally {
+            if (savingBindAddress) {
+                savingBindAddress = false;
+                activeMutations = Math.max(0, activeMutations - 1);
+                if (!state.disposed) {
+                    renderServerControls();
+                }
             }
         }
     };

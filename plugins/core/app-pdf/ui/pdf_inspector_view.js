@@ -33,10 +33,11 @@ const MAX_DISPLAYED_PAGE_ROWS = 200;
  *   documentObject: Document,
  *   onCopySummary?: (summaryText: string) => void,
  *   onRefresh?: () => void,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Inspector dependencies.
  */
 export function createPdfInspectorController(options) {
-    const { container, documentObject, onCopySummary, onRefresh } = options;
+    const { container, documentObject, onCopySummary, onRefresh, ui = null } = options;
     let disposed = false;
     /** @type {PdfInspectorViewState | null} */
     let currentState = null;
@@ -45,34 +46,36 @@ export function createPdfInspectorController(options) {
     root.className = "app-pdf-drawer-panel app-pdf-inspector";
     root.setAttribute("aria-label", "PDF inspector");
 
-    const actionsBar = documentObject.createElement("div");
-    actionsBar.className = "app-pdf-drawer-actions";
-
-    const refreshButton = documentObject.createElement("button");
-    refreshButton.type = "button";
-    refreshButton.className = "btn btn-xs";
-    refreshButton.setAttribute("data-action", "refresh-inspection");
-    refreshButton.textContent = "Refresh";
     const handleRefresh = () => {
         if (!disposed) {
             onRefresh?.();
         }
     };
-    refreshButton.addEventListener("click", handleRefresh);
+    const refreshButton = buildInspectorButton(documentObject, ui, {
+        action: "refresh-inspection",
+        label: "Refresh",
+        onClick: handleRefresh,
+    });
 
-    const copyButton = documentObject.createElement("button");
-    copyButton.type = "button";
-    copyButton.className = "btn btn-xs";
-    copyButton.setAttribute("data-action", "copy-inspection");
-    copyButton.textContent = "Copy summary";
     const handleCopy = () => {
         if (!disposed && currentState !== null) {
             onCopySummary?.(formatInspectionSummaryText(currentState));
         }
     };
-    copyButton.addEventListener("click", handleCopy);
+    const copyButton = buildInspectorButton(documentObject, ui, {
+        action: "copy-inspection",
+        label: "Copy summary",
+        onClick: handleCopy,
+    });
 
-    actionsBar.append(refreshButton, copyButton);
+    const actionsBar =
+        typeof ui?.components?.createToolbar === "function"
+            ? ui.components.createToolbar(documentObject, {
+                  className: "app-pdf-drawer-actions",
+                  compact: true,
+                  left: [refreshButton, copyButton],
+              })
+            : buildFallbackActionsBar(documentObject, refreshButton, copyButton);
 
     const body = documentObject.createElement("div");
     body.className = "app-pdf-drawer-body";
@@ -98,7 +101,12 @@ export function createPdfInspectorController(options) {
         const fragment = documentObject.createDocumentFragment();
         if (!hasFile) {
             fragment.appendChild(
-                buildNoteBox(documentObject, "Open a PDF file to inspect its structure and metadata.")
+                buildInspectorEmptyState(
+                    documentObject,
+                    ui,
+                    "No PDF selected",
+                    "Open a PDF file to inspect its structure and metadata."
+                )
             );
             body.replaceChildren(fragment);
             return;
@@ -107,51 +115,64 @@ export function createPdfInspectorController(options) {
         const activeFile = nextState.file;
         if (isSystemFile) {
             fragment.appendChild(
-                buildNoteBox(
+                buildNoticeBanner(
                     documentObject,
-                    "Out-of-vault system PDF opened in read-only mode. Structural WASM inspection is available for vault PDF files."
+                    ui,
+                    "Out-of-vault system PDF opened in read-only mode. Structural WASM inspection is available for vault PDF files.",
+                    "info"
                 )
             );
-            fragment.appendChild(buildBasicFileSection(documentObject, activeFile));
+            fragment.appendChild(buildBasicFileSection(documentObject, ui, activeFile));
             body.replaceChildren(fragment);
             return;
         }
 
         if (!nextState.wasmEnabled) {
             fragment.appendChild(
-                buildNoteBox(
+                buildNoticeBanner(
                     documentObject,
-                    "WebAssembly is disabled in Settings -> Plugins. Enable WebAssembly to inspect PDF metadata and structure."
+                    ui,
+                    "WebAssembly is disabled in Settings -> Plugins. Enable WebAssembly to inspect PDF metadata and structure.",
+                    "warn"
                 )
             );
-            fragment.appendChild(buildBasicFileSection(documentObject, activeFile));
+            fragment.appendChild(buildBasicFileSection(documentObject, ui, activeFile));
             body.replaceChildren(fragment);
             return;
         }
 
         if (nextState.loading) {
-            fragment.appendChild(buildNoteBox(documentObject, "Inspecting PDF structure via WASM..."));
+            fragment.appendChild(
+                buildNoticeBanner(documentObject, ui, "Inspecting PDF structure via WASM...", "info")
+            );
             body.replaceChildren(fragment);
             return;
         }
 
         if (nextState.error !== null) {
-            fragment.appendChild(buildNoteBox(documentObject, nextState.error, "danger"));
-            fragment.appendChild(buildBasicFileSection(documentObject, activeFile));
+            fragment.appendChild(buildNoticeBanner(documentObject, ui, nextState.error, "danger"));
+            fragment.appendChild(buildBasicFileSection(documentObject, ui, activeFile));
             body.replaceChildren(fragment);
             return;
         }
 
         const report = nextState.report;
         if (report === null) {
-            fragment.appendChild(buildNoteBox(documentObject, "No inspection report available."));
+            fragment.appendChild(
+                buildInspectorEmptyState(
+                    documentObject,
+                    ui,
+                    "No inspection report",
+                    "No inspection report available."
+                )
+            );
             body.replaceChildren(fragment);
             return;
         }
 
-        fragment.appendChild(buildBadgeRow(documentObject, report));
-        fragment.appendChild(buildStructureSection(documentObject, activeFile, report));
-        fragment.appendChild(buildMetadataSection(documentObject, report));
+        fragment.appendChild(buildBadgeRow(documentObject, ui, report));
+        fragment.appendChild(buildStructureSection(documentObject, ui, activeFile, report));
+        fragment.appendChild(buildMetadataSection(documentObject, ui, report));
         fragment.appendChild(buildPagesSection(documentObject, report));
         body.replaceChildren(fragment);
     };
@@ -217,35 +238,11 @@ export function formatInspectionSummaryText(state) {
     return lines.join("\n");
 }
 
-/**
- * Appends one label-value pair to a `<dl>` metadata list.
- * @param {Document} documentObject DOM document factory.
- * @param {HTMLElement} listElement Target `<dl>`.
- * @param {string} label Row label.
- * @param {string} value Row value.
- */
-function appendDefinitionRow(documentObject, listElement, label, value) {
-    const row = documentObject.createElement("div");
-    row.className = "app-pdf-dl-row";
-    const term = documentObject.createElement("dt");
-    term.textContent = label;
-    const detail = documentObject.createElement("dd");
-    detail.textContent = value;
-    row.append(term, detail);
-    listElement.appendChild(row);
-}
-
-/**
- * Renders structural status badges summarizing the inspected PDF.
- * @param {Document} documentObject DOM document factory.
- * @param {import("./pdf_model.js").PdfInspectionReport} report Parsed inspection report.
- * @returns {HTMLElement}
- */
-function buildBadgeRow(documentObject, report) {
+function buildBadgeRow(documentObject, ui, report) {
     const row = documentObject.createElement("div");
     row.className = "app-pdf-chip-row";
 
-    /** @type {Array<{ label: string, tone: "accent" | "danger" | "neutral" | "success" | "warn" }>} */
+    /** @type {Array<{ label: string, tabular?: boolean, tone: "accent" | "danger" | "neutral" | "success" | "warn" }>} */
     const chips = [
         {
             label: report.isValidPdf ? "Valid PDF" : "Invalid PDF",
@@ -253,13 +250,14 @@ function buildBadgeRow(documentObject, report) {
         },
     ];
     if (report.pdfVersion) {
-        chips.push({ label: `PDF ${report.pdfVersion}`, tone: "accent" });
+        chips.push({ label: `PDF ${report.pdfVersion}`, tabular: true, tone: "accent" });
     }
     const pageUnit = report.pageCount === 1 ? "page" : "pages";
     chips.push({
         label: report.pageCountExact
             ? `${report.pageCount} ${pageUnit}`
             : `${report.pageCount} ${pageUnit} (est.)`,
+        tabular: true,
         tone: "neutral",
     });
     if (report.isEncrypted) {
@@ -277,57 +275,110 @@ function buildBadgeRow(documentObject, report) {
     });
 
     for (const chipSpec of chips) {
-        const chip = documentObject.createElement("span");
-        chip.className = `app-pdf-chip app-pdf-chip-${chipSpec.tone}`;
-        chip.textContent = chipSpec.label;
-        row.appendChild(chip);
+        if (typeof ui?.components?.createBadge === "function") {
+            row.appendChild(
+                ui.components.createBadge(documentObject, {
+                    className: "app-pdf-chip",
+                    label: chipSpec.label,
+                    tabular: Boolean(chipSpec.tabular),
+                    tone: chipSpec.tone,
+                })
+            );
+        } else {
+            const chip = documentObject.createElement("span");
+            chip.className = `app-pdf-chip app-pdf-chip-${chipSpec.tone}`;
+            chip.textContent = chipSpec.label;
+            row.appendChild(chip);
+        }
     }
     return row;
 }
 
-/**
- * Renders basic file facts when WASM inspection is disabled or failed.
- * @param {Document} documentObject DOM document factory.
- * @param {{
- *   displayPath?: string,
- *   fileName: string,
- *   relativePath: string,
- *   sizeBytes: number,
- *   sourceKind?: "vault" | "system",
- * }} activeFile Active file descriptor.
- * @returns {HTMLElement}
- */
-function buildBasicFileSection(documentObject, activeFile) {
+function buildBasicFileSection(documentObject, ui, activeFile) {
     const section = documentObject.createElement("div");
     section.className = "app-pdf-section";
     const heading = documentObject.createElement("h3");
     heading.className = "app-pdf-section-title";
     heading.textContent = "File";
-    const list = documentObject.createElement("dl");
-    list.className = "app-pdf-dl";
     const resolvedPath = activeFile.displayPath || activeFile.relativePath;
-    appendDefinitionRow(documentObject, list, "Name", activeFile.fileName || resolvedPath);
-    appendDefinitionRow(documentObject, list, "Path", resolvedPath);
-    appendDefinitionRow(documentObject, list, "Size", formatByteSize(activeFile.sizeBytes));
+    const list = buildInspectorKeyValueList(documentObject, ui, [
+        { label: "Name", value: activeFile.fileName || resolvedPath },
+        { label: "Path", mono: true, value: resolvedPath },
+        { label: "Size", tabular: true, value: formatByteSize(activeFile.sizeBytes) },
+    ]);
     section.append(heading, list);
     return section;
 }
 
-/**
- * Renders the `/Info` document metadata dictionary section.
- * @param {Document} documentObject DOM document factory.
- * @param {import("./pdf_model.js").PdfInspectionReport} report Parsed inspection report.
- * @returns {HTMLElement}
- */
-function buildMetadataSection(documentObject, report) {
+function buildFallbackActionsBar(documentObject, refreshButton, copyButton) {
+    const actionsBar = documentObject.createElement("div");
+    actionsBar.className = "app-pdf-drawer-actions";
+    actionsBar.append(refreshButton, copyButton);
+    return actionsBar;
+}
+
+function buildInspectorButton(documentObject, ui, spec) {
+    if (typeof ui?.components?.createButton === "function") {
+        return ui.components.createButton(documentObject, {
+            attrs: { "data-action": spec.action },
+            label: spec.label,
+            onClick: spec.onClick,
+            size: "xs",
+        });
+    }
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-xs";
+    button.setAttribute("data-action", spec.action);
+    button.textContent = spec.label;
+    button.addEventListener("click", spec.onClick);
+    return button;
+}
+
+function buildInspectorEmptyState(documentObject, ui, title, description) {
+    if (typeof ui?.components?.createEmptyState === "function") {
+        return ui.components.createEmptyState(documentObject, {
+            compact: true,
+            description,
+            title,
+        });
+    }
+    const box = documentObject.createElement("div");
+    box.className = "app-pdf-note";
+    box.textContent = description;
+    return box;
+}
+
+function buildInspectorKeyValueList(documentObject, ui, items) {
+    if (typeof ui?.components?.createKeyValueList === "function") {
+        return ui.components.createKeyValueList(documentObject, {
+            className: "app-pdf-dl",
+            compact: true,
+            items,
+        }).root;
+    }
+    const list = documentObject.createElement("dl");
+    list.className = "app-pdf-dl";
+    for (const item of items) {
+        const row = documentObject.createElement("div");
+        row.className = "app-pdf-dl-row";
+        const term = documentObject.createElement("dt");
+        term.textContent = item.label;
+        const detail = documentObject.createElement("dd");
+        detail.textContent = String(item.value ?? "");
+        row.append(term, detail);
+        list.appendChild(row);
+    }
+    return list;
+}
+
+function buildMetadataSection(documentObject, ui, report) {
     const section = documentObject.createElement("div");
     section.className = "app-pdf-section";
     const heading = documentObject.createElement("h3");
     heading.className = "app-pdf-section-title";
     heading.textContent = "Document metadata";
 
-    const list = documentObject.createElement("dl");
-    list.className = "app-pdf-dl";
     /** @type {Array<[string, string | null]>} */
     const fields = [
         ["Title", report.info.title],
@@ -339,14 +390,14 @@ function buildMetadataSection(documentObject, report) {
         ["Created", report.info.creationDate],
         ["Modified", report.info.modDate],
     ];
-    let presentCount = 0;
+    /** @type {Array<UiKeyValueItem>} */
+    const items = [];
     for (const [label, value] of fields) {
         if (value !== null) {
-            appendDefinitionRow(documentObject, list, label, value);
-            presentCount += 1;
+            items.push({ label, value });
         }
     }
-    if (presentCount === 0) {
+    if (items.length === 0) {
         const empty = documentObject.createElement("p");
         empty.className = "app-pdf-muted";
         empty.textContent = "No document /Info metadata entries present.";
@@ -354,30 +405,24 @@ function buildMetadataSection(documentObject, report) {
         return section;
     }
 
-    section.append(heading, list);
+    section.append(heading, buildInspectorKeyValueList(documentObject, ui, items));
     return section;
 }
 
-/**
- * Builds a concise status or empty-state notice box.
- * @param {Document} documentObject DOM document factory.
- * @param {string} message Notice text.
- * @param {"danger" | "neutral"} [tone] Visual tone.
- * @returns {HTMLElement}
- */
-function buildNoteBox(documentObject, message, tone = "neutral") {
+function buildNoticeBanner(documentObject, ui, message, tone) {
+    if (typeof ui?.components?.createBanner === "function") {
+        return ui.components.createBanner(documentObject, {
+            className: `app-pdf-banner app-pdf-banner-${tone}`,
+            message,
+            tone,
+        });
+    }
     const box = documentObject.createElement("div");
     box.className = tone === "danger" ? "app-pdf-banner app-pdf-banner-danger" : "app-pdf-note";
     box.textContent = message;
     return box;
 }
 
-/**
- * Renders the per-page size and rotation inventory list (bounded to `MAX_DISPLAYED_PAGE_ROWS`).
- * @param {Document} documentObject DOM document factory.
- * @param {import("./pdf_model.js").PdfInspectionReport} report Parsed inspection report.
- * @returns {HTMLElement}
- */
 function buildPagesSection(documentObject, report) {
     const section = documentObject.createElement("div");
     section.className = "app-pdf-section";
@@ -426,41 +471,30 @@ function buildPagesSection(documentObject, report) {
     return section;
 }
 
-/**
- * Renders technical file and PDF structural properties.
- * @param {Document} documentObject DOM document factory.
- * @param {{ fileName: string, relativePath: string, sizeBytes: number }} activeFile Active file descriptor.
- * @param {import("./pdf_model.js").PdfInspectionReport} report Parsed inspection report.
- * @returns {HTMLElement}
- */
-function buildStructureSection(documentObject, activeFile, report) {
+function buildStructureSection(documentObject, ui, activeFile, report) {
     const section = documentObject.createElement("div");
     section.className = "app-pdf-section";
     const heading = documentObject.createElement("h3");
     heading.className = "app-pdf-section-title";
     heading.textContent = "Structure";
 
-    const list = documentObject.createElement("dl");
-    list.className = "app-pdf-dl";
-    appendDefinitionRow(documentObject, list, "Path", activeFile.relativePath);
-    appendDefinitionRow(
-        documentObject,
-        list,
-        "Size",
-        formatByteSize(report.fileSizeBytes || activeFile.sizeBytes)
-    );
-    appendDefinitionRow(
-        documentObject,
-        list,
-        "Cross-reference",
-        report.hasXrefStream ? "Compressed XRef stream" : "Classic xref table"
-    );
-    appendDefinitionRow(
-        documentObject,
-        list,
-        "Toolkit ready",
-        report.canTransform ? "Yes" : report.transformBlockReason ?? "Unavailable"
-    );
+    const list = buildInspectorKeyValueList(documentObject, ui, [
+        { label: "Path", mono: true, value: activeFile.relativePath },
+        {
+            label: "Size",
+            tabular: true,
+            value: formatByteSize(report.fileSizeBytes || activeFile.sizeBytes),
+        },
+        {
+            label: "Cross-reference",
+            value: report.hasXrefStream ? "Compressed XRef stream" : "Classic xref table",
+        },
+        {
+            label: "Toolkit ready",
+            tone: report.canTransform ? "success" : "warn",
+            value: report.canTransform ? "Yes" : report.transformBlockReason ?? "Unavailable",
+        },
+    ]);
 
     section.append(heading, list);
     return section;

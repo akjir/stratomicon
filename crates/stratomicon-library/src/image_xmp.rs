@@ -48,6 +48,12 @@ pub const TAGGABLE_MEDIA_EXTENSIONS: &[&str] = &[
 /// Canonical lowercase dot-prefixed video extensions supported by Stratomicon's XMP tagging flow.
 pub const TAGGABLE_VIDEO_EXTENSIONS: &[&str] = &[".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm"];
 
+/// Canonical 4-byte EBML root element identifier (`WebM` / `Matroska`).
+const EBML_MAGIC_ID: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+
+/// Default Matroska/WebM `TimestampScale` in nanoseconds (`1 ms`).
+const DEFAULT_EBML_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
+
 /// GIF Application Extension 11-byte identifier + auth code for embedded XMP (`XMP DataXMP`).
 const GIF_XMP_APP_ID: &[u8] = b"XMP DataXMP";
 
@@ -147,6 +153,36 @@ impl From<XmpError> for ImageXmpError {
     }
 }
 
+/// Parsed ISO BMFF box header framing returned by [`parse_isobmff_box_header_streaming`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IsoBmffBoxStep {
+    /// Four-character ISO BMFF box type identifier (for example `*b"moov"` or `*b"mdat"`).
+    pub box_type: [u8; 4],
+    /// Byte length of the box header (`8` for 32-bit/EOF boxes, `16` for 64-bit `largesize`).
+    pub header_len: usize,
+    /// Byte length of the box payload immediately following the header.
+    pub payload_len: u64,
+}
+
+/// Header-only video container metadata (duration and natural frame dimensions) extracted
+/// without decoding media samples.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VideoHeaderMetadata {
+    /// Total playback duration in milliseconds, when declared by the container header.
+    pub duration_ms: Option<u64>,
+    /// Natural video frame height in pixels, when declared by the container header.
+    pub height: Option<u32>,
+    /// Natural video frame width in pixels, when declared by the container header.
+    pub width: Option<u32>,
+}
+
+/// Decoded EBML VINT element payload size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EbmlElementSize {
+    Known(u64),
+    Unknown,
+}
+
 /// Detects the embedded XMP container family from leading file bytes.
 #[must_use]
 pub fn detect_image_xmp_container(bytes: &[u8]) -> ImageXmpContainer {
@@ -209,6 +245,141 @@ pub fn fallback_xmp_sidecar_path(media_relative_path: &str) -> Option<String> {
     Some(join_relative_path(parent, &sidecar_name))
 }
 
+/// Inspects leading EBML (`WebM` / `Matroska`) container bytes without decoding frames,
+/// returning duration from `Segment -> Info` (`TimestampScale` + `Duration`) and natural video
+/// dimensions from the first video `Tracks -> TrackEntry -> Video` (`PixelWidth` / `PixelHeight`).
+#[must_use]
+pub fn inspect_ebml_video_header(bytes: &[u8]) -> Option<VideoHeaderMetadata> {
+    if !bytes.starts_with(&EBML_MAGIC_ID) {
+        return None;
+    }
+
+    let mut elements_scanned: usize = 0;
+    let (segment_start, segment_end) = find_ebml_segment_range(bytes, &mut elements_scanned)?;
+    let mut metadata = VideoHeaderMetadata::default();
+    let mut offset = segment_start;
+
+    while offset < segment_end {
+        elements_scanned = elements_scanned.saturating_add(1);
+        if elements_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            break;
+        }
+        let Some((element_id, payload_size, payload_start)) =
+            read_ebml_element_header(bytes, offset, segment_end)
+        else {
+            break;
+        };
+
+        let payload_end = match payload_size {
+            EbmlElementSize::Known(size) => usize::try_from(size)
+                .ok()
+                .and_then(|len| payload_start.checked_add(len))
+                .map_or(segment_end, |end| end.min(segment_end)),
+            EbmlElementSize::Unknown => {
+                // Unknown-size Cluster or trailing container cannot be skipped safely.
+                if element_id == 0x1549_A966 {
+                    parse_ebml_info_section(
+                        bytes,
+                        payload_start,
+                        segment_end,
+                        &mut elements_scanned,
+                        &mut metadata,
+                    );
+                } else if element_id == 0x1654_AE6B {
+                    parse_ebml_tracks_section(
+                        bytes,
+                        payload_start,
+                        segment_end,
+                        &mut elements_scanned,
+                        &mut metadata,
+                    );
+                }
+                break;
+            }
+        };
+
+        match element_id {
+            0x1549_A966 => {
+                parse_ebml_info_section(
+                    bytes,
+                    payload_start,
+                    payload_end,
+                    &mut elements_scanned,
+                    &mut metadata,
+                );
+            }
+            0x1654_AE6B => {
+                parse_ebml_tracks_section(
+                    bytes,
+                    payload_start,
+                    payload_end,
+                    &mut elements_scanned,
+                    &mut metadata,
+                );
+            }
+            0x1F43_B675
+                if metadata.duration_ms.is_some()
+                    && metadata.width.is_some()
+                    && metadata.height.is_some() =>
+            {
+                break;
+            }
+            _ => {}
+        }
+
+        if metadata.duration_ms.is_some() && metadata.width.is_some() && metadata.height.is_some() {
+            break;
+        }
+        if payload_end <= offset {
+            break;
+        }
+        offset = payload_end;
+    }
+
+    (metadata.duration_ms.is_some() || metadata.width.is_some() || metadata.height.is_some())
+        .then_some(metadata)
+}
+
+/// Inspects an ISO BMFF `moov` box payload without decoding media samples, extracting playback
+/// duration from `mvhd` (`timescale`/`duration`) and natural video dimensions from the first
+/// non-zero `trak -> tkhd` (16.16 fixed-point `width`/`height`).
+#[must_use]
+pub fn inspect_moov_video_header(moov_payload: &[u8]) -> Option<VideoHeaderMetadata> {
+    let mut metadata = VideoHeaderMetadata::default();
+    let mut boxes_scanned: usize = 0;
+    let mut offset: usize = 0;
+
+    while offset < moov_payload.len() {
+        boxes_scanned = boxes_scanned.saturating_add(1);
+        if boxes_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            break;
+        }
+        let Some((box_type, payload_start, box_end)) =
+            parse_isobmff_box_header(moov_payload, offset, moov_payload.len())
+        else {
+            break;
+        };
+        let payload = &moov_payload[payload_start..box_end];
+        if &box_type == b"mvhd" && metadata.duration_ms.is_none() {
+            metadata.duration_ms = parse_mvhd_duration_ms(payload);
+        } else if &box_type == b"trak" && (metadata.width.is_none() || metadata.height.is_none()) {
+            if let Some((width, height)) =
+                inspect_trak_video_dimensions(payload, &mut boxes_scanned)
+            {
+                metadata.width = Some(width);
+                metadata.height = Some(height);
+            }
+        }
+        if metadata.duration_ms.is_some() && metadata.width.is_some() && metadata.height.is_some() {
+            break;
+        }
+        offset = box_end;
+    }
+
+    (metadata.duration_ms.is_some() || metadata.width.is_some() || metadata.height.is_some())
+        .then_some(metadata)
+}
+
 /// Returns true when `relative_path` has a supported image extension (case-insensitive).
 #[must_use]
 pub fn is_taggable_image_path(relative_path: &str) -> bool {
@@ -227,8 +398,17 @@ pub fn is_taggable_video_path(relative_path: &str) -> bool {
     has_ascii_extension_in(relative_path, TAGGABLE_VIDEO_EXTENSIONS)
 }
 
-/// Returns true when leading bytes begin with a structurally valid ISO BMFF / `QuickTime` box header
-/// (`ftyp`, `wide`, `moov`, `mdat`, `free`, `skip`, or `uuid`).
+/// Returns true when `relative_path` ends with `.xmp` (case-insensitive).
+#[must_use]
+pub fn is_xmp_sidecar_path(relative_path: &str) -> bool {
+    let file_name = extract_relative_file_name(relative_path);
+    let (stem, extension) = split_file_name_stem_extension(file_name);
+    !stem.is_empty() && extension.eq_ignore_ascii_case(".xmp")
+}
+
+/// Returns true when leading bytes begin with a structurally valid ISO BMFF / `QuickTime` video
+/// box header (`ftyp`, `wide`, `moov`, `mdat`, `free`, `skip`, or `uuid`), explicitly excluding
+/// AVIF / HEIF still-image brands (`avif`, `avis`, `mif1`).
 #[must_use]
 pub fn looks_like_isobmff(bytes: &[u8]) -> bool {
     if bytes.len() < 8 {
@@ -237,7 +417,26 @@ pub fn looks_like_isobmff(bytes: &[u8]) -> bool {
     let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let box_type = &bytes[4..8];
     if box_type == b"ftyp" {
-        return bytes.len() >= 12 && (raw_size == 0 || (16..=1024).contains(&raw_size));
+        if bytes.len() < 12 || !(raw_size == 0 || (16..=1024).contains(&raw_size)) {
+            return false;
+        }
+        if is_excluded_avif_brand(&bytes[8..12]) {
+            return false;
+        }
+        let ftyp_end = if raw_size == 0 {
+            bytes.len().min(1024)
+        } else {
+            usize::try_from(raw_size).unwrap_or(1024).min(bytes.len())
+        };
+        if ftyp_end >= 20 {
+            let (brands, _) = bytes[16..ftyp_end].as_chunks::<4>();
+            for brand in brands {
+                if is_excluded_avif_brand(brand) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     matches!(
         box_type,
@@ -245,12 +444,57 @@ pub fn looks_like_isobmff(bytes: &[u8]) -> bool {
     ) && (raw_size == 0 || raw_size == 1 || raw_size >= 8)
 }
 
-/// Returns true when `relative_path` ends with `.xmp` (case-insensitive).
+/// Parses one ISO BMFF box header from a leading 8- or 16-byte buffer for streaming file seekers.
+///
+/// Handles 32-bit box sizes (`>= 8`), 64-bit `largesize` headers (`size == 1`), and EOF-to-end
+/// boxes (`size == 0`, computing `remaining_file_bytes - header_len`). Returns `None` when
+/// truncated, malformed, or extending past `remaining_file_bytes`.
 #[must_use]
-pub fn is_xmp_sidecar_path(relative_path: &str) -> bool {
-    let file_name = extract_relative_file_name(relative_path);
-    let (stem, extension) = split_file_name_stem_extension(file_name);
-    !stem.is_empty() && extension.eq_ignore_ascii_case(".xmp")
+pub fn parse_isobmff_box_header_streaming(
+    bytes: &[u8],
+    remaining_file_bytes: u64,
+) -> Option<IsoBmffBoxStep> {
+    if bytes.len() < 8 || remaining_file_bytes < 8 {
+        return None;
+    }
+    let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let box_type = [bytes[4], bytes[5], bytes[6], bytes[7]];
+    match raw_size {
+        0 => Some(IsoBmffBoxStep {
+            box_type,
+            header_len: 8,
+            payload_len: remaining_file_bytes.checked_sub(8)?,
+        }),
+        1 => {
+            if bytes.len() < 16 || remaining_file_bytes < 16 {
+                return None;
+            }
+            let large_size = u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            if large_size < 16 || large_size > remaining_file_bytes {
+                return None;
+            }
+            Some(IsoBmffBoxStep {
+                box_type,
+                header_len: 16,
+                payload_len: large_size - 16,
+            })
+        }
+        size if size >= 8 => {
+            let total_size = u64::from(size);
+            if total_size > remaining_file_bytes {
+                return None;
+            }
+            Some(IsoBmffBoxStep {
+                box_type,
+                header_len: 8,
+                payload_len: total_size - 8,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Parses a single PNG `iTXt` chunk payload and extracts XMP bytes when its keyword equals
@@ -358,10 +602,21 @@ where
 
     let mut matched: Option<String> = None;
     let mut candidate = String::with_capacity(without_xmp.len().saturating_add(6));
+    candidate.push_str(without_xmp);
     for ext in TAGGABLE_MEDIA_EXTENSIONS {
-        candidate.clear();
-        candidate.push_str(without_xmp);
+        candidate.truncate(without_xmp.len());
         candidate.push_str(ext);
+        if path_exists(&candidate) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(candidate.clone());
+            continue;
+        }
+        candidate.truncate(without_xmp.len());
+        for byte in ext.bytes() {
+            candidate.push(char::from(byte.to_ascii_uppercase()));
+        }
         if path_exists(&candidate) {
             if matched.is_some() {
                 return None;
@@ -768,7 +1023,7 @@ fn splice_webp_xmp(bytes: &[u8], xmp_packet: Option<&[u8]>) -> Result<Vec<u8>, I
         return Err(ImageXmpError::CorruptContainer);
     }
 
-    let mut kept_chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut kept_chunks: Vec<([u8; 4], &[u8])> = Vec::new();
     let mut offset: usize = 12;
     let mut count: usize = 0;
 
@@ -794,7 +1049,7 @@ fn splice_webp_xmp(bytes: &[u8], xmp_packet: Option<&[u8]>) -> Result<Vec<u8>, I
         let padded_end = data_end.saturating_add(chunk_len & 1).min(riff_end);
 
         if &fourcc != b"XMP " {
-            kept_chunks.push((fourcc, bytes[data_start..data_end].to_vec()));
+            kept_chunks.push((fourcc, &bytes[data_start..data_end]));
         }
         offset = padded_end;
     }
@@ -803,21 +1058,32 @@ fn splice_webp_xmp(bytes: &[u8], xmp_packet: Option<&[u8]>) -> Result<Vec<u8>, I
         return Err(ImageXmpError::CorruptContainer);
     }
 
+    let mut synthesized_vp8x: Option<[u8; 10]> = None;
+    let mut skip_first_chunk = false;
+
     if let Some(packet) = xmp_packet {
         if &kept_chunks[0].0 == b"VP8X" {
-            if kept_chunks[0].1.len() != 10 {
+            let existing_vp8x = kept_chunks[0].1;
+            if existing_vp8x.len() != 10 {
                 return Err(ImageXmpError::CorruptContainer);
             }
-            kept_chunks[0].1[0] |= 0x04;
+            let mut updated = [0_u8; 10];
+            updated.copy_from_slice(existing_vp8x);
+            updated[0] |= 0x04;
+            synthesized_vp8x = Some(updated);
+            skip_first_chunk = true;
         } else {
             let (width, height, has_alpha) =
-                parse_simple_webp_canvas(kept_chunks[0].0, &kept_chunks[0].1)?;
-            let vp8x = build_vp8x_payload(width, height, has_alpha, true)?;
-            kept_chunks.insert(0, (*b"VP8X", vp8x));
+                parse_simple_webp_canvas(kept_chunks[0].0, kept_chunks[0].1)?;
+            synthesized_vp8x = Some(build_vp8x_payload(width, height, has_alpha, true)?);
         }
-        kept_chunks.push((*b"XMP ", packet.to_vec()));
+        kept_chunks.push((*b"XMP ", packet));
     } else if &kept_chunks[0].0 == b"VP8X" && kept_chunks[0].1.len() == 10 {
-        kept_chunks[0].1[0] &= !0x04;
+        let mut updated = [0_u8; 10];
+        updated.copy_from_slice(kept_chunks[0].1);
+        updated[0] &= !0x04;
+        synthesized_vp8x = Some(updated);
+        skip_first_chunk = true;
     }
 
     let mut output = Vec::with_capacity(
@@ -826,20 +1092,34 @@ fn splice_webp_xmp(bytes: &[u8], xmp_packet: Option<&[u8]>) -> Result<Vec<u8>, I
             .saturating_add(xmp_packet.map_or(0, |p| p.len() + 32)),
     );
     output.extend_from_slice(b"RIFF\0\0\0\0WEBP");
-    for (fourcc, data) in kept_chunks {
-        let len_u32 = u32::try_from(data.len()).map_err(|_| ImageXmpError::ContainerTooLarge)?;
-        output.extend_from_slice(&fourcc);
-        output.extend_from_slice(&len_u32.to_le_bytes());
-        output.extend_from_slice(&data);
-        if (data.len() & 1) == 1 {
-            output.push(0);
-        }
+    if let Some(vp8x) = synthesized_vp8x.as_ref() {
+        append_webp_chunk(&mut output, *b"VP8X", vp8x)?;
+    }
+    let start_index = usize::from(skip_first_chunk);
+    for (fourcc, data) in kept_chunks.into_iter().skip(start_index) {
+        append_webp_chunk(&mut output, fourcc, data)?;
     }
 
     let new_riff_size = u32::try_from(output.len().saturating_sub(8))
         .map_err(|_| ImageXmpError::ContainerTooLarge)?;
     output[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
     Ok(output)
+}
+
+/// Appends one RIFF chunk with little-endian length and even-byte padding to `output`.
+fn append_webp_chunk(
+    output: &mut Vec<u8>,
+    fourcc: [u8; 4],
+    data: &[u8],
+) -> Result<(), ImageXmpError> {
+    let len_u32 = u32::try_from(data.len()).map_err(|_| ImageXmpError::ContainerTooLarge)?;
+    output.extend_from_slice(&fourcc);
+    output.extend_from_slice(&len_u32.to_le_bytes());
+    output.extend_from_slice(data);
+    if (data.len() & 1) == 1 {
+        output.push(0);
+    }
+    Ok(())
 }
 
 /// Parses canvas dimensions and alpha presence from a simple `VP8 ` or `VP8L` WebP chunk.
@@ -871,20 +1151,497 @@ fn parse_simple_webp_canvas(
     Err(ImageXmpError::CorruptContainer)
 }
 
-/// Builds a 10-byte WebP `VP8X` extended header chunk payload.
+/// Builds a 10-byte WebP `VP8X` extended header chunk payload on the stack.
 fn build_vp8x_payload(
     width: u32,
     height: u32,
     has_alpha: bool,
     has_xmp: bool,
-) -> Result<Vec<u8>, ImageXmpError> {
+) -> Result<[u8; 10], ImageXmpError> {
     if width == 0 || height == 0 || width > 0x0100_0000 || height > 0x0100_0000 {
         return Err(ImageXmpError::CorruptContainer);
     }
     let flags = (u8::from(has_alpha) << 4) | (u8::from(has_xmp) << 2);
-    let w = (width - 1).to_le_bytes();
-    let h = (height - 1).to_le_bytes();
-    Ok(vec![flags, 0, 0, 0, w[0], w[1], w[2], h[0], h[1], h[2]])
+    let width_le = (width - 1).to_le_bytes();
+    let height_le = (height - 1).to_le_bytes();
+    Ok([
+        flags,
+        0,
+        0,
+        0,
+        width_le[0],
+        width_le[1],
+        width_le[2],
+        height_le[0],
+        height_le[1],
+        height_le[2],
+    ])
+}
+
+/// Returns true when a 4-byte ISO BMFF brand identifies an AVIF or HEIF still-image container.
+fn is_excluded_avif_brand(brand: &[u8]) -> bool {
+    matches!(brand, b"avif" | b"avis" | b"mif1")
+}
+
+/// Trims trailing NUL (`0x00`) padding bytes commonly appended to ISO BMFF XMP payloads.
+fn trim_trailing_nuls(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte != 0)
+        .map_or(0, |index| index + 1);
+    &bytes[..end]
+}
+
+/// Parses duration in milliseconds from an ISO BMFF `mvhd` box payload (version 0 or 1).
+fn parse_mvhd_duration_ms(payload: &[u8]) -> Option<u64> {
+    let version = *payload.first()?;
+    let (timescale, duration): (u32, u64) = match version {
+        0 => {
+            if payload.len() < 20 {
+                return None;
+            }
+            let scale = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+            let raw_duration =
+                u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+            if raw_duration == u32::MAX {
+                return None;
+            }
+            (scale, u64::from(raw_duration))
+        }
+        1 => {
+            if payload.len() < 32 {
+                return None;
+            }
+            let scale = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+            let raw_duration = u64::from_be_bytes([
+                payload[24],
+                payload[25],
+                payload[26],
+                payload[27],
+                payload[28],
+                payload[29],
+                payload[30],
+                payload[31],
+            ]);
+            if raw_duration == u64::MAX {
+                return None;
+            }
+            (scale, raw_duration)
+        }
+        _ => return None,
+    };
+    if timescale == 0 || duration == 0 {
+        return None;
+    }
+    let scale_u128 = u128::from(timescale);
+    let ms_u128 = u128::from(duration)
+        .checked_mul(1_000)?
+        .checked_add(scale_u128 / 2)?
+        / scale_u128;
+    u64::try_from(ms_u128).ok()
+}
+
+/// Scans direct children of a `trak` box for a `tkhd` box carrying non-zero 16.16 dimensions.
+fn inspect_trak_video_dimensions(
+    trak_payload: &[u8],
+    boxes_scanned: &mut usize,
+) -> Option<(u32, u32)> {
+    let mut offset: usize = 0;
+    while offset < trak_payload.len() {
+        *boxes_scanned = boxes_scanned.saturating_add(1);
+        if *boxes_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            return None;
+        }
+        let (box_type, payload_start, box_end) =
+            parse_isobmff_box_header(trak_payload, offset, trak_payload.len())?;
+        if &box_type == b"tkhd" {
+            return parse_tkhd_dimensions(&trak_payload[payload_start..box_end]);
+        }
+        offset = box_end;
+    }
+    None
+}
+
+/// Parses 16.16 fixed-point integer `(width, height)` from a `tkhd` payload (version 0 or 1).
+fn parse_tkhd_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+    let version = *payload.first()?;
+    let dim_offset = match version {
+        0 => 76_usize,
+        1 => 88_usize,
+        _ => return None,
+    };
+    let slice = payload.get(dim_offset..dim_offset + 8)?;
+    let width = u32::from(u16::from_be_bytes([slice[0], slice[1]]));
+    let height = u32::from(u16::from_be_bytes([slice[4], slice[5]]));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Locates the payload byte range of the root EBML `Segment` (`0x1853_8067`) element.
+fn find_ebml_segment_range(bytes: &[u8], elements_scanned: &mut usize) -> Option<(usize, usize)> {
+    let mut offset: usize = 0;
+    while offset < bytes.len() {
+        *elements_scanned = elements_scanned.saturating_add(1);
+        if *elements_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            return None;
+        }
+        let (element_id, payload_size, payload_start) =
+            read_ebml_element_header(bytes, offset, bytes.len())?;
+        if element_id == 0x1853_8067 {
+            let segment_end = match payload_size {
+                EbmlElementSize::Known(size) => usize::try_from(size)
+                    .ok()
+                    .and_then(|len| payload_start.checked_add(len))
+                    .map_or(bytes.len(), |end| end.min(bytes.len())),
+                EbmlElementSize::Unknown => bytes.len(),
+            };
+            return Some((payload_start, segment_end));
+        }
+        let EbmlElementSize::Known(size) = payload_size else {
+            return None;
+        };
+        let next = usize::try_from(size)
+            .ok()
+            .and_then(|len| payload_start.checked_add(len))?;
+        if next <= offset || next > bytes.len() {
+            return None;
+        }
+        offset = next;
+    }
+    None
+}
+
+/// Parses `TimestampScale` and `Duration` from an EBML `Segment -> Info` section.
+fn parse_ebml_info_section(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    elements_scanned: &mut usize,
+    metadata: &mut VideoHeaderMetadata,
+) {
+    let mut timestamp_scale_ns = DEFAULT_EBML_TIMESTAMP_SCALE_NS;
+    let mut duration_ticks: Option<f64> = None;
+    let mut offset = start;
+
+    while offset < end {
+        *elements_scanned = elements_scanned.saturating_add(1);
+        if *elements_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            break;
+        }
+        let Some((element_id, EbmlElementSize::Known(size), payload_start)) =
+            read_ebml_element_header(bytes, offset, end)
+        else {
+            break;
+        };
+        let Some(payload_end) = usize::try_from(size)
+            .ok()
+            .and_then(|len| payload_start.checked_add(len))
+        else {
+            break;
+        };
+        if payload_end > end {
+            break;
+        }
+        let payload = &bytes[payload_start..payload_end];
+        if element_id == 0x002A_D7B1 {
+            if let Some(scale) = read_ebml_uint(payload) {
+                if scale > 0 {
+                    timestamp_scale_ns = scale;
+                }
+            }
+        } else if element_id == 0x0000_4489 {
+            duration_ticks = read_ebml_float(payload);
+        }
+        offset = payload_end;
+    }
+
+    if metadata.duration_ms.is_none() {
+        if let Some(ticks) = duration_ticks {
+            metadata.duration_ms = ebml_duration_to_ms(ticks, timestamp_scale_ns);
+        }
+    }
+}
+
+/// Parses `PixelWidth` and `PixelHeight` from the first video track inside EBML `Segment -> Tracks`.
+fn parse_ebml_tracks_section(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    elements_scanned: &mut usize,
+    metadata: &mut VideoHeaderMetadata,
+) {
+    let mut offset = start;
+    while offset < end && (metadata.width.is_none() || metadata.height.is_none()) {
+        *elements_scanned = elements_scanned.saturating_add(1);
+        if *elements_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            break;
+        }
+        let Some((element_id, payload_size, payload_start)) =
+            read_ebml_element_header(bytes, offset, end)
+        else {
+            break;
+        };
+        let EbmlElementSize::Known(size) = payload_size else {
+            break;
+        };
+        let payload_end = usize::try_from(size)
+            .ok()
+            .and_then(|len| payload_start.checked_add(len))
+            .map_or(end, |value| value.min(end));
+        if element_id == 0x0000_00AE {
+            if let Some((width, height)) =
+                parse_ebml_track_entry(bytes, payload_start, payload_end, elements_scanned)
+            {
+                metadata.width = Some(width);
+                metadata.height = Some(height);
+                break;
+            }
+        }
+        if payload_end <= offset {
+            break;
+        }
+        offset = payload_end;
+    }
+}
+
+/// Parses one EBML `TrackEntry` (`0xAE`) for video track `PixelWidth`/`PixelHeight`.
+fn parse_ebml_track_entry(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    elements_scanned: &mut usize,
+) -> Option<(u32, u32)> {
+    let mut track_type: Option<u64> = None;
+    let mut video_dims: Option<(u32, u32)> = None;
+    let mut offset = start;
+
+    while offset < end {
+        *elements_scanned = elements_scanned.saturating_add(1);
+        if *elements_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            break;
+        }
+        let Some((element_id, EbmlElementSize::Known(size), payload_start)) =
+            read_ebml_element_header(bytes, offset, end)
+        else {
+            break;
+        };
+        let payload_end = usize::try_from(size)
+            .ok()
+            .and_then(|len| payload_start.checked_add(len))
+            .map_or(end, |value| value.min(end));
+        if element_id == 0x0000_0083 && payload_end <= end {
+            track_type = read_ebml_uint(&bytes[payload_start..payload_end]);
+        } else if element_id == 0x0000_00E0 && video_dims.is_none() {
+            video_dims =
+                parse_ebml_video_section(bytes, payload_start, payload_end, elements_scanned);
+        }
+        if payload_end <= offset {
+            break;
+        }
+        offset = payload_end;
+    }
+
+    if track_type.is_none() || track_type == Some(1) {
+        video_dims
+    } else {
+        None
+    }
+}
+
+/// Parses `PixelWidth` (`0xB0`) and `PixelHeight` (`0xBA`) inside an EBML `Video` (`0xE0`) section.
+fn parse_ebml_video_section(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    elements_scanned: &mut usize,
+) -> Option<(u32, u32)> {
+    let mut pixel_width: Option<u32> = None;
+    let mut pixel_height: Option<u32> = None;
+    let mut offset = start;
+
+    while offset < end {
+        *elements_scanned = elements_scanned.saturating_add(1);
+        if *elements_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            break;
+        }
+        let Some((element_id, EbmlElementSize::Known(size), payload_start)) =
+            read_ebml_element_header(bytes, offset, end)
+        else {
+            break;
+        };
+        let Some(payload_end) = usize::try_from(size)
+            .ok()
+            .and_then(|len| payload_start.checked_add(len))
+        else {
+            break;
+        };
+        if payload_end > end {
+            break;
+        }
+        let payload = &bytes[payload_start..payload_end];
+        if element_id == 0x0000_00B0 {
+            pixel_width = read_ebml_uint(payload)
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|&value| value > 0);
+        } else if element_id == 0x0000_00BA {
+            pixel_height = read_ebml_uint(payload)
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|&value| value > 0);
+        }
+        if pixel_width.is_some() && pixel_height.is_some() {
+            break;
+        }
+        offset = payload_end;
+    }
+
+    match (pixel_width, pixel_height) {
+        (Some(width), Some(height)) => Some((width, height)),
+        _ => None,
+    }
+}
+
+/// Reads an EBML element `(id, payload_size, payload_start)` within `bytes[offset..limit]`.
+fn read_ebml_element_header(
+    bytes: &[u8],
+    offset: usize,
+    limit: usize,
+) -> Option<(u32, EbmlElementSize, usize)> {
+    let (element_id, size_offset) = read_ebml_id(bytes, offset, limit)?;
+    let (payload_size, payload_start) = read_ebml_size(bytes, size_offset, limit)?;
+    Some((element_id, payload_size, payload_start))
+}
+
+/// Reads a 1-to-4-byte EBML VINT element identifier keeping its marker bit.
+fn read_ebml_id(bytes: &[u8], offset: usize, limit: usize) -> Option<(u32, usize)> {
+    let &first = bytes.get(offset)?;
+    if first == 0 {
+        return None;
+    }
+    let width = usize::try_from(first.leading_zeros()).ok()? + 1;
+    if width > 4 {
+        return None;
+    }
+    let end = offset.checked_add(width)?;
+    if end > limit {
+        return None;
+    }
+    let mut id: u32 = 0;
+    for &byte in &bytes[offset..end] {
+        id = (id << 8) | u32::from(byte);
+    }
+    Some((id, end))
+}
+
+/// Reads a 1-to-8-byte EBML VINT payload size stripping its marker bit and detecting unknown sizes.
+fn read_ebml_size(bytes: &[u8], offset: usize, limit: usize) -> Option<(EbmlElementSize, usize)> {
+    let &first = bytes.get(offset)?;
+    if first == 0 {
+        return None;
+    }
+    let width = usize::try_from(first.leading_zeros()).ok()? + 1;
+    if width > 8 {
+        return None;
+    }
+    let end = offset.checked_add(width)?;
+    if end > limit {
+        return None;
+    }
+    let first_mask = if width == 8 {
+        0_u8
+    } else {
+        (1_u8 << (8 - width)) - 1
+    };
+    let mut value = u64::from(first & first_mask);
+    for &byte in &bytes[offset + 1..end] {
+        value = (value << 8) | u64::from(byte);
+    }
+    let all_ones = (1_u64 << (width * 7)) - 1;
+    let size = if value == all_ones {
+        EbmlElementSize::Unknown
+    } else {
+        EbmlElementSize::Known(value)
+    };
+    Some((size, end))
+}
+
+/// Decodes a big-endian EBML unsigned integer (`0..=8` bytes).
+fn read_ebml_uint(payload: &[u8]) -> Option<u64> {
+    if payload.len() > 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &byte in payload {
+        value = (value << 8) | u64::from(byte);
+    }
+    Some(value)
+}
+
+/// Decodes an EBML IEEE-754 big-endian floating-point element (`0`, `4`, or `8` bytes).
+fn read_ebml_float(payload: &[u8]) -> Option<f64> {
+    let value = match payload.len() {
+        0 => 0.0,
+        4 => f64::from(f32::from_be_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ])),
+        8 => f64::from_be_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]),
+        _ => return None,
+    };
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// Converts a non-negative finite EBML `Duration` scaled by `timestamp_scale_ns / 1_000_000` into
+/// rounded milliseconds (`u64`) using pure integer bit decoding with zero lossy float casts.
+fn ebml_duration_to_ms(duration_ticks: f64, timestamp_scale_ns: u64) -> Option<u64> {
+    if !duration_ticks.is_finite() || duration_ticks <= 0.0 || timestamp_scale_ns == 0 {
+        return None;
+    }
+    let bits = duration_ticks.to_bits();
+    if (bits >> 63) != 0 {
+        return None;
+    }
+    let raw_exp = u32::try_from((bits >> 52) & 0x7FF).ok()?;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+    let (mantissa, exp2): (u128, i32) = if raw_exp == 0 {
+        if frac == 0 {
+            return None;
+        }
+        (u128::from(frac), -1074)
+    } else if raw_exp == 0x7FF {
+        return None;
+    } else {
+        let biased = i32::try_from(raw_exp).ok()?;
+        (u128::from((1_u64 << 52) | frac), biased - 1075)
+    };
+
+    let scaled_num = mantissa.checked_mul(u128::from(timestamp_scale_ns))?;
+    let divisor: u128 = 1_000_000;
+    let ms_u128 = if exp2 >= 0 {
+        let shift = u32::try_from(exp2).ok()?;
+        if shift > 107 {
+            return None;
+        }
+        let quotient = (scaled_num / divisor).checked_shl(shift)?;
+        let remainder = scaled_num % divisor;
+        let extra = (remainder << shift).checked_add(divisor / 2)? / divisor;
+        quotient.checked_add(extra)?
+    } else {
+        let neg_shift = u32::try_from(exp2.checked_neg()?).ok()?;
+        if neg_shift >= 128 {
+            return Some(0);
+        }
+        if neg_shift <= 107 {
+            let full_div = divisor << neg_shift;
+            scaled_num.saturating_add(full_div / 2) / full_div
+        } else {
+            let pre_shift = neg_shift - 64;
+            let shrunk = scaled_num >> pre_shift;
+            let full_div = divisor << 64;
+            shrunk.saturating_add(full_div / 2) / full_div
+        }
+    };
+    u64::try_from(ms_u128).ok()
 }
 
 /// Returns true when `relative_path` ends with an ASCII case-insensitive extension from `allowed`.
@@ -974,12 +1731,15 @@ fn scan_isobmff_box_range(
         };
         let payload = &bytes[payload_start..box_end];
 
-        if depth == 0 && &box_type == b"uuid" {
+        if (depth == 0 || depth == 2) && &box_type == b"uuid" {
             if let Some(xmp_slice) = payload.strip_prefix(&ISO_BMFF_XMP_UUID) {
-                if xmp_slice.len() > MAX_XMP_PACKET_BYTES {
+                let trimmed = trim_trailing_nuls(xmp_slice);
+                if trimmed.len() > MAX_XMP_PACKET_BYTES {
                     return Err(ImageXmpError::Xmp(XmpError::PacketTooLarge));
                 }
-                return Ok(ExtractedImageXmp::RawXml(xmp_slice.to_vec()));
+                if !trimmed.is_empty() {
+                    return Ok(ExtractedImageXmp::RawXml(trimmed.to_vec()));
+                }
             }
         } else if depth == 0 && &box_type == b"moov" {
             let nested = scan_isobmff_box_range(bytes, payload_start, box_end, 1, boxes_scanned)?;
@@ -992,10 +1752,13 @@ fn scan_isobmff_box_range(
                 return Ok(nested);
             }
         } else if depth == 2 && &box_type == b"XMP_" {
-            if payload.len() > MAX_XMP_PACKET_BYTES {
+            let trimmed = trim_trailing_nuls(payload);
+            if trimmed.len() > MAX_XMP_PACKET_BYTES {
                 return Err(ImageXmpError::Xmp(XmpError::PacketTooLarge));
             }
-            return Ok(ExtractedImageXmp::RawXml(payload.to_vec()));
+            if !trimmed.is_empty() {
+                return Ok(ExtractedImageXmp::RawXml(trimmed.to_vec()));
+            }
         }
 
         offset = box_end;
@@ -1103,11 +1866,19 @@ fn skip_gif_sub_blocks(bytes: &[u8], mut cursor: usize) -> Option<usize> {
     None
 }
 
-/// Returns true when leading bytes represent a UTF-8 SVG document (including DOCTYPE-prefixed SVG).
+/// Returns true when leading bytes represent a UTF-8 SVG document (including DOCTYPE-prefixed SVG),
+/// safely handling multi-byte UTF-8 sequences split across the 4096-byte inspection prefix.
 fn looks_like_svg(bytes: &[u8]) -> bool {
     let prefix_len = bytes.len().min(4096);
-    let Ok(prefix) = std::str::from_utf8(&bytes[..prefix_len]) else {
-        return false;
+    let prefix = match std::str::from_utf8(&bytes[..prefix_len]) {
+        Ok(valid) => valid,
+        Err(error) if error.error_len().is_none() && prefix_len < bytes.len() => {
+            let Ok(valid) = std::str::from_utf8(&bytes[..error.valid_up_to()]) else {
+                return false;
+            };
+            valid
+        }
+        Err(_) => return false,
     };
     let trimmed = prefix
         .strip_prefix('\u{FEFF}')
@@ -1122,6 +1893,52 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
             .get(..9)
             .is_some_and(|head| head.eq_ignore_ascii_case("<!doctype"));
     starts_with_xml_preamble && trimmed.contains("<svg")
+}
+
+/// Skips optional UTF-8 BOM, ASCII whitespace, XML processing instructions (`<?...?>`), and XML
+/// comments (`<!--...-->`) before matching the root `<svg` tag on a valid XML tag boundary.
+fn find_svg_root_tag_start(text: &str) -> Option<usize> {
+    let mut cursor: usize = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let mut preamble_items: usize = 0;
+
+    while cursor < text.len() {
+        let rest = text.get(cursor..)?;
+        let ws_len = rest
+            .as_bytes()
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .count();
+        cursor += ws_len;
+        let rest = text.get(cursor..)?;
+        if rest.starts_with("<?") {
+            preamble_items = preamble_items.saturating_add(1);
+            if preamble_items > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+                return None;
+            }
+            let end_rel = rest.find("?>")?;
+            cursor += end_rel + 2;
+            continue;
+        }
+        if rest.starts_with("<!--") {
+            preamble_items = preamble_items.saturating_add(1);
+            if preamble_items > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+                return None;
+            }
+            let end_rel = rest.find("-->")?;
+            cursor += end_rel + 3;
+            continue;
+        }
+        if rest.starts_with("<svg")
+            && rest
+                .as_bytes()
+                .get(4)
+                .is_some_and(|&next| next.is_ascii_whitespace() || matches!(next, b'>' | b'/'))
+        {
+            return Some(cursor);
+        }
+        return None;
+    }
+    None
 }
 
 /// Extracts an embedded XMP packet from an SVG `<metadata>` or `<x:xmpmeta>` block.
@@ -1153,7 +1970,7 @@ fn splice_svg_xmp(bytes: &[u8], xmp_packet: Option<&[u8]>) -> Result<Vec<u8>, Im
     let text = std::str::from_utf8(bytes).map_err(|_| ImageXmpError::CorruptContainer)?;
     let mut cleaned = strip_svg_xmp_block(text);
 
-    let Some(svg_start) = cleaned.find("<svg") else {
+    let Some(svg_start) = find_svg_root_tag_start(&cleaned) else {
         return Err(ImageXmpError::CorruptContainer);
     };
     let Some(svg_rest) = cleaned.get(svg_start..) else {
@@ -1723,5 +2540,287 @@ mod tests {
             }),
             Some("clips/demo.mp4".to_owned())
         );
+
+        // Uppercase camera/video extensions resolve unambiguously while suppressing conflicts.
+        assert_eq!(
+            resolve_paired_media_for_xmp("camera/IMG_0001.xmp", |p| p == "camera/IMG_0001.JPG"),
+            Some("camera/IMG_0001.JPG".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("clips/CLIP_0001.xmp", |p| p == "clips/CLIP_0001.MP4"),
+            Some("clips/CLIP_0001.MP4".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("camera/IMG_0001.xmp", |p| {
+                p == "camera/IMG_0001.JPG" || p == "camera/IMG_0001.MP4"
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn svg_detection_handles_4096_utf8_boundary_and_splice_skips_preamble_comments_and_pis() {
+        let mut svg_boundary = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\"><text>");
+        while svg_boundary.len() < 4095 {
+            svg_boundary.push('a');
+        }
+        // Push a 3-byte UTF-8 character (`€`, bytes 4095..4098) crossing the 4096-byte prefix cap.
+        svg_boundary.push('\u{20AC}');
+        svg_boundary.push_str("</text></svg>");
+        assert_eq!(
+            detect_image_xmp_container(svg_boundary.as_bytes()),
+            ImageXmpContainer::Svg
+        );
+
+        let svg_with_preamble = "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            <!-- exported by <svg-editor> with <svg> sample -->\n\
+            <?xml-stylesheet type=\"text/css\" href=\"style.css\"?>\n\
+            <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect/></svg>";
+        let packet = render_canonical_xmp_packet(&["Graphics/Icons".to_owned()])
+            .expect("render")
+            .expect("packet");
+        let patched =
+            splice_embedded_xmp(svg_with_preamble.as_bytes(), Some(&packet)).expect("splice");
+        let patched_str = std::str::from_utf8(&patched).expect("utf8");
+        assert!(
+            patched_str.contains("<!-- exported by <svg-editor> with <svg> sample -->"),
+            "comment containing <svg> must stay untouched: {patched_str}"
+        );
+        let root_svg_pos = patched_str
+            .find("<svg xmlns=")
+            .expect("root svg tag present");
+        let metadata_pos = patched_str.find("<metadata>").expect("metadata present");
+        assert!(
+            metadata_pos > root_svg_pos,
+            "metadata must be inserted after the real root <svg> tag"
+        );
+        let xml = match extract_embedded_xmp(&patched).expect("extract") {
+            ExtractedImageXmp::RawXml(xml) => Some(xml),
+            _ => None,
+        }
+        .expect("expected RawXml");
+        assert_eq!(
+            extract_tags_from_xmp_bytes(&xml).expect("parse").tags,
+            vec!["Graphics/Icons".to_owned()]
+        );
+    }
+
+    #[test]
+    fn isobmff_excludes_avif_brands_trims_trailing_nuls_and_reads_moov_udta_uuid() {
+        for brand in [b"avif", b"avis", b"mif1"] {
+            let mut ftyp_payload = Vec::new();
+            ftyp_payload.extend_from_slice(brand);
+            ftyp_payload.extend_from_slice(&[0, 0, 0, 0]);
+            ftyp_payload.extend_from_slice(b"miaf");
+            let avif_bytes = make_isobmff_box(*b"ftyp", &ftyp_payload);
+            assert!(
+                !looks_like_isobmff(&avif_bytes),
+                "brand `{brand:?}` must not be misclassified as ISO BMFF video"
+            );
+            assert_eq!(
+                detect_image_xmp_container(&avif_bytes),
+                ImageXmpContainer::Unsupported
+            );
+        }
+
+        // Compatible brand `avif` inside generic `ftyp` must also be excluded.
+        let compat_avif = make_isobmff_box(*b"ftyp", b"heic\x00\x00\x00\x00mif1avif");
+        assert!(!looks_like_isobmff(&compat_avif));
+
+        let packet = render_canonical_xmp_packet(&["Clips/Outdoor".to_owned()])
+            .expect("render")
+            .expect("packet");
+
+        // Top-level uuid with trailing NUL padding must trim cleanly and parse without MalformedXml.
+        let mut padded_uuid = Vec::with_capacity(16 + packet.len() + 4);
+        padded_uuid.extend_from_slice(&ISO_BMFF_XMP_UUID);
+        padded_uuid.extend_from_slice(&packet);
+        padded_uuid.extend_from_slice(&[0, 0, 0, 0]);
+        let mut mp4 = make_isobmff_box(*b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+        mp4.extend_from_slice(&make_isobmff_box(*b"uuid", &padded_uuid));
+        let xml = match extract_embedded_xmp(&mp4).expect("extract padded uuid") {
+            ExtractedImageXmp::RawXml(xml) => Some(xml),
+            _ => None,
+        }
+        .expect("expected RawXml");
+        assert_eq!(
+            extract_tags_from_xmp_bytes(&xml).expect("parse").tags,
+            vec!["Clips/Outdoor".to_owned()]
+        );
+
+        // Nested moov -> udta -> uuid with trailing NUL padding must also extract cleanly.
+        let udta_uuid = make_isobmff_box(*b"uuid", &padded_uuid);
+        let udta = make_isobmff_box(*b"udta", &udta_uuid);
+        let moov = make_isobmff_box(*b"moov", &udta);
+        let mut nested_mp4 = make_isobmff_box(*b"ftyp", b"mp42\x00\x00\x00\x00mp42isom");
+        nested_mp4.extend_from_slice(&moov);
+        let nested_xml = match extract_embedded_xmp(&nested_mp4).expect("extract moov udta uuid") {
+            ExtractedImageXmp::RawXml(xml) => Some(xml),
+            _ => None,
+        }
+        .expect("expected RawXml from moov/udta/uuid");
+        assert_eq!(
+            extract_tags_from_xmp_bytes(&nested_xml)
+                .expect("parse")
+                .tags,
+            vec!["Clips/Outdoor".to_owned()]
+        );
+    }
+
+    #[test]
+    fn streaming_isobmff_header_and_moov_video_header_parse_v0_v1_and_eof_boxes() {
+        // 1. Streaming box header: 32-bit, 64-bit largesize, EOF size==0, and invalid sizes.
+        let regular_hdr = [0, 0, 0, 32, b'm', b'o', b'o', b'v'];
+        assert_eq!(
+            parse_isobmff_box_header_streaming(&regular_hdr, 100),
+            Some(IsoBmffBoxStep {
+                box_type: *b"moov",
+                header_len: 8,
+                payload_len: 24,
+            })
+        );
+        let mut large_hdr = vec![0, 0, 0, 1, b'm', b'd', b'a', b't'];
+        large_hdr.extend_from_slice(&5_000_000_016_u64.to_be_bytes());
+        assert_eq!(
+            parse_isobmff_box_header_streaming(&large_hdr, 6_000_000_000),
+            Some(IsoBmffBoxStep {
+                box_type: *b"mdat",
+                header_len: 16,
+                payload_len: 5_000_000_000,
+            })
+        );
+        let eof_hdr = [0, 0, 0, 0, b'm', b'd', b'a', b't'];
+        assert_eq!(
+            parse_isobmff_box_header_streaming(&eof_hdr, 4096),
+            Some(IsoBmffBoxStep {
+                box_type: *b"mdat",
+                header_len: 8,
+                payload_len: 4088,
+            })
+        );
+        assert_eq!(
+            parse_isobmff_box_header_streaming(&[0, 0, 0, 4, b'f', b'r', b'e', b'e'], 64),
+            None
+        );
+
+        // 2. moov with v0 mvhd (timescale 1000, duration 12500 -> 12500 ms), audio trak (0x0),
+        //    and video trak (1920x1080 in 16.16 fixed-point).
+        let mut mvhd_v0 = vec![0_u8; 20];
+        mvhd_v0[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+        mvhd_v0[16..20].copy_from_slice(&12_500_u32.to_be_bytes());
+
+        let audio_tkhd = vec![0_u8; 84];
+        let audio_trak = make_isobmff_box(*b"trak", &make_isobmff_box(*b"tkhd", &audio_tkhd));
+
+        let mut video_tkhd = vec![0_u8; 84];
+        video_tkhd[76..78].copy_from_slice(&1920_u16.to_be_bytes());
+        video_tkhd[80..82].copy_from_slice(&1080_u16.to_be_bytes());
+        let video_trak = make_isobmff_box(*b"trak", &make_isobmff_box(*b"tkhd", &video_tkhd));
+
+        let mut moov_v0 = Vec::new();
+        moov_v0.extend_from_slice(&make_isobmff_box(*b"mvhd", &mvhd_v0));
+        moov_v0.extend_from_slice(&audio_trak);
+        moov_v0.extend_from_slice(&video_trak);
+        assert_eq!(
+            inspect_moov_video_header(&moov_v0),
+            Some(VideoHeaderMetadata {
+                duration_ms: Some(12_500),
+                height: Some(1080),
+                width: Some(1920),
+            })
+        );
+
+        // 3. moov with v1 64-bit mvhd (timescale 90000, duration 270000 -> 3000 ms) + v1 tkhd (3840x2160).
+        let mut mvhd_v1 = vec![0_u8; 32];
+        mvhd_v1[0] = 1;
+        mvhd_v1[20..24].copy_from_slice(&90_000_u32.to_be_bytes());
+        mvhd_v1[24..32].copy_from_slice(&270_000_u64.to_be_bytes());
+
+        let mut tkhd_v1 = vec![0_u8; 96];
+        tkhd_v1[0] = 1;
+        tkhd_v1[88..90].copy_from_slice(&3840_u16.to_be_bytes());
+        tkhd_v1[92..94].copy_from_slice(&2160_u16.to_be_bytes());
+
+        let mut moov_v1 = Vec::new();
+        moov_v1.extend_from_slice(&make_isobmff_box(*b"mvhd", &mvhd_v1));
+        moov_v1.extend_from_slice(&make_isobmff_box(
+            *b"trak",
+            &make_isobmff_box(*b"tkhd", &tkhd_v1),
+        ));
+        assert_eq!(
+            inspect_moov_video_header(&moov_v1),
+            Some(VideoHeaderMetadata {
+                duration_ms: Some(3_000),
+                height: Some(2160),
+                width: Some(3840),
+            })
+        );
+    }
+
+    fn ebml_vint_size(len: usize) -> Vec<u8> {
+        if len < 0x7F {
+            let byte = u8::try_from(len).unwrap_or(0) | 0x80;
+            vec![byte]
+        } else {
+            let val = u16::try_from(len).unwrap_or(0) | 0x4000;
+            val.to_be_bytes().to_vec()
+        }
+    }
+
+    fn ebml_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 2 + payload.len());
+        out.extend_from_slice(id);
+        out.extend_from_slice(&ebml_vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn ebml_video_header_parses_webm_duration_and_video_pixel_dimensions() {
+        let ebml_header = ebml_element(&EBML_MAGIC_ID, &[0x42, 0x82, 0x84, b'w', b'e', b'b', b'm']);
+
+        let mut info_payload = Vec::new();
+        // TimestampScale = 1_000_000 ns (1 ms)
+        info_payload.extend_from_slice(&ebml_element(
+            &[0x2A, 0xD7, 0xB1],
+            &1_000_000_u32.to_be_bytes(),
+        ));
+        // Duration = 8450.0 ticks (8450 ms) as IEEE-754 f64
+        info_payload.extend_from_slice(&ebml_element(&[0x44, 0x89], &8450.0_f64.to_be_bytes()));
+        let info_el = ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info_payload);
+
+        // Audio track entry (TrackType = 2) before video track entry (TrackType = 1)
+        let audio_entry = ebml_element(&[0xAE], &ebml_element(&[0x83], &[2]));
+
+        let mut video_payload = Vec::new();
+        video_payload.extend_from_slice(&ebml_element(&[0xB0], &1280_u16.to_be_bytes()));
+        video_payload.extend_from_slice(&ebml_element(&[0xBA], &720_u16.to_be_bytes()));
+        let mut video_track_payload = Vec::new();
+        video_track_payload.extend_from_slice(&ebml_element(&[0x83], &[1]));
+        video_track_payload.extend_from_slice(&ebml_element(&[0xE0], &video_payload));
+        let video_entry = ebml_element(&[0xAE], &video_track_payload);
+
+        let mut tracks_payload = Vec::new();
+        tracks_payload.extend_from_slice(&audio_entry);
+        tracks_payload.extend_from_slice(&video_entry);
+        let tracks_el = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks_payload);
+
+        // Segment with unknown/streaming size (0x01FFFFFFFFFFFFFF)
+        let mut webm = Vec::new();
+        webm.extend_from_slice(&ebml_header);
+        webm.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        webm.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        webm.extend_from_slice(&info_el);
+        webm.extend_from_slice(&tracks_el);
+
+        assert_eq!(
+            inspect_ebml_video_header(&webm),
+            Some(VideoHeaderMetadata {
+                duration_ms: Some(8_450),
+                height: Some(720),
+                width: Some(1280),
+            })
+        );
+        assert_eq!(inspect_ebml_video_header(b"not-ebml"), None);
     }
 }

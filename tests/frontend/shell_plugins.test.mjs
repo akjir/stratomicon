@@ -1241,15 +1241,15 @@ test("shell_plugin_registrars validates specs, enforces per-plugin caps, reserve
 });
 
 test("sortPluginsForLoad topologically orders dependencies before dependents and Plugins view renders disabled_by_dependency state cleanly", () => {
-    // app-gallery sorts alphabetically before app-images, yet requires app-images.
+    // app-gallery sorts alphabetically before app-media, yet requires app-media.
     const ordered = sortPluginsForLoad([
-        { id: "app-gallery", origin: "core", required: false, requires: ["app-images"] },
-        { id: "app-images", origin: "core", required: false, requires: [] },
+        { id: "app-gallery", origin: "core", required: false, requires: ["app-media"] },
+        { id: "app-media", origin: "core", required: false, requires: [] },
         { id: "app-docs", origin: "core", required: true, requires: [] },
     ]);
     assert.deepEqual(
         ordered.map((plugin) => plugin.id),
-        ["app-docs", "app-images", "app-gallery"],
+        ["app-docs", "app-media", "app-gallery"],
         "mandatory Core loads first, followed by prerequisites before dependents"
     );
 
@@ -1264,9 +1264,9 @@ test("sortPluginsForLoad topologically orders dependencies before dependents and
             {
                 active: false,
                 enabled: false,
-                id: "app-images",
+                id: "app-media",
                 missingDependencies: [],
-                name: "Images",
+                name: "Media",
                 origin: "core",
                 permissions: ["file:read"],
                 required: false,
@@ -1280,12 +1280,12 @@ test("sortPluginsForLoad topologically orders dependencies before dependents and
                 active: false,
                 enabled: true,
                 id: "app-gallery",
-                missingDependencies: ["app-images"],
+                missingDependencies: ["app-media"],
                 name: "Gallery",
                 origin: "core",
                 permissions: ["file:read", "file:write"],
                 required: false,
-                requires: ["app-images"],
+                requires: ["app-media"],
                 riskLevel: "low",
                 status: "disabled_by_dependency",
                 version: "0.1.0",
@@ -1310,14 +1310,14 @@ test("sortPluginsForLoad topologically orders dependencies before dependents and
     );
     assert.ok(
         galleryCard.textContent.includes("Requires") &&
-            galleryCard.textContent.includes("Images (app-images) (inactive)"),
+            galleryCard.textContent.includes("Media (app-media) (inactive)"),
         "expanded details must show Requires row with inactive dependency label"
     );
     const toggleBtn = galleryCard.querySelector('[data-action="toggle-plugin-enabled"]');
     assert.ok(toggleBtn);
     assert.equal(toggleBtn.disabled, true, "toggle switch must be disabled while prerequisite is inactive");
     assert.ok(
-        toggleBtn.title.includes("Images"),
+        toggleBtn.title.includes("Media"),
         "disabled toggle tooltip must identify the missing prerequisite plugin"
     );
 });
@@ -1435,11 +1435,11 @@ test("regression: plugin_api deep-freezes getVaultSnapshot, revokes disabled opt
     const optionalCoreHandler = {
         active: true,
         blockHandlers: [
-            { appliesTo: ["document"], directive: "app-images::image", priority: 100, tagName: "x-opt-img-block" },
+            { appliesTo: ["document"], directive: "app-media::image", priority: 100, tagName: "x-opt-img-block" },
         ],
         enabled: true,
-        id: "app-images",
-        name: "Images",
+        id: "app-media",
+        name: "Media",
         origin: "core",
         permissions: ["clipboard:read", "clipboard:write"],
         required: false,
@@ -1628,7 +1628,7 @@ test("regression: plugin_api deep-freezes getVaultSnapshot, revokes disabled opt
     const mounted = await coreApi.nomViews.mountBlockView(
         hostContainer,
         "document",
-        "app-images::image",
+        "app-media::image",
         { vaultEpoch: 1 }
     );
     assert.ok(mounted !== null);
@@ -1637,7 +1637,7 @@ test("regression: plugin_api deep-freezes getVaultSnapshot, revokes disabled opt
     assert.equal(await capturedHandlerClipboard.read() !== null, true);
 
     // Disable optional Core plugin -> retained clipboard handle immediately becomes inert!
-    state.pluginDescriptors.set("app-images", {
+    state.pluginDescriptors.set("app-media", {
         ...optionalCoreHandler,
         active: false,
         enabled: false,

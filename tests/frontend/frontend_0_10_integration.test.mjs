@@ -1211,6 +1211,7 @@ test("declarative view persists filter and sort across close-undo and restore, a
         assert.ok(filterInput);
         filterInput.value = "Alpha";
         filterInput.dispatchEvent({ type: "input" });
+        await new Promise((resolve) => setTimeout(resolve, 130));
         assert.equal(viewWindow.querySelectorAll("tbody tr.dview-table-row").length, 1);
 
         // Click status sort twice: asc -> desc.
@@ -1229,7 +1230,7 @@ test("declarative view persists filter and sort across close-undo and restore, a
         documentObject.dispatchEvent({ type: "visibilitychange" });
         await flushMicrotasks();
         const savedSlice = transport.workspaceStateByVault.get("/tmp/demo-vault")?.plugins?.["task-tracker"];
-        assert.deepEqual(savedSlice?.data?.windows?.[viewWindowId], {
+        assert.deepEqual(savedSlice?.data?.__stratomiconWindowStates?.[viewWindowId]?.data, {
             filterQuery: "Alpha",
             sort: { by: "field", direction: "desc", field: "status" },
         });

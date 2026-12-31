@@ -6,6 +6,7 @@
  * and desktop explorer reveal actions for `app-base` across single and split panes.
  */
 
+import { logDocsDiagnostic } from "./app_docs_runtime.js";
 import {
     applyEntityDetailCatalogDelta,
     applyEntityMovedCatalogDelta,
@@ -266,6 +267,10 @@ export async function createPlainTextFileInFolder(runtime, controllers, folderPa
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "create_raw_text_file",
+                relativePath,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
         return false;
@@ -346,6 +351,10 @@ export async function deleteFolderByPath(runtime, controllers, folderPath) {
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "delete_folder",
+                folderPath: normalized,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
         return false;
@@ -442,6 +451,10 @@ export async function deleteVaultFileByPath(runtime, controllers, relativePath) 
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "delete_vault_file",
+                relativePath: normalized,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
         return false;
@@ -508,6 +521,11 @@ export async function copyFileToFolder(runtime, controllers, sourceRelativePath,
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "copy_file",
+                newRelativePath: targetRelativePath,
+                oldRelativePath: normalizedSource,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
         return false;
@@ -570,6 +588,11 @@ export async function copyFolderToFolder(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "copy_folder",
+                newRelativePath: targetRelativePath,
+                oldRelativePath: normalizedSource,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
         return false;
@@ -678,6 +701,11 @@ export async function moveFolderToFolder(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "move_folder",
+                newRelativePath: nextFolderPath,
+                oldRelativePath: normalizedSource,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
         return false;
@@ -812,6 +840,11 @@ export async function moveVaultFileToPath(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "move_file",
+                newRelativePath,
+                oldRelativePath,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
             if (!options.keepRenameOnError) {
                 const clearedPanes = clearPaneRenamePath(runtime, "file", oldRelativePath);
@@ -907,6 +940,10 @@ export async function renameVaultFolder(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
+                action: "rename_folder",
+                folderPath: oldFolderPath,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
             if (!options.keepRenameOnError) {
                 const clearedPanes = clearPaneRenamePath(runtime, "folder", oldFolderPath);
@@ -939,6 +976,10 @@ export async function revealFileInExplorer(runtime, controllers, relativePath) {
     try {
         await runtime.transport.revealFileInExplorer(relativePath);
     } catch (error) {
+        logDocsDiagnostic(runtime, "warn", "docs.file_action_failed", error, {
+            action: "reveal_in_explorer",
+            relativePath,
+        });
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
 }
@@ -1324,8 +1365,12 @@ async function refreshActiveEntitiesAfterFolderRename(
             }
             pane.activeDetail = refreshed;
             pane.draftFile = cloneNomFile(refreshed.file);
-        } catch {
-            // Preserve already-rewritten in-memory activeDetail when background detail reload fails.
+        } catch (error) {
+            logDocsDiagnostic(runtime, "warn", "docs.file_action_failed", error, {
+                action: "refresh_after_folder_rename",
+                entityId: activeId,
+                paneId: pane.paneId,
+            });
         }
     }
 }

@@ -1370,12 +1370,15 @@ function buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive) {
             const capturedEpoch = state.activeVaultEpoch;
             return mountPluginHostView(container, verifiedOpenedFile, {
                 fetchAssetText: context.fetchPluginAssetText,
+                getPluginDescriptor: () => state.pluginDescriptors.get(targetPluginId) ?? null,
                 globalObject: context.globalObject,
                 importModule: isCore
                     ? (mountOptions?.importModule ?? importPluginModule)
                     : importPluginModule,
                 isCurrentEpoch: () => isAlive() && state.activeVaultEpoch === capturedEpoch,
+                isModalOpen: context.isModalOpen,
                 isPluginActive: (id) => isPluginActive(state.pluginDescriptors.get(id)),
+                onBridgeDiagnostic: context.bridgeDiagnostics ?? null,
                 onFocusFromSandbox: createEnclosingWindowFocusHandler(container, context),
                 onIframeMounted: context.onSandboxIframeMounted,
                 onOpenExternally: mountOptions?.onOpenExternally,
@@ -1546,7 +1549,7 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
             fetchAssetText: callerIsCore
                 ? (mountOptions?.fetchAssetText ?? context.fetchPluginAssetText)
                 : context.fetchPluginAssetText,
-            getPluginDescriptor: () => state.pluginDescriptors.get(match.plugin.id) ?? match.plugin,
+            getPluginDescriptor: () => state.pluginDescriptors.get(match.plugin.id) ?? null,
             globalObject: callerIsCore ? (mountOptions?.globalObject ?? globalObject) : globalObject,
             importModule: callerIsCore
                 ? (mountOptions?.importModule ?? importPluginModule)
@@ -1555,7 +1558,9 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
                 isAlive() &&
                 state.activeVaultEpoch === capturedEpoch &&
                 (callerIsCurrent === null || Boolean(callerIsCurrent())),
+            isModalOpen: context.isModalOpen,
             isPluginActive: isPluginActiveNow,
+            onBridgeDiagnostic: context.bridgeDiagnostics ?? null,
             onFocusFromSandbox: createEnclosingWindowFocusHandler(container, context),
             onIframeMounted: callerIsCore
                 ? (mountOptions?.onIframeMounted ?? context.onSandboxIframeMounted)

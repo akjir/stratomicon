@@ -264,9 +264,19 @@ interface FilePickerOptions {
 /** Live connection state reported by reactive event stream subscriptions. */
 type CoreEventConnectionState = "connected" | "disconnected" | "reconnecting";
 
+/** Structured diagnostic event emitted by frontend transport event subscribers. */
+interface TransportEventDiagnostic {
+    eventName: string;
+    fields: Record<string, boolean | number | string>;
+    level: "debug" | "error" | "info" | "warn";
+    message: string | null;
+}
+
 /** Options accepted by `StratomiconTransport.subscribeEvents`. */
 interface SubscribeCoreEventsOptions {
+    initialVaultEpoch?: number;
     onConnectionStateChange?: (state: CoreEventConnectionState) => void;
+    onDiagnostic?: (diagnostic: TransportEventDiagnostic) => void;
     retryDelayMs?: number;
     since?: number;
 }
@@ -275,6 +285,7 @@ interface SubscribeCoreEventsOptions {
 interface CoreEventSubscriptionDispose {
     (): void;
     reconnectNow?: () => void;
+    resetSequence?: (nextSeq: number, nextVaultEpoch?: number) => void;
 }
 
 /** Unified frontend-to-core transport contract implemented by Tauri IPC and HTTP adapters. */

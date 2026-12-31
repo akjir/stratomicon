@@ -343,7 +343,7 @@ test("renderPluginsOverview renders DEV badge and in-memory trust notice strictl
     assert.equal(Boolean(regularCard), true, "regular plugin card must render");
 
     const devBadges = devCard.querySelectorAll('[data-role="plugin-dev-badge"]');
-    assert.equal(devBadges.length, 2, "dev plugin must render DEV badge in summary and expanded details");
+    assert.equal(devBadges.length, 1, "dev plugin must render a single deduplicated DEV badge");
     assert.equal(devBadges[0].textContent, "DEV", "DEV badge text must be DEV");
     assert.equal(
         devBadges[0].classList.contains("plugin-dev-badge"),

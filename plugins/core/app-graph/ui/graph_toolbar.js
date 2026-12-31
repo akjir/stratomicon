@@ -15,7 +15,6 @@ import { MAX_LOCAL_HOPS, MIN_LOCAL_HOPS, hasActiveGraphFilters } from "./graph_s
  * @typedef {{
  *   backButtonElement: HTMLButtonElement,
  *   exportButtonElement: HTMLButtonElement,
- *   fitButtonElement: HTMLButtonElement,
  *   forwardButtonElement: HTMLButtonElement,
  *   refreshButtonElement: HTMLButtonElement,
  *   elements: Array<HTMLButtonElement>,
@@ -33,7 +32,6 @@ import { MAX_LOCAL_HOPS, MIN_LOCAL_HOPS, hasActiveGraphFilters } from "./graph_s
  *   localButtonElement: HTMLButtonElement,
  *   localControlsElement: HTMLDivElement,
  *   pauseButtonElement: HTMLButtonElement,
- *   refreshButtonElement: HTMLButtonElement,
  *   statusElement: HTMLDivElement,
  *   toolbarElement: HTMLDivElement,
  *   unpinAllButtonElement: HTMLButtonElement,
@@ -43,7 +41,8 @@ import { MAX_LOCAL_HOPS, MIN_LOCAL_HOPS, hasActiveGraphFilters } from "./graph_s
  */
 
 /**
- * Creates the safe `WindowShell.setHeaderActions` icon buttons for one Graph window.
+ * Creates the safe `WindowShell.setHeaderActions` icon buttons for one Graph window
+ * (`Back`, `Forward`, `Refresh`, `Export`; canvas controls live exclusively in `.app-graph-toolbar`).
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<ShellPluginApi>} shell Host plugin shell API.
  * @returns {GraphHeaderActionElements}
@@ -62,13 +61,6 @@ export function buildHeaderActionElements(documentObject, shell) {
         "arrow-right",
         "Forward",
         "Navigate forward (Alt+Right)"
-    );
-    const fitButtonElement = createHeaderIconButton(
-        documentObject,
-        shell,
-        "maximize",
-        "Fit",
-        "Fit graph to window (F)"
     );
     const refreshButtonElement = createHeaderIconButton(
         documentObject,
@@ -90,12 +82,10 @@ export function buildHeaderActionElements(documentObject, shell) {
         elements: [
             backButtonElement,
             forwardButtonElement,
-            fitButtonElement,
             refreshButtonElement,
             exportButtonElement,
         ],
         exportButtonElement,
-        fitButtonElement,
         forwardButtonElement,
         refreshButtonElement,
     };
@@ -201,21 +191,13 @@ export function buildToolbarElements(documentObject, shell = null) {
     );
     unpinAllButtonElement.className = "btn btn-xs app-graph-unpin-all-btn";
     unpinAllButtonElement.hidden = true;
-    const refreshButtonElement = createToolbarButton(
-        documentObject,
-        shell,
-        "refresh",
-        "Refresh",
-        "Reload graph from index"
-    );
 
     actionsGroup.append(
         fitButtonElement,
         zoomInButtonElement,
         zoomOutButtonElement,
         pauseButtonElement,
-        unpinAllButtonElement,
-        refreshButtonElement
+        unpinAllButtonElement
     );
 
     const statusElement = documentObject.createElement("div");
@@ -233,7 +215,6 @@ export function buildToolbarElements(documentObject, shell = null) {
         localButtonElement,
         localControlsElement,
         pauseButtonElement,
-        refreshButtonElement,
         statusElement,
         toolbarElement,
         unpinAllButtonElement,
@@ -257,30 +238,45 @@ export function syncHeaderActionsState(headerActions, flags) {
 }
 
 /**
- * Synchronizes the degraded-index recovery banner for one Graph pane.
+ * Synchronizes the degraded-index recovery banner for one Graph pane using `ui.components.createBanner`.
  * @param {{
  *   bannerElement: HTMLDivElement,
  *   degradedMessage: string | null,
  *   documentObject: Document,
  *   onRebuildIndex: () => void,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Banner sync inputs.
  */
 export function syncDegradedBanner(options) {
-    const { bannerElement, degradedMessage, documentObject, onRebuildIndex } = options;
+    const { bannerElement, degradedMessage, documentObject, onRebuildIndex, ui = null } = options;
     if (degradedMessage === null) {
         bannerElement.hidden = true;
         bannerElement.replaceChildren();
         return;
     }
+    const rebuildButton =
+        typeof ui?.components?.createButton === "function"
+            ? ui.components.createButton(documentObject, {
+                  label: "Rebuild index",
+                  onClick: onRebuildIndex,
+                  size: "xs",
+              })
+            : createFallbackActionButton(documentObject, "Rebuild index", "btn btn-xs", onRebuildIndex);
+
+    if (typeof ui?.components?.createBanner === "function") {
+        const banner = ui.components.createBanner(documentObject, {
+            actions: rebuildButton,
+            className: "app-graph-degraded-banner",
+            message: degradedMessage,
+            tone: "warn",
+        });
+        bannerElement.replaceChildren(banner);
+        bannerElement.hidden = false;
+        return;
+    }
+
     const messageSpan = documentObject.createElement("span");
     messageSpan.textContent = degradedMessage;
-
-    const rebuildButton = documentObject.createElement("button");
-    rebuildButton.type = "button";
-    rebuildButton.className = "btn btn-xs";
-    rebuildButton.textContent = "Rebuild index";
-    rebuildButton.addEventListener("click", onRebuildIndex);
-
     bannerElement.replaceChildren(messageSpan, rebuildButton);
     bannerElement.hidden = false;
 }
@@ -297,6 +293,7 @@ export function syncDegradedBanner(options) {
  *   onRetryOrSwitchGlobal: () => void,
  *   onSwitchToGlobal: () => void,
  *   state: GraphWindowState,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  *   viewModel: GraphViewModel,
  * }} options Overlay sync inputs.
  */
@@ -311,11 +308,12 @@ export function syncEmptyOverlay(options) {
         onRetryOrSwitchGlobal,
         onSwitchToGlobal,
         state,
+        ui = null,
         viewModel,
     } = options;
 
     if (!hasVault) {
-        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, ui, {
             actionLabel: null,
             copy: "Open a vault to explore document links and neighborhoods.",
             onAction: null,
@@ -325,7 +323,7 @@ export function syncEmptyOverlay(options) {
     }
 
     if (loadErrorMessage !== null) {
-        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, ui, {
             actionLabel: state.mode === "local" ? "Switch to global graph" : "Retry",
             copy: loadErrorMessage,
             onAction: onRetryOrSwitchGlobal,
@@ -335,7 +333,7 @@ export function syncEmptyOverlay(options) {
     }
 
     if (state.mode === "local" && centerEntityId === null) {
-        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, ui, {
             actionLabel: "Switch to global graph",
             copy: "Focus a document in another window to inspect its local N-hop link neighborhood.",
             onAction: onSwitchToGlobal,
@@ -345,7 +343,7 @@ export function syncEmptyOverlay(options) {
     }
 
     if (viewModel.facets.totalNodeCount === 0) {
-        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, ui, {
             actionLabel: null,
             copy: "Create or index .nom documents in this vault to populate the graph.",
             onAction: null,
@@ -355,7 +353,7 @@ export function syncEmptyOverlay(options) {
     }
 
     if (viewModel.nodes.length === 0) {
-        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, ui, {
             actionLabel: hasActiveGraphFilters(state) ? "Reset filters" : null,
             copy: "No documents match the current search, facet, or group visibility filters.",
             onAction: onResetFilters,
@@ -490,6 +488,15 @@ export function syncWindowHeaderState(options) {
     }
 }
 
+function createFallbackActionButton(documentObject, label, className, onClick) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = className;
+    button.textContent = label;
+    button.addEventListener("click", onClick);
+    return button;
+}
+
 /**
  * Creates a safe `WindowShell` header icon button (`<button class="tile-win-btn">`).
  * @param {Document} documentObject DOM factory.
@@ -541,12 +548,34 @@ function createToolbarButton(documentObject, shell, iconName, label, ariaLabel) 
 }
 
 /**
- * Populates the stage empty-state overlay with safe text nodes and an optional action button.
+ * Populates the stage empty-state overlay using `ui.components.createEmptyState` when available.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLDivElement} emptyOverlayElement Overlay container.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional UI kit namespace.
  * @param {{ actionLabel: string | null, copy: string, onAction: (() => void) | null, title: string }} config Overlay content.
  */
-function renderEmptyOverlay(documentObject, emptyOverlayElement, config) {
+function renderEmptyOverlay(documentObject, emptyOverlayElement, ui, config) {
+    const actionButton =
+        config.actionLabel && typeof config.onAction === "function"
+            ? typeof ui?.components?.createButton === "function"
+                ? ui.components.createButton(documentObject, {
+                      label: config.actionLabel,
+                      onClick: config.onAction,
+                  })
+                : createFallbackActionButton(documentObject, config.actionLabel, "btn", config.onAction)
+            : null;
+
+    if (typeof ui?.components?.createEmptyState === "function") {
+        const emptyState = ui.components.createEmptyState(documentObject, {
+            actions: actionButton,
+            description: config.copy,
+            title: config.title,
+        });
+        emptyOverlayElement.replaceChildren(emptyState);
+        emptyOverlayElement.hidden = false;
+        return;
+    }
+
     const titleElement = documentObject.createElement("div");
     titleElement.className = "app-graph-empty-title";
     titleElement.textContent = config.title;
@@ -557,12 +586,7 @@ function renderEmptyOverlay(documentObject, emptyOverlayElement, config) {
 
     /** @type {Array<HTMLElement>} */
     const children = [titleElement, copyElement];
-    if (config.actionLabel && typeof config.onAction === "function") {
-        const actionButton = documentObject.createElement("button");
-        actionButton.type = "button";
-        actionButton.className = "btn";
-        actionButton.textContent = config.actionLabel;
-        actionButton.addEventListener("click", config.onAction);
+    if (actionButton !== null) {
         children.push(actionButton);
     }
 

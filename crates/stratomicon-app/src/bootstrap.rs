@@ -15,11 +15,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use stratomicon_core::{
-    CoreError, CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist,
-    EXCLUDE_REQUIRED_CORE_PLUGINS, LOCAL_SETTINGS_FILE_NAME,
+    CoreError, CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, LogLevel,
+    LogSubsystem, EXCLUDE_REQUIRED_CORE_PLUGINS, LOCAL_SETTINGS_FILE_NAME,
 };
-#[cfg(not(target_os = "android"))]
-use stratomicon_core::{LogLevel, LogSubsystem};
 use stratomicon_library::{is_forbidden_control_or_bidi, is_truthy_env_flag};
 use stratomicon_protocol::{CoreBridgeError, CoreEventDto};
 use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
@@ -443,10 +441,18 @@ pub(crate) fn initialize_core_plugins(app_handle: &AppHandle) {
         commands::log_debug("plugin", "No bundled core plugins directory found.");
         return;
     };
+    let state = app_handle.state::<AppState>();
     let whitelist = match build_core_plugin_whitelist() {
         Ok(list) => list,
         Err(error) => {
             let sanitized_error = sanitize_stderr_text(&error.to_string());
+            let _ = state.core().log_event_lazy(
+                LogLevel::Error,
+                LogSubsystem::Plugin,
+                "plugin.core_whitelist.failed",
+                Some(&sanitized_error),
+                |_| {},
+            );
             eprintln!(
                 "[error][plugin] Failed to construct compiled core plugin whitelist: {sanitized_error}"
             );
@@ -455,37 +461,13 @@ pub(crate) fn initialize_core_plugins(app_handle: &AppHandle) {
     };
     let disable_flag = env::var(DISABLE_APP_PLUGINS_ENV_VAR).ok();
     let excluded_plugins = resolve_excluded_core_plugins(disable_flag.as_deref());
-    let state = app_handle.state::<AppState>();
     if !excluded_plugins.is_empty() {
         eprintln!(
             "[info][plugin] Skipping bundled core plugins matching `{EXCLUDE_REQUIRED_CORE_PLUGINS}` because {DISABLE_APP_PLUGINS_ENV_VAR} is set."
         );
     }
-    match load_verified_core_plugins(state.inner(), &source, &whitelist, excluded_plugins) {
-        Ok(report) => {
-            if commands::is_debug_logging_enabled() {
-                commands::log_debug(
-                    "plugin",
-                    &format!(
-                        "Verified and loaded {} bundled core plugin(s).",
-                        report.loaded_ids.len()
-                    ),
-                );
-            }
-            for rejected in &report.rejected {
-                let sanitized_id = sanitize_stderr_text(&rejected.plugin_id);
-                let sanitized_reason = sanitize_stderr_text(rejected.reason_code);
-                let sanitized_detail = sanitize_stderr_text(&rejected.detail);
-                eprintln!(
-                    "[error][plugin] Rejected bundled core plugin `{sanitized_id}` ({sanitized_reason}): {sanitized_detail}"
-                );
-            }
-        }
-        Err(error) => {
-            let sanitized_error = sanitize_stderr_text(&error.to_string());
-            eprintln!("[warn][plugin] Failed to load bundled core plugins: {sanitized_error}");
-        }
-    }
+    let result = load_verified_core_plugins(state.inner(), &source, &whitelist, excluded_plugins);
+    record_core_plugin_load_diagnostics(state.inner(), &result);
 }
 
 /// Configures explicit desktop `--dev-plugin` checkouts and starts the live dev plugin watcher
@@ -501,25 +483,11 @@ pub(crate) fn initialize_dev_plugins(app_handle: &AppHandle, cli_options: &AppCl
             return;
         }
         let state = app_handle.state::<AppState>();
-        match state.core().configure_dev_plugin_dirs(
+        let _ = configure_dev_plugins_for_state(
+            state.inner(),
             &cli_options.dev_plugin_dirs,
             cli_options.dev_trust_host_permissions,
-        ) {
-            Ok(descriptors) => {
-                let dev_count = descriptors.iter().filter(|entry| entry.dev_mode).count();
-                eprintln!(
-                    "[info][plugin] Loaded {dev_count} desktop dev plugin(s) (session auto-trust host permissions: {}).",
-                    cli_options.dev_trust_host_permissions
-                );
-                state.start_dev_plugin_watcher(&cli_options.dev_plugin_dirs);
-            }
-            Err(error) => {
-                let sanitized_error = sanitize_stderr_text(&error.to_string());
-                eprintln!(
-                    "[warn][plugin] Failed to load configured --dev-plugin directories: {sanitized_error}"
-                );
-            }
-        }
+        );
     }
 }
 
@@ -553,6 +521,61 @@ pub(crate) fn initialize_embedded_server(app_handle: &AppHandle) {
             );
             let sanitized_error = sanitize_stderr_text(&error_text);
             eprintln!("[warn][transport] Failed to auto-start embedded server: {sanitized_error}");
+        }
+    }
+}
+
+/// Loads explicit desktop `--dev-plugin` directories, starts the live watcher, and mirrors
+/// diagnostics into `LogStore` (`Plugin`).
+#[cfg(not(target_os = "android"))]
+fn configure_dev_plugins_for_state(
+    state: &AppState,
+    dev_plugin_dirs: &[PathBuf],
+    dev_trust_host_permissions: bool,
+) -> bool {
+    match state
+        .core()
+        .configure_dev_plugin_dirs(dev_plugin_dirs, dev_trust_host_permissions)
+    {
+        Ok(descriptors) => {
+            let dev_count = descriptors.iter().filter(|entry| entry.dev_mode).count();
+            let _ = state.core().log_event_lazy(
+                LogLevel::Info,
+                LogSubsystem::Plugin,
+                "plugin.dev.loaded",
+                None,
+                |fields| {
+                    fields.insert(
+                        "auto_trust_host_permissions".to_owned(),
+                        dev_trust_host_permissions.to_string(),
+                    );
+                    fields.insert("count".to_owned(), dev_count.to_string());
+                },
+            );
+            eprintln!(
+                "[info][plugin] Loaded {dev_count} desktop dev plugin(s) (session auto-trust host permissions: {dev_trust_host_permissions})."
+            );
+            state.start_dev_plugin_watcher(dev_plugin_dirs);
+            true
+        }
+        Err(error) => {
+            let error_code = error.code();
+            let dir_count = dev_plugin_dirs.len();
+            let _ = state.core().log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Plugin,
+                "plugin.dev.load_failed",
+                None,
+                |fields| {
+                    fields.insert("dir_count".to_owned(), dir_count.to_string());
+                    fields.insert("error_code".to_owned(), error_code.to_owned());
+                },
+            );
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!(
+                "[warn][plugin] Failed to load configured --dev-plugin directories: {sanitized_error}"
+            );
+            false
         }
     }
 }
@@ -605,8 +628,20 @@ fn initialize_settings_at_path(state: &AppState, settings_path: &Path) -> bool {
     match state.core().configure_settings_path(settings_path) {
         Ok(_) => true,
         Err(error) if is_corrupt_settings_content_error(&error) => {
+            let reason_code = error.code();
             let sanitized_error = sanitize_stderr_text(&error.to_string());
             if let Err(remove_error) = remove_corrupt_regular_settings_file(settings_path) {
+                let io_kind = format!("{:?}", remove_error.kind());
+                let _ = state.core().log_event_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Core,
+                    "settings.corrupt_reset_failed",
+                    None,
+                    |fields| {
+                        fields.insert("io_kind".to_owned(), io_kind);
+                        fields.insert("reason_code".to_owned(), reason_code.to_owned());
+                    },
+                );
                 let sanitized_remove = sanitize_stderr_text(&remove_error.to_string());
                 eprintln!(
                     "[warn][core] Failed to replace corrupt settings.json ({sanitized_error}): {sanitized_remove}"
@@ -615,12 +650,32 @@ fn initialize_settings_at_path(state: &AppState, settings_path: &Path) -> bool {
             }
             match state.core().configure_settings_path(settings_path) {
                 Ok(_) => {
+                    let _ = state.core().log_event_lazy(
+                        LogLevel::Warn,
+                        LogSubsystem::Core,
+                        "settings.corrupt_reset",
+                        None,
+                        |fields| {
+                            fields.insert("reason_code".to_owned(), reason_code.to_owned());
+                        },
+                    );
                     eprintln!(
                         "[warn][core] Replaced corrupt settings.json with an empty file: {sanitized_error}"
                     );
                     true
                 }
                 Err(retry_error) => {
+                    let retry_code = retry_error.code();
+                    let _ = state.core().log_event_lazy(
+                        LogLevel::Error,
+                        LogSubsystem::Core,
+                        "settings.corrupt_reset_failed",
+                        None,
+                        |fields| {
+                            fields.insert("reason_code".to_owned(), reason_code.to_owned());
+                            fields.insert("retry_error_code".to_owned(), retry_code.to_owned());
+                        },
+                    );
                     let sanitized_retry = sanitize_stderr_text(&retry_error.to_string());
                     eprintln!(
                         "[warn][core] Failed to initialize fresh settings.json after reset: {sanitized_retry}"
@@ -630,6 +685,16 @@ fn initialize_settings_at_path(state: &AppState, settings_path: &Path) -> bool {
             }
         }
         Err(error) => {
+            let error_code = error.code();
+            let _ = state.core().log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Core,
+                "settings.init_failed",
+                None,
+                |fields| {
+                    fields.insert("error_code".to_owned(), error_code.to_owned());
+                },
+            );
             let sanitized_error = sanitize_stderr_text(&error.to_string());
             eprintln!("[warn][core] Failed to initialize settings.json: {sanitized_error}");
             false
@@ -712,6 +777,58 @@ fn load_verified_core_plugins(
         whitelist,
         excluded_plugins,
     )?)
+}
+
+/// Mirrors bundled Core plugin load outcomes and whitelist rejections to stderr and `LogStore`.
+fn record_core_plugin_load_diagnostics(
+    state: &AppState,
+    result: &Result<CorePluginLoadReport, IpcError>,
+) {
+    match result {
+        Ok(report) => {
+            if commands::is_debug_logging_enabled() {
+                commands::log_debug(
+                    "plugin",
+                    &format!(
+                        "Verified and loaded {} bundled core plugin(s).",
+                        report.loaded_ids.len()
+                    ),
+                );
+            }
+            for rejected in &report.rejected {
+                let sanitized_id = sanitize_stderr_text(&rejected.plugin_id);
+                let sanitized_reason = sanitize_stderr_text(rejected.reason_code);
+                let sanitized_detail = sanitize_stderr_text(&rejected.detail);
+                let _ = state.core().log_event_lazy(
+                    LogLevel::Error,
+                    LogSubsystem::Plugin,
+                    "plugin.core_whitelist.rejected",
+                    Some(&sanitized_detail),
+                    |fields| {
+                        fields.insert("plugin_id".to_owned(), sanitized_id.clone());
+                        fields.insert("reason_code".to_owned(), sanitized_reason.clone());
+                    },
+                );
+                eprintln!(
+                    "[error][plugin] Rejected bundled core plugin `{sanitized_id}` ({sanitized_reason}): {sanitized_detail}"
+                );
+            }
+        }
+        Err(error) => {
+            let error_code = error.code();
+            let _ = state.core().log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Plugin,
+                "plugin.core_load.failed",
+                None,
+                |fields| {
+                    fields.insert("error_code".to_owned(), error_code.to_owned());
+                },
+            );
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!("[warn][plugin] Failed to load bundled core plugins: {sanitized_error}");
+        }
+    }
 }
 
 /// Removes a verified non-symlink regular `settings.json` file so a fresh empty file can be written.
@@ -1768,6 +1885,132 @@ mod tests {
         );
 
         let _ = state.core().close_vault();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bootstrap_mirrors_core_whitelist_rejections_corrupt_settings_and_dev_plugin_failures_to_logs(
+    ) {
+        use stratomicon_core::RejectedCorePlugin;
+
+        let root = unique_temp_dir("bootstrap-log-mirror");
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let logging_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: Value::Bool(true),
+            })
+            .expect("enable logging");
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope.clone(),
+                value: Value::String("info".to_owned()),
+            })
+            .expect("set info level");
+
+        // 1. Core plugin whitelist rejection mirrors into LogStore under Plugin subsystem.
+        let rejected_report = CorePluginLoadReport {
+            loaded_ids: Vec::new(),
+            rejected: vec![RejectedCorePlugin {
+                detail: "SHA-256 digest mismatch for app-docs.".to_owned(),
+                plugin_id: "app-docs".to_owned(),
+                reason_code: "core_plugin_hash_mismatch",
+            }],
+        };
+        record_core_plugin_load_diagnostics(&state, &Ok(rejected_report));
+
+        // 2. Desktop --dev-plugin load failure mirrors into LogStore without leaking OS path.
+        #[cfg(not(target_os = "android"))]
+        {
+            let missing_dev_dir = root.join("secret-dev-checkout-dir");
+            assert!(!configure_dev_plugins_for_state(
+                &state,
+                std::slice::from_ref(&missing_dev_dir),
+                false,
+            ));
+        }
+
+        // Verify pre-reset startup security logs before corrupt settings.json replaces device
+        // settings (which resets `logging.enabled = false` and clears the log buffer by spec).
+        let pre_reset_logs = state.core().get_logs().expect("read pre-reset logs");
+        assert!(
+            pre_reset_logs.lines.iter().any(|line| {
+                line.event.as_deref() == Some("plugin.core_whitelist.rejected")
+                    && line.level == Some("error")
+                    && line.fields.get("plugin_id").map(String::as_str) == Some("app-docs")
+                    && line.fields.get("reason_code").map(String::as_str)
+                        == Some("core_plugin_hash_mismatch")
+            }),
+            "core plugin whitelist rejection must mirror into LogStore: {:?}",
+            pre_reset_logs.lines
+        );
+        #[cfg(not(target_os = "android"))]
+        assert!(
+            pre_reset_logs.lines.iter().any(|line| {
+                line.event.as_deref() == Some("plugin.dev.load_failed")
+                    && line.level == Some("warn")
+            }),
+            "dev-plugin load failure must mirror into LogStore: {:?}",
+            pre_reset_logs.lines
+        );
+
+        // 3. Corrupt settings.json reset + failing-to-remove directory error mirror into LogStore.
+        let corrupt_path = root.join(LOCAL_SETTINGS_FILE_NAME);
+        std::fs::write(&corrupt_path, b"{ broken json").expect("seed corrupt settings.json");
+        let _ = initialize_settings_at_path(&state, &corrupt_path);
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: Value::Bool(true),
+            })
+            .expect("re-enable logging");
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope,
+                value: Value::String("warn".to_owned()),
+            })
+            .expect("set warn level");
+        let blocking_dir = root.join("settings-as-dir");
+        std::fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        assert!(!initialize_settings_at_path(&state, &blocking_dir));
+
+        let logs = state.core().get_logs().expect("read logs");
+        assert!(
+            logs.lines
+                .iter()
+                .any(|line| line.event.as_deref() == Some("settings.init_failed")),
+            "settings init failure must mirror into LogStore: {:?}",
+            logs.lines
+        );
+        for line in &logs.lines {
+            assert!(
+                !line.text.contains("secret-dev-checkout-dir"),
+                "bootstrap logs must not leak raw OS paths: {}",
+                line.text
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

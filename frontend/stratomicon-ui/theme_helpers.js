@@ -20,6 +20,7 @@ export const UI_THEME_PALETTES = Object.freeze({
     dark: Object.freeze({
         "--accent": "#5e9ff8",
         "--accent-soft": "rgba(94, 159, 248, 0.15)",
+        "--backdrop": "rgba(0, 0, 0, 0.54)",
         "--bg": "#0f1318",
         "--border": "#2a3442",
         "--border-subtle": "rgba(152, 164, 181, 0.14)",
@@ -32,6 +33,7 @@ export const UI_THEME_PALETTES = Object.freeze({
         "--on-danger": "#0f1318",
         "--radius": SHARED_THEME_TOKENS["--radius"],
         "--radius-sm": SHARED_THEME_TOKENS["--radius-sm"],
+        "--scrim": "rgba(0, 0, 0, 0.34)",
         "--select-chevron":
             "url(\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%2393a1b5'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E\")",
         "--shadow-popover": "0 10px 28px rgba(0, 0, 0, 0.42)",
@@ -51,11 +53,12 @@ export const UI_THEME_PALETTES = Object.freeze({
     light: Object.freeze({
         "--accent": "#2260c4",
         "--accent-soft": "rgba(34, 96, 196, 0.11)",
+        "--backdrop": "rgba(15, 23, 42, 0.32)",
         "--bg": "#f1f4f8",
         "--border": "#d5dde8",
         "--border-subtle": "rgba(24, 32, 44, 0.08)",
         "--chrome-bg": "var(--bg)",
-        "--danger": "#c63939",
+        "--danger": "#b42c2c",
         "--danger-soft": "rgba(198, 57, 57, 0.11)",
         "--font-mono": SHARED_THEME_TOKENS["--font-mono"],
         "--font-sans": SHARED_THEME_TOKENS["--font-sans"],
@@ -63,6 +66,7 @@ export const UI_THEME_PALETTES = Object.freeze({
         "--on-danger": "#ffffff",
         "--radius": SHARED_THEME_TOKENS["--radius"],
         "--radius-sm": SHARED_THEME_TOKENS["--radius-sm"],
+        "--scrim": "rgba(15, 23, 42, 0.18)",
         "--select-chevron":
             "url(\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%235a677a'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E\")",
         "--shadow-popover": "0 10px 26px rgba(15, 23, 42, 0.14)",
@@ -84,6 +88,7 @@ export const UI_THEME_PALETTES = Object.freeze({
 export const UI_TOKENS = Object.freeze({
     accent: "--accent",
     accentSoft: "--accent-soft",
+    backdrop: "--backdrop",
     bg: "--bg",
     border: "--border",
     borderSubtle: "--border-subtle",
@@ -96,6 +101,7 @@ export const UI_TOKENS = Object.freeze({
     onDanger: "--on-danger",
     radius: "--radius",
     radiusSm: "--radius-sm",
+    scrim: "--scrim",
     selectChevron: "--select-chevron",
     shadowPopover: "--shadow-popover",
     success: "--success",

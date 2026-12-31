@@ -336,10 +336,12 @@ export function createConfigForm(documentObject, options = {}) {
         root.appendChild(actionsRow);
     }
 
-    const applyIncomingValues = (nextValues, onlyUndirty) => {
+    /** @param {"all" | "undirty" | "watch"} mode */
+    const applyIncomingValues = (nextValues, mode) => {
         if (disposed || !nextValues || typeof nextValues !== "object") {
             return;
         }
+        const activeElement = documentObject?.activeElement ?? null;
         for (const key of Object.keys(nextValues)) {
             if (FORBIDDEN_FIELD_KEYS.has(key) || !Object.hasOwn(nextValues, key)) {
                 continue;
@@ -348,8 +350,20 @@ export function createConfigForm(documentObject, options = {}) {
             if (entry === undefined) {
                 continue;
             }
-            if (onlyUndirty && dirtyFields.has(key)) {
+            if (mode === "undirty" && dirtyFields.has(key)) {
                 continue;
+            }
+            if (mode === "watch") {
+                if (debounceTimers.has(key)) {
+                    continue;
+                }
+                if (
+                    entry.inputElement !== null &&
+                    activeElement === entry.inputElement &&
+                    entry.inputElement.value !== formatValueForInput(nextValues[key])
+                ) {
+                    continue;
+                }
             }
             clearFieldDebounce(key);
             applyFieldValue(entry, nextValues[key], currentValues, true);
@@ -357,7 +371,7 @@ export function createConfigForm(documentObject, options = {}) {
     };
 
     const setValues = (nextValues) => {
-        applyIncomingValues(nextValues, false);
+        applyIncomingValues(nextValues, "all");
     };
 
     const validate = () => {
@@ -436,7 +450,7 @@ export function createConfigForm(documentObject, options = {}) {
                             if (!disposed && hydrated && typeof hydrated === "object") {
                                 applyIncomingValues(
                                     /** @type {Record<string, unknown>} */ (hydrated),
-                                    true
+                                    "undirty"
                                 );
                             }
                         })
@@ -460,7 +474,7 @@ export function createConfigForm(documentObject, options = {}) {
                     }
                     const watchHandle = binding.settings.watch((nextValues) => {
                         if (!disposed) {
-                            setValues(nextValues);
+                            applyIncomingValues(nextValues, "watch");
                         }
                     }, watchOptions);
                     attachWatchCleanup(watchHandle, () => disposed, (cleanupFn) => {
@@ -495,6 +509,7 @@ export function createConfigForm(documentObject, options = {}) {
  *   floatRange: FloatRange | null,
  *   hasEmittedValue: boolean,
  *   hasExplicitDefault: boolean,
+ *   inputElement: HTMLInputElement | null,
  *   intRange: IntRange | null,
  *   isOptional: boolean,
  *   lastEmittedValue: unknown,
@@ -682,6 +697,7 @@ function buildFieldRuntime(documentObject, params) {
             floatRange: null,
             hasEmittedValue: false,
             hasExplicitDefault,
+            inputElement: null,
             intRange: null,
             isOptional,
             lastEmittedValue: undefined,
@@ -738,6 +754,7 @@ function buildFieldRuntime(documentObject, params) {
             floatRange: null,
             hasEmittedValue: false,
             hasExplicitDefault,
+            inputElement: null,
             intRange: null,
             isOptional,
             lastEmittedValue: undefined,
@@ -791,6 +808,7 @@ function buildFieldRuntime(documentObject, params) {
         floatRange,
         hasEmittedValue: false,
         hasExplicitDefault,
+        inputElement,
         intRange,
         isOptional,
         lastEmittedValue: undefined,

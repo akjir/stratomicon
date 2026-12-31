@@ -998,7 +998,7 @@ mod tests {
             opt_headers
                 .get(header::ACCESS_CONTROL_ALLOW_METHODS)
                 .and_then(|value| value.to_str().ok()),
-            Some("GET, POST, OPTIONS")
+            Some("GET, HEAD, POST, OPTIONS")
         );
         let allow_headers = opt_headers
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)

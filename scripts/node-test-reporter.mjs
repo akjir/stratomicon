@@ -10,7 +10,9 @@
 
 import path from "node:path";
 
+const LINE_SPLIT_PATTERN = /\r?\n/;
 const MAX_DIAGNOSTICS = 64;
+const MAX_STDERR_LINES = 128;
 
 /**
  * Async generator reporter consumed by `node --test --test-reporter=./scripts/node-test-reporter.mjs`.
@@ -18,11 +20,15 @@ const MAX_DIAGNOSTICS = 64;
  */
 export default async function* compactFailureReporter(source) {
     const startMs = Date.now();
+    const verboseTests = process.env.STRATOMICON_VERBOSE_TESTS === "1";
     const seenFiles = new Set();
     /** @type {Array<{ detail: string, file: string, name: string }>} */
     const failures = [];
     /** @type {string[]} */
     const diagnostics = [];
+    /** @type {string[]} */
+    const stderrLines = [];
+    let droppedStderrLines = 0;
     let passed = 0;
     let failed = 0;
     let skipped = 0;
@@ -74,7 +80,17 @@ export default async function* compactFailureReporter(source) {
                 break;
             case "test:stderr":
                 if (typeof data?.message === "string" && data.message.trim().length > 0) {
-                    yield data.message;
+                    for (const rawLine of data.message.split(LINE_SPLIT_PATTERN)) {
+                        const trimmedLine = rawLine.trim();
+                        if (trimmedLine.length === 0) {
+                            continue;
+                        }
+                        if (stderrLines.length < MAX_STDERR_LINES) {
+                            stderrLines.push(trimmedLine);
+                        } else {
+                            droppedStderrLines += 1;
+                        }
+                    }
                 }
                 break;
             default:
@@ -90,6 +106,13 @@ export default async function* compactFailureReporter(source) {
     }
     if (hasFailure && diagnostics.length > 0) {
         yield `DIAGNOSTICS:\n${diagnostics.join("\n")}\n\n`;
+    }
+    if ((hasFailure || verboseTests) && stderrLines.length > 0) {
+        const truncationNote =
+            droppedStderrLines > 0
+                ? `\n... (${droppedStderrLines} additional stderr line(s) omitted)`
+                : "";
+        yield `STDERR:\n${stderrLines.join("\n")}${truncationNote}\n\n`;
     }
 
     const elapsedSec = ((Date.now() - startMs) / 1000).toFixed(2);

@@ -68,6 +68,14 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
     assert.equal(videoOnly.allImages, false);
     assert.equal(videoOnly.allVideos, true);
     assert.equal(videoOnly.toHints().allVideos, true);
+    assert.equal(videoOnly.toPreview().icon, "video");
+
+    const systemVideo = SystemFsEntriesClipboardData.fromRaw([
+        { isDir: false, mimeType: "video/webm", name: "clip.webm", path: "/tmp/clip.webm" },
+    ]);
+    assert.ok(systemVideo);
+    assert.equal(systemVideo.allVideos, true);
+    assert.equal(systemVideo.toPreview().icon, "video");
 
     const entities = NomEntitiesClipboardData.fromRaw([
         { directive: "document", entityId: "1234567890", relativePath: "Notes.nom", title: "Notes" },
@@ -198,10 +206,10 @@ test("normalizeClipboardActionSpec, matchesClipboardHints, and normalizeClipboar
             surfaces: ["nom-editor"],
             whenHints: { allImages: true },
         },
-        "app-images"
+        "app-media"
     );
     assert.equal(valid.ok, true);
-    assert.equal(valid.value.actionId, "app-images:insert-image-block");
+    assert.equal(valid.value.actionId, "app-media:insert-image-block");
     assert.equal(matchesClipboardHints(valid.value.whenHints, { allImages: true, itemCount: 1 }), true);
     assert.equal(matchesClipboardHints(valid.value.whenHints, { allImages: false }), false);
 

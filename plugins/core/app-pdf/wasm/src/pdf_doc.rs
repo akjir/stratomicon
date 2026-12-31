@@ -36,6 +36,12 @@ const MAX_PAGES_TREE_DEPTH: usize = 32;
 /// Maximum total pages collected from `/Pages` tree traversal.
 const MAX_COLLECTED_PAGES: usize = 16_384;
 
+/// Maximum chained indirect reference hops followed when resolving dictionary entries.
+const MAX_INDIRECT_VALUE_HOPS: usize = 4;
+
+/// Maximum indirect entries materialized inside a document `/Info` dictionary.
+const MAX_RESOLVED_INFO_ENTRIES: usize = 64;
+
 /// Maximum `/Prev` cross-reference chain hops followed.
 const MAX_XREF_CHAIN_DEPTH: usize = 16;
 
@@ -231,9 +237,9 @@ where
         }
 
         if let Some(info_obj_num) = trailer_info {
-            if let Ok(Some(LoadedObject::Value(info_value))) = doc.load_object(info_obj_num) {
-                if info_value.as_dict().is_some() {
-                    doc.info_dict = Some(info_value);
+            if let Some(info_value) = doc.resolve_indirect_value(&PdfValue::Ref(info_obj_num, 0))? {
+                if let Some(resolved_info) = doc.resolve_info_dict_entries(&info_value)? {
+                    doc.info_dict = Some(resolved_info);
                 }
             }
         }
@@ -264,19 +270,33 @@ where
         result
     }
 
-    /// Resolves `value` through one indirect reference hop if it is a [`PdfValue::Ref`].
-    pub(crate) fn resolve_value(
+    /// Resolves `value` through up to [`MAX_INDIRECT_VALUE_HOPS`] indirect references, returning
+    /// `Ok(None)` cleanly on missing targets, cycles, or excessive indirection depth.
+    pub(crate) fn resolve_indirect_value(
         &mut self,
         value: &PdfValue,
     ) -> Result<Option<PdfValue>, PdfLoadError> {
-        if let Some((obj_num, _)) = value.as_ref() {
-            return match self.load_object(obj_num)? {
-                Some(LoadedObject::Value(resolved)) => Ok(Some(resolved)),
-                Some(LoadedObject::Stream { dict, .. }) => Ok(Some(dict)),
-                None => Ok(None),
+        let mut current = value.clone();
+        let mut visited = BTreeSet::new();
+        for _ in 0..MAX_INDIRECT_VALUE_HOPS {
+            let Some((obj_num, _)) = current.as_ref() else {
+                return Ok(Some(current));
+            };
+            if !visited.insert(obj_num) {
+                return Ok(None);
+            }
+            let Some(loaded) = self.load_object(obj_num)? else {
+                return Ok(None);
+            };
+            current = match loaded {
+                LoadedObject::Value(resolved) => resolved,
+                LoadedObject::Stream { dict, .. } => dict,
             };
         }
-        Ok(Some(value.clone()))
+        if current.as_ref().is_some() {
+            return Ok(None);
+        }
+        Ok(Some(current))
     }
 
     /// Reads and decodes a metadata stream (`/XRef` or `/ObjStm`) enforcing inflate caps.
@@ -294,7 +314,7 @@ where
             return Ok(None);
         }
 
-        let filter_name = resolve_single_filter_name(dict);
+        let filter_name = self.resolve_single_filter_name(dict)?;
         let decoded = match filter_name {
             FilterSpec::None => raw_bytes,
             FilterSpec::FlateDecode => {
@@ -306,7 +326,9 @@ where
                 };
                 self.total_inflated_bytes =
                     self.total_inflated_bytes.saturating_add(inflated.len());
-                let parms = extract_decode_parms(dict);
+                let Some(parms) = self.extract_decode_parms(dict)? else {
+                    return Ok(None);
+                };
                 let Ok(unfiltered) = apply_pdf_predictor(inflated, parms, cap) else {
                     return Ok(None);
                 };
@@ -315,6 +337,127 @@ where
             FilterSpec::Unsupported => return Ok(None),
         };
         Ok(Some(decoded))
+    }
+
+    /// Parses `/DecodeParms` predictor settings from `dict`, resolving indirect references.
+    fn extract_decode_parms(
+        &mut self,
+        dict: &PdfValue,
+    ) -> Result<Option<PdfDecodeParms>, PdfLoadError> {
+        let Some(raw_parms) = dict.dict_get("DecodeParms") else {
+            return Ok(Some(PdfDecodeParms::default()));
+        };
+        let Some(resolved_parms) = self.resolve_indirect_value(raw_parms)? else {
+            return Ok(None);
+        };
+        let parms_value = match resolved_parms {
+            PdfValue::Dict(_) => resolved_parms,
+            PdfValue::Array(items) => {
+                let Some(first) = items.first() else {
+                    return Ok(Some(PdfDecodeParms::default()));
+                };
+                let Some(resolved_first) = self.resolve_indirect_value(first)? else {
+                    return Ok(None);
+                };
+                if matches!(resolved_first, PdfValue::Null) {
+                    return Ok(Some(PdfDecodeParms::default()));
+                }
+                resolved_first
+            }
+            _ => return Ok(Some(PdfDecodeParms::default())),
+        };
+        if parms_value.as_dict().is_none() {
+            return Ok(Some(PdfDecodeParms::default()));
+        }
+        let bits_per_component = self
+            .resolve_dict_i64(&parms_value, "BitsPerComponent")?
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(8);
+        let colors = self
+            .resolve_dict_i64(&parms_value, "Colors")?
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(1);
+        let columns = self
+            .resolve_dict_i64(&parms_value, "Columns")?
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(1);
+        let predictor = self
+            .resolve_dict_i64(&parms_value, "Predictor")?
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(1);
+        Ok(Some(PdfDecodeParms {
+            bits_per_component,
+            colors,
+            columns,
+            predictor,
+        }))
+    }
+
+    /// Resolves a direct or indirect integer value stored under `key` in `dict`.
+    fn resolve_dict_i64(
+        &mut self,
+        dict: &PdfValue,
+        key: &str,
+    ) -> Result<Option<i64>, PdfLoadError> {
+        let Some(raw) = dict.dict_get(key) else {
+            return Ok(None);
+        };
+        Ok(self
+            .resolve_indirect_value(raw)?
+            .and_then(|resolved| resolved.as_i64()))
+    }
+
+    /// Materializes indirect [`PdfValue::Ref`] entries inside an `/Info` dictionary up to
+    /// [`MAX_RESOLVED_INFO_ENTRIES`], dropping dangling or cyclic indirect entries cleanly.
+    fn resolve_info_dict_entries(
+        &mut self,
+        info_value: &PdfValue,
+    ) -> Result<Option<PdfValue>, PdfLoadError> {
+        let Some(entries) = info_value.as_dict() else {
+            return Ok(None);
+        };
+        let mut resolved_entries = Vec::with_capacity(entries.len());
+        let mut indirect_count: usize = 0;
+        for (key, value) in entries {
+            if value.as_ref().is_some() {
+                if indirect_count >= MAX_RESOLVED_INFO_ENTRIES {
+                    continue;
+                }
+                indirect_count += 1;
+                if let Some(resolved) = self.resolve_indirect_value(value)? {
+                    resolved_entries.push((key.clone(), resolved));
+                }
+            } else {
+                resolved_entries.push((key.clone(), value.clone()));
+            }
+        }
+        Ok(Some(PdfValue::Dict(resolved_entries)))
+    }
+
+    /// Classifies the `/Filter` entry of a metadata stream dictionary, resolving indirect refs.
+    fn resolve_single_filter_name(&mut self, dict: &PdfValue) -> Result<FilterSpec, PdfLoadError> {
+        let Some(raw_filter) = dict.dict_get("Filter") else {
+            return Ok(FilterSpec::None);
+        };
+        let Some(resolved_filter) = self.resolve_indirect_value(raw_filter)? else {
+            return Ok(FilterSpec::Unsupported);
+        };
+        match resolved_filter {
+            PdfValue::Name(ref name) if name == b"FlateDecode" || name == b"Fl" => {
+                Ok(FilterSpec::FlateDecode)
+            }
+            PdfValue::Array(ref items) if items.is_empty() => Ok(FilterSpec::None),
+            PdfValue::Array(ref items) if items.len() == 1 => {
+                let Some(resolved_item) = self.resolve_indirect_value(&items[0])? else {
+                    return Ok(FilterSpec::Unsupported);
+                };
+                match resolved_item.as_name() {
+                    Some("FlateDecode" | "Fl") => Ok(FilterSpec::FlateDecode),
+                    _ => Ok(FilterSpec::Unsupported),
+                }
+            }
+            _ => Ok(FilterSpec::Unsupported),
+        }
     }
 
     /// Recursively collects leaf `/Page` entries from the `/Pages` tree with cycle detection.
@@ -358,7 +501,7 @@ where
         if node_type == Some("Pages") || node_dict.dict_get("Kids").is_some() {
             self.all_pages_node_ids.insert(node_obj_num);
             let kids_value = match node_dict.dict_get("Kids") {
-                Some(raw_kids) => self.resolve_value(raw_kids)?,
+                Some(raw_kids) => self.resolve_indirect_value(raw_kids)?,
                 None => None,
             };
             if let Some(kids_array) = kids_value.as_ref().and_then(PdfValue::as_array) {
@@ -373,7 +516,7 @@ where
 
         if node_type == Some("Page") {
             let effective_media_box = match next_inherited.media_box.as_ref() {
-                Some(raw_box) => self.resolve_value(raw_box)?,
+                Some(raw_box) => self.resolve_indirect_value(raw_box)?,
                 None => None,
             };
             let (width_pt, height_pt) =
@@ -907,40 +1050,6 @@ fn extract_box_dimensions(box_value: Option<&PdfValue>) -> Option<(Option<f64>, 
     }
 }
 
-/// Parses `/DecodeParms` predictor parameters from a stream dictionary.
-fn extract_decode_parms(dict: &PdfValue) -> PdfDecodeParms {
-    let parms_dict = match dict.dict_get("DecodeParms") {
-        Some(PdfValue::Dict(_)) => dict.dict_get("DecodeParms"),
-        Some(PdfValue::Array(items)) => items.first(),
-        _ => None,
-    };
-    let Some(parms) = parms_dict else {
-        return PdfDecodeParms::default();
-    };
-    PdfDecodeParms {
-        bits_per_component: parms
-            .dict_get("BitsPerComponent")
-            .and_then(PdfValue::as_i64)
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(8),
-        colors: parms
-            .dict_get("Colors")
-            .and_then(PdfValue::as_i64)
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(1),
-        columns: parms
-            .dict_get("Columns")
-            .and_then(PdfValue::as_i64)
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(1),
-        predictor: parms
-            .dict_get("Predictor")
-            .and_then(PdfValue::as_i64)
-            .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or(1),
-    }
-}
-
 /// Finds the last `startxref <offset>` byte offset inside `tail_bytes`.
 fn find_last_startxref(tail_bytes: &[u8]) -> Option<usize> {
     let index = find_subslice_last(tail_bytes, b"startxref")?;
@@ -1107,22 +1216,6 @@ fn read_big_endian_u64(bytes: &[u8]) -> u64 {
         value = (value << 8) | u64::from(byte);
     }
     value
-}
-
-/// Classifies the `/Filter` entry of a metadata stream dictionary.
-fn resolve_single_filter_name(dict: &PdfValue) -> FilterSpec {
-    match dict.dict_get("Filter") {
-        None => FilterSpec::None,
-        Some(PdfValue::Name(name)) if name == "FlateDecode" || name == "Fl" => {
-            FilterSpec::FlateDecode
-        }
-        Some(PdfValue::Array(items)) if items.is_empty() => FilterSpec::None,
-        Some(PdfValue::Array(items)) if items.len() == 1 => match items[0].as_name() {
-            Some("FlateDecode" | "Fl") => FilterSpec::FlateDecode,
-            _ => FilterSpec::Unsupported,
-        },
-        _ => FilterSpec::Unsupported,
-    }
 }
 
 /// Returns true when a raw byte slice starts with a PDF delimiter or whitespace after a keyword.
@@ -1454,5 +1547,147 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn zlib_compress_stored_for_test(raw: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(raw.len()).expect("fits u16");
+        let mut out = Vec::with_capacity(raw.len() + 11);
+        out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(raw);
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &byte in raw {
+            s1 = (s1 + u32::from(byte)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        out
+    }
+
+    fn png_up_encode_for_test(rows: &[u8], columns: usize) -> Vec<u8> {
+        let mut encoded = Vec::with_capacity(rows.len() + rows.len() / columns);
+        let mut previous = vec![0_u8; columns];
+        for row in rows.chunks_exact(columns) {
+            encoded.push(2);
+            for (index, &byte) in row.iter().enumerate() {
+                encoded.push(byte.wrapping_sub(previous[index]));
+            }
+            previous.copy_from_slice(row);
+        }
+        encoded
+    }
+
+    #[test]
+    fn resolves_indirect_filter_decode_parms_and_info_entries_with_cycle_guard() {
+        // Pack /Catalog (1), /Pages (2), and /Page (3) inside ObjStm 7 whose /Filter is an
+        // indirect array [11 0 R] and whose /DecodeParms is an indirect dict 12 0 R with
+        // indirect /Predictor 13 0 R. Trailer /Info (4) also has indirect /Title (14 0 R),
+        // indirect /Author (15 0 R), and cyclic /Subject (16 0 R -> 16 0 R).
+        let compressed_objects: [(u32, &[u8]); 3] = [
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            (
+                2,
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+            ),
+            (3, b"<< /Type /Page /Parent 2 0 R >>"),
+        ];
+        let mut objstm_header = Vec::new();
+        let mut objstm_body = Vec::new();
+        for (obj_num, payload) in compressed_objects {
+            let rel_offset = objstm_body.len();
+            objstm_header.extend_from_slice(format!("{obj_num} {rel_offset} ").as_bytes());
+            objstm_body.extend_from_slice(payload);
+            objstm_body.push(b'\n');
+        }
+        let mut objstm_raw = objstm_header.clone();
+        objstm_raw.extend_from_slice(&objstm_body);
+        while !objstm_raw.len().is_multiple_of(4) {
+            objstm_raw.push(b' ');
+        }
+        let objstm_filtered = png_up_encode_for_test(&objstm_raw, 4);
+        let objstm_compressed = zlib_compress_stored_for_test(&objstm_filtered);
+
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let obj4_offset = pdf.len();
+        pdf.extend_from_slice(
+            b"4 0 obj\n<< /Title 14 0 R /Author 15 0 R /Subject 16 0 R >>\nendobj\n",
+        );
+        let obj7_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /ObjStm /N 3 /First {} /Filter [11 0 R] /DecodeParms 12 0 R /Length {} >>\nstream\n",
+                objstm_header.len(),
+                objstm_compressed.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&objstm_compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let obj11_offset = pdf.len();
+        pdf.extend_from_slice(b"11 0 obj\n/FlateDecode\nendobj\n");
+        let obj12_offset = pdf.len();
+        pdf.extend_from_slice(b"12 0 obj\n<< /Predictor 13 0 R /Columns 4 >>\nendobj\n");
+        let obj13_offset = pdf.len();
+        pdf.extend_from_slice(b"13 0 obj\n12\nendobj\n");
+        let obj14_offset = pdf.len();
+        pdf.extend_from_slice(b"14 0 obj\n(Indirect Title)\nendobj\n");
+        let obj15_offset = pdf.len();
+        pdf.extend_from_slice(b"15 0 obj\n(Indirect Author)\nendobj\n");
+        let obj16_offset = pdf.len();
+        pdf.extend_from_slice(b"16 0 obj\n16 0 R\nendobj\n");
+
+        let xref_offset = pdf.len();
+        let mut xref_rows = Vec::new();
+        let push_row = |rows: &mut Vec<u8>, entry_type: u8, field1: usize, field2: u8| {
+            let f1 = u16::try_from(field1).expect("offset fits u16");
+            rows.push(entry_type);
+            rows.extend_from_slice(&f1.to_be_bytes());
+            rows.push(field2);
+        };
+        push_row(&mut xref_rows, 0, 0, 255); // 0
+        push_row(&mut xref_rows, 2, 7, 0); // 1: Catalog in ObjStm 7
+        push_row(&mut xref_rows, 2, 7, 1); // 2: Pages in ObjStm 7
+        push_row(&mut xref_rows, 2, 7, 2); // 3: Page in ObjStm 7
+        push_row(&mut xref_rows, 1, obj4_offset, 0); // 4: Info
+        push_row(&mut xref_rows, 0, 0, 0); // 5
+        push_row(&mut xref_rows, 0, 0, 0); // 6
+        push_row(&mut xref_rows, 1, obj7_offset, 0); // 7: ObjStm
+        push_row(&mut xref_rows, 0, 0, 0); // 8
+        push_row(&mut xref_rows, 0, 0, 0); // 9
+        push_row(&mut xref_rows, 1, xref_offset, 0); // 10: XRef
+        push_row(&mut xref_rows, 1, obj11_offset, 0); // 11: /Filter name
+        push_row(&mut xref_rows, 1, obj12_offset, 0); // 12: /DecodeParms dict
+        push_row(&mut xref_rows, 1, obj13_offset, 0); // 13: /Predictor int
+        push_row(&mut xref_rows, 1, obj14_offset, 0); // 14: /Title string
+        push_row(&mut xref_rows, 1, obj15_offset, 0); // 15: /Author string
+        push_row(&mut xref_rows, 1, obj16_offset, 0); // 16: cyclic /Subject ref
+
+        pdf.extend_from_slice(
+            format!(
+                "10 0 obj\n<< /Type /XRef /Size 17 /W [1 2 1] /Root 1 0 R /Info 4 0 R /Length {} >>\nstream\n",
+                xref_rows.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&xref_rows);
+        pdf.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+
+        let doc = load_doc_from_bytes(&pdf);
+        assert_eq!(doc.pages.len(), 1);
+        let info = doc.info_dict.as_ref().expect("resolved /Info dictionary");
+        assert_eq!(
+            extract_info_string(info, "Title").as_deref(),
+            Some("Indirect Title")
+        );
+        assert_eq!(
+            extract_info_string(info, "Author").as_deref(),
+            Some("Indirect Author")
+        );
+        assert_eq!(extract_info_string(info, "Subject"), None);
+        assert!(doc.active_loads.is_empty());
     }
 }

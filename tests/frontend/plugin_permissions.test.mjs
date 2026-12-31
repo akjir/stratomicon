@@ -20,6 +20,7 @@ import { createPluginBridgeRpcDispatcher } from "../../frontend/plugin-host/ifra
 import {
     createScopedPluginFilesApi,
     createScopedPluginSettingsApi,
+    createScopedPluginSystemFsApi,
     createScopedPluginTransport,
     dispatchScopedPluginCall,
 } from "../../frontend/plugin-host/sandbox.js";
@@ -991,7 +992,7 @@ test("createBinaryVaultFile enforces file:write and pluginId pinning while impor
     };
 
     const coreImagesPlugin = {
-        id: "app-images",
+        id: "app-media",
         origin: "core",
         permissions: ["file:read", "file:write"],
     };
@@ -1001,8 +1002,8 @@ test("createBinaryVaultFile enforces file:write and pluginId pinning while impor
     await coreFiles.createBinaryVaultFile("assets/clip.png", "iVBORw0KGgo=");
     await coreFiles.importVaultFile("/tmp/drop.png", "assets/drop.png");
     assert.equal(calls.length, 2);
-    assert.equal(calls[0].pluginId, "app-images");
-    assert.equal(calls[1].pluginId, "app-images");
+    assert.equal(calls[0].pluginId, "app-media");
+    assert.equal(calls[1].pluginId, "app-media");
 
     const externalWritePlugin = {
         id: "ext-writer",
@@ -1013,7 +1014,7 @@ test("createBinaryVaultFile enforces file:write and pluginId pinning while impor
     const externalFiles = createScopedPluginFilesApi(externalScoped, externalWritePlugin);
 
     // External plugins with file:write may create binary files with pinned pluginId...
-    await externalScoped.pluginCreateBinaryVaultFile("app-images", "assets/ext.png", "iVBORw0KGgo=");
+    await externalScoped.pluginCreateBinaryVaultFile("app-media", "assets/ext.png", "iVBORw0KGgo=");
     assert.equal(calls[2].pluginId, "ext-writer");
 
     // ...but MUST NEVER import arbitrary host filesystem paths.
@@ -1470,4 +1471,213 @@ test("Pass 2 audit regressions (interactive modal authorization): iframe_slots a
         await unmountWindow();
         activation.dispose();
     }
+});
+
+test("live descriptor checks fail closed across systemFs (including getCapabilities), scoped transport os:launch, and file.openExternally", async () => {
+    let liveDescriptor = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read", "os:launch"],
+        enabled: true,
+        id: "ext-live-revocation",
+        origin: "external",
+        permissions: ["file:read", "system_fs:read", "os:launch"],
+        status: "active",
+    };
+    const backendCalls = [];
+    const rawTransport = {
+        kind: "tauri",
+        async openFileExternally(path) {
+            backendCalls.push(["openFileExternally", path]);
+            return true;
+        },
+        async pluginSystemFsGetCapabilities(pluginId) {
+            backendCalls.push(["getCapabilities", pluginId]);
+            return { canRead: true, platform: "linux" };
+        },
+        async pluginSystemFsListPlaces(pluginId) {
+            backendCalls.push(["listPlaces", pluginId]);
+            return [];
+        },
+        async revealFileInExplorer(path) {
+            backendCalls.push(["revealFileInExplorer", path]);
+            return true;
+        },
+    };
+
+    const getLive = () => liveDescriptor;
+    const scopedTransport = createScopedPluginTransport(rawTransport, liveDescriptor, getLive);
+    const scopedSystemFs = createScopedPluginSystemFsApi(rawTransport, liveDescriptor, getLive);
+    const externalOpenCalls = [];
+    const dispatcher = createPluginBridgeRpcDispatcher({
+        fileCallbacks: {
+            onOpenExternally: () => externalOpenCalls.push("opened"),
+        },
+        getPluginDescriptor: getLive,
+        globalObject: { navigator: { userActivation: { isActive: true } } },
+        isAlive: () => true,
+        isAuthorizedInteractive: () => true,
+        plugin: liveDescriptor,
+        scopedLog: {
+            batch: async () => ({ droppedCount: 0, recordedCount: 0 }),
+            event: async () => ({ recorded: true }),
+            warn: async () => ({ recorded: true }),
+        },
+        scopedSystemFs,
+        scopedTransport,
+    });
+    const rpc = (id, method, params = {}) =>
+        dispatcher.handleRequest({
+            id,
+            method,
+            params,
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+
+    // 1. Active + approved succeeds across all paths.
+    assert.equal((await rpc(1, "systemFs.getCapabilities")).ok, true);
+    assert.equal((await rpc(2, "systemFs.listPlaces")).ok, true);
+    assert.equal((await rpc(3, "file.openExternally")).ok, true);
+    await scopedTransport.openFileExternally("notes/a.pdf");
+    await scopedTransport.revealFileInExplorer("notes/a.pdf");
+    await scopedTransport.call("open_file_externally", { relativePath: "notes/b.pdf" });
+    assert.equal(externalOpenCalls.length, 1);
+
+    // 2. Revoking os:launch live blocks transport.openFileExternally, revealFileInExplorer,
+    //    transport.call("open_file_externally"), and file.openExternally immediately.
+    liveDescriptor = {
+        ...liveDescriptor,
+        approvedHostPermissions: ["system_fs:read"],
+    };
+    await assert.rejects(
+        () => scopedTransport.openFileExternally("notes/denied.pdf"),
+        (error) => error?.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => scopedTransport.revealFileInExplorer("notes/denied.pdf"),
+        (error) => error?.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => scopedTransport.call("open_file_externally", { relativePath: "notes/denied.pdf" }),
+        (error) => error?.code === "permission_denied"
+    );
+    const fileOpenRevoked = await rpc(4, "file.openExternally");
+    assert.equal(fileOpenRevoked.ok, false);
+    assert.equal(fileOpenRevoked.error?.code, "permission_denied");
+
+    // 3. Deactivating plugin fails closed on ALL systemFs.* methods INCLUDING systemFs.getCapabilities!
+    liveDescriptor = {
+        ...liveDescriptor,
+        active: false,
+        enabled: false,
+        status: "disabled",
+    };
+    const capsDisabled = await rpc(5, "systemFs.getCapabilities");
+    assert.equal(capsDisabled.ok, false);
+    assert.equal(capsDisabled.error?.code, "plugin_disabled");
+    const placesDisabled = await rpc(6, "systemFs.listPlaces");
+    assert.equal(placesDisabled.ok, false);
+    assert.equal(placesDisabled.error?.code, "plugin_disabled");
+    await assert.rejects(
+        () => scopedSystemFs.getCapabilities(),
+        (error) => error?.code === "plugin_disabled"
+    );
+
+    // 4. Missing descriptor (null) also fails closed without falling back to initial descriptor.
+    liveDescriptor = null;
+    const capsMissing = await rpc(7, "systemFs.getCapabilities");
+    assert.equal(capsMissing.ok, false);
+    assert.equal(capsMissing.error?.code, "plugin_disabled");
+    const fileOpenMissing = await rpc(8, "file.openExternally");
+    assert.equal(fileOpenMissing.ok, false);
+    assert.equal(fileOpenMissing.error?.code, "plugin_disabled");
+    await assert.rejects(
+        () => scopedTransport.openFileExternally("notes/null.pdf"),
+        (error) => error?.code === "plugin_disabled"
+    );
+    assert.equal(externalOpenCalls.length, 1);
+    dispatcher.dispose();
+});
+
+test("createScopedPluginTransport forwards pickFiles strictly for active Core plugins with file:write on non-HTTP transports", async () => {
+    const pickedOptions = [];
+    const desktopTransport = {
+        kind: "tauri",
+        async pickFiles(options = {}) {
+            pickedOptions.push(options);
+            return ["/host/media/clip.mp4"];
+        },
+        resolvePluginAssetUrl: () => null,
+    };
+    const httpTransport = {
+        kind: "http",
+        async pickFiles() {
+            return [];
+        },
+        resolvePluginAssetUrl: () => null,
+    };
+
+    // 1. Active Core plugin with file:write on desktop transport succeeds.
+    let liveCoreDescriptor = {
+        active: true,
+        enabled: true,
+        id: "app-gallery",
+        origin: "core",
+        permissions: ["file:read", "file:write"],
+        status: "active",
+    };
+    const coreDesktop = createScopedPluginTransport(
+        desktopTransport,
+        liveCoreDescriptor,
+        () => liveCoreDescriptor
+    );
+    assert.equal(typeof coreDesktop.pickFiles, "function");
+    const picked = await coreDesktop.pickFiles({ multiple: true, title: "Import" });
+    assert.deepEqual(picked, ["/host/media/clip.mp4"]);
+    assert.deepEqual(pickedOptions, [{ multiple: true, title: "Import" }]);
+
+    // 2. Deactivating Core plugin live blocks pickFiles with plugin_disabled.
+    liveCoreDescriptor = {
+        ...liveCoreDescriptor,
+        active: false,
+        enabled: false,
+        status: "disabled",
+    };
+    await assert.rejects(
+        () => coreDesktop.pickFiles({ multiple: true }),
+        (error) => error instanceof TransportError && error.code === "plugin_disabled"
+    );
+
+    // 3. Core plugin without file:write is denied with permission_denied.
+    const coreReadOnly = createScopedPluginTransport(desktopTransport, {
+        active: true,
+        id: "app-media",
+        origin: "core",
+        permissions: ["file:read"],
+    });
+    await assert.rejects(
+        () => coreReadOnly.pickFiles({ multiple: true }),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+
+    // 4. External plugin (even with file:write) is denied with origin_mismatch.
+    const externalWrite = createScopedPluginTransport(desktopTransport, {
+        active: true,
+        id: "ext-writer",
+        origin: "external",
+        permissions: ["file:read", "file:write"],
+    });
+    await assert.rejects(
+        () => externalWrite.pickFiles({ multiple: true }),
+        (error) => error instanceof TransportError && error.code === "origin_mismatch"
+    );
+
+    // 5. HTTP transport omits pickFiles so browser callers fall back cleanly to <input type="file">.
+    const coreHttp = createScopedPluginTransport(httpTransport, {
+        active: true,
+        id: "app-gallery",
+        origin: "core",
+        permissions: ["file:read", "file:write"],
+    });
+    assert.equal(coreHttp.pickFiles, undefined);
 });

@@ -40,7 +40,7 @@ use crate::sync::store::SyncLocalStore;
 use crate::workspace_state::{delete_workspace_state_file, WORKSPACE_STATE_FILE_NAME};
 
 use super::change_group::ChangeGroupService;
-use super::logging::LogService;
+use super::logging::{LogEventContext, LogService};
 use super::plugin::PluginService;
 use super::query::QueryService;
 use super::read_service::CoreReadHandle;
@@ -665,7 +665,16 @@ impl VaultSession {
         let mut stream_switched = deps
             .logging
             .set_vault_context_with_id(Some(validated.as_str()), Some(planned.id.as_str()));
-        deps.logging.sync_from_settings(deps.settings.effective());
+        {
+            let mut log_context = LogEventContext {
+                events: deps.events,
+                source: deps.active_source,
+                vault_epoch: self.session.vault_epoch(),
+            };
+            let _ = deps
+                .logging
+                .sync_from_settings(deps.settings.effective(), &mut log_context);
+        }
 
         let (snapshot, external_count, recovery, mount_stream_switched) = match self
             .mount_vault_subsystems(&validated, Some(&planned.id), seed_if_empty, deps)

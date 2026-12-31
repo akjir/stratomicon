@@ -18,7 +18,7 @@ use crate::events::CoreEvent;
 use crate::fs_util::ensure_dir_not_symlinked;
 use crate::logging::{LogLevel, LogSource, LogSubsystem, SessionStartContext};
 use crate::revision::Revision;
-use crate::services::EventLogSink;
+use crate::services::{EventLogSink, LogEventContext};
 use crate::settings::{
     McpEnabledGate, SettingsBucket, SettingsCaller, SettingsDocument, SettingsReadResult,
     SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsService, SettingsSnapshot,
@@ -59,29 +59,87 @@ impl CoreApi {
     pub fn configure_settings_path(&mut self, path: &Path) -> Result<SettingsSnapshot, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
         let now = self.now_utc();
-        let _ = self.settings.configure_device_path(path, now)?;
+        let vault_epoch = self.vault_session.vault_epoch();
+        let (_, device_reset_reason) = self.settings.configure_device_path(path, now)?;
+        if let Some(reason) = device_reset_reason {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            sink.record_log_lazy(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "settings.device.reset_corrupt",
+                Some("Corrupt or incompatible device settings.json was reset to an empty canonical file."),
+                |fields| {
+                    fields.insert("reason".to_owned(), reason.to_owned());
+                },
+            );
+        }
         if let Some(parent) = path.parent() {
             self.logging.configure_default_directory_under(parent);
             self.thumbnails
                 .set_cache_root(parent.join("caches").join("thumbnails"));
         }
-        if let Some(vault_root) = self
+        let attach_warnings = if let Some(vault_root) = self
             .vault_session
             .optional_open_vault_ref()
             .map(|vault| vault.files().root_directory().to_path_buf())
         {
             let vault_id = self.list_vaults().active_vault_id;
-            let _ = self
-                .settings
-                .attach_vault(vault_id.as_deref(), Some(vault_root.as_path()));
-        }
+            self.settings
+                .attach_vault(vault_id.as_deref(), Some(vault_root.as_path()))
+        } else {
+            (None, None)
+        };
 
         self.clear_webdav_credentials_if_origin_changed(previous_webdav);
         let session_context = self.build_log_session_start_context_if_enabling();
-        self.logging
-            .sync_from_settings_with_context(self.settings.effective(), session_context);
+        {
+            let mut log_context = LogEventContext {
+                events: &mut self.events,
+                source: self.active_source,
+                vault_epoch,
+            };
+            let _ = self.logging.sync_from_settings_with_context(
+                self.settings.effective(),
+                session_context,
+                &mut log_context,
+            );
+        }
+        if attach_warnings.0.is_some() || attach_warnings.1.is_some() {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            if let Some(warning) = attach_warnings.0 {
+                sink.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "settings.vault_local.load_failed",
+                    Some("Corrupt or unreadable vault_local settings.json was reset."),
+                    |fields| {
+                        fields.insert("reason".to_owned(), warning.to_owned());
+                    },
+                );
+            }
+            if let Some(warning) = attach_warnings.1 {
+                sink.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "settings.vault_shared.load_failed",
+                    Some("Synced .stratomicon/config.nom failed validation and was ignored read-only."),
+                    |fields| {
+                        fields.insert("reason".to_owned(), warning.to_owned());
+                    },
+                );
+            }
+        }
         let restore_enabled = self.settings.is_workspace_state_enabled();
-        let vault_epoch = self.vault_session.vault_epoch();
         {
             let mut sink = EventLogSink::new(
                 &mut self.events,
@@ -155,13 +213,28 @@ impl CoreApi {
         key: Option<&str>,
         view: SettingsReadView,
     ) -> Result<SettingsReadResult, CoreError> {
-        self.plugins
+        if let Err(error) = self
+            .plugins
             .registry()
-            .require_permission(plugin_id, PluginPermission::SettingsRead)?;
+            .require_permission(plugin_id, PluginPermission::SettingsRead)
+        {
+            let core_error = CoreError::from(error);
+            self.log_plugin_permission_denied_readonly(
+                plugin_id,
+                PluginPermission::SettingsRead,
+                "plugin_settings_get",
+                &core_error,
+            );
+            return Err(core_error);
+        }
         let (read_domains, write_domains) =
             self.plugins.registry().plugin_global_domains(plugin_id);
         let caller = self.settings_caller_for_plugin(plugin_id, &read_domains, &write_domains);
-        self.settings.get(caller, scope, key, view)
+        let result = self.settings.get(caller, scope, key, view);
+        if matches!(result, Err(CoreError::ConfigScopeForbidden)) {
+            self.log_settings_access_denied_readonly(scope, Some(plugin_id), "get");
+        }
+        result
     }
 
     /// Removes one key inside `plugin_id`'s writable scope and chosen bucket (`device`,
@@ -178,9 +251,20 @@ impl CoreApi {
         key: &str,
         options: SettingsWriteOptions,
     ) -> Result<SettingsScopeSnapshot, CoreError> {
-        self.plugins
+        if let Err(error) = self
+            .plugins
             .registry()
-            .require_permission(plugin_id, PluginPermission::SettingsWrite)?;
+            .require_permission(plugin_id, PluginPermission::SettingsWrite)
+        {
+            let core_error = CoreError::from(error);
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::SettingsWrite,
+                "plugin_settings_remove",
+                &core_error,
+            );
+            return Err(core_error);
+        }
         let previous_webdav = self.capture_webdav_if_sync_scope(scope);
         let (read_domains, write_domains) =
             self.plugins.registry().plugin_global_domains(plugin_id);
@@ -191,13 +275,21 @@ impl CoreApi {
             current_vault_epoch: self.vault_session.vault_epoch(),
             now: self.now_utc(),
         };
-        let outcome = self.settings.remove(context, scope, key, options)?;
+        let outcome = match self.settings.remove(context, scope, key, options) {
+            Ok(outcome) => outcome,
+            Err(CoreError::ConfigScopeForbidden) => {
+                self.log_settings_access_denied(scope, Some(plugin_id), "remove");
+                return Err(CoreError::ConfigScopeForbidden);
+            }
+            Err(error) => return Err(error),
+        };
         self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             Some(plugin_id),
             previous_webdav,
+            "settings.changed",
         );
         Ok(outcome.snapshot)
     }
@@ -234,9 +326,20 @@ impl CoreApi {
         entries: &[(String, Option<SettingsValue>)],
         options: SettingsWriteOptions,
     ) -> Result<SettingsScopeSnapshot, CoreError> {
-        self.plugins
+        if let Err(error) = self
+            .plugins
             .registry()
-            .require_permission(plugin_id, PluginPermission::SettingsWrite)?;
+            .require_permission(plugin_id, PluginPermission::SettingsWrite)
+        {
+            let core_error = CoreError::from(error);
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::SettingsWrite,
+                "plugin_settings_set_batch",
+                &core_error,
+            );
+            return Err(core_error);
+        }
         let previous_webdav = self.capture_webdav_if_sync_scope(scope);
         let (read_domains, write_domains) =
             self.plugins.registry().plugin_global_domains(plugin_id);
@@ -247,13 +350,21 @@ impl CoreApi {
             current_vault_epoch: self.vault_session.vault_epoch(),
             now: self.now_utc(),
         };
-        let outcome = self.settings.set_batch(context, scope, entries, options)?;
+        let outcome = match self.settings.set_batch(context, scope, entries, options) {
+            Ok(outcome) => outcome,
+            Err(CoreError::ConfigScopeForbidden) => {
+                self.log_settings_access_denied(scope, Some(plugin_id), "set_batch");
+                return Err(CoreError::ConfigScopeForbidden);
+            }
+            Err(error) => return Err(error),
+        };
         self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             Some(plugin_id),
             previous_webdav,
+            "settings.changed",
         );
         Ok(outcome.snapshot)
     }
@@ -271,6 +382,34 @@ impl CoreApi {
         let diffs = self.settings.reload_vault_shared_from_disk()?;
         self.apply_vault_shared_diffs(&diffs, previous_webdav);
         Ok(diffs)
+    }
+
+    /// Atomically verifies `expected_vault_epoch`, live vault-watch enablement, and non-active
+    /// sync state before reloading `<vault>/.stratomicon/config.nom` from disk.
+    ///
+    /// Returns `Ok(false)` when vault watching is disabled or no synced setting keys changed,
+    /// and `Ok(true)` when at least one synced scope changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] when `self.vault_epoch() != expected_vault_epoch`,
+    /// [`CoreError::SyncInProgress`] while a sync run owns the vault, or [`CoreError::VaultNotOpen`]
+    /// when no vault is currently open.
+    pub fn reload_vault_shared_settings_for_epoch(
+        &mut self,
+        expected_vault_epoch: u64,
+    ) -> Result<bool, CoreError> {
+        if self.vault_epoch() != expected_vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        if !self.settings.is_vault_watch_enabled() {
+            return Ok(false);
+        }
+        if self.sync_in_progress {
+            return Err(CoreError::SyncInProgress);
+        }
+        let diffs = self.reload_vault_shared_settings()?;
+        Ok(!diffs.is_empty())
     }
 
     /// Resolves the default write bucket for `(scope, key)` given the current vault state.
@@ -300,7 +439,11 @@ impl CoreApi {
         key: Option<&str>,
         view: SettingsReadView,
     ) -> Result<SettingsReadResult, CoreError> {
-        self.settings.get(SettingsCaller::Host, scope, key, view)
+        let result = self.settings.get(SettingsCaller::Host, scope, key, view);
+        if matches!(result, Err(CoreError::ConfigScopeForbidden)) {
+            self.log_settings_access_denied_readonly(scope, None, "get");
+        }
+        result
     }
 
     /// Reads one key or an entire scope from the unified settings store as read-only MCP.
@@ -314,7 +457,11 @@ impl CoreApi {
         key: Option<&str>,
         view: SettingsReadView,
     ) -> Result<SettingsReadResult, CoreError> {
-        self.settings.get(SettingsCaller::Mcp, scope, key, view)
+        let result = self.settings.get(SettingsCaller::Mcp, scope, key, view);
+        if matches!(result, Err(CoreError::ConfigScopeForbidden)) {
+            self.log_settings_access_denied_readonly(scope, None, "mcp_get");
+        }
+        result
     }
 
     /// Removes one key from `(scope, options.bucket)` as Host.
@@ -335,13 +482,21 @@ impl CoreApi {
             current_vault_epoch: self.vault_session.vault_epoch(),
             now: self.now_utc(),
         };
-        let outcome = self.settings.remove(context, scope, key, options)?;
+        let outcome = match self.settings.remove(context, scope, key, options) {
+            Ok(outcome) => outcome,
+            Err(CoreError::ConfigScopeForbidden) => {
+                self.log_settings_access_denied(scope, None, "remove");
+                return Err(CoreError::ConfigScopeForbidden);
+            }
+            Err(error) => return Err(error),
+        };
         self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
             previous_webdav,
+            "settings.changed",
         );
         Ok(outcome.snapshot)
     }
@@ -363,13 +518,21 @@ impl CoreApi {
             current_vault_epoch: self.vault_session.vault_epoch(),
             now: self.now_utc(),
         };
-        let outcome = self.settings.reset_scope(context, scope, options)?;
+        let outcome = match self.settings.reset_scope(context, scope, options) {
+            Ok(outcome) => outcome,
+            Err(CoreError::ConfigScopeForbidden) => {
+                self.log_settings_access_denied(scope, None, "reset_scope");
+                return Err(CoreError::ConfigScopeForbidden);
+            }
+            Err(error) => return Err(error),
+        };
         self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
             previous_webdav,
+            "settings.reset_scope",
         );
         Ok(outcome.snapshot)
     }
@@ -393,13 +556,21 @@ impl CoreApi {
             current_vault_epoch: self.vault_session.vault_epoch(),
             now: self.now_utc(),
         };
-        let outcome = self.settings.set(context, scope, key, value, options)?;
+        let outcome = match self.settings.set(context, scope, key, value, options) {
+            Ok(outcome) => outcome,
+            Err(CoreError::ConfigScopeForbidden) => {
+                self.log_settings_access_denied(scope, None, "set");
+                return Err(CoreError::ConfigScopeForbidden);
+            }
+            Err(error) => return Err(error),
+        };
         self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
             previous_webdav,
+            "settings.changed",
         );
         Ok(outcome.snapshot)
     }
@@ -422,13 +593,21 @@ impl CoreApi {
             current_vault_epoch: self.vault_session.vault_epoch(),
             now: self.now_utc(),
         };
-        let outcome = self.settings.set_batch(context, scope, entries, options)?;
+        let outcome = match self.settings.set_batch(context, scope, entries, options) {
+            Ok(outcome) => outcome,
+            Err(CoreError::ConfigScopeForbidden) => {
+                self.log_settings_access_denied(scope, None, "set_batch");
+                return Err(CoreError::ConfigScopeForbidden);
+            }
+            Err(error) => return Err(error),
+        };
         self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
             previous_webdav,
+            "settings.changed",
         );
         Ok(outcome.snapshot)
     }
@@ -529,13 +708,14 @@ impl CoreApi {
         keys: Vec<String>,
         plugin_id: Option<&str>,
         previous_webdav: Option<(String, WebDavConfig)>,
+        log_event_name: &str,
     ) {
         if matches!(scope, SettingsScope::Global(domain) if domain == "sync") {
             self.clear_webdav_credentials_if_origin_changed(previous_webdav);
         }
+        let vault_epoch = self.vault_session.vault_epoch();
         if matches!(scope, SettingsScope::Global(domain) if domain == "app") {
             let restore_enabled = self.settings.is_workspace_state_enabled();
-            let vault_epoch = self.vault_session.vault_epoch();
             let mut sink = EventLogSink::new(
                 &mut self.events,
                 self.logging.store_mut(),
@@ -547,13 +727,21 @@ impl CoreApi {
         }
         if matches!(scope, SettingsScope::Global(domain) if domain == "logging") {
             let session_context = self.build_log_session_start_context_if_enabling();
-            self.logging
-                .sync_from_settings_with_context(self.settings.effective(), session_context);
+            let mut log_context = LogEventContext {
+                events: &mut self.events,
+                source: self.active_source,
+                vault_epoch,
+            };
+            let _ = self.logging.sync_from_settings_with_context(
+                self.settings.effective(),
+                session_context,
+                &mut log_context,
+            );
         }
         if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
             self.sync_exclusions_from_effective_settings();
         }
-        self.emit_settings_mutation_event(scope, bucket, keys, plugin_id);
+        self.emit_settings_mutation_event(scope, bucket, keys, plugin_id, log_event_name);
     }
 
     /// Publishes per-scope diffs and refreshes exclusions after a `vault_shared` reload or sync.
@@ -576,6 +764,7 @@ impl CoreApi {
                 SettingsBucket::VaultShared,
                 keys.clone(),
                 None,
+                "settings.changed",
             );
         }
         if core_changed {
@@ -631,6 +820,7 @@ impl CoreApi {
         bucket: SettingsBucket,
         keys: Vec<String>,
         plugin_id: Option<&str>,
+        log_event_name: &str,
     ) {
         if keys.is_empty() {
             return;
@@ -647,7 +837,7 @@ impl CoreApi {
             sink.record_log_lazy(
                 LogLevel::Info,
                 &LogSource::CoreSubsystem(LogSubsystem::Core),
-                "settings.changed",
+                log_event_name,
                 None,
                 |fields| {
                     fields.insert(
@@ -667,6 +857,63 @@ impl CoreApi {
             keys,
             scope: scope.clone(),
         });
+    }
+
+    /// Records a sanitized `WARN settings.access_denied` entry and emits `CoreEvent::LogsUpdated`.
+    fn log_settings_access_denied(
+        &mut self,
+        scope: &SettingsScope,
+        plugin_id: Option<&str>,
+        operation: &str,
+    ) {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        sink.record_log_lazy(
+            LogLevel::Warn,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "settings.access_denied",
+            Some("Caller attempted to access a restricted settings scope."),
+            |fields| {
+                fields.insert("operation".to_owned(), operation.to_owned());
+                fields.insert(
+                    "scope".to_owned(),
+                    format!("{}:{}", scope.kind_str(), scope.name()),
+                );
+                if let Some(caller_id) = plugin_id {
+                    fields.insert("plugin_id".to_owned(), caller_id.to_owned());
+                }
+            },
+        );
+    }
+
+    /// Records a sanitized `WARN settings.access_denied` entry from read-only (`&self`) paths.
+    fn log_settings_access_denied_readonly(
+        &self,
+        scope: &SettingsScope,
+        plugin_id: Option<&str>,
+        operation: &str,
+    ) {
+        let _ = self.logging.record_readonly_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Core,
+            "settings.access_denied",
+            Some("Caller attempted to access a restricted settings scope."),
+            |fields| {
+                fields.insert("operation".to_owned(), operation.to_owned());
+                fields.insert(
+                    "scope".to_owned(),
+                    format!("{}:{}", scope.kind_str(), scope.name()),
+                );
+                if let Some(caller_id) = plugin_id {
+                    fields.insert("plugin_id".to_owned(), caller_id.to_owned());
+                }
+            },
+        );
     }
 
     /// Builds the [`SettingsCaller`] identity for an active plugin.

@@ -5,19 +5,31 @@
 //! sandbox CSP, and `nosniff`).
 
 use std::borrow::Cow;
+use std::fs::{File, Metadata};
+use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::{Body, Bytes};
 use axum::http::header::{
     HeaderName, HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_core::Stream;
+use stratomicon_core::CoreError;
 use stratomicon_library::http;
 use stratomicon_library::{
-    encode_hex_lower, if_none_match_matches, is_valid_http_field_value, is_valid_strong_etag,
-    sha256_bytes, trim_http_ows,
+    civil_from_days, encode_hex_lower, if_none_match_matches, is_valid_http_field_value,
+    is_valid_strong_etag, parse_single_byte_range, sha256_bytes, trim_http_ows, ByteRangeResult,
+    MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 use stratomicon_protocol::ConditionalBinaryResponse;
+use tokio::sync::mpsc;
+
+use crate::error::ServerError;
 
 /// Strict sandbox CSP applied to untrusted active document MIME types (`text/html`, `image/svg+xml`,
 /// `application/xhtml+xml`) to block script execution and network exfiltration.
@@ -44,6 +56,12 @@ const MAX_RANGE_HEADER_BYTES: usize = 1024;
 /// Security header disabling MIME type sniffing on served vault and plugin assets.
 const NOSNIFF_HEADER: HeaderName = HeaderName::from_static("x-content-type-options");
 
+/// Maximum queued 64 KiB chunks buffered in memory per active streaming file response (256 KiB cap).
+const STREAM_FILE_CHANNEL_CAPACITY: usize = 4;
+
+/// Bounded per-chunk read size used while streaming raw vault files over HTTP (`64 KiB`).
+const STREAM_FILE_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Controls active-document sandbox CSP and executable JavaScript MIME downgrading on binaries.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum BinaryContentPolicy {
@@ -67,12 +85,110 @@ pub(super) enum IfRangeHeader<'a> {
     StrongTag(&'a str),
 }
 
+/// Owned RFC 9110 `If-Range` header extraction for resources validating HTTP-date `Last-Modified`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum RawIfRangeHeader {
+    /// Request carried no `If-Range` header.
+    Absent,
+    /// Request carried duplicate, oversized, or syntactically invalid `If-Range` field bytes.
+    Invalid,
+    /// Request carried one bounded trimmed `If-Range` field value.
+    Present(String),
+}
+
+/// Prepared off-lock outcome for streaming `GET`/`HEAD /api/files/raw/*` responses without
+/// buffering large media files in RAM.
+pub(super) enum PreparedVaultFileStream {
+    /// Complete regular file streamed from an open descriptor (`200 OK`).
+    FullStream {
+        content_type: &'static str,
+        etag: String,
+        file: File,
+        last_modified: Option<String>,
+        total_size: u64,
+    },
+    /// Small complete regular file already read in one bounded step (`200 OK`).
+    FullInline {
+        body: Bytes,
+        content_type: &'static str,
+        etag: String,
+        last_modified: Option<String>,
+    },
+    /// Zero-body metadata response for full `HEAD` requests (`200 OK`).
+    Head {
+        content_type: &'static str,
+        etag: String,
+        last_modified: Option<String>,
+        total_size: u64,
+    },
+    /// Client validator matched without reading file bytes (`304 Not Modified`).
+    NotModified {
+        etag: String,
+        last_modified: Option<String>,
+    },
+    /// Zero-body metadata response for ranged `HEAD` requests (`206 Partial Content`).
+    PartialHead {
+        content_type: &'static str,
+        end: u64,
+        etag: String,
+        last_modified: Option<String>,
+        start: u64,
+        total_size: u64,
+    },
+    /// Single satisfied byte range (`206 Partial Content`), streaming remaining bytes when needed.
+    PartialStream {
+        content_type: &'static str,
+        end: u64,
+        etag: String,
+        file: Option<File>,
+        first_chunk: Bytes,
+        last_modified: Option<String>,
+        remaining: u64,
+        start: u64,
+        total_size: u64,
+    },
+    /// Requested byte range fell outside resource bounds (`416 Range Not Satisfiable`).
+    RangeNotSatisfiable { total_size: u64 },
+}
+
+/// Bounded `futures_core::Stream` delivering file chunks from a blocking reader without full buffering.
+struct FileChunkStream {
+    first_chunk: Option<Bytes>,
+    receiver: mpsc::Receiver<Result<Bytes, IoError>>,
+}
+
+impl FileChunkStream {
+    /// Spawns a bounded blocking chunk reader streaming `remaining` bytes from `file`.
+    fn spawn(file: File, first_chunk: Option<Bytes>, remaining: u64) -> Self {
+        let (sender, receiver) = mpsc::channel(STREAM_FILE_CHANNEL_CAPACITY);
+        drop(tokio::task::spawn_blocking(move || {
+            stream_opened_file_chunks(file, remaining, &sender);
+        }));
+        Self {
+            first_chunk,
+            receiver,
+        }
+    }
+}
+
+impl Stream for FileChunkStream {
+    type Item = Result<Bytes, IoError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(chunk) = self.first_chunk.take() {
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+        self.receiver.poll_recv(context)
+    }
+}
+
 /// Borrowed metadata applied to HTTP `206 Partial Content` headers for `GET` and `HEAD`.
 struct PartialHeaderMetadata<'a> {
     content_length: &'a str,
     content_type: &'static str,
     end: u64,
     etag: &'a str,
+    last_modified: Option<&'a str>,
     policy: BinaryContentPolicy,
     start: u64,
     total_size: u64,
@@ -125,14 +241,15 @@ pub(super) fn build_binary_response(
 /// Projects an off-lock untrusted vault file [`ConditionalBinaryResponse`] into a `200`, `206`,
 /// `304`, or `416` HTTP response, applying [`ACTIVE_DOCUMENT_SANDBOX_CSP`] to active documents and
 /// downgrading executable JavaScript MIME types to `text/plain; charset=utf-8`.
+#[cfg(test)]
 #[must_use]
-pub(super) fn build_conditional_binary_response(outcome: ConditionalBinaryResponse) -> Response {
+fn build_conditional_binary_response(outcome: ConditionalBinaryResponse) -> Response {
     build_conditional_binary_response_with_policy(outcome, BinaryContentPolicy::UntrustedFile)
 }
 
 /// Projects an off-lock [`ConditionalBinaryResponse`] into an HTTP response under `policy`.
 #[must_use]
-pub(super) fn build_conditional_binary_response_with_policy(
+fn build_conditional_binary_response_with_policy(
     outcome: ConditionalBinaryResponse,
     policy: BinaryContentPolicy,
 ) -> Response {
@@ -173,6 +290,7 @@ pub(super) fn build_conditional_binary_response_with_policy(
                     content_type: effective_mime,
                     end,
                     etag: &etag,
+                    last_modified: None,
                     policy,
                     start,
                     total_size,
@@ -197,6 +315,7 @@ pub(super) fn build_conditional_binary_response_with_policy(
                     content_type: effective_mime,
                     end,
                     etag: &etag,
+                    last_modified: None,
                     policy,
                     start,
                     total_size,
@@ -251,6 +370,362 @@ pub(super) fn build_conditional_binary_response_with_policy(
             response
         }
     }
+}
+
+/// Builds a streaming HTTP response (`200`, `206`, `304`, `416`) for `/api/files/raw/*`
+/// applying untrusted-file MIME downgrading, active-document sandbox CSP, `Last-Modified`, and
+/// bounded-chunk body streaming without buffering large media files in RAM.
+#[must_use]
+pub(super) fn build_streaming_vault_file_response(prepared: PreparedVaultFileStream) -> Response {
+    let policy = BinaryContentPolicy::UntrustedFile;
+    match prepared {
+        PreparedVaultFileStream::NotModified {
+            etag,
+            last_modified,
+        } => {
+            let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
+            let headers = not_modified.headers_mut();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Ok(etag_value) = HeaderValue::from_str(&etag) {
+                headers.insert(ETAG, etag_value);
+            }
+            maybe_insert_last_modified(headers, last_modified.as_deref());
+            not_modified
+        }
+        PreparedVaultFileStream::RangeNotSatisfiable { total_size } => {
+            let mut unsatisfiable = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            let headers = unsatisfiable.headers_mut();
+            headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+            if let Ok(range_value) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                headers.insert(CONTENT_RANGE, range_value);
+            }
+            unsatisfiable
+        }
+        PreparedVaultFileStream::Head {
+            content_type,
+            etag,
+            last_modified,
+            total_size,
+        } => {
+            let effective_mime = effective_content_type(content_type, policy);
+            let mut response = StatusCode::OK.into_response();
+            apply_full_vault_file_headers(
+                response.headers_mut(),
+                effective_mime,
+                total_size,
+                &etag,
+                last_modified.as_deref(),
+            );
+            response
+        }
+        PreparedVaultFileStream::FullInline {
+            body,
+            content_type,
+            etag,
+            last_modified,
+        } => {
+            let total_size = u64::try_from(body.len()).unwrap_or(u64::MAX);
+            let effective_mime = effective_content_type(content_type, policy);
+            let mut response = Response::new(Body::from(body));
+            *response.status_mut() = StatusCode::OK;
+            apply_full_vault_file_headers(
+                response.headers_mut(),
+                effective_mime,
+                total_size,
+                &etag,
+                last_modified.as_deref(),
+            );
+            response
+        }
+        PreparedVaultFileStream::FullStream {
+            content_type,
+            etag,
+            file,
+            last_modified,
+            total_size,
+        } => {
+            let effective_mime = effective_content_type(content_type, policy);
+            let stream = FileChunkStream::spawn(file, None, total_size);
+            let mut response = Response::new(Body::from_stream(stream));
+            *response.status_mut() = StatusCode::OK;
+            apply_full_vault_file_headers(
+                response.headers_mut(),
+                effective_mime,
+                total_size,
+                &etag,
+                last_modified.as_deref(),
+            );
+            response
+        }
+        PreparedVaultFileStream::PartialHead {
+            content_type,
+            end,
+            etag,
+            last_modified,
+            start,
+            total_size,
+        } => {
+            let content_length = end.saturating_sub(start).saturating_add(1).to_string();
+            let effective_mime = effective_content_type(content_type, policy);
+            let mut response = StatusCode::PARTIAL_CONTENT.into_response();
+            apply_partial_headers(
+                response.headers_mut(),
+                &PartialHeaderMetadata {
+                    content_length: &content_length,
+                    content_type: effective_mime,
+                    end,
+                    etag: &etag,
+                    last_modified: last_modified.as_deref(),
+                    policy,
+                    start,
+                    total_size,
+                },
+            );
+            response
+        }
+        PreparedVaultFileStream::PartialStream {
+            content_type,
+            end,
+            etag,
+            file,
+            first_chunk,
+            last_modified,
+            remaining,
+            start,
+            total_size,
+        } => {
+            let content_length = end.saturating_sub(start).saturating_add(1).to_string();
+            let effective_mime = effective_content_type(content_type, policy);
+            let body = if remaining > 0 {
+                if let Some(opened_file) = file {
+                    Body::from_stream(FileChunkStream::spawn(
+                        opened_file,
+                        Some(first_chunk),
+                        remaining,
+                    ))
+                } else {
+                    Body::from(first_chunk)
+                }
+            } else {
+                Body::from(first_chunk)
+            };
+            let mut response = Response::new(body);
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            apply_partial_headers(
+                response.headers_mut(),
+                &PartialHeaderMetadata {
+                    content_length: &content_length,
+                    content_type: effective_mime,
+                    end,
+                    etag: &etag,
+                    last_modified: last_modified.as_deref(),
+                    policy,
+                    start,
+                    total_size,
+                },
+            );
+            response
+        }
+    }
+}
+
+/// Extracts and validates an optional single bounded `If-Range` header value for HTTP-date validation.
+#[must_use]
+pub(super) fn extract_raw_if_range_header(headers: &HeaderMap) -> RawIfRangeHeader {
+    let mut values = headers.get_all(IF_RANGE).iter();
+    let Some(first) = values.next() else {
+        return RawIfRangeHeader::Absent;
+    };
+    if values.next().is_some()
+        || first.len() > MAX_IF_RANGE_HEADER_BYTES
+        || !is_valid_http_field_value(first.as_bytes())
+    {
+        return RawIfRangeHeader::Invalid;
+    }
+    let Ok(text) = first.to_str() else {
+        return RawIfRangeHeader::Invalid;
+    };
+    let trimmed = trim_http_ows(text);
+    if trimmed.is_empty() {
+        RawIfRangeHeader::Invalid
+    } else {
+        RawIfRangeHeader::Present(trimmed.to_owned())
+    }
+}
+
+/// Formats a [`SystemTime`] as an RFC 9110 Section 5.6.7 `IMF-fixdate`
+/// (`Day, DD Mon YYYY HH:MM:SS GMT`), returning `None` for pre-epoch or >9999 timestamps.
+#[must_use]
+pub(super) fn format_http_imf_fixdate(modified: SystemTime) -> Option<String> {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let unix_seconds = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let days = i64::try_from(unix_seconds / 86_400).ok()?;
+    let (year, month, day) = civil_from_days(days);
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let weekday_index = usize::try_from((days + 4).rem_euclid(7)).ok()?;
+    let month_index = usize::from(month).checked_sub(1)?;
+    let weekday = *WEEKDAYS.get(weekday_index)?;
+    let month_name = *MONTHS.get(month_index)?;
+    let seconds_in_day = unix_seconds % 86_400;
+    let hour = seconds_in_day / 3_600;
+    let minute = (seconds_in_day % 3_600) / 60;
+    let second = seconds_in_day % 60;
+    Some(format!(
+        "{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT"
+    ))
+}
+
+/// Evaluates an RFC 9110 Section 13.1.5 HTTP-date `If-Range` validator against `modified` and its
+/// formatted `last_modified` string, enforcing RFC 9110 Section 8.8.2.2's `>= 1s` age guard.
+#[must_use]
+pub(super) fn matches_http_date_if_range(
+    raw_if_range: &str,
+    modified: Option<SystemTime>,
+    last_modified: Option<&str>,
+    now: SystemTime,
+) -> bool {
+    let (Some(modified_time), Some(expected_date)) = (modified, last_modified) else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(modified_time) else {
+        return false;
+    };
+    if age < Duration::from_secs(1) {
+        return false;
+    }
+    trim_http_ows(raw_if_range) == expected_date
+}
+
+/// Evaluates `If-None-Match`, HTTP-date `If-Range`, and `Range` against one verified open vault
+/// file descriptor without buffering large bodies in memory.
+///
+/// # Errors
+///
+/// Returns [`ServerError::Core`] (`Io`) when seeking or reading the leading slice fails.
+pub(super) fn prepare_vault_file_stream_response(
+    mut file: File,
+    metadata: &Metadata,
+    content_type: &'static str,
+    is_head: bool,
+    if_none_match: Option<&str>,
+    if_range: &RawIfRangeHeader,
+    range_header: Option<&str>,
+) -> Result<PreparedVaultFileStream, ServerError> {
+    let (etag, total_size) = format_weak_etag_from_metadata(metadata);
+    let modified = metadata.modified().ok();
+    let last_modified = modified.and_then(format_http_imf_fixdate);
+    if if_none_match_matches(if_none_match, &etag) {
+        return Ok(PreparedVaultFileStream::NotModified {
+            etag,
+            last_modified,
+        });
+    }
+
+    let effective_range = match if_range {
+        RawIfRangeHeader::Absent => range_header,
+        RawIfRangeHeader::Invalid => None,
+        RawIfRangeHeader::Present(candidate) => {
+            if matches_http_date_if_range(
+                candidate,
+                modified,
+                last_modified.as_deref(),
+                SystemTime::now(),
+            ) {
+                range_header
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(raw_range) = effective_range {
+        let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+        match parse_single_byte_range(raw_range, total_size, max_chunk) {
+            ByteRangeResult::Ignore => {}
+            ByteRangeResult::Unsatisfiable => {
+                return Ok(PreparedVaultFileStream::RangeNotSatisfiable { total_size });
+            }
+            ByteRangeResult::Satisfied { end, start } => {
+                if is_head {
+                    return Ok(PreparedVaultFileStream::PartialHead {
+                        content_type,
+                        end,
+                        etag,
+                        last_modified,
+                        start,
+                        total_size,
+                    });
+                }
+                let slice_len = end.saturating_sub(start).saturating_add(1);
+                file.seek(SeekFrom::Start(start))
+                    .map_err(|error| ServerError::Core(CoreError::Io(error)))?;
+                let first_limit = usize::try_from(slice_len)
+                    .unwrap_or(STREAM_FILE_CHUNK_BYTES)
+                    .min(STREAM_FILE_CHUNK_BYTES);
+                let first_bytes = read_up_to_bytes(&mut file, first_limit)
+                    .map_err(|error| ServerError::Core(CoreError::Io(error)))?;
+                if first_bytes.is_empty() {
+                    let actual_size = file.metadata().map_or(total_size, |meta| meta.len());
+                    return Ok(PreparedVaultFileStream::RangeNotSatisfiable {
+                        total_size: actual_size,
+                    });
+                }
+                let first_len = u64::try_from(first_bytes.len()).unwrap_or(0);
+                let hit_short_eof = first_bytes.len() < first_limit;
+                let (actual_end, remaining, stream_file) =
+                    if hit_short_eof || first_len >= slice_len {
+                        let clamped_end = start.saturating_add(first_len.saturating_sub(1));
+                        (clamped_end, 0_u64, None)
+                    } else {
+                        (end, slice_len.saturating_sub(first_len), Some(file))
+                    };
+                return Ok(PreparedVaultFileStream::PartialStream {
+                    content_type,
+                    end: actual_end,
+                    etag,
+                    file: stream_file,
+                    first_chunk: Bytes::from(first_bytes),
+                    last_modified,
+                    remaining,
+                    start,
+                    total_size,
+                });
+            }
+        }
+    }
+
+    if is_head {
+        return Ok(PreparedVaultFileStream::Head {
+            content_type,
+            etag,
+            last_modified,
+            total_size,
+        });
+    }
+    let inline_threshold = u64::try_from(STREAM_FILE_CHUNK_BYTES).unwrap_or(64 * 1024);
+    if total_size <= inline_threshold {
+        let cap = usize::try_from(total_size).unwrap_or(0);
+        let bytes = read_up_to_bytes(&mut file, cap)
+            .map_err(|error| ServerError::Core(CoreError::Io(error)))?;
+        return Ok(PreparedVaultFileStream::FullInline {
+            body: Bytes::from(bytes),
+            content_type,
+            etag,
+            last_modified,
+        });
+    }
+    Ok(PreparedVaultFileStream::FullStream {
+        content_type,
+        etag,
+        file,
+        last_modified,
+        total_size,
+    })
 }
 
 /// Projects an off-lock verified plugin asset [`ConditionalBinaryResponse`] into an HTTP response,
@@ -361,6 +836,28 @@ pub(super) fn extract_single_range_header(headers: &HeaderMap) -> Option<&str> {
     first.to_str().ok()
 }
 
+/// Inserts common `200 OK` headers for full vault file `GET` and `HEAD` responses.
+fn apply_full_vault_file_headers(
+    headers: &mut HeaderMap,
+    effective_mime: &'static str,
+    total_size: u64,
+    etag: &str,
+    last_modified: Option<&str>,
+) {
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(effective_mime));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(length_value) = HeaderValue::from_str(&total_size.to_string()) {
+        headers.insert(CONTENT_LENGTH, length_value);
+    }
+    if let Ok(etag_value) = HeaderValue::from_str(etag) {
+        headers.insert(ETAG, etag_value);
+    }
+    maybe_insert_last_modified(headers, last_modified);
+    maybe_insert_active_document_csp(headers, effective_mime, BinaryContentPolicy::UntrustedFile);
+}
+
 /// Inserts common `206 Partial Content` headers for both `GET` and `HEAD` ranged responses.
 fn apply_partial_headers(headers: &mut HeaderMap, meta: &PartialHeaderMetadata<'_>) {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(meta.content_type));
@@ -379,7 +876,83 @@ fn apply_partial_headers(headers: &mut HeaderMap, meta: &PartialHeaderMetadata<'
     if let Ok(etag_value) = HeaderValue::from_str(meta.etag) {
         headers.insert(ETAG, etag_value);
     }
+    maybe_insert_last_modified(headers, meta.last_modified);
     maybe_insert_active_document_csp(headers, meta.content_type, meta.policy);
+}
+
+/// Formats a lightweight weak `ETag` validator matching `stratomicon-core` (`W/"<mtime_hex>-<len_hex>"`).
+fn format_weak_etag_from_metadata(metadata: &Metadata) -> (String, u64) {
+    let size_bytes = metadata.len();
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |duration| duration.as_nanos());
+    (format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes)
+}
+
+/// Inserts a `Last-Modified` header when a valid RFC 9110 `IMF-fixdate` is available.
+fn maybe_insert_last_modified(headers: &mut HeaderMap, last_modified: Option<&str>) {
+    if let Some(date_value) = last_modified {
+        if let Ok(header_value) = HeaderValue::from_str(date_value) {
+            headers.insert(LAST_MODIFIED, header_value);
+        }
+    }
+}
+
+/// Reads up to `limit` bytes from `file`, retrying `EINTR` without failing on short EOF reads.
+fn read_up_to_bytes(file: &mut File, limit: usize) -> Result<Vec<u8>, IoError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut output = Vec::with_capacity(limit);
+    file.by_ref()
+        .take(u64::try_from(limit).unwrap_or(u64::MAX))
+        .read_to_end(&mut output)?;
+    Ok(output)
+}
+
+/// Streams up to `remaining` bytes from `file` into `sender` in bounded 64 KiB chunks.
+fn stream_opened_file_chunks(
+    mut file: File,
+    mut remaining: u64,
+    sender: &mpsc::Sender<Result<Bytes, IoError>>,
+) {
+    let mut buffer = vec![0_u8; STREAM_FILE_CHUNK_BYTES];
+    while remaining > 0 {
+        let chunk_limit = usize::try_from(remaining)
+            .unwrap_or(STREAM_FILE_CHUNK_BYTES)
+            .min(STREAM_FILE_CHUNK_BYTES);
+        let Some(target) = buffer.get_mut(..chunk_limit) else {
+            break;
+        };
+        match file.read(target) {
+            Ok(0) => {
+                let _ = sender.blocking_send(Err(IoError::new(
+                    ErrorKind::UnexpectedEof,
+                    "Vault file truncated while streaming.",
+                )));
+                break;
+            }
+            Ok(bytes_read) => {
+                let consumed = u64::try_from(bytes_read).unwrap_or(u64::MAX);
+                remaining = remaining.saturating_sub(consumed);
+                if let Some(slice) = target.get(..bytes_read) {
+                    if sender
+                        .blocking_send(Ok(Bytes::copy_from_slice(slice)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => {
+                let _ = sender.blocking_send(Err(error));
+                break;
+            }
+        }
+    }
 }
 
 /// Resolves the emitted `Content-Type` under `policy`, downgrading executable JavaScript MIME
@@ -612,6 +1185,119 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("text/javascript; charset=utf-8"),
             "static frontend asset must preserve text/javascript"
+        );
+    }
+
+    #[test]
+    fn http_imf_fixdate_and_if_range_age_guard_enforce_rfc9110_rules() {
+        let epoch_text = format_http_imf_fixdate(UNIX_EPOCH).expect("epoch formats");
+        assert_eq!(epoch_text, "Thu, 01 Jan 1970 00:00:00 GMT");
+
+        let oct_2026_days = u64::try_from(stratomicon_library::days_from_civil(2026, 10, 21))
+            .expect("positive days");
+        let oct_2026 =
+            UNIX_EPOCH + Duration::from_secs(oct_2026_days * 86_400 + 7 * 3600 + 28 * 60);
+        let oct_text = format_http_imf_fixdate(oct_2026).expect("2026 date formats");
+        assert_eq!(oct_text, "Wed, 21 Oct 2026 07:28:00 GMT");
+
+        // Age < 1s or future mtime must fail strong HTTP-date If-Range comparison.
+        assert!(!matches_http_date_if_range(
+            &oct_text,
+            Some(oct_2026),
+            Some(&oct_text),
+            oct_2026
+        ));
+        assert!(!matches_http_date_if_range(
+            &oct_text,
+            Some(oct_2026),
+            Some(&oct_text),
+            oct_2026 + Duration::from_millis(999)
+        ));
+        assert!(!matches_http_date_if_range(
+            &oct_text,
+            Some(oct_2026 + Duration::from_secs(5)),
+            Some(&oct_text),
+            oct_2026
+        ));
+
+        // Age >= 1s with exact date match (optional OWS) passes; mismatched date or ETag fails.
+        let aged_now = oct_2026 + Duration::from_secs(1);
+        assert!(matches_http_date_if_range(
+            &oct_text,
+            Some(oct_2026),
+            Some(&oct_text),
+            aged_now
+        ));
+        assert!(matches_http_date_if_range(
+            &format!(" \t{oct_text}\t "),
+            Some(oct_2026),
+            Some(&oct_text),
+            aged_now
+        ));
+        assert!(!matches_http_date_if_range(
+            "Wed, 21 Oct 2026 07:27:59 GMT",
+            Some(oct_2026),
+            Some(&oct_text),
+            aged_now
+        ));
+        assert!(!matches_http_date_if_range(
+            "W/\"1234-5678\"",
+            Some(oct_2026),
+            Some(&oct_text),
+            aged_now
+        ));
+    }
+
+    #[tokio::test]
+    async fn file_chunk_stream_signals_unexpected_eof_when_opened_file_is_truncated() {
+        use std::fs::{self, OpenOptions};
+        use std::future::poll_fn;
+        use std::process;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TRUNCATE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let sequence = TRUNCATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let file_path = std::env::temp_dir().join(format!(
+            "stratomicon-binary-truncate-{}-{nanos}-{sequence}.bin",
+            process::id()
+        ));
+        let initial_len = STREAM_FILE_CHUNK_BYTES + 16 * 1024;
+        fs::write(&file_path, vec![0xAB_u8; initial_len]).expect("write >64 KiB file");
+
+        let opened = File::open(&file_path).expect("open file for streaming");
+        let expected_len = u64::try_from(initial_len).expect("u64 len");
+
+        // Truncate the file after opening so streaming hits EOF while remaining > 0.
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .expect("open file for truncation");
+        writer.set_len(1024).expect("truncate file");
+        drop(writer);
+
+        let mut stream = FileChunkStream::spawn(opened, None, expected_len);
+        let mut received_bytes: usize = 0;
+        let mut observed_error: Option<ErrorKind> = None;
+        while let Some(item) = poll_fn(|context| Pin::new(&mut stream).poll_next(context)).await {
+            match item {
+                Ok(chunk) => received_bytes = received_bytes.saturating_add(chunk.len()),
+                Err(error) => {
+                    observed_error = Some(error.kind());
+                    break;
+                }
+            }
+        }
+
+        let _ = fs::remove_file(&file_path);
+        assert_eq!(received_bytes, 1024);
+        assert_eq!(
+            observed_error,
+            Some(ErrorKind::UnexpectedEof),
+            "FileChunkStream must yield UnexpectedEof when file shrinks mid-stream"
         );
     }
 }

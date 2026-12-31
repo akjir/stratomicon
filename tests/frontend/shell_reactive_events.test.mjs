@@ -9,8 +9,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { logShellDiagnostic } from "../../frontend/shell/diagnostics.js";
+import { createInitialShellState, createShellEventBus } from "../../frontend/shell/dom.js";
 import { createShellEventController } from "../../frontend/shell/events.js";
+import { createShellFileRouter } from "../../frontend/shell/file_routing.js";
+import { subscribeTransportStreams } from "../../frontend/shell/host_observers.js";
+import { createShellLinkRouter } from "../../frontend/shell/link_routing.js";
 import { createShellVaultLifecycle } from "../../frontend/shell/vault_lifecycle.js";
+import { createWorkspaceStore } from "../../frontend/tiling/workspace_store.js";
 import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
@@ -2234,4 +2240,405 @@ test("regression: refreshCatalogAndStats reconciles broken link chips in place o
         "Vorige Übersicht",
         "custom link label must remain preserved during in-place chip sync"
     );
+});
+
+test("reconcileExternalPluginsChanged and reconcileExternalVaultOpened refresh externalPluginErrors via state.transport.getRuntimeStatus", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const state = createInitialShellState(doc);
+    state.activeVaultEpoch = 1;
+    state.vaultSnapshot = /** @type {any} */ ({
+        entities: [],
+        files: [],
+        folders: [],
+        stats: null,
+        vaultPath: "/tmp/vault-initial",
+    });
+    const { emit, emitAsync } = createShellEventBus(state, () => {});
+    /** @type {Array<Array<unknown>>} */
+    const recordedErrors = [];
+    let currentRuntimeErrors = [{ candidateName: "broken-a", message: "Bad manifest" }];
+
+    state.transport = /** @type {any} */ ({
+        async getRuntimeStatus() {
+            return {
+                eventSeq: 10,
+                externalPluginErrors: currentRuntimeErrors,
+                vaultEpoch: state.activeVaultEpoch,
+                vaultPath: state.vaultSnapshot?.vaultPath ?? null,
+                vaultState: "open",
+            };
+        },
+        async getVaultSnapshot() {
+            return {
+                entities: [],
+                files: [],
+                folders: [],
+                stats: null,
+                vaultPath: "/tmp/vault-switched",
+            };
+        },
+        kind: "http",
+    });
+
+    const eventController = createShellEventController({
+        emit,
+        emitAsync,
+        notify: () => {},
+        pluginManager: { async reconcileUiPlugins() {}, unloadExternalUiPlugins() {} },
+        refreshWindowState: async () => state.windowState,
+        setTheme: () => {},
+        setWindowHeaderMode: () => {},
+        settingsController: /** @type {any} */ ({
+            async refreshFileHandlers() {},
+            async refreshPluginsList() {
+                return [];
+            },
+            async refreshServerStatus() {},
+            setExternalPluginErrors(errors) {
+                recordedErrors.push(errors);
+            },
+            setExternalPluginsPath() {},
+            setPluginPolicy() {},
+            setRestoreWorkspaceState() {},
+        }),
+        state,
+        vaultController: /** @type {any} */ ({
+            closeVaultManager() {},
+            openVaultManager() {},
+            async refreshVaults() {},
+            setLanguage() {},
+            setVaultPath() {},
+        }),
+    });
+
+    await eventController.handleExternalPluginsChanged({
+        event: { type: "plugins_changed" },
+        seq: 11,
+        source: "core",
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    assert.deepEqual(
+        recordedErrors.at(-1),
+        [{ candidateName: "broken-a", message: "Bad manifest" }],
+        "reconcileExternalPluginsChanged must call state.transport.getRuntimeStatus and update externalPluginErrors"
+    );
+
+    currentRuntimeErrors = [{ candidateName: "broken-b", message: "Invalid zip" }];
+    await eventController.handleExternalVaultOpened({
+        event: { type: "vault_opened", vaultPath: "/tmp/vault-switched" },
+        seq: 12,
+        source: "core",
+        vaultEpoch: 2,
+    });
+    await flushMicrotasks();
+    assert.deepEqual(
+        recordedErrors.at(-1),
+        [{ candidateName: "broken-b", message: "Invalid zip" }],
+        "reconcileExternalVaultOpened must call state.transport.getRuntimeStatus and update externalPluginErrors"
+    );
+});
+
+test("sse_reconnected resets lastCoreEventSeq and SSE cursor on server restart so post-restart events are never dropped", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const state = createInitialShellState(doc);
+    state.activeVaultEpoch = 4;
+    state.lastCoreEventSeq = 80;
+    state.vaultSnapshot = /** @type {any} */ ({
+        entities: [],
+        files: [],
+        folders: [],
+        stats: null,
+        vaultPath: "/tmp/vault-a",
+    });
+
+    /** @type {Array<{ seq: number, vaultEpoch: number }>} */
+    const sseResets = [];
+    const unsubscribe = () => {};
+    unsubscribe.resetSequence = (seq, vaultEpoch) => {
+        sseResets.push({ seq, vaultEpoch });
+    };
+    state.coreEventUnsubscribe = /** @type {any} */ (unsubscribe);
+
+    const { emit, emitAsync, on } = createShellEventBus(state, () => {});
+    const deliveredEvents = [];
+    on("core:entity:updated", (env) => deliveredEvents.push(env));
+
+    state.transport = /** @type {any} */ ({
+        async getRuntimeStatus() {
+            // Restarted server starts back at eventSeq = 2, vaultEpoch = 1.
+            return { eventSeq: 2, vaultEpoch: 1, vaultPath: "/tmp/vault-a", vaultState: "open" };
+        },
+        async getVaultSnapshot() {
+            return { entities: [], files: [], folders: [], stats: null, vaultPath: "/tmp/vault-a" };
+        },
+        kind: "http",
+        async logEvent() {
+            return { recorded: true };
+        },
+    });
+
+    const eventController = createShellEventController({
+        emit,
+        emitAsync,
+        notify: () => {},
+        pluginManager: { async reconcileUiPlugins() {}, unloadExternalUiPlugins() {} },
+        refreshWindowState: async () => state.windowState,
+        setTheme: () => {},
+        setWindowHeaderMode: () => {},
+        settingsController: /** @type {any} */ ({
+            async refreshFileHandlers() {},
+            async refreshPluginsList() {
+                return [];
+            },
+            async refreshServerStatus() {},
+            setExternalPluginErrors() {},
+            setExternalPluginsPath() {},
+            setPluginPolicy() {},
+            setRestoreWorkspaceState() {},
+        }),
+        state,
+        vaultController: /** @type {any} */ ({
+            closeVaultManager() {},
+            openVaultManager() {},
+            async refreshVaults() {},
+            setLanguage() {},
+            setVaultPath() {},
+        }),
+    });
+
+    await eventController.handleCoreResync({
+        event: { reason: "sse_reconnected", type: "resync_required" },
+        seq: 80,
+        source: "core",
+        vaultEpoch: 4,
+    });
+
+    assert.equal(state.lastCoreEventSeq, 2, "lastCoreEventSeq must reset to restarted server runtime.eventSeq");
+    assert.equal(state.activeVaultEpoch, 1, "activeVaultEpoch must reset on server restart epoch reset");
+    assert.deepEqual(sseResets, [{ seq: 2, vaultEpoch: 1 }], "SSE cursor must reset alongside lastCoreEventSeq");
+
+    // Post-restart event with seq 3 (previously < 80) MUST now be delivered instead of dropped!
+    eventController.handleCoreEvent({
+        event: { entityId: "EntPost001", type: "entity_updated" },
+        seq: 3,
+        source: "core",
+        vaultEpoch: 1,
+    });
+    assert.equal(deliveredEvents.length, 1, "post-restart event seq=3 must not be dropped");
+    assert.equal(state.lastCoreEventSeq, 3);
+});
+
+test("host_observers buffers HTTP transport diagnostics while disconnected to avoid feedback loops and flushes on recovery", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const state = createInitialShellState(doc);
+    state.activeVaultEpoch = 3;
+    state.lastCoreEventSeq = 12;
+
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string, subsystem: string }>} */
+    const logged = [];
+    /** @type {any} */
+    let capturedSubscribeOptions = null;
+
+    const transport = /** @type {any} */ ({
+        kind: "http",
+        async logEvent(level, subsystem, event, fields) {
+            logged.push({ event, fields, level, subsystem });
+            return { recorded: true };
+        },
+        subscribeEvents(_handler, opts) {
+            capturedSubscribeOptions = opts;
+            return () => {};
+        },
+    });
+    state.transport = transport;
+
+    subscribeTransportStreams(
+        {
+            emit: () => {},
+            eventController: { handleCoreEvent() {} },
+            externalFileDrop: { handleEvent() {} },
+            state,
+            topBar: { setConnectionState() {} },
+            vaultLifecycle: { flushAndCloseWindow: async () => {} },
+            windowChrome: { syncWindowChrome() {} },
+        },
+        transport
+    );
+
+    assert.equal(capturedSubscribeOptions.initialVaultEpoch, 3, "must pass initialVaultEpoch to subscribeEvents");
+    assert.equal(typeof capturedSubscribeOptions.onDiagnostic, "function");
+
+    const countBeforeDisconnect = logged.length;
+    capturedSubscribeOptions.onConnectionStateChange("reconnecting");
+    capturedSubscribeOptions.onDiagnostic({
+        eventName: "transport.sse.connection_failed",
+        fields: { status: 503 },
+        level: "warn",
+        message: "Server restarting.",
+    });
+    assert.equal(
+        logged.length,
+        countBeforeDisconnect,
+        "HTTP diagnostics must not invoke transport.logEvent while SSE is reconnecting"
+    );
+
+    // Once connected again, buffered diagnostics flush cleanly to transport.logEvent.
+    capturedSubscribeOptions.onConnectionStateChange("connected");
+    assert.equal(
+        logged.some((entry) => entry.event === "transport.sse.connection_failed" && entry.subsystem === "transport"),
+        true,
+        "buffered transport diagnostic must flush upon SSE recovery"
+    );
+});
+
+test("logShellDiagnostic redacts secrets, enforces rate limits/re-entrancy/backoff, and Shell routers + lifecycle log degradation paths safely", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const state = createInitialShellState(doc);
+    state.activeVaultEpoch = 1;
+    state.vaultSnapshot = /** @type {any} */ ({
+        entities: [],
+        files: [],
+        folders: [],
+        stats: null,
+        vaultPath: "/tmp/vault-diag",
+    });
+
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string, message: string | null, subsystem: string }>} */
+    const logged = [];
+    let failLogs = false;
+    state.transport = /** @type {any} */ ({
+        kind: "http",
+        async listLinkHandlers() {
+            throw new Error("Handler store unavailable");
+        },
+        async logEvent(level, subsystem, event, fields, message) {
+            if (failLogs) {
+                throw new Error("Log endpoint unreachable");
+            }
+            logged.push({ event, fields, level, message, subsystem });
+            return { recorded: true };
+        },
+        async openExternalUrl() {
+            throw new Error("Browser failed for https://alice:secretpass@example.com/path?token=xyz");
+        },
+        async openVault() {
+            throw new Error("Vault open denied");
+        },
+        async openVaultFile() {
+            throw new Error("File read failed");
+        },
+    });
+
+    // 1. Secret redaction (keys + URL userinfo + Bearer token).
+    const ok = logShellDiagnostic(
+        state,
+        "warn",
+        "sync",
+        "sync.test_redaction",
+        {
+            authorization: "Bearer topsecret123",
+            detail: "Failed https://user:pw@sync.example.com with Bearer abc.def",
+            password: "my-password",
+            safeCount: 4,
+        },
+        "Auth Bearer secret-token failed at https://u:p@host/dav"
+    );
+    assert.equal(ok, true);
+    const redactedEntry = logged.at(-1);
+    assert.equal(redactedEntry?.fields.authorization, "[redacted]");
+    assert.equal(redactedEntry?.fields.password, "[redacted]");
+    assert.equal(redactedEntry?.fields.safeCount, 4);
+    assert.equal(String(redactedEntry?.fields.detail).includes("pw@"), false);
+    assert.equal(String(redactedEntry?.fields.detail).includes("abc.def"), false);
+    assert.equal(String(redactedEntry?.message).includes("secret-token"), false);
+    assert.equal(String(redactedEntry?.message).includes("u:p@"), false);
+
+    // 2. file_routing, link_routing, and vault_lifecycle emit secret-free diagnostics on failure.
+    const workspaceStore = createWorkspaceStore();
+    const fileRouter = createShellFileRouter({
+        emit: () => {},
+        notify: () => {},
+        openEntity: () => false,
+        spawnWindowByType: () => null,
+        state,
+        workspaceStore,
+    });
+    await fileRouter.openVaultFile("private/secret-folder/invoice.pdf");
+    const fileDiag = logged.find((entry) => entry.event === "shell.file_routing.open_vault_file_failed");
+    assert.ok(fileDiag !== undefined, "openVaultFile failure must log shell.file_routing.open_vault_file_failed");
+    assert.equal(fileDiag.fields.extension, ".pdf");
+    assert.equal(JSON.stringify(fileDiag.fields).includes("secret-folder"), false, "must not leak private paths");
+
+    const linkRouter = createShellLinkRouter({
+        emit: () => {},
+        notify: () => {},
+        spawnWindowByType: () => null,
+        state,
+        workspaceStore,
+    });
+    await linkRouter.openExternalLink("url", "https://example.com/private?api_key=12345");
+    assert.equal(
+        logged.some((entry) => entry.event === "shell.link_routing.list_handlers_failed"),
+        true
+    );
+    const linkDiag = logged.find((entry) => entry.event === "shell.link_routing.external_launch_failed");
+    assert.ok(linkDiag !== undefined);
+    assert.equal(String(linkDiag.fields.error).includes("secretpass"), false, "URL userinfo must be redacted");
+    assert.equal(JSON.stringify(linkDiag.fields).includes("api_key=12345"), false, "raw URL query must not be logged");
+
+    const lifecycle = createShellVaultLifecycle({
+        emitAsync: async () => {},
+        getEventController: () => null,
+        getPluginManager: () => null,
+        getSessionStateController: () => null,
+        getSettingsController: () => null,
+        getVaultController: () => null,
+        notify: () => {},
+        state,
+    });
+    await lifecycle.openVaultPath("/tmp/nonexistent-vault");
+    assert.equal(
+        logged.some((entry) => entry.event === "shell.vault.open_failed" && entry.level === "error"),
+        true,
+        "failed openVaultPath must emit shell.vault.open_failed"
+    );
+
+    // 3. Rate-limit cap suppresses burst beyond 12 diagnostics/second on a fresh host state.
+    const burstState = createInitialShellState(doc);
+    let burstCount = 0;
+    burstState.transport = /** @type {any} */ ({
+        async logEvent() {
+            burstCount += 1;
+            return { recorded: true };
+        },
+    });
+    for (let index = 0; index < 20; index += 1) {
+        logShellDiagnostic(burstState, "warn", "ui", "shell.burst_test", { index }, null);
+    }
+    assert.equal(burstCount, 12, "logShellDiagnostic must enforce per-second rate limit");
+
+    // 4. Consecutive logEvent failures trigger backoff so broken logging cannot loop.
+    const backoffState = createInitialShellState(doc);
+    let failingAttempts = 0;
+    backoffState.transport = /** @type {any} */ ({
+        logEvent() {
+            failingAttempts += 1;
+            return Promise.reject(new Error("log down"));
+        },
+    });
+    for (let index = 0; index < 3; index += 1) {
+        logShellDiagnostic(backoffState, "warn", "ui", "shell.fail_test", { index }, null);
+    }
+    await flushMicrotasks();
+    const dispatchedDuringBackoff = logShellDiagnostic(
+        backoffState,
+        "warn",
+        "ui",
+        "shell.fail_test",
+        { index: 4 },
+        null
+    );
+    assert.equal(dispatchedDuringBackoff, false, "logShellDiagnostic must suppress calls during failure backoff");
+    assert.equal(failingAttempts, 3);
 });

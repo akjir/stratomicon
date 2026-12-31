@@ -15,7 +15,9 @@ pub use crate::json::{
 };
 use crate::pdf_doc::{normalize_rotation, LoadedObject, PdfDocument, PdfLoadError};
 use crate::pdf_reader::StreamReadError;
-use crate::pdf_syntax::{encode_pdf_text_string_ascii, serialize_pdf_value_ascii, PdfValue};
+use crate::pdf_syntax::{
+    encode_pdf_text_string_ascii, serialize_pdf_value_ascii, write_pdf_name_ascii, PdfValue,
+};
 
 /// Maximum output PDF size permitted (`32 MiB`, matching `MAX_VAULT_BINARY_BYTES`).
 pub const MAX_OUTPUT_PDF_BYTES: usize = 32 * 1024 * 1024;
@@ -291,7 +293,7 @@ where
     }
 
     // Collect safe catalog entries and optional preserved /Metadata reference.
-    let mut catalog_extra_entries = Vec::new();
+    let mut catalog_extra_entries: Vec<(Vec<u8>, PdfValue)> = Vec::new();
     if let Some(catalog) = doc.catalog_dict.as_ref() {
         for key in PRESERVED_CATALOG_KEYS {
             if let Some(value) = catalog.dict_get(key) {
@@ -300,7 +302,7 @@ where
                 for referenced in refs {
                     bfs_queue.push_back(referenced);
                 }
-                catalog_extra_entries.push((key.to_owned(), value.clone()));
+                catalog_extra_entries.push((key.as_bytes().to_vec(), value.clone()));
             }
         }
         if matches!(request.metadata, MetadataTransform::Keep) {
@@ -310,7 +312,7 @@ where
                 for referenced in refs {
                     bfs_queue.push_back(referenced);
                 }
-                catalog_extra_entries.push(("Metadata".to_owned(), meta_value.clone()));
+                catalog_extra_entries.push((b"Metadata".to_vec(), meta_value.clone()));
             }
         }
     }
@@ -397,16 +399,10 @@ where
 
     // Object 1: Catalog
     xref_offsets.push(builder.current_offset);
-    let mut catalog_entries = vec![
-        ("Type".to_owned(), PdfValue::Name("Catalog".to_owned())),
-        ("Pages".to_owned(), PdfValue::Ref(pages_id, 0)),
-    ];
-    catalog_entries.extend(catalog_extra_entries);
-    // Catalog uses direct pages_id, so remap only extra entries.
     let mut catalog_text = String::from("1 0 obj\n<< /Type /Catalog /Pages 2 0 R");
-    for (key, value) in catalog_entries.into_iter().skip(2) {
+    for (key, value) in catalog_extra_entries {
         catalog_text.push(' ');
-        serialize_pdf_value_ascii(&PdfValue::Name(key), &object_remap, &mut catalog_text);
+        write_pdf_name_ascii(&key, &mut catalog_text);
         catalog_text.push(' ');
         serialize_pdf_value_ascii(&value, &object_remap, &mut catalog_text);
     }
@@ -561,14 +557,14 @@ fn build_emitted_page_dict(
 
     if let Some(source_entries) = source_dict.as_dict() {
         for (key, value) in source_entries {
-            if key == "Parent" || key == "Rotate" {
+            if key.as_slice() == b"Parent" || key.as_slice() == b"Rotate" {
                 continue;
             }
-            match key.as_str() {
-                "Type" => has_type = true,
-                "MediaBox" => has_media_box = true,
-                "CropBox" => has_crop_box = true,
-                "Resources" => has_resources = true,
+            match key.as_slice() {
+                b"Type" => has_type = true,
+                b"MediaBox" => has_media_box = true,
+                b"CropBox" => has_crop_box = true,
+                b"Resources" => has_resources = true,
                 _ => {}
             }
             entries.push((key.clone(), value.clone()));
@@ -576,30 +572,27 @@ fn build_emitted_page_dict(
     }
 
     if !has_type {
-        entries.insert(0, ("Type".to_owned(), PdfValue::Name("Page".to_owned())));
+        entries.insert(0, (b"Type".to_vec(), PdfValue::Name(b"Page".to_vec())));
     }
     if !has_media_box {
         if let Some(media_box) = &inherited.media_box {
-            entries.push(("MediaBox".to_owned(), media_box.clone()));
+            entries.push((b"MediaBox".to_vec(), media_box.clone()));
         }
     }
     if !has_crop_box {
         if let Some(crop_box) = &inherited.crop_box {
-            entries.push(("CropBox".to_owned(), crop_box.clone()));
+            entries.push((b"CropBox".to_vec(), crop_box.clone()));
         }
     }
     if !has_resources {
         if let Some(resources) = &inherited.resources {
-            entries.push(("Resources".to_owned(), resources.clone()));
+            entries.push((b"Resources".to_vec(), resources.clone()));
         }
     }
 
     let final_rotation = normalize_rotation(i64::from(current_rotation) + i64::from(rotate_delta));
     if final_rotation != 0 {
-        entries.push((
-            "Rotate".to_owned(),
-            PdfValue::Int(i64::from(final_rotation)),
-        ));
+        entries.push((b"Rotate".to_vec(), PdfValue::Int(i64::from(final_rotation))));
     }
     PdfValue::Dict(entries)
 }
@@ -619,7 +612,7 @@ fn build_output_info_dict(
             for (key, value) in info_dict {
                 if matches!(value, PdfValue::Str(_)) {
                     text.push(' ');
-                    serialize_pdf_value_ascii(&PdfValue::Name(key.clone()), &empty_map, &mut text);
+                    write_pdf_name_ascii(key, &mut text);
                     text.push(' ');
                     serialize_pdf_value_ascii(value, &empty_map, &mut text);
                     count += 1;
@@ -671,11 +664,11 @@ fn serialize_page_dict_with_parent(
     let _ = write!(output, " /Parent {pages_id} 0 R");
     if let Some(entries) = page_dict.as_dict() {
         for (key, value) in entries {
-            if key == "Parent" {
+            if key.as_slice() == b"Parent" {
                 continue;
             }
             output.push(' ');
-            serialize_pdf_value_ascii(&PdfValue::Name(key.clone()), object_remap, output);
+            write_pdf_name_ascii(key, output);
             output.push(' ');
             serialize_pdf_value_ascii(value, object_remap, output);
         }
@@ -693,11 +686,11 @@ fn serialize_stream_dict_with_length(
     output.push_str("<<");
     if let Some(entries) = dict.as_dict() {
         for (key, value) in entries {
-            if key == "Length" {
+            if key.as_slice() == b"Length" {
                 continue;
             }
             output.push(' ');
-            serialize_pdf_value_ascii(&PdfValue::Name(key.clone()), object_remap, output);
+            write_pdf_name_ascii(key, output);
             output.push(' ');
             serialize_pdf_value_ascii(value, object_remap, output);
         }
@@ -1264,6 +1257,69 @@ mod tests {
         assert_eq!(
             plan_pdf_transform_bytes(&big_page_pdf, &oversized_request),
             Err(PdfTransformError::PlanTooLarge)
+        );
+    }
+
+    #[test]
+    fn plan_pdf_transform_preserves_non_utf8_names_and_indirect_info_entries() {
+        let mut source = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        let objects: &[&[u8]] = &[
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /Font#E9 4 0 R >> >> >>\nendobj\n",
+            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Font#E9 >>\nendobj\n",
+            b"5 0 obj\n<< /Title 6 0 R /Author 7 0 R >>\nendobj\n",
+            b"6 0 obj\n(Indirect Info Title)\nendobj\n",
+            b"7 0 obj\n(Indirect Info Author)\nendobj\n",
+        ];
+        for object in objects {
+            offsets.push(source.len());
+            source.extend_from_slice(object);
+        }
+        let xref_offset = source.len();
+        source.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+        for offset in offsets {
+            source.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        source.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 8 /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let inspected = inspect_pdf_bytes(&source);
+        assert!(inspected.is_valid_pdf);
+        assert_eq!(inspected.info.title.as_deref(), Some("Indirect Info Title"));
+        assert_eq!(
+            inspected.info.author.as_deref(),
+            Some("Indirect Info Author")
+        );
+
+        let request = PdfTransformRequest {
+            metadata: MetadataTransform::Keep,
+            pages: vec![PageTransformSpec {
+                page: 1,
+                rotate_delta: 0,
+            }],
+        };
+        let plan = plan_pdf_transform_bytes(&source, &request).expect("transform plan");
+        let assembled = assemble_plan(&source, &plan);
+        let assembled_text = String::from_utf8_lossy(&assembled);
+        assert!(assembled_text.contains("/Font << /Font#E9 "));
+        assert!(assembled_text.contains("/BaseFont /Font#E9"));
+        assert!(!assembled_text.contains("#EF#BF#BD"));
+
+        let reinspected = inspect_pdf_bytes(&assembled);
+        assert!(reinspected.is_valid_pdf);
+        assert_eq!(
+            reinspected.info.title.as_deref(),
+            Some("Indirect Info Title")
+        );
+        assert_eq!(
+            reinspected.info.author.as_deref(),
+            Some("Indirect Info Author")
         );
     }
 }

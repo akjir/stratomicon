@@ -9,20 +9,41 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp as mountShellApp } from "../../frontend/app.js";
+import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import * as appBasePluginModule from "../../plugins/core/app-docs/ui/app-docs.js";
-import { createWorkspaceRuntime } from "../../plugins/core/app-docs/ui/app_docs_runtime.js";
+import {
+    DEFAULT_HISTORY_CONFIG,
+    MAX_REMOTE_ENTITY_BLOCKS_CACHE,
+    createWorkspaceRuntime,
+    getCachedRemoteEntityBlocks,
+    logDocsDiagnostic,
+    setCachedRemoteEntityBlocks,
+} from "../../plugins/core/app-docs/ui/app_docs_runtime.js";
 import { commitCatalogDeltaUi } from "../../plugins/core/app-docs/ui/catalog_store.js";
+import { createConflictController } from "../../plugins/core/app-docs/ui/conflict_controller.js";
 import { registerCoreEventHandlers } from "../../plugins/core/app-docs/ui/core_event_handlers.js";
 import { attachPaneToDocument } from "../../plugins/core/app-docs/ui/document_pane_sync.js";
+import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "../../plugins/core/app-docs/ui/document_state_machine.js";
+import { buildEditorSettingsDom } from "../../plugins/core/app-docs/ui/editor_settings_view.js";
 import { renderFileTree } from "../../plugins/core/app-docs/ui/explorer_tree_controller.js";
-import { scheduleReactiveSync } from "../../plugins/core/app-docs/ui/external_conflict_sync.js";
+import {
+    refreshActiveEntityLinks,
+    scheduleReactiveSync,
+} from "../../plugins/core/app-docs/ui/external_conflict_sync.js";
+import { copyFolderToFolder } from "../../plugins/core/app-docs/ui/file_actions.js";
+import { openVaultFileByPath } from "../../plugins/core/app-docs/ui/pane_loader.js";
 import { createReactiveSyncController } from "../../plugins/core/app-docs/ui/reactive_sync.js";
 import {
     scrollToBlock,
     syncRightPanelViews,
     syncSearchFilters,
 } from "../../plugins/core/app-docs/ui/search_inspector_controller.js";
-import { syncWindowShellMeta } from "../../plugins/core/app-docs/ui/window_controller.js";
+import { applyTemplateQuickById } from "../../plugins/core/app-docs/ui/template_apply_flow.js";
+import {
+    syncWindowShellHeaderActions,
+    syncWindowShellMeta,
+} from "../../plugins/core/app-docs/ui/window_controller.js";
+import { buildViewportDom } from "../../plugins/core/app-docs/ui/workspace_dom.js";
 import {
     createWorkspaceState,
     ensureWindowPane,
@@ -1957,4 +1978,575 @@ test("non-.nom file context menu, middle-click, Quick Switcher Ctrl+Enter open n
     } finally {
         app.dispose();
     }
+});
+
+test("hidden tile visibility defers getEntity refreshes until visible, activate().trimMemory() clears caches & forwards to custom blocks, and remoteEntityBlocksCache enforces LRU + eviction", async (t) => {
+    // 1. LRU bound (64) and recency promotion on remoteEntityBlocksCache.
+    const lruCache = new Map();
+    assert.equal(MAX_REMOTE_ENTITY_BLOCKS_CACHE, 64);
+    for (let index = 0; index < MAX_REMOTE_ENTITY_BLOCKS_CACHE; index += 1) {
+        setCachedRemoteEntityBlocks(lruCache, `ent-${index}`, [{ directive: "text", id: `b${index}` }]);
+    }
+    assert.equal(lruCache.size, 64);
+    // Touch ent-0 so ent-1 becomes the least recently used entry.
+    assert.equal(getCachedRemoteEntityBlocks(lruCache, "ent-0")?.[0]?.id, "b0");
+    setCachedRemoteEntityBlocks(lruCache, "ent-64", [{ directive: "text", id: "b64" }]);
+    assert.equal(lruCache.size, 64);
+    assert.equal(getCachedRemoteEntityBlocks(lruCache, "ent-1"), null, "LRU entry ent-1 must evict at >64");
+    assert.equal(getCachedRemoteEntityBlocks(lruCache, "ent-0")?.[0]?.id, "b0", "touched ent-0 must stay cached");
+
+    // 2. Hidden pane defers getEntity in refreshActiveEntityLinks and flushes once when visible again.
+    const doc = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    let getEntityCalls = 0;
+    const transport = {
+        ...baseTransport,
+        async getEntity(entityId) {
+            getEntityCalls += 1;
+            return baseTransport.getEntity(entityId);
+        },
+    };
+    const app = mountApp({ documentObject: doc, transport });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks();
+
+    const firstWin = doc.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+    const contentHost = firstWin?.querySelector(".tile-window-surface") ?? null;
+    assert.equal(Boolean(contentHost), true);
+
+    const callsBeforeHidden = getEntityCalls;
+    contentHost.dispatchEvent({ bubbles: true, detail: { hidden: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+
+    // Emit external entity update on a DIFFERENT entity to trigger refreshActiveEntityLinks.
+    const pane = createWorkspacePaneRuntime("win-hidden-unit");
+    pane.isTileHidden = true;
+    pane.activeDetail = await baseTransport.getEntity(WELCOME_ENTITY_ID);
+    let unitGetEntityCount = 0;
+    let unitRightPanelSyncs = 0;
+    const unitRuntime = /** @type {any} */ ({
+        disposed: false,
+        getPane: () => pane,
+        getVisiblePanes: () => [pane],
+        state: {
+            inFlightSavePromise: null,
+            remoteEntityBlocksCache: new Map([["e1", [{ id: "b1" }]]]),
+            vaultGeneration: 1,
+        },
+        transport: {
+            async getEntity() {
+                unitGetEntityCount += 1;
+                return pane.activeDetail;
+            },
+        },
+    });
+    const unitControllers = /** @type {any} */ ({
+        explorer: {
+            syncRightPanelViews() {
+                unitRightPanelSyncs += 1;
+            },
+        },
+    });
+    await refreshActiveEntityLinks(unitRuntime, unitControllers);
+    assert.equal(unitGetEntityCount, 0, "hidden pane must defer getEntity during refreshActiveEntityLinks");
+    assert.equal(pane.pendingHiddenLinksRefresh, true, "hidden pane must record pendingHiddenLinksRefresh");
+    assert.equal(unitRightPanelSyncs, 0);
+
+    pane.isTileHidden = false;
+    await refreshActiveEntityLinks(unitRuntime, unitControllers, pane.paneId);
+    assert.equal(unitGetEntityCount, 1, "restored visible pane must flush deferred getEntity once");
+    assert.equal(pane.pendingHiddenLinksRefresh, false);
+    assert.equal(unitRightPanelSyncs, 1);
+    assert.equal(getEntityCalls, callsBeforeHidden);
+
+    // 3. Direct activate() check: trimMemory() clears hover-preview cache, remoteEntityBlocksCache,
+    //    calls thumbnails.trimMemory(), forwards to mounted custom block elements, and applyVaultSnapshot clears cache.
+    const eventListeners = new Map();
+    const registeredWindowTypes = new Map();
+    let thumbnailsTrimmed = 0;
+    let blockTrimCalls = 0;
+    let hostTrimCalls = 0;
+    const fakeTransport = createFakeTransport();
+    const mockShell = /** @type {any} */ ({
+        clipboard: {
+            registerAction: () => () => {},
+            resolvePasteMenuSync: () => [],
+        },
+        createIcon: () => doc.createElement("span"),
+        emit: () => {},
+        focusWindow: () => {},
+        getFocusedWindowId: () => "win-trim-1",
+        getVaultSnapshot: () => null,
+        isContextMenuOpen: () => false,
+        isModalOpen: () => false,
+        isNodeInContextMenu: () => false,
+        mountDrawerSlot: () => () => {},
+        mountSettingsSlot: () => () => {},
+        mountSlot: () => () => {},
+        mountWindowSlot: () => () => {},
+        notify: () => {},
+        on: (topic, handler) => {
+            if (!eventListeners.has(topic)) {
+                eventListeners.set(topic, new Set());
+            }
+            eventListeners.get(topic).add(handler);
+            return () => eventListeners.get(topic)?.delete(handler);
+        },
+        registerCommand: () => () => {},
+        registerDrawerView: () => () => {},
+        registerSettingsPanel: () => () => {},
+        registerWindowType: (typeId, def) => {
+            registeredWindowTypes.set(typeId, def);
+            return () => registeredWindowTypes.delete(typeId);
+        },
+        showContextMenu: () => {},
+        showDialog: () => ({ close() {} }),
+    });
+    const activation = appBasePluginModule.activate(
+        /** @type {any} */ ({
+            documentObject: doc,
+            files: null,
+            globalObject: { addEventListener() {}, innerHeight: 800, innerWidth: 1200, removeEventListener() {} },
+            log: { error() {}, info() {}, warn() {} },
+            plugin: { id: "app-docs" },
+            shell: mockShell,
+            thumbnails: {
+                bindImage: () => ({ dispose() {} }),
+                invalidateFile: () => {},
+                trimMemory: () => {
+                    thumbnailsTrimmed += 1;
+                },
+            },
+            transport: fakeTransport,
+            ui: STRATOMICON_UI,
+        })
+    );
+    t.after(() => activation.dispose());
+    assert.equal(typeof activation.trimMemory, "function", "activate() must return trimMemory()");
+
+    // Verify mounted custom block trimMemory forwarding through display_view + activate().trimMemory().
+    const { renderDisplayWorkspace } = await import("../../plugins/core/app-docs/ui/display_view.js");
+    const blocksContainer = doc.createElement("div");
+    const titleContainer = doc.createElement("div");
+    const blockMountEl = doc.createElement("div");
+    /** @type {any} */ (blockMountEl).trimMemory = () => {
+        blockTrimCalls += 1;
+    };
+    const welcomeDetailForTrim = await fakeTransport.getEntity(WELCOME_ENTITY_ID);
+    const displayView = renderDisplayWorkspace(
+        { blocksContainer, titleContainer },
+        welcomeDetailForTrim,
+        welcomeDetailForTrim.file,
+        /** @type {any} */ ({
+            editingTarget: null,
+            highlightedBlockId: null,
+            nomViews: {
+                resolveBlockHandler: () => ({ pluginId: "test-media" }),
+                resolveEntityHandler: () => null,
+                async mountBlockView() {
+                    return {
+                        dispose() {},
+                        element: blockMountEl,
+                        trimMemory() {
+                            hostTrimCalls += 1;
+                        },
+                    };
+                },
+            },
+            readOnly: true,
+        }),
+        new Map(),
+        /** @type {any} */ ({
+            onNavigateLink: () => {},
+        })
+    );
+    await displayView.ready;
+    displayView.trimMemory();
+    assert.equal(blockTrimCalls >= 1, true, "displayView.trimMemory must forward to mounted block element trimMemory()");
+    assert.equal(hostTrimCalls >= 1, true, "displayView.trimMemory must forward to mounted handle trimMemory()");
+    displayView.dispose();
+
+    activation.trimMemory();
+    assert.equal(thumbnailsTrimmed, 1, "activate().trimMemory() must forward to context.thumbnails.trimMemory()");
+
+    // 4. applyVaultSnapshot and core:entity:updated / core:entity:deleted evict remoteEntityBlocksCache.
+    const cacheRuntime = createWorkspaceRuntime(
+        /** @type {any} */ ({
+            documentObject: doc,
+            globalObject: { addEventListener() {}, innerHeight: 800, innerWidth: 1200, removeEventListener() {} },
+            plugin: { id: "app-docs" },
+            shell: mockShell,
+            transport: fakeTransport,
+        })
+    );
+    setCachedRemoteEntityBlocks(cacheRuntime.remoteEntityBlocksCache, WELCOME_ENTITY_ID, [{ id: "b1" }]);
+    setCachedRemoteEntityBlocks(cacheRuntime.remoteEntityBlocksCache, CORE_DESIGN_ENTITY_ID, [{ id: "b2" }]);
+    const noopControllers = /** @type {any} */ ({
+        conflict: { closeActiveDialog() {}, refreshSyncConflicts: async () => {}, syncIndicators() {} },
+        explorer: {
+            applySearchAndFilter: async () => {},
+            closeQuickSwitcher() {},
+            rebuildLookupAndSelectors() {},
+            renderFileTree() {},
+            syncRightPanelViews() {},
+            syncSearchFilters() {},
+        },
+        inline: { clearPendingInlineBlur() {} },
+        navigation: {
+            loadActiveViewFromBackend: async () => {},
+            refreshHistoryButtons() {},
+            syncWindowShellMeta() {},
+        },
+        reactive: {
+            applyVaultSnapshot: async () => {},
+            clearReactiveRefreshTimer() {},
+            hideExternalChangeBanner() {},
+        },
+        renderer: { renderActiveWorkspace() {} },
+        save: {
+            applyEditorConfig() {},
+            clearAutoSaveTimer() {},
+            clearRawValidationTimer() {},
+            refreshActiveSchema: async () => {},
+            refreshEditorConfig: async () => {},
+            refreshHistoryConfig: async () => {},
+            setNotice() {},
+        },
+    });
+    const cacheDisposers = [];
+    registerCoreEventHandlers(cacheRuntime, noopControllers, cacheDisposers);
+    t.after(() => {
+        for (const fn of cacheDisposers) {
+            fn();
+        }
+    });
+    for (const handler of eventListeners.get("core:entity:updated") ?? []) {
+        handler({
+            event: { entityId: WELCOME_ENTITY_ID, relativePath: "Welcome.nom", revision: "rev-2", type: "entity_updated" },
+            source: "mcp",
+        });
+    }
+    assert.equal(
+        cacheRuntime.remoteEntityBlocksCache.has(WELCOME_ENTITY_ID),
+        false,
+        "core:entity:updated must evict entityId from remoteEntityBlocksCache"
+    );
+    assert.equal(
+        cacheRuntime.remoteEntityBlocksCache.has(CORE_DESIGN_ENTITY_ID),
+        true,
+        "core:entity:updated must not evict unrelated cached entities"
+    );
+
+    const cacheReactive = createReactiveSyncController(cacheRuntime, noopControllers);
+    await cacheReactive.applyVaultSnapshot({
+        entities: [],
+        files: [],
+        folders: [],
+        stats: { blockCount: 0, brokenLinkCount: 0, entityCount: 0, entityCountsByDirective: {}, linkCount: 0 },
+        vaultPath: "/tmp/vault-b",
+    });
+    assert.equal(
+        cacheRuntime.remoteEntityBlocksCache.size,
+        0,
+        "applyVaultSnapshot (Vault A -> Vault B) must clear remoteEntityBlocksCache completely"
+    );
+    cacheReactive.clearReactiveRefreshTimer();
+});
+
+test("DEFAULT_HISTORY_CONFIG matches Rust defaults (30d, 50 entries, 64 MiB), editor_settings_view renders via context.ui.components, and header actions fall back gracefully without windowShell", () => {
+    assert.deepEqual(DEFAULT_HISTORY_CONFIG, {
+        enabled: true,
+        maxAgeDays: 30,
+        maxEntriesPerDocument: 50,
+        maxTotalBytes: 64 * 1024 * 1024,
+    });
+
+    const doc = createMockDocumentFromIndexHtml();
+    const ui = STRATOMICON_UI;
+    const host = doc.createElement("div");
+    const dom = buildEditorSettingsDom(doc, ui);
+    host.appendChild(dom.fragment);
+
+    assert.equal(host.querySelectorAll(".skit-section").length >= 3, true, "must use createSection");
+    assert.equal(host.querySelectorAll(".skit-toggle").length >= 4, true, "must use createToggle");
+    assert.equal(host.querySelectorAll(".skit-field").length >= 7, true, "must use createField");
+    assert.equal(host.querySelectorAll(".skit-input").length >= 3, true, "must use createInput");
+    assert.equal(host.querySelectorAll(".skit-select").length >= 1, true, "must use createSelect");
+    assert.equal(host.querySelectorAll(".skit-badge").length >= 2, true, "must use createBadge");
+    assert.equal(dom.historyAgeDaysInput.value, "30");
+    assert.equal(dom.historyMaxEntriesInput.value, "50");
+    assert.equal(dom.historyMaxTotalMbInput.value, "64");
+    assert.equal(dom.autoFormatCheckbox.id, "settings-editor-auto-format");
+    assert.equal(dom.autoFormatCheckbox.checked, true);
+
+    // Clicking the skit-toggle button updates .checked and emits change cleanly.
+    let changeEvents = 0;
+    dom.autoFormatCheckbox.addEventListener("change", () => {
+        changeEvents += 1;
+    });
+    dom.autoFormatCheckbox.dispatchEvent({ type: "click" });
+    assert.equal(dom.autoFormatCheckbox.checked, false);
+    assert.equal(changeEvents, 1);
+
+    // Standalone header actions fallback when windowShell is absent must keep nav/pane actions visible in-pane.
+    const standalonePane = createWorkspacePaneRuntime("win-standalone");
+    standalonePane.viewport = buildViewportDom(
+        doc,
+        doc.createElement("div"),
+        () => doc.createElement("span"),
+        "win-standalone"
+    );
+    standalonePane.windowShell = null;
+    syncWindowShellHeaderActions(standalonePane);
+    assert.equal(standalonePane.headerActionsPromoted, false);
+    assert.equal(standalonePane.viewport.historyGroup.hidden, false);
+    assert.equal(standalonePane.viewport.viewHeaderPaneActions.hidden, false);
+    assert.equal(standalonePane.viewport.viewHeader.classList.contains("view-header-promoted"), false);
+});
+
+test("logDocsDiagnostic and catch paths emit structured secret-free diagnostics for load, file action, conflict, external reload, and template apply failures", async () => {
+    const capturedLogs = [];
+    const mockLog = {
+        error(event, meta, message) {
+            capturedLogs.push({ event, level: "error", message, meta });
+        },
+        info(event, meta, message) {
+            capturedLogs.push({ event, level: "info", message, meta });
+        },
+        warn(event, meta, message) {
+            capturedLogs.push({ event, level: "warn", message, meta });
+        },
+    };
+
+    // 1. Direct secret redaction + allowlist check on logDocsDiagnostic.
+    const baseRuntime = /** @type {any} */ ({
+        disposed: false,
+        log: mockLog,
+        state: {
+            allEntities: [],
+            collapsedFolders: new Set(),
+            entityLookup: new Map(),
+            entityPathLookup: new Map(),
+            entityRevisions: new Map(),
+            vaultFiles: [],
+            vaultFolders: [],
+            vaultGeneration: 1,
+        },
+    });
+    logDocsDiagnostic(
+        baseRuntime,
+        "error",
+        "docs.unit_probe",
+        new Error("Authorization: Bearer super-secret-token\nfailed"),
+        {
+            action: "probe",
+            body: "PRIVATE DOCUMENT CONTENT MUST NOT APPEAR",
+            entityId: WELCOME_ENTITY_ID,
+            password: "never-log-password",
+            relativePath: "notes/Secret.nom",
+        }
+    );
+    assert.equal(capturedLogs.length, 1);
+    assert.equal(capturedLogs[0].event, "docs.unit_probe");
+    assert.equal(capturedLogs[0].meta.entityId, WELCOME_ENTITY_ID);
+    assert.equal(capturedLogs[0].meta.action, "probe");
+    assert.equal("body" in capturedLogs[0].meta, false, "unallowlisted body field must be stripped");
+    assert.equal("password" in capturedLogs[0].meta, false, "unallowlisted password field must be stripped");
+    assert.equal(
+        String(capturedLogs[0].meta.errorMessage).includes("super-secret-token"),
+        false,
+        "Bearer tokens must be redacted from errorMessage"
+    );
+
+    const noopControllers = /** @type {any} */ ({
+        explorer: {
+            rebuildLookupAndSelectors() {},
+            renderFileTree() {},
+            syncRightPanelViews() {},
+        },
+        navigation: {
+            openEntityInNewWindow() {},
+            syncWindowShellMeta() {},
+        },
+        reactive: { hideExternalChangeBanner() {} },
+        renderer: {
+            disposeActiveDisplayView() {},
+            renderActiveVaultFilePane() {},
+            renderActiveWorkspace() {},
+        },
+        save: {
+            clearAutoSaveTimer() {},
+            clearRawValidationTimer() {},
+            ensureActiveChangesSaved: async () => true,
+            refreshCatalogAndStats: async () => {},
+            saveStructuredEntity: async () => {
+                throw new Error("Template save exploded");
+            },
+            setNotice() {},
+        },
+    });
+
+    // 2. pane_loader.js -> docs.load_failed
+    const loaderPane = createWorkspacePaneRuntime("win-log-1");
+    const loaderRuntime = /** @type {any} */ ({
+        ...baseRuntime,
+        autocomplete: { close() {} },
+        getPane: () => loaderPane,
+        shell: { focusWindow() {}, openVaultFile: async () => false },
+        transport: {
+            openVaultFile: async () => {
+                throw new Error("Disk read failed");
+            },
+        },
+        windows: new Map([["win-log-1", loaderPane]]),
+    });
+    await openVaultFileByPath(loaderRuntime, noopControllers, "notes/Broken.nom", { paneId: "win-log-1" });
+    assert.equal(
+        capturedLogs.some((entry) => entry.event === "docs.load_failed"),
+        true,
+        "pane_loader catch must emit docs.load_failed"
+    );
+
+    // 3. file_actions.js -> docs.file_action_failed
+    const fileActionRuntime = /** @type {any} */ ({
+        ...baseRuntime,
+        filesApi: {
+            copyFolder: async () => {
+                throw new Error("Permission denied");
+            },
+        },
+        state: {
+            ...baseRuntime.state,
+            isCommittingRename: false,
+            vaultFolders: ["protected"],
+        },
+    });
+    const copiedFolder = await copyFolderToFolder(fileActionRuntime, noopControllers, "protected", "");
+    assert.equal(copiedFolder, false);
+    assert.equal(
+        capturedLogs.some((entry) => entry.event === "docs.file_action_failed"),
+        true,
+        "file_actions catch must emit docs.file_action_failed"
+    );
+
+    // 4. conflict_controller.js -> docs.conflict_failed
+    const conflictDoc = /** @type {any} */ ({
+        key: `entity:${WELCOME_ENTITY_ID}`,
+        loadSeq: 0,
+        state: {
+            entityId: WELCOME_ENTITY_ID,
+            kind: "nom_entity",
+            relativePath: "Welcome.nom",
+        },
+        status: DOCUMENT_STATES.CLEAN,
+        transition(event) {
+            if (
+                event.type === DOCUMENT_EVENTS.RELOAD_REQUESTED ||
+                event.type === DOCUMENT_EVENTS.DISCARD_REQUESTED
+            ) {
+                conflictDoc.status = DOCUMENT_STATES.LOADING;
+                conflictDoc.loadSeq = 1;
+            }
+            return { accepted: true, loadSeq: 1 };
+        },
+    });
+    loaderPane.document = conflictDoc;
+    const conflictRuntime = /** @type {any} */ ({
+        ...baseRuntime,
+        documentStore: {
+            listActive: () => [conflictDoc],
+        },
+        getPane: () => loaderPane,
+        getVisiblePanes: () => [loaderPane],
+        shell: { showDialog: () => ({ close() {} }) },
+        state: {
+            ...baseRuntime.state,
+            inFlightSavePromise: null,
+            syncConflictCount: 0,
+        },
+        transport: {
+            getEntity: async () => {
+                throw new Error("Conflict reload failed");
+            },
+        },
+    });
+    const conflictCtrl = createConflictController(conflictRuntime, noopControllers);
+    await conflictCtrl.handleSyncConflictResolved({
+        entityId: WELCOME_ENTITY_ID,
+        relativePath: "Welcome.nom",
+        remainingConflictCount: 0,
+        revision: "rev-resolved-2",
+    });
+    assert.equal(
+        capturedLogs.some((entry) => entry.event === "docs.conflict_failed"),
+        true,
+        "conflict_controller catch must emit docs.conflict_failed"
+    );
+
+    // 5. external_conflict_sync.js -> docs.external_reload_failed
+    loaderPane.activeDetail = /** @type {any} */ ({
+        file: { entity: { id: WELCOME_ENTITY_ID } },
+        relativePath: "Welcome.nom",
+        revision: "rev-1",
+    });
+    const externalRuntime = /** @type {any} */ ({
+        ...baseRuntime,
+        getPane: () => loaderPane,
+        getVisiblePanes: () => [loaderPane],
+        state: {
+            ...baseRuntime.state,
+            inFlightSavePromise: null,
+        },
+        transport: {
+            getEntity: async () => {
+                throw new Error("Link refresh IPC failed");
+            },
+        },
+    });
+    await refreshActiveEntityLinks(externalRuntime, noopControllers);
+    assert.equal(
+        capturedLogs.some((entry) => entry.event === "docs.external_reload_failed"),
+        true,
+        "external_conflict_sync catch must emit docs.external_reload_failed"
+    );
+
+    // 6. template_apply_flow.js -> docs.template_apply_failed
+    const templatePane = createWorkspacePaneRuntime("win-tpl-1");
+    templatePane.activeDetail = /** @type {any} */ ({
+        file: {
+            deleted: [],
+            entity: {
+                blocks: [],
+                directive: "document",
+                fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                id: WELCOME_ENTITY_ID,
+                modified: "2026-12-30T00:00:00Z",
+            },
+            nomVersion: "1.0.0",
+        },
+        relativePath: "Welcome.nom",
+        revision: "rev-1",
+    });
+    const templateRuntime = /** @type {any} */ ({
+        ...baseRuntime,
+        getPane: () => templatePane,
+        transport: {
+            getEntity: async () => {
+                throw new Error("Template load failed");
+            },
+        },
+        windows: new Map([["win-tpl-1", templatePane]]),
+    });
+    await applyTemplateQuickById(
+        templateRuntime,
+        noopControllers,
+        TASK_TEMPLATE_ENTITY_ID,
+        "win-tpl-1"
+    );
+    assert.equal(
+        capturedLogs.some((entry) => entry.event === "docs.template_apply_failed"),
+        true,
+        "template_apply_flow catch must emit docs.template_apply_failed"
+    );
 });

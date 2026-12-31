@@ -25,6 +25,9 @@ pub const MAX_PLUGIN_ASSET_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum permitted non-`.nom` binary vault file size read into memory (32 MiB).
 pub const MAX_VAULT_BINARY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum permitted non-`.nom` regular file size imported via chunked vault streaming (2 GiB).
+pub const MAX_VAULT_STREAM_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Maximum number of vault file entries returned in one paginated `list_vault_files_page` response.
 pub const MAX_VAULT_FILES_PAGE_LIMIT: usize = 1_000;
 

@@ -38,6 +38,7 @@ import { createShellClipboardController } from "./clipboard.js";
 import { createShellCommandRegistry } from "./command_registry.js";
 import { createShellContextMenuHost } from "./context_menu_host.js";
 import { createShellDataTransferController } from "./data_transfer.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 import {
     advanceVaultTransitionGeneration,
     createInitialShellState,
@@ -350,6 +351,16 @@ export function createShellHost(options) {
                     dragController?.isDragging?.() ||
                     dataTransferController?.isDragging?.()
             ),
+        onBeforeCloseError: (windowId, pluginId, error) => {
+            logShellDiagnostic(
+                state,
+                "warn",
+                "plugin",
+                "shell.window.before_close_guard_failed",
+                { error: formatShellError(error), pluginId, windowId },
+                null
+            );
+        },
         onFocusWindow: (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: false }),
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
         onRegisterClipboardTarget: (windowId, pluginId, spec) =>

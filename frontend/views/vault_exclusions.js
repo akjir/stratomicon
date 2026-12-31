@@ -9,6 +9,12 @@
  */
 
 import { createShellIcon } from "../shared/icons.js";
+import {
+    createBadge,
+    createButton,
+    createCard,
+    createTextarea,
+} from "../stratomicon-ui/components.js";
 
 export const MAX_VAULT_EXCLUSION_PATTERNS = 64;
 export const MAX_VAULT_EXCLUSION_PATTERN_BYTES = 512;
@@ -17,63 +23,6 @@ const BIDI_CONTROL_PATTERN = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const UTF8_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
-
-/**
- * Normalizes a raw `core.excluded_paths` config value (`string[]` or single `string`) to a clean
- * string array without mutating the source value.
- * @param {unknown} rawValue Raw config option value.
- * @returns {Array<string>}
- */
-export function normalizeVaultExclusionList(rawValue) {
-    if (Array.isArray(rawValue)) {
-        return rawValue
-            .filter((item) => typeof item === "string")
-            .map((item) => item.trim())
-            .filter((item) => item.length > 0);
-    }
-    if (typeof rawValue === "string") {
-        const trimmed = rawValue.trim();
-        return trimmed.length > 0 ? [trimmed] : [];
-    }
-    return [];
-}
-
-/**
- * Parses newline-separated vault exclusion rules from a `<textarea>` string.
- * @param {string} rawText Raw multiline editor text.
- * @returns {Array<string>}
- */
-export function parseVaultExclusionLines(rawText) {
-    if (typeof rawText !== "string" || rawText.length === 0) {
-        return [];
-    }
-    return rawText
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-}
-
-/**
- * Validates parsed exclusion patterns against `stratomicon-library::is_valid_path_exclusion_pattern`
- * bounds and path-safety rules, returning `null` when valid or a concise Sentence-case message.
- * @param {Array<string>} patterns Parsed exclusion rules.
- * @returns {string | null}
- */
-export function validateVaultExclusionPatterns(patterns) {
-    if (!Array.isArray(patterns)) {
-        return "Exclusion rules must be a list of relative paths.";
-    }
-    if (patterns.length > MAX_VAULT_EXCLUSION_PATTERNS) {
-        return `Use at most ${MAX_VAULT_EXCLUSION_PATTERNS} exclusion rules.`;
-    }
-    for (const pattern of patterns) {
-        const error = validateSingleExclusionPattern(pattern);
-        if (error !== null) {
-            return error;
-        }
-    }
-    return null;
-}
 
 /**
  * Creates the compact collapsible Excluded vault paths section for `Settings -> File handling`.
@@ -95,9 +44,6 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
     section.className = "file-handling-section vault-exclusions-section";
     section.setAttribute("data-section", "vault-exclusions");
 
-    const panel = documentObject.createElement("div");
-    panel.className = "file-handling-panel vault-exclusions-panel";
-
     const toggleButton = documentObject.createElement("button");
     toggleButton.type = "button";
     toggleButton.className = "vault-exclusions-toggle";
@@ -115,18 +61,20 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
     const titleLabel = documentObject.createElement("span");
     titleLabel.className = "vault-exclusions-title";
     titleLabel.textContent = "Excluded vault paths";
-    const scopeBadge = documentObject.createElement("span");
-    scopeBadge.className = "settings-scope-badge";
-    scopeBadge.setAttribute("data-settings-scope-badge", "vault_shared");
-    scopeBadge.textContent = "Synced with vault";
+    const scopeBadge = createBadge(documentObject, {
+        attrs: { "data-settings-scope-badge": "vault_shared" },
+        className: "settings-scope-badge",
+        label: "Synced with vault",
+        tone: "accent",
+    });
     titleGroup.append(chevronIcon, titleLabel, scopeBadge);
 
-    const badge = documentObject.createElement("span");
-    badge.className = "vault-exclusions-badge";
-    badge.textContent = "None";
+    const badge = createBadge(documentObject, {
+        className: "vault-exclusions-badge",
+        label: "None",
+    });
 
     toggleButton.append(titleGroup, badge);
-    panel.appendChild(toggleButton);
 
     const body = documentObject.createElement("div");
     body.id = "vault-exclusions-body";
@@ -139,13 +87,17 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
         "One vault-relative path or glob per line (for example Agents/, AGENTS.md, Notizen/). Excluded paths stay hidden from File Explorer, search, WebDAV sync, and MCP.";
     body.appendChild(helpText);
 
-    const textarea = documentObject.createElement("textarea");
-    textarea.className = "vault-exclusions-input";
-    textarea.rows = 4;
-    textarea.setAttribute("spellcheck", "false");
-    textarea.setAttribute("placeholder", "Agents/\nAGENTS.md\nNotizen/");
-    textarea.setAttribute("aria-label", "Excluded vault paths");
-    textarea.setAttribute("data-action", "vault-excluded-paths-input");
+    const textarea = createTextarea(documentObject, {
+        ariaLabel: "Excluded vault paths",
+        attrs: {
+            "data-action": "vault-excluded-paths-input",
+            spellcheck: "false",
+        },
+        className: "vault-exclusions-input",
+        mono: true,
+        placeholder: "Agents/\nAGENTS.md\nNotizen/",
+        rows: 4,
+    });
     body.appendChild(textarea);
 
     const footer = documentObject.createElement("div");
@@ -155,15 +107,23 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
     statusNote.className = "muted-note vault-exclusions-status";
     footer.appendChild(statusNote);
 
-    const saveButton = documentObject.createElement("button");
-    saveButton.type = "button";
-    saveButton.className = "btn btn-primary vault-exclusions-save";
-    saveButton.setAttribute("data-action", "save-vault-excluded-paths");
-    saveButton.textContent = "Save";
+    const saveButton = createButton(documentObject, {
+        attrs: { "data-action": "save-vault-excluded-paths" },
+        className: "btn btn-primary btn-xs vault-exclusions-save",
+        label: "Save",
+        size: "xs",
+        variant: "primary",
+    });
+    const saveButtonLabel = saveButton.querySelector("span");
     footer.appendChild(saveButton);
 
     body.appendChild(footer);
-    panel.appendChild(body);
+
+    const panel = createCard(documentObject, {
+        children: [toggleButton, body],
+        className: "file-handling-panel vault-exclusions-panel",
+        padding: "none",
+    });
     section.appendChild(panel);
 
     const localState = {
@@ -218,7 +178,12 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
             localState.isSaving ||
             validationError !== null ||
             !localState.isDirty;
-        saveButton.textContent = localState.isSaving ? "Saving..." : "Save";
+        const nextSaveLabel = localState.isSaving ? "Saving..." : "Save";
+        if (saveButtonLabel !== null) {
+            saveButtonLabel.textContent = nextSaveLabel;
+        } else {
+            saveButton.textContent = nextSaveLabel;
+        }
     };
 
     toggleButton.addEventListener("click", () => {
@@ -285,6 +250,63 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
 
     syncControls();
     return { element: section, sync };
+}
+
+/**
+ * Normalizes a raw `core.excluded_paths` config value (`string[]` or single `string`) to a clean
+ * string array without mutating the source value.
+ * @param {unknown} rawValue Raw config option value.
+ * @returns {Array<string>}
+ */
+export function normalizeVaultExclusionList(rawValue) {
+    if (Array.isArray(rawValue)) {
+        return rawValue
+            .filter((item) => typeof item === "string")
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0);
+    }
+    if (typeof rawValue === "string") {
+        const trimmed = rawValue.trim();
+        return trimmed.length > 0 ? [trimmed] : [];
+    }
+    return [];
+}
+
+/**
+ * Parses newline-separated vault exclusion rules from a `<textarea>` string.
+ * @param {string} rawText Raw multiline editor text.
+ * @returns {Array<string>}
+ */
+export function parseVaultExclusionLines(rawText) {
+    if (typeof rawText !== "string" || rawText.length === 0) {
+        return [];
+    }
+    return rawText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+}
+
+/**
+ * Validates parsed exclusion patterns against `stratomicon-library::is_valid_path_exclusion_pattern`
+ * bounds and path-safety rules, returning `null` when valid or a concise Sentence-case message.
+ * @param {Array<string>} patterns Parsed exclusion rules.
+ * @returns {string | null}
+ */
+export function validateVaultExclusionPatterns(patterns) {
+    if (!Array.isArray(patterns)) {
+        return "Exclusion rules must be a list of relative paths.";
+    }
+    if (patterns.length > MAX_VAULT_EXCLUSION_PATTERNS) {
+        return `Use at most ${MAX_VAULT_EXCLUSION_PATTERNS} exclusion rules.`;
+    }
+    for (const pattern of patterns) {
+        const error = validateSingleExclusionPattern(pattern);
+        if (error !== null) {
+            return error;
+        }
+    }
+    return null;
 }
 
 /**

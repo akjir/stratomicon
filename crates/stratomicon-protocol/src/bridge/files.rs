@@ -3,12 +3,13 @@
 
 //! Vault file discovery, routing, raw/binary file access, and sync rules on [`CoreBridge`].
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
     if_none_match_matches, parse_single_byte_range, ByteRangeResult, ConditionalFileRead, CoreApi,
-    CoreReadSession, ResolvedSyncRules, SystemFileDispatch, VaultContainmentCheck, VaultFileFilter,
-    VaultFileTagFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
+    CoreReadSession, ResolvedSyncRules, ResolvedVaultFileHandle, SystemFileDispatch,
+    VaultContainmentCheck, VaultFileFilter, VaultFileTagFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -433,6 +434,36 @@ impl CoreBridge {
         })
     }
 
+    /// Streams a verified regular host file handle into a new non-`.nom` vault file on behalf of
+    /// an active plugin holding `file:write`, enforcing an unchanged `expected_vault_epoch` and
+    /// bounded copy limit `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks permission, the vault switched, size
+    /// exceeds bounds, path collides, or I/O fails.
+    pub fn plugin_import_regular_file_for_epoch(
+        &self,
+        expected_vault_epoch: u64,
+        plugin_id: &str,
+        require_core_origin: bool,
+        relative_path: &str,
+        source_file: &mut File,
+        max_bytes: u64,
+    ) -> Result<VaultFileEntryDto, CoreBridgeError> {
+        self.mutate_core("plugin_import_regular_file", |api| {
+            api.plugin_import_regular_file_for_epoch(
+                expected_vault_epoch,
+                plugin_id,
+                require_core_origin,
+                relative_path,
+                source_file,
+                max_bytes,
+            )
+        })
+        .map(VaultFileEntryDto::from)
+    }
+
     /// Moves or renames any vault file on behalf of an active plugin holding `file:write`.
     ///
     /// # Errors
@@ -574,6 +605,23 @@ impl CoreBridge {
                 Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size })
             }
         }
+    }
+
+    /// Resolves and verifies a self-contained off-lock handle to an existing contained vault file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the path is unsafe or excluded, or the
+    /// file does not exist.
+    pub fn resolve_vault_file_handle(
+        &self,
+        relative_path: &str,
+    ) -> Result<ResolvedVaultFileHandle, CoreBridgeError> {
+        self.read_parallel(
+            "resolve_vault_file_handle",
+            |read| read.resolve_vault_file_handle(relative_path),
+            |core| core.resolve_vault_file_handle(relative_path),
+        )
     }
 
     /// Resolves and verifies the canonical filesystem path of an existing vault file.

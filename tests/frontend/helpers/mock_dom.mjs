@@ -26,6 +26,7 @@ const DEFAULT_ELEMENT_RECT = Object.freeze({
 });
 const HELPERS_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const HTML_TOKEN_PATTERN = /<\/([a-z0-9-]+)>|<([a-z0-9-]+)([^>]*)>|([^<]+)/gi;
+const INDEX_BODY_TEMPLATE_CACHE = new Map();
 const MAX_INSPECT_TEXT_LENGTH = 40;
 const QUOTE_TRIM_PATTERN = /^"|"$/g;
 export const REPOSITORY_ROOT = path.resolve(HELPERS_DIRECTORY, "..", "..", "..");
@@ -216,6 +217,21 @@ export class MockNode {
         child.parentNode = this;
         this.childNodes.push(child);
         return child;
+    }
+
+    /**
+     * Clones this node and optionally its descendant subtree.
+     * @param {boolean} [deep] When true, recursively clones all child nodes.
+     * @returns {MockNode}
+     */
+    cloneNode(deep = false) {
+        const clone = new MockNode(this.ownerDocument, this.nodeType, this._textContent);
+        if (deep) {
+            for (const child of this.childNodes) {
+                clone.appendChild(child.cloneNode(true));
+            }
+        }
+        return clone;
     }
 
     /**
@@ -424,6 +440,50 @@ export class MockElement extends MockNode {
      */
     click() {
         return this.dispatchEvent({ type: "click" });
+    }
+
+    /**
+     * Clones this element, its attributes and state properties, and optionally its descendants.
+     * @param {boolean} [deep] When true, recursively clones all child nodes.
+     * @returns {MockElement}
+     */
+    cloneNode(deep = false) {
+        const clone = new MockElement(this.ownerDocument, this.tagName, this._rect);
+        for (const [name, value] of this.attributes.entries()) {
+            clone.attributes.set(name, value);
+        }
+        clone.checked = this.checked;
+        clone.clientHeight = this.clientHeight;
+        clone.clientWidth = this.clientWidth;
+        clone.disabled = this.disabled;
+        clone.hidden = this.hidden;
+        clone.placeholder = this.placeholder;
+        clone.readOnly = this.readOnly;
+        clone.scrollLeft = this.scrollLeft;
+        clone.scrollTop = this.scrollTop;
+        clone.scrollWidth = this.scrollWidth;
+        clone.selectionEnd = this.selectionEnd;
+        clone.selectionStart = this.selectionStart;
+        clone.tabIndex = this.tabIndex;
+        clone.title = this.title;
+        clone.type = this.type;
+        clone.value = this.value;
+        clone._explicitScrollHeight = this._explicitScrollHeight;
+        if (this._className.length > 0) {
+            clone.className = this._className;
+        }
+        clone.style.display = this.style.display;
+        clone.style.height = this.style.height;
+        clone.style.left = this.style.left;
+        clone.style.top = this.style.top;
+        clone.style.transform = this.style.transform;
+        clone.style.width = this.style.width;
+        if (deep) {
+            for (const child of this.childNodes) {
+                clone.appendChild(child.cloneNode(true));
+            }
+        }
+        return clone;
     }
 
     /**
@@ -725,16 +785,30 @@ export function createMockDocument() {
 }
 
 /**
- * Creates a mock Document populated by parsing the <body> markup of `frontend/index.html`.
+ * Creates a mock Document populated by cloning a cached parsed <body> template of `frontend/index.html`.
+ * Every cloned node receives a fresh `ownerDocument` pointing to the returned document so no mutable
+ * DOM state is ever shared across tests.
  * @param {string} [htmlPath] Optional path override for index.html.
  * @returns {object}
  */
 export function createMockDocumentFromIndexHtml(htmlPath = INDEX_HTML_PATH) {
-    const html = fs.readFileSync(htmlPath, "utf8");
+    const resolvedPath = path.resolve(htmlPath);
+    let templateBody = INDEX_BODY_TEMPLATE_CACHE.get(resolvedPath);
+    if (templateBody === undefined) {
+        const html = fs.readFileSync(resolvedPath, "utf8");
+        const bodyMatch = html.match(BODY_PATTERN);
+        assert.ok(bodyMatch, "index.html must contain body");
+        const templateDocument = createMockDocument();
+        parseHtmlIntoBody(templateDocument, bodyMatch[1]);
+        templateBody = templateDocument.body;
+        INDEX_BODY_TEMPLATE_CACHE.set(resolvedPath, templateBody);
+    }
     const documentObject = createMockDocument();
-    const bodyMatch = html.match(BODY_PATTERN);
-    assert.ok(bodyMatch, "index.html must contain body");
-    parseHtmlIntoBody(documentObject, bodyMatch[1]);
+    const clonedBody = templateBody.cloneNode(true);
+    assignOwnerDocumentRecursive(clonedBody, documentObject);
+    documentObject.documentElement.removeChild(documentObject.body);
+    documentObject.body = clonedBody;
+    documentObject.documentElement.appendChild(clonedBody);
     return documentObject;
 }
 
@@ -1115,6 +1189,18 @@ function addListenerToMap(listenerMap, type, handler, captureOrOptions) {
             () => removeListenerFromMap(listenerMap, type, handler, captureOrOptions),
             { once: true }
         );
+    }
+}
+
+/**
+ * Updates `ownerDocument` on a cloned node and every descendant without altering enumerability.
+ * @param {MockNode} node Root node of the cloned subtree.
+ * @param {object} ownerDocument Fresh owning mock document.
+ */
+function assignOwnerDocumentRecursive(node, ownerDocument) {
+    node.ownerDocument = ownerDocument;
+    for (const child of node.childNodes) {
+        assignOwnerDocumentRecursive(child, ownerDocument);
     }
 }
 

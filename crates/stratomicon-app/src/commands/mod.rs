@@ -22,6 +22,8 @@ use std::future::Future;
 use std::sync::OnceLock;
 
 use serde::Serialize;
+use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_protocol::CoreBridge;
 use tauri::ipc::{InvokeResponseBody, Response};
 
 use crate::error::IpcError;
@@ -304,11 +306,40 @@ where
     F: FnOnce(AppState) -> Result<T, E> + Send + 'static,
 {
     let app_state = state.clone();
-    run_blocking_ipc_with_error(
+    run_blocking_ipc_for_state_with_error(
+        state,
         IpcError::StateUnavailable,
         subsystem,
         debug_message,
         move || operation(app_state).map_err(Into::into),
+    )
+}
+
+/// Runs a blocking IPC closure on Tauri's worker pool with a custom worker-join [`IpcError`] and
+/// diagnostic logging on task panics, sharing one non-generic Tokio blocking task vtable.
+pub(crate) fn run_blocking_ipc_for_state_with_error<T, E, F>(
+    state: &AppState,
+    join_error: IpcError,
+    subsystem: &'static str,
+    debug_message: &'static str,
+    operation: F,
+) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
+where
+    T: Serialize,
+    E: Into<IpcError>,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+{
+    let task: Box<dyn FnOnce() -> Result<Response, IpcError> + Send + 'static> =
+        Box::new(move || {
+            let value = operation().map_err(Into::into)?;
+            encode_ipc_json(&value)
+        });
+    spawn_blocking_ipc(
+        task,
+        join_error,
+        subsystem,
+        debug_message,
+        Some(state.core().clone()),
     )
 }
 
@@ -330,7 +361,7 @@ where
             let value = operation().map_err(Into::into)?;
             encode_ipc_json(&value)
         });
-    spawn_blocking_ipc(task, join_error, subsystem, debug_message)
+    spawn_blocking_ipc(task, join_error, subsystem, debug_message, None)
 }
 
 /// Spawns a fire-and-forget blocking task through one shared non-generic Tokio blocking vtable.
@@ -339,16 +370,37 @@ pub(crate) fn spawn_blocking_detached(task: Box<dyn FnOnce() + Send + 'static>) 
     drop(tauri::async_runtime::spawn_blocking(task));
 }
 
-/// Executes a type-erased blocking IPC closure on Tauri's worker pool.
+/// Executes a type-erased blocking IPC closure on Tauri's worker pool, recording `ipc.task_panicked`
+/// when the blocking task panics or cancels.
 async fn spawn_blocking_ipc(
     task: Box<dyn FnOnce() -> Result<Response, IpcError> + Send + 'static>,
     join_error: IpcError,
     subsystem: &'static str,
     debug_message: &'static str,
+    log_bridge: Option<CoreBridge>,
 ) -> Result<Response, IpcError> {
-    let response = tauri::async_runtime::spawn_blocking(task)
-        .await
-        .map_err(|_| join_error)??;
+    let response = match tauri::async_runtime::spawn_blocking(task).await {
+        Ok(inner) => inner?,
+        Err(join_failure) => {
+            if let Some(bridge) = log_bridge.as_ref() {
+                let cancelled = join_failure
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("cancel");
+                let _ = bridge.log_event_lazy(
+                    LogLevel::Error,
+                    LogSubsystem::Transport,
+                    "ipc.task_panicked",
+                    None,
+                    |fields| {
+                        fields.insert("cancelled".to_owned(), cancelled.to_string());
+                        fields.insert("subsystem".to_owned(), subsystem.to_owned());
+                    },
+                );
+            }
+            return Err(join_error);
+        }
+    };
     if !debug_message.is_empty() {
         log_debug(subsystem, debug_message);
     }
@@ -418,6 +470,60 @@ mod tests {
                 .err()
                 .expect("error must propagate");
             assert!(matches!(err, IpcError::ClipboardWriteFailed));
+        });
+    }
+
+    #[test]
+    fn run_blocking_ipc_logs_error_event_when_worker_task_panics() {
+        use std::panic;
+
+        use serde_json::Value as JsonValue;
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+
+        tauri::async_runtime::block_on(async {
+            let state = AppState::new(RuntimeMode::LocalVault);
+            let logging_scope = SettingsScopeDto {
+                kind: "global".to_owned(),
+                name: "logging".to_owned(),
+            };
+            let _ = state
+                .core()
+                .settings_set(SettingsSetRequestDto {
+                    bucket: "device".to_owned(),
+                    expected_vault_epoch: None,
+                    key: "enabled".to_owned(),
+                    scope: logging_scope.clone(),
+                    value: JsonValue::Bool(true),
+                })
+                .expect("enable logging");
+            let _ = state
+                .core()
+                .settings_set(SettingsSetRequestDto {
+                    bucket: "device".to_owned(),
+                    expected_vault_epoch: None,
+                    key: "level".to_owned(),
+                    scope: logging_scope,
+                    value: JsonValue::String("error".to_owned()),
+                })
+                .expect("set error log level");
+
+            let outcome =
+                run_blocking_ipc(&state, "vault", "", |_app_state| -> Result<(), IpcError> {
+                    panic::resume_unwind(Box::new("simulated blocking ipc panic"));
+                })
+                .await;
+            assert!(matches!(outcome, Err(IpcError::StateUnavailable)));
+
+            let logs = state.core().get_logs().expect("read logs");
+            assert!(
+                logs.lines.iter().any(|line| {
+                    line.event.as_deref() == Some("ipc.task_panicked")
+                        && line.level == Some("error")
+                        && line.fields.get("subsystem").map(String::as_str) == Some("vault")
+                }),
+                "panicked blocking IPC task must record error ipc.task_panicked: {:?}",
+                logs.lines
+            );
         });
     }
 }

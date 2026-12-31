@@ -11,12 +11,15 @@
 import { buildSyncConflictList, formatSyncError } from "./sync_conflict_model.js";
 import { renderSyncConflictDetail, renderSyncConflictOverview } from "./sync_conflict_view.js";
 
+const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
 /**
  * Creates the Sync Conflict Center controller for one `app-sync` activation.
  * @param {{
  *   documentObject: Document,
  *   getVaultEpoch: () => number,
  *   isDisposed: () => boolean,
+ *   log?: ShellPluginContext["log"] | null,
  *   onConflictsChanged?: (conflicts: Array<SyncConflictReport>) => void,
  *   shell: Readonly<ShellPluginApi>,
  *   transport: Readonly<ScopedPluginTransport>,
@@ -33,8 +36,16 @@ import { renderSyncConflictDetail, renderSyncConflictOverview } from "./sync_con
  * }}
  */
 export function createSyncConflictController(options) {
-    const { documentObject, getVaultEpoch, isDisposed, onConflictsChanged, shell, transport, ui } =
-        options;
+    const {
+        documentObject,
+        getVaultEpoch,
+        isDisposed,
+        log = null,
+        onConflictsChanged,
+        shell,
+        transport,
+        ui,
+    } = options;
 
     /** @type {Array<SyncConflictReport>} */
     let cachedConflicts = [];
@@ -134,12 +145,15 @@ export function createSyncConflictController(options) {
             cachedConflicts = Array.isArray(reports) ? reports : [];
             notifyConflictsChanged();
             return [...cachedConflicts];
-        } catch {
+        } catch (error) {
             if (
                 !isDisposed() &&
                 getVaultEpoch() === capturedEpoch &&
                 requestGeneration === conflictsGeneration
             ) {
+                emitSyncLog(log, "warn", "sync.conflicts_list_failed", {
+                    code: extractSafeSyncErrorCode(error),
+                });
                 notifyConflictsChanged();
             }
             return [...cachedConflicts];
@@ -191,6 +205,9 @@ export function createSyncConflictController(options) {
                 getVaultEpoch() === capturedEpoch &&
                 capturedDialogGeneration === dialogGeneration
             ) {
+                emitSyncLog(log, "warn", "sync.conflict_detail_failed", {
+                    code: extractSafeSyncErrorCode(error),
+                });
                 shell.notify(formatSyncError(error, "Unable to load sync conflict."), "error");
             }
             return;
@@ -228,10 +245,25 @@ export function createSyncConflictController(options) {
                     if (choice.blockResolutions !== undefined && choice.blockResolutions !== null) {
                         request.blockResolutions = choice.blockResolutions;
                     }
-                    const result = await transport.resolveSyncConflict(request);
+                    let result;
+                    try {
+                        result = await transport.resolveSyncConflict(request);
+                    } catch (error) {
+                        if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
+                            emitSyncLog(log, "error", "sync.conflict_resolve_failed", {
+                                code: extractSafeSyncErrorCode(error),
+                                strategy: choice.strategy,
+                            });
+                        }
+                        throw error;
+                    }
                     if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
                         return;
                     }
+                    emitSyncLog(log, "info", "sync.conflict_resolved", {
+                        remainingConflictCount: result.remainingConflictCount,
+                        strategy: result.strategy,
+                    });
                     conflictsGeneration += 1;
                     cachedConflicts = cachedConflicts.filter(
                         (entry) => entry.conflictId !== conflictId
@@ -278,4 +310,36 @@ export function createSyncConflictController(options) {
         refreshConflicts,
         resetForVaultChange,
     };
+}
+
+/**
+ * Emits a secret-free structured plugin log entry when the host log bridge is available.
+ * @param {ShellPluginContext["log"] | null | undefined} log Optional plugin log API.
+ * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {string} event Structured event name.
+ * @param {Record<string, boolean | number | string | null>} fields Sanitized scalar metadata.
+ */
+function emitSyncLog(log, level, event, fields) {
+    const sink = log?.[level];
+    if (typeof sink === "function") {
+        void Promise.resolve(sink.call(log, event, fields)).catch(() => {});
+    }
+}
+
+/**
+ * Extracts a sanitized machine-readable error code without leaking credentials or raw messages.
+ * @param {unknown} error Caught error object.
+ * @returns {string}
+ */
+function extractSafeSyncErrorCode(error) {
+    if (error && typeof error === "object") {
+        const rawCode = /** @type {{ code?: unknown }} */ (error).code;
+        if (typeof rawCode === "string") {
+            const trimmed = rawCode.trim();
+            if (SAFE_ERROR_CODE_PATTERN.test(trimmed)) {
+                return trimmed;
+            }
+        }
+    }
+    return "unknown_error";
 }

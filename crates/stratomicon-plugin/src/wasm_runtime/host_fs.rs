@@ -343,17 +343,58 @@ fn open_pinned_non_reparse_directory(path: &Path) -> Result<File, PluginError> {
     Ok(directory)
 }
 
-/// Opens a verified regular non-symlink file on disk without `ParentDir` traversal segments,
-/// using platform no-follow/non-blocking flags and identity pinning against TOCTOU swaps.
+/// Opens a verified regular non-symlink file on disk without `ParentDir` traversal segments or
+/// symlinked/reparse-point ancestor directories, using platform no-follow/non-blocking flags,
+/// canonicalization verification, and identity pinning against TOCTOU swaps.
 fn open_regular_scoped_file(path: &Path) -> Result<OpenedScopedFile, PluginError> {
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(PluginError::InvalidRelativePath);
+    let mut current = PathBuf::new();
+    let mut directory_identities: Vec<(PathBuf, FileIdentity)> = Vec::new();
+    let mut final_identity: Option<FileIdentity> = None;
+    let mut components = path.components().peekable();
+
+    while let Some(component) = components.next() {
+        match component {
+            Component::ParentDir => return Err(PluginError::InvalidRelativePath),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {
+                current.push(component);
+            }
+            Component::Normal(segment) => {
+                current.push(segment);
+                let metadata =
+                    safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&current))?;
+                if safe_fs::is_symlink_or_reparse_point(&metadata) {
+                    return Err(PluginError::InvalidRelativePath);
+                }
+                let is_final = components.peek().is_none();
+                if (is_final && !metadata.is_file()) || (!is_final && !metadata.is_dir()) {
+                    return Err(PluginError::InvalidRelativePath);
+                }
+                if is_final {
+                    final_identity = Some(FileIdentity::from_metadata(&metadata));
+                } else {
+                    directory_identities
+                        .push((current.clone(), FileIdentity::from_metadata(&metadata)));
+                }
+            }
+        }
     }
-    let (file, open_metadata, _) =
-        safe_fs::open_verified_regular_file(path, None, RegularFileOpenPolicy::ScopedWasmFile)?;
+
+    let Some(expected_identity) = final_identity else {
+        return Err(PluginError::InvalidRelativePath);
+    };
+
+    verify_directory_identities(&directory_identities)?;
+    let (canonical_target, _) =
+        safe_fs::canonicalize_verified_regular_file(&current, expected_identity)?;
+    verify_directory_identities(&directory_identities)?;
+    let (file, open_metadata, _) = safe_fs::open_verified_regular_file(
+        &canonical_target,
+        Some(expected_identity),
+        RegularFileOpenPolicy::ScopedWasmFile,
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    verify_opened_fd_matches_canonical(&file, &canonical_target)?;
+    verify_directory_identities(&directory_identities)?;
     Ok(OpenedScopedFile::File {
         file,
         length: open_metadata.len(),
@@ -498,6 +539,26 @@ fn verify_directory_identities(directories: &[(PathBuf, FileIdentity)]) -> Resul
         {
             return Err(PluginError::InvalidRelativePath);
         }
+    }
+    Ok(())
+}
+
+/// On Linux and Android, queries `/proc/self/fd/<fd>` for the already-opened file descriptor and
+/// verifies that its kernel-resolved dentry path matches `canonical_target` and has not been unlinked.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_opened_fd_matches_canonical(
+    file: &File,
+    canonical_target: &Path,
+) -> Result<(), PluginError> {
+    let fd_link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let fd_path = fs::read_link(&fd_link).map_err(|_| PluginError::InvalidRelativePath)?;
+    if fd_path != canonical_target
+        || fd_path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(b" (deleted)")
+    {
+        return Err(PluginError::InvalidRelativePath);
     }
     Ok(())
 }
@@ -872,6 +933,51 @@ mod tests {
             !leaked,
             "intermediate directory symlink swap leaked outside file contents"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_and_contained_scoped_file_reject_regular_file_inside_symlinked_subdirectory() {
+        use std::os::unix::fs::symlink;
+
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-host-fs-subdir-symlink-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(vault.join("nested")).expect("create vault/nested");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::write(outside.join("regular.pdf"), b"%PDF-1.7\n").expect("write regular file");
+
+        let linked_subdir = vault.join("nested").join("linked");
+        symlink(&outside, &linked_subdir).expect("create symlinked subdirectory");
+        let canonical_vault = fs::canonicalize(&vault).expect("canonical vault");
+
+        // Regular file reached through a symlinked ancestor directory must fail for WasmFileInput::File.
+        assert!(
+            matches!(
+                OpenedScopedFile::open(&WasmFileInput::File(linked_subdir.join("regular.pdf"))),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "WasmFileInput::File must reject regular file inside symlinked subdirectory"
+        );
+
+        // Regular file inside a nested symlinked vault subdirectory must fail for ContainedFile.
+        assert!(
+            matches!(
+                OpenedScopedFile::open(&WasmFileInput::ContainedFile {
+                    canonical_root: canonical_vault,
+                    path: linked_subdir.join("regular.pdf"),
+                }),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "WasmFileInput::ContainedFile must reject regular file inside symlinked subdirectory"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

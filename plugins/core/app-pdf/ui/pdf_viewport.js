@@ -80,16 +80,23 @@ import { createPdfToolkitController } from "./pdf_toolkit_panel.js";
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onToggleDrawer?: ((viewId: "inspector" | "tools") => void) | null,
  *   revealSupported?: boolean,
+ *   showDrawerToolbarButtons?: boolean,
  *   siblings?: Array<VaultFileEntry>,
  *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  *   wasmEnabled?: boolean,
  * }} options Viewport dependencies.
  */
 export function createPdfViewportController(options) {
     const documentObject = options.documentObject ?? options.container.ownerDocument;
     const globalObject = options.globalObject ?? globalThis;
+    const ui = options.ui ?? null;
     const useInlinePanels = Boolean(options.inlinePanels);
+    const showDrawerToolbarButtons =
+        typeof options.showDrawerToolbarButtons === "boolean"
+            ? options.showDrawerToolbarButtons
+            : useInlinePanels;
 
     /** @type {Array<() => void>} */
     const disposers = [];
@@ -98,6 +105,7 @@ export function createPdfViewportController(options) {
     let wasmEnabled = Boolean(options.wasmEnabled);
     let disposed = false;
     let inspectionGeneration = 0;
+    let reportedSourceErrorForCurrentLoad = false;
     /** @type {HTMLIFrameElement | null} */
     let activeFrame = null;
     /** @type {"inspector" | "tools" | null} */
@@ -124,8 +132,8 @@ export function createPdfViewportController(options) {
         options.revealSupported !== false &&
         typeof options.transport?.revealFileInExplorer === "function";
     const isSystemGrant = () => currentFile.sourceKind === "system";
-    const dom = buildViewportDom(documentObject, {
-        hasDrawerToggles: typeof options.onToggleDrawer === "function" || useInlinePanels,
+    const dom = buildViewportDom(documentObject, ui, {
+        hasDrawerToggles: showDrawerToolbarButtons,
         hasExternalOpenSupport,
         hasOpenInWindow: typeof options.onOpenInWindow === "function",
         hasRevealSupport,
@@ -149,10 +157,12 @@ export function createPdfViewportController(options) {
 
     const setStatusError = (message) => {
         if (typeof message === "string" && message.length > 0) {
-            dom.statusBanner.textContent = message;
+            dom.statusBanner.replaceChildren(
+                buildViewportBanner(documentObject, ui, message, "danger")
+            );
             dom.statusBanner.hidden = false;
         } else {
-            dom.statusBanner.textContent = "";
+            dom.statusBanner.replaceChildren();
             dom.statusBanner.hidden = true;
         }
     };
@@ -234,15 +244,6 @@ export function createPdfViewportController(options) {
 
     const renderFallbackCard = (reasonMessage) => {
         blankActiveFrame();
-        const card = documentObject.createElement("div");
-        card.className = "app-pdf-fallback-card";
-
-        const title = documentObject.createElement("h3");
-        title.className = "app-pdf-fallback-title";
-        title.textContent = currentFile.fileName || currentFile.displayPath || currentFile.relativePath;
-
-        const pathLine = documentObject.createElement("p");
-        pathLine.className = "app-pdf-fallback-meta";
         const metaParts = [
             currentFile.displayPath || currentFile.relativePath,
             formatByteSize(currentFile.sizeBytes),
@@ -254,57 +255,82 @@ export function createPdfViewportController(options) {
                 metaParts.push(`PDF ${inspectionState.report.pdfVersion}`);
             }
         }
+        const titleText =
+            currentFile.fileName || currentFile.displayPath || currentFile.relativePath;
+
+        /** @type {Array<HTMLButtonElement>} */
+        const actionButtons = [];
+        if (isSystemGrant()) {
+            if (typeof options.onOpenFileHandlingSettings === "function") {
+                actionButtons.push(
+                    buildViewportButton(documentObject, ui, {
+                        action: "fallback-open-file-handling",
+                        label: "File handling settings",
+                        onClick: () => options.onOpenFileHandlingSettings?.(),
+                    })
+                );
+            }
+        } else {
+            if (hasExternalOpenSupport) {
+                actionButtons.push(
+                    buildViewportButton(documentObject, ui, {
+                        action: "fallback-open-externally",
+                        label: "Open externally",
+                        onClick: () => handleOpenExternally(),
+                    })
+                );
+            }
+
+            if (hasRevealSupport) {
+                actionButtons.push(
+                    buildViewportButton(documentObject, ui, {
+                        label: "Reveal in explorer",
+                        onClick: () => handleRevealFile(),
+                    })
+                );
+            }
+
+            if (typeof options.onToggleDrawer === "function" || useInlinePanels) {
+                actionButtons.push(
+                    buildViewportButton(documentObject, ui, {
+                        action: "fallback-open-tools",
+                        label: "Open PDF tools",
+                        onClick: () => toggleSideView("tools"),
+                    })
+                );
+            }
+        }
+
+        if (typeof ui?.components?.createEmptyState === "function") {
+            const card = ui.components.createEmptyState(documentObject, {
+                actions: actionButtons.length > 0 ? actionButtons : null,
+                className: "app-pdf-fallback-card",
+                description: `${metaParts.join(" · ")}. ${reasonMessage}`,
+                title: titleText,
+            });
+            dom.stage.replaceChildren(card);
+            return;
+        }
+
+        const card = documentObject.createElement("div");
+        card.className = "app-pdf-fallback-card";
+
+        const title = documentObject.createElement("h3");
+        title.className = "app-pdf-fallback-title";
+        title.textContent = titleText;
+
+        const pathLine = documentObject.createElement("p");
+        pathLine.className = "app-pdf-fallback-meta";
         pathLine.textContent = metaParts.join(" · ");
 
         const copy = documentObject.createElement("p");
         copy.className = "app-pdf-fallback-copy";
         copy.textContent = reasonMessage;
 
-        const actions = documentObject.createElement("div");
-        actions.className = "app-pdf-fallback-actions";
-
-        if (isSystemGrant()) {
-            if (typeof options.onOpenFileHandlingSettings === "function") {
-                const settingsBtn = documentObject.createElement("button");
-                settingsBtn.type = "button";
-                settingsBtn.className = "btn btn-primary btn-xs";
-                settingsBtn.setAttribute("data-action", "fallback-open-file-handling");
-                settingsBtn.textContent = "File handling settings";
-                settingsBtn.addEventListener("click", () => options.onOpenFileHandlingSettings?.());
-                actions.appendChild(settingsBtn);
-            }
-        } else {
-            if (hasExternalOpenSupport) {
-                const openBtn = documentObject.createElement("button");
-                openBtn.type = "button";
-                openBtn.className = "btn btn-primary btn-xs";
-                openBtn.setAttribute("data-action", "fallback-open-externally");
-                openBtn.textContent = "Open externally";
-                openBtn.addEventListener("click", () => handleOpenExternally());
-                actions.appendChild(openBtn);
-            }
-
-            if (hasRevealSupport) {
-                const revealBtn = documentObject.createElement("button");
-                revealBtn.type = "button";
-                revealBtn.className = "btn btn-xs";
-                revealBtn.textContent = "Reveal in explorer";
-                revealBtn.addEventListener("click", () => handleRevealFile());
-                actions.appendChild(revealBtn);
-            }
-
-            if (typeof options.onToggleDrawer === "function" || useInlinePanels) {
-                const toolsBtn = documentObject.createElement("button");
-                toolsBtn.type = "button";
-                toolsBtn.className = "btn btn-xs";
-                toolsBtn.setAttribute("data-action", "fallback-open-tools");
-                toolsBtn.textContent = "Open PDF tools";
-                toolsBtn.addEventListener("click", () => toggleSideView("tools"));
-                actions.appendChild(toolsBtn);
-            }
-        }
-
-        if (actions.childNodes.length > 0) {
+        if (actionButtons.length > 0) {
+            const actions = documentObject.createElement("div");
+            actions.className = "app-pdf-fallback-actions";
+            actions.append(...actionButtons);
             card.append(title, pathLine, copy, actions);
         } else {
             card.append(title, pathLine, copy);
@@ -318,6 +344,17 @@ export function createPdfViewportController(options) {
         files: options.files ?? null,
         globalObject,
         onError: (message) => {
+            reportedSourceErrorForCurrentLoad = true;
+            emitPdfViewportLog(
+                options.log,
+                "warn",
+                "pdf.source_load_failed",
+                {
+                    reason: sanitizePdfLogReason(message),
+                    sourceKind: currentFile.sourceKind,
+                },
+                "Failed to load PDF preview source."
+            );
             setStatusError(message);
         },
         onSourceReady: (sourceUrl) => {
@@ -329,6 +366,19 @@ export function createPdfViewportController(options) {
                 return;
             }
             if (sourceUrl === null) {
+                if (!reportedSourceErrorForCurrentLoad) {
+                    reportedSourceErrorForCurrentLoad = true;
+                    emitPdfViewportLog(
+                        options.log,
+                        "warn",
+                        "pdf.source_load_failed",
+                        {
+                            reason: "source_unavailable",
+                            sourceKind: currentFile.sourceKind,
+                        },
+                        "PDF preview source is unavailable."
+                    );
+                }
                 renderFallbackCard(
                     isSystemGrant()
                         ? "Embedded PDF preview is unavailable for this system file."
@@ -357,14 +407,14 @@ export function createPdfViewportController(options) {
         if (!useInlinePanels) {
             return;
         }
-        dom.inspectorButton.className =
-            activeInlinePanel === "inspector"
-                ? "btn btn-xs is-active"
-                : "btn btn-xs";
-        dom.toolsButton.className =
-            activeInlinePanel === "tools"
-                ? "btn btn-xs is-active"
-                : "btn btn-xs";
+        if (dom.inspectorButton !== null) {
+            dom.inspectorButton.classList.toggle("is-active", activeInlinePanel === "inspector");
+            dom.inspectorButton.setAttribute("aria-pressed", String(activeInlinePanel === "inspector"));
+        }
+        if (dom.toolsButton !== null) {
+            dom.toolsButton.classList.toggle("is-active", activeInlinePanel === "tools");
+            dom.toolsButton.setAttribute("aria-pressed", String(activeInlinePanel === "tools"));
+        }
 
         if (activeInlinePanel === null) {
             inlineInspector?.dispose();
@@ -386,6 +436,7 @@ export function createPdfViewportController(options) {
                     documentObject,
                     onCopySummary: (text) => options.onCopySummary?.(text),
                     onRefresh: () => void runWasmInspection(),
+                    ui,
                 });
             }
             inlineInspector.update(inspectionState);
@@ -412,6 +463,7 @@ export function createPdfViewportController(options) {
                 onRevealFile: hasRevealSupport ? (path) => handleRevealFile(path) : null,
                 signal: options.signal,
                 transport: options.transport,
+                ui,
             });
         }
         inlineToolkit.update(inspectionState);
@@ -431,40 +483,36 @@ export function createPdfViewportController(options) {
     const updateSummaryChips = () => {
         const fragment = documentObject.createDocumentFragment();
         if (isSystemGrant()) {
-            const readOnlyChip = documentObject.createElement("span");
-            readOnlyChip.className = "app-pdf-chip app-pdf-chip-neutral";
-            readOnlyChip.textContent = "Read-only system file";
-            fragment.appendChild(readOnlyChip);
+            fragment.appendChild(
+                buildViewportBadge(documentObject, ui, "Read-only system file", "neutral")
+            );
             dom.summaryBar.replaceChildren(fragment);
             return;
         }
         if (!wasmEnabled) {
-            const muted = documentObject.createElement("span");
-            muted.className = "app-pdf-chip app-pdf-chip-neutral";
-            muted.textContent = "WASM disabled";
-            fragment.appendChild(muted);
+            fragment.appendChild(
+                buildViewportBadge(documentObject, ui, "WASM disabled", "neutral")
+            );
             dom.summaryBar.replaceChildren(fragment);
             return;
         }
         if (inspectionState.loading) {
-            const loadingChip = documentObject.createElement("span");
-            loadingChip.className = "app-pdf-chip app-pdf-chip-neutral";
-            loadingChip.textContent = "Inspecting PDF...";
-            fragment.appendChild(loadingChip);
+            fragment.appendChild(
+                buildViewportBadge(documentObject, ui, "Inspecting PDF...", "neutral")
+            );
             dom.summaryBar.replaceChildren(fragment);
             return;
         }
         if (inspectionState.error !== null || inspectionState.report === null) {
-            const warnChip = documentObject.createElement("span");
-            warnChip.className = "app-pdf-chip app-pdf-chip-warn";
-            warnChip.textContent = "Inspection unavailable";
-            fragment.appendChild(warnChip);
+            fragment.appendChild(
+                buildViewportBadge(documentObject, ui, "Inspection unavailable", "warn")
+            );
             dom.summaryBar.replaceChildren(fragment);
             return;
         }
 
         const report = inspectionState.report;
-        /** @type {Array<{ label: string, tone: string }>} */
+        /** @type {Array<{ label: string, tabular?: boolean, tone: "accent" | "danger" | "neutral" | "success" | "warn" }>} */
         const chips = [
             {
                 label: report.isValidPdf ? "Valid PDF" : "Unverified PDF",
@@ -472,23 +520,23 @@ export function createPdfViewportController(options) {
             },
         ];
         if (report.pdfVersion) {
-            chips.push({ label: `PDF ${report.pdfVersion}`, tone: "accent" });
+            chips.push({ label: `PDF ${report.pdfVersion}`, tabular: true, tone: "accent" });
         }
         const pageUnit = report.pageCount === 1 ? "page" : "pages";
         chips.push({
             label: report.pageCountExact
                 ? `${report.pageCount} ${pageUnit}`
                 : `${report.pageCount} ${pageUnit} (est.)`,
+            tabular: true,
             tone: "neutral",
         });
         if (report.isEncrypted) {
             chips.push({ label: "Encrypted", tone: "warn" });
         }
         for (const item of chips) {
-            const node = documentObject.createElement("span");
-            node.className = `app-pdf-chip app-pdf-chip-${item.tone}`;
-            node.textContent = item.label;
-            fragment.appendChild(node);
+            fragment.appendChild(
+                buildViewportBadge(documentObject, ui, item.label, item.tone, Boolean(item.tabular))
+            );
         }
         dom.summaryBar.replaceChildren(fragment);
     };
@@ -603,6 +651,7 @@ export function createPdfViewportController(options) {
     };
 
     const loadCurrentFile = (cacheBustToken = null) => {
+        reportedSourceErrorForCurrentLoad = false;
         setStatusError("");
         syncActionVisibility();
         updateSiblingControls();
@@ -649,8 +698,12 @@ export function createPdfViewportController(options) {
     bind(dom.reloadButton, "click", () => {
         loadCurrentFile(Date.now());
     });
-    bind(dom.inspectorButton, "click", () => toggleSideView("inspector"));
-    bind(dom.toolsButton, "click", () => toggleSideView("tools"));
+    if (dom.inspectorButton !== null) {
+        bind(dom.inspectorButton, "click", () => toggleSideView("inspector"));
+    }
+    if (dom.toolsButton !== null) {
+        bind(dom.toolsButton, "click", () => toggleSideView("tools"));
+    }
     bind(dom.openWindowButton, "click", () => {
         if (currentFile.relativePath.length > 0) {
             options.onOpenInWindow?.(currentFile.relativePath);
@@ -728,16 +781,92 @@ export function createPdfViewportController(options) {
 }
 
 /**
- * Builds the PDF viewport toolbar, summary bar, alert banner, preview stage, and inline drawer host.
+ * Builds a semantic status badge delegating to `ui.components.createBadge` when available.
  * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional UI kit namespace.
+ * @param {string} label Badge label.
+ * @param {"accent" | "danger" | "neutral" | "success" | "warn"} tone Semantic tone.
+ * @param {boolean} [tabular] Enable tabular numerals.
+ * @returns {HTMLElement}
+ */
+function buildViewportBadge(documentObject, ui, label, tone, tabular = false) {
+    if (typeof ui?.components?.createBadge === "function") {
+        return ui.components.createBadge(documentObject, {
+            className: "app-pdf-chip",
+            label,
+            tabular,
+            tone,
+        });
+    }
+    const chip = documentObject.createElement("span");
+    chip.className = `app-pdf-chip app-pdf-chip-${tone}`;
+    chip.textContent = label;
+    return chip;
+}
+
+/**
+ * Builds a semantic notice banner delegating to `ui.components.createBanner` when available.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional UI kit namespace.
+ * @param {string} message Banner copy.
+ * @param {"danger" | "info" | "success" | "warn"} tone Semantic tone.
+ * @returns {HTMLElement}
+ */
+function buildViewportBanner(documentObject, ui, message, tone) {
+    if (typeof ui?.components?.createBanner === "function") {
+        return ui.components.createBanner(documentObject, {
+            className: `app-pdf-banner app-pdf-banner-${tone}`,
+            message,
+            tone,
+        });
+    }
+    const banner = documentObject.createElement("div");
+    banner.className = `app-pdf-banner app-pdf-banner-${tone}`;
+    banner.setAttribute("role", tone === "danger" ? "alert" : "status");
+    banner.textContent = message;
+    return banner;
+}
+
+/**
+ * Builds a compact neutral toolbar/fallback button delegating to `ui.components.createButton`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional UI kit namespace.
+ * @param {{ action?: string, label: string, onClick?: () => void }} spec Button options.
+ * @returns {HTMLButtonElement}
+ */
+function buildViewportButton(documentObject, ui, spec) {
+    if (typeof ui?.components?.createButton === "function") {
+        return ui.components.createButton(documentObject, {
+            attrs: spec.action ? { "data-action": spec.action } : undefined,
+            label: spec.label,
+            onClick: spec.onClick,
+            size: "xs",
+            variant: "default",
+        });
+    }
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-xs";
+    if (spec.action) {
+        button.setAttribute("data-action", spec.action);
+    }
+    button.textContent = spec.label;
+    if (typeof spec.onClick === "function") {
+        button.addEventListener("click", spec.onClick);
+    }
+    return button;
+}
+
+/**
+ * Builds the PDF viewport toolbar (`createToolbar({ compact: true })`), summary bar, alert banner,
+ * preview stage, and inline drawer host.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional UI kit namespace.
  * @param {{ hasDrawerToggles: boolean, hasExternalOpenSupport: boolean, hasOpenInWindow: boolean, hasRevealSupport: boolean }} flags Layout flags.
  */
-function buildViewportDom(documentObject, flags) {
+function buildViewportDom(documentObject, ui, flags) {
     const shell = documentObject.createElement("div");
     shell.className = "app-pdf-viewport-shell";
-
-    const toolbar = documentObject.createElement("div");
-    toolbar.className = "app-pdf-toolbar";
 
     const leftGroup = documentObject.createElement("div");
     leftGroup.className = "app-pdf-toolbar-group";
@@ -746,20 +875,18 @@ function buildViewportDom(documentObject, flags) {
     navGroup.className = "app-pdf-toolbar-group";
     navGroup.hidden = true;
 
-    const prevButton = documentObject.createElement("button");
-    prevButton.type = "button";
-    prevButton.className = "btn btn-xs";
-    prevButton.setAttribute("data-action", "prev-pdf");
-    prevButton.textContent = "Previous";
+    const prevButton = buildViewportButton(documentObject, ui, {
+        action: "prev-pdf",
+        label: "Previous",
+    });
 
     const siblingReadout = documentObject.createElement("span");
     siblingReadout.className = "app-pdf-sibling-readout";
 
-    const nextButton = documentObject.createElement("button");
-    nextButton.type = "button";
-    nextButton.className = "btn btn-xs";
-    nextButton.setAttribute("data-action", "next-pdf");
-    nextButton.textContent = "Next";
+    const nextButton = buildViewportButton(documentObject, ui, {
+        action: "next-pdf",
+        label: "Next",
+    });
 
     navGroup.append(prevButton, siblingReadout, nextButton);
 
@@ -771,60 +898,62 @@ function buildViewportDom(documentObject, flags) {
     const rightGroup = documentObject.createElement("div");
     rightGroup.className = "app-pdf-toolbar-group";
 
-    const reloadButton = documentObject.createElement("button");
-    reloadButton.type = "button";
-    reloadButton.className = "btn btn-xs";
-    reloadButton.setAttribute("data-action", "reload-pdf");
-    reloadButton.textContent = "Reload";
+    const reloadButton = buildViewportButton(documentObject, ui, {
+        action: "reload-pdf",
+        label: "Reload",
+    });
 
-    const inspectorButton = documentObject.createElement("button");
-    inspectorButton.type = "button";
-    inspectorButton.className = "btn btn-xs";
-    inspectorButton.setAttribute("data-action", "toggle-inspector");
-    inspectorButton.textContent = "Inspector";
-    inspectorButton.hidden = !flags.hasDrawerToggles;
+    /** @type {HTMLButtonElement | null} */
+    let inspectorButton = null;
+    /** @type {HTMLButtonElement | null} */
+    let toolsButton = null;
+    if (flags.hasDrawerToggles) {
+        inspectorButton = buildViewportButton(documentObject, ui, {
+            action: "toggle-inspector",
+            label: "Inspector",
+        });
+        toolsButton = buildViewportButton(documentObject, ui, {
+            action: "toggle-tools",
+            label: "Tools",
+        });
+    }
 
-    const toolsButton = documentObject.createElement("button");
-    toolsButton.type = "button";
-    toolsButton.className = "btn btn-xs";
-    toolsButton.setAttribute("data-action", "toggle-tools");
-    toolsButton.textContent = "Tools";
-    toolsButton.hidden = !flags.hasDrawerToggles;
-
-    const openWindowButton = documentObject.createElement("button");
-    openWindowButton.type = "button";
-    openWindowButton.className = "btn btn-xs";
-    openWindowButton.setAttribute("data-action", "open-in-window");
-    openWindowButton.textContent = "Open in window";
+    const openWindowButton = buildViewportButton(documentObject, ui, {
+        action: "open-in-window",
+        label: "Open in window",
+    });
     openWindowButton.hidden = !flags.hasOpenInWindow;
 
-    const revealButton = documentObject.createElement("button");
-    revealButton.type = "button";
-    revealButton.className = "btn btn-xs";
-    revealButton.setAttribute("data-action", "reveal-pdf");
-    revealButton.textContent = "Reveal";
+    const revealButton = buildViewportButton(documentObject, ui, {
+        action: "reveal-pdf",
+        label: "Reveal",
+    });
     revealButton.hidden = !flags.hasRevealSupport;
 
-    const openExternalButton = documentObject.createElement("button");
-    openExternalButton.type = "button";
-    openExternalButton.className = "btn btn-primary btn-xs";
-    openExternalButton.setAttribute("data-action", "open-externally");
-    openExternalButton.textContent = "Open externally";
+    const openExternalButton = buildViewportButton(documentObject, ui, {
+        action: "open-externally",
+        label: "Open externally",
+    });
     openExternalButton.hidden = !flags.hasExternalOpenSupport;
 
-    rightGroup.append(
-        reloadButton,
-        inspectorButton,
-        toolsButton,
-        openWindowButton,
-        revealButton,
-        openExternalButton
-    );
-    toolbar.append(leftGroup, rightGroup);
+    rightGroup.appendChild(reloadButton);
+    if (inspectorButton !== null && toolsButton !== null) {
+        rightGroup.append(inspectorButton, toolsButton);
+    }
+    rightGroup.append(openWindowButton, revealButton, openExternalButton);
+
+    const toolbar =
+        typeof ui?.components?.createToolbar === "function"
+            ? ui.components.createToolbar(documentObject, {
+                  className: "app-pdf-toolbar",
+                  compact: true,
+                  left: leftGroup,
+                  right: rightGroup,
+              })
+            : createFallbackToolbar(documentObject, leftGroup, rightGroup);
 
     const statusBanner = documentObject.createElement("div");
-    statusBanner.className = "app-pdf-banner app-pdf-banner-danger";
-    statusBanner.setAttribute("role", "alert");
+    statusBanner.className = "app-pdf-status-host";
     statusBanner.hidden = true;
 
     const contentSplit = documentObject.createElement("div");
@@ -857,6 +986,41 @@ function buildViewportDom(documentObject, flags) {
         summaryBar,
         toolsButton,
     };
+}
+
+function createFallbackToolbar(documentObject, leftGroup, rightGroup) {
+    const toolbar = documentObject.createElement("div");
+    toolbar.className = "app-pdf-toolbar";
+    toolbar.append(leftGroup, rightGroup);
+    return toolbar;
+}
+
+/**
+ * Emits a structured PDF viewport log safely without interrupting UI rendering.
+ * @param {Readonly<PluginLogApi> | null | undefined} log Scoped plugin log API.
+ * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {string} event Event name.
+ * @param {Record<string, unknown>} fields Sanitized metadata.
+ * @param {string} message Human summary.
+ */
+function emitPdfViewportLog(log, level, event, fields, message) {
+    const emitter = log?.[level];
+    if (typeof emitter !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(emitter.call(log, event, fields, message)).catch(() => {});
+    } catch {
+        // Isolate logging errors from PDF preview recovery.
+    }
+}
+
+function sanitizePdfLogReason(rawReason) {
+    if (typeof rawReason !== "string") {
+        return "unknown_error";
+    }
+    const trimmed = rawReason.trim();
+    return trimmed.length > 0 ? trimmed.slice(0, 160) : "unknown_error";
 }
 
 /**

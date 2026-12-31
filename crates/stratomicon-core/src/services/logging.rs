@@ -7,14 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use stratomicon_plugin::{PluginError, PluginPermission, PluginRegistry};
 
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::logging::{
-    LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogFilterGate,
-    LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem, PluginLogBatchEntry,
+    DeferredLogQueue, LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary,
+    LogFilterGate, LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem, PluginLogBatchEntry,
     SessionStartContext, MAX_PLUGIN_LOG_BATCH_SIZE,
 };
 use crate::runtime::RuntimeMode;
@@ -34,8 +35,9 @@ pub(crate) struct LogEventContext<'a> {
 
 /// Encapsulates diagnostic logging state, filter synchronization, and plugin log authorization.
 pub(crate) struct LogService {
+    deferred: DeferredLogQueue,
     has_explicit_log_directory: bool,
-    store: LogStore,
+    store: Mutex<LogStore>,
 }
 
 impl LogService {
@@ -43,9 +45,12 @@ impl LogService {
     /// and no explicit directory.
     #[must_use]
     pub(crate) fn with_runtime_mode(runtime_mode: RuntimeMode) -> Self {
+        let store = LogStore::with_runtime_mode(runtime_mode);
+        let deferred = DeferredLogQueue::new(store.filter_gate());
         Self {
+            deferred,
             has_explicit_log_directory: false,
-            store: LogStore::with_runtime_mode(runtime_mode),
+            store: Mutex::new(store),
         }
     }
 
@@ -58,7 +63,8 @@ impl LogService {
         &mut self,
         context: &mut LogEventContext<'_>,
     ) -> Result<LogSnapshot, CoreError> {
-        let snapshot = self.store.clear()?;
+        let store = self.store_mut();
+        let snapshot = store.clear()?;
         context
             .events
             .emit_and_notify(context.vault_epoch, context.source, CoreEvent::LogsCleared);
@@ -68,7 +74,7 @@ impl LogService {
     /// Configures a default `<parent>/logs` directory when no explicit directory was configured.
     pub(crate) fn configure_default_directory_under(&mut self, parent: &Path) {
         if !self.has_explicit_log_directory {
-            self.store
+            self.store_mut()
                 .configure_directory(&parent.join(LOGS_SUBDIRECTORY));
         }
     }
@@ -76,24 +82,33 @@ impl LogService {
     /// Configures an explicit local directory for daily diagnostic log files.
     pub(crate) fn configure_log_directory(&mut self, directory: &Path) {
         self.has_explicit_log_directory = true;
-        self.store.configure_directory(directory);
+        self.store_mut().configure_directory(directory);
+    }
+
+    /// Returns a cloned thread-safe [`DeferredLogQueue`] for off-lock or read-only log emitters.
+    #[must_use]
+    pub(crate) fn deferred_queue(&self) -> DeferredLogQueue {
+        self.deferred.clone()
     }
 
     /// Returns a cloned lock-free [`LogFilterGate`] tracking active diagnostic filter thresholds.
     #[must_use]
     pub(crate) fn filter_gate(&self) -> LogFilterGate {
-        self.store.filter_gate()
+        self.store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .filter_gate()
     }
 
     /// Flushes and closes the cached active log file handle without disabling logging.
     pub(crate) fn flush_and_close_active_file(&mut self) {
-        self.store.flush_and_close_active_file();
+        self.store_mut().flush_and_close_active_file();
     }
 
     /// Returns true when diagnostic logging is currently enabled.
     #[must_use]
-    pub(crate) const fn is_enabled(&self) -> bool {
-        self.store.is_enabled()
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.deferred.is_enabled()
     }
 
     /// Records a structured host or core subsystem diagnostic event.
@@ -106,19 +121,16 @@ impl LogService {
         fields: &BTreeMap<String, String>,
         message: Option<&str>,
     ) -> bool {
-        let recorded = self.store.record(
+        let store = self.store_mut();
+        let recorded = store.record(
             level,
             &LogSource::CoreSubsystem(subsystem),
             event,
             fields,
             message,
         );
-        let mut sink = EventLogSink::new(
-            context.events,
-            &mut self.store,
-            context.vault_epoch,
-            context.source,
-        );
+        let mut sink =
+            EventLogSink::new(context.events, store, context.vault_epoch, context.source);
         sink.emit_log_update_if_recorded(recorded);
         recorded
     }
@@ -137,12 +149,9 @@ impl LogService {
     where
         F: FnOnce(&mut BTreeMap<String, String>),
     {
-        let mut sink = EventLogSink::new(
-            context.events,
-            &mut self.store,
-            context.vault_epoch,
-            context.source,
-        );
+        let store = self.store_mut();
+        let mut sink =
+            EventLogSink::new(context.events, store, context.vault_epoch, context.source);
         sink.record_log_lazy(
             level,
             &LogSource::CoreSubsystem(subsystem),
@@ -178,7 +187,7 @@ impl LogService {
         plugin_id: &str,
     ) -> Result<LogSnapshot, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        Ok(self.store.snapshot())
+        Ok(self.snapshot())
     }
 
     /// Reads an incremental diagnostic log delta on behalf of a verified Core plugin holding `log:read`.
@@ -193,7 +202,7 @@ impl LogService {
         after_seq: u64,
     ) -> Result<LogDeltaSnapshot, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        Ok(self.store.snapshot_since(after_seq))
+        Ok(self.snapshot_since(after_seq))
     }
 
     /// Lists retained local daily log files on behalf of a verified Core plugin holding `log:read`.
@@ -207,7 +216,8 @@ impl LogService {
         plugin_id: &str,
     ) -> Result<Vec<LogFileSummary>, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        self.store.list_files()
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.list_files()
     }
 
     /// Records a bounded batch of structured diagnostic events emitted by an active plugin.
@@ -233,7 +243,8 @@ impl LogService {
         }
         let is_core = plugins.is_core_plugin(plugin_id);
         let source = LogSource::Plugin(plugin_id.to_owned());
-        let revision_before = self.store.summary_counts().revision;
+        let store = self.store_mut();
+        let revision_before = store.summary_counts().revision;
         let mut recorded_count = 0usize;
         let mut dropped_count = 0usize;
         let processed = entries.len().min(MAX_PLUGIN_LOG_BATCH_SIZE);
@@ -245,11 +256,11 @@ impl LogService {
             } else {
                 entry.level
             };
-            if !self.store.should_record_plugin(effective_level) {
+            if !store.should_record_plugin(effective_level) {
                 dropped_count = dropped_count.saturating_add(1);
                 continue;
             }
-            if self.store.record(
+            if store.record(
                 effective_level,
                 &source,
                 &entry.event,
@@ -262,15 +273,11 @@ impl LogService {
             }
         }
 
-        let store_updated = self.store.summary_counts().revision != revision_before;
+        let store_updated = store.summary_counts().revision != revision_before;
         if recorded_count > 0 || store_updated {
-            self.store.flush_active_file();
-            let mut sink = EventLogSink::new(
-                context.events,
-                &mut self.store,
-                context.vault_epoch,
-                context.source,
-            );
+            store.flush_active_file();
+            let mut sink =
+                EventLogSink::new(context.events, store, context.vault_epoch, context.source);
             sink.emit_log_update_if_recorded(true);
         }
         Ok(LogBatchRecordResult {
@@ -303,24 +310,21 @@ impl LogService {
         } else {
             level
         };
-        if !self.store.should_record_plugin(effective_level) {
+        let store = self.store_mut();
+        if !store.should_record_plugin(effective_level) {
             return Ok(false);
         }
-        let revision_before = self.store.summary_counts().revision;
-        let recorded = self.store.record(
+        let revision_before = store.summary_counts().revision;
+        let recorded = store.record(
             effective_level,
             &LogSource::Plugin(plugin_id.to_owned()),
             event,
             fields,
             message,
         );
-        let store_updated = self.store.summary_counts().revision != revision_before;
-        let mut sink = EventLogSink::new(
-            context.events,
-            &mut self.store,
-            context.vault_epoch,
-            context.source,
-        );
+        let store_updated = store.summary_counts().revision != revision_before;
+        let mut sink =
+            EventLogSink::new(context.events, store, context.vault_epoch, context.source);
         sink.emit_log_update_if_recorded(recorded || store_updated);
         Ok(recorded)
     }
@@ -337,7 +341,8 @@ impl LogService {
         file_name: &str,
     ) -> Result<LogFileContent, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        self.store.read_file(file_name)
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.read_file(file_name)
     }
 
     /// Verifies that `plugin_id` is a verified Core plugin holding `log:read` (or `log:manage`).
@@ -369,20 +374,50 @@ impl LogService {
         plugin_id: &str,
     ) -> Result<PathBuf, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        self.store
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store
             .log_directory()
             .map(Path::to_path_buf)
             .ok_or(CoreError::LogDirectoryNotConfigured)
     }
 
+    /// Records a structured core diagnostic event lazily from read-only (`&self`) paths with zero
+    /// allocations and zero locking when disabled or filtered out.
+    pub(crate) fn record_readonly_lazy<F>(
+        &self,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &str,
+        message: Option<&str>,
+        build_fields: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut BTreeMap<String, String>),
+    {
+        if !self.deferred.allows_core(level) {
+            return false;
+        }
+        let mut fields = BTreeMap::new();
+        build_fields(&mut fields);
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.deferred.drain_into(&mut store);
+        store.record(
+            level,
+            &LogSource::CoreSubsystem(subsystem),
+            event,
+            &fields,
+            message,
+        )
+    }
+
     /// Registers a sensitive secret value to redact from all future diagnostic log lines.
     pub(crate) fn register_secret(&mut self, secret: &str) {
-        self.store.register_secret(secret);
+        self.store_mut().register_secret(secret);
     }
 
     /// Remaps the configured local log directory path when a parent vault directory moved or renamed.
     pub(crate) fn remap_log_directory_prefix(&mut self, old_prefix: &Path, new_prefix: &Path) {
-        self.store
+        self.store_mut()
             .remap_log_directory_prefix(old_prefix, new_prefix);
     }
 
@@ -392,39 +427,54 @@ impl LogService {
         vault_path: Option<&str>,
         vault_id: Option<&str>,
     ) -> bool {
-        self.store.set_vault_context_with_id(vault_path, vault_id)
+        self.store_mut()
+            .set_vault_context_with_id(vault_path, vault_id)
     }
 
     /// Returns the current diagnostic log snapshot, metadata, and buffered entries.
     #[must_use]
     pub(crate) fn snapshot(&self) -> LogSnapshot {
-        self.store.snapshot()
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.deferred.drain_into(&mut store);
+        store.snapshot()
     }
 
     /// Returns an incremental diagnostic log delta strictly newer than `after_seq`.
     #[must_use]
     pub(crate) fn snapshot_since(&self, after_seq: u64) -> LogDeltaSnapshot {
-        self.store.snapshot_since(after_seq)
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.deferred.drain_into(&mut store);
+        store.snapshot_since(after_seq)
     }
 
-    /// Borrows the underlying [`LogStore`] mutably for [`EventLogSink`] construction.
+    /// Borrows the underlying [`LogStore`] mutably for [`EventLogSink`] construction after draining
+    /// any pending off-lock deferred records.
     #[must_use]
     pub(crate) fn store_mut(&mut self) -> &mut LogStore {
-        &mut self.store
+        let store = self.store.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.deferred.drain_into(store);
+        store
     }
 
-    /// Synchronizes [`LogStore`] settings from `global:logging` in `document`.
-    pub(crate) fn sync_from_settings(&mut self, document: &SettingsDocument) {
-        self.sync_from_settings_with_context(document, None);
+    /// Synchronizes [`LogStore`] settings from `global:logging` in `document`, emitting
+    /// [`CoreEvent::LogsUpdated`] when `session.start` or `logging.config` entries are recorded.
+    pub(crate) fn sync_from_settings(
+        &mut self,
+        document: &SettingsDocument,
+        context: &mut LogEventContext<'_>,
+    ) -> bool {
+        self.sync_from_settings_with_context(document, None, context)
     }
 
     /// Synchronizes [`LogStore`] settings from `global:logging` in `document` while attaching
-    /// optional runtime state context to the initial `session.start` entry.
+    /// optional runtime state context to the initial `session.start` entry and emitting
+    /// [`CoreEvent::LogsUpdated`] when session or configuration lines are recorded.
     pub(crate) fn sync_from_settings_with_context(
         &mut self,
         document: &SettingsDocument,
         session_context: Option<SessionStartContext>,
-    ) {
+        context: &mut LogEventContext<'_>,
+    ) -> bool {
         let enabled = document
             .get_global_bool("logging", "enabled")
             .unwrap_or(false);
@@ -435,12 +485,17 @@ impl LogService {
             .get_global_str("logging", "level")
             .and_then(LogLevel::from_str_name)
             .unwrap_or(LogLevel::Info);
-        self.store.configure_from_settings_with_context(
+        let store = self.store_mut();
+        let recorded = store.configure_from_settings_with_context(
             enabled,
             level,
             include_plugins,
             session_context,
         );
+        let mut sink =
+            EventLogSink::new(context.events, store, context.vault_epoch, context.source);
+        sink.emit_log_update_if_recorded(recorded);
+        recorded
     }
 }
 

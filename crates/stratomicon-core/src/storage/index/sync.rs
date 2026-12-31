@@ -16,13 +16,15 @@ use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
 
 use super::extract::parse_and_prepare_nom_file_for_index;
-use super::file_tags_index::{rebuild_vault_file_tags_in_tx, sync_vault_file_tags_in_tx};
+use super::file_tags_index::{
+    rebuild_vault_file_tags_from_discovered_in_tx, sync_vault_file_tags_from_discovered_in_tx,
+};
 use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::collect_rows;
 use super::schema::{
-    discover_nom_files, wrap_sqlite_error, DiscoveredNomFile, InsertStatements, PreparedEntityRows,
-    EXCLUSION_FINGERPRINT_META_KEY, INDEX_BATCH_SIZE, INDEX_SECONDARY_INDEXES_SQL,
-    RULESET_FINGERPRINT_META_KEY,
+    discover_vault_entries, run_bounded_parallel, wrap_sqlite_error, DiscoveredNomFile,
+    InsertStatements, PreparedEntityRows, EXCLUSION_FINGERPRINT_META_KEY, INDEX_BATCH_SIZE,
+    INDEX_SECONDARY_INDEXES_SQL, RULESET_FINGERPRINT_META_KEY,
 };
 
 /// Existing `SQLite` stat state loaded for one relative `.nom` path during incremental sync.
@@ -48,20 +50,20 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
     registry: &CompiledRegistry,
     exclusions: &PathExclusionSet,
 ) -> Result<(), CoreError> {
-    let discovered = discover_nom_files(vault_root, exclusions)?;
+    let discovered = discover_vault_entries(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
     {
         let mut statements = InsertStatements::prepare(&transaction)?;
-        let mut seen_ids = HashSet::with_capacity(discovered.len());
-        let mut seen_paths = HashSet::with_capacity(discovered.len());
-        for chunk in discovered.chunks(INDEX_BATCH_SIZE) {
+        let mut seen_ids = HashSet::with_capacity(discovered.nom_files.len());
+        let mut seen_paths = HashSet::with_capacity(discovered.nom_files.len());
+        for chunk in discovered.nom_files.chunks(INDEX_BATCH_SIZE) {
             let batch = parse_chunk_in_parallel(chunk, registry);
             insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
         }
     }
-    rebuild_vault_file_tags_in_tx(&transaction, vault_root, exclusions)?;
+    rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
     {
         let mut meta_statement = transaction
             .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
@@ -96,7 +98,7 @@ pub(super) fn rebuild_connection_from_vault_directory(
     registry: &CompiledRegistry,
     exclusions: &PathExclusionSet,
 ) -> Result<(), CoreError> {
-    let discovered = discover_nom_files(vault_root, exclusions)?;
+    let discovered = discover_vault_entries(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
@@ -113,14 +115,14 @@ pub(super) fn rebuild_connection_from_vault_directory(
         .map_err(wrap_sqlite_error)?;
     {
         let mut statements = InsertStatements::prepare(&transaction)?;
-        let mut seen_ids = HashSet::with_capacity(discovered.len());
-        let mut seen_paths = HashSet::with_capacity(discovered.len());
-        for chunk in discovered.chunks(INDEX_BATCH_SIZE) {
+        let mut seen_ids = HashSet::with_capacity(discovered.nom_files.len());
+        let mut seen_paths = HashSet::with_capacity(discovered.nom_files.len());
+        for chunk in discovered.nom_files.chunks(INDEX_BATCH_SIZE) {
             let batch = parse_chunk_in_parallel(chunk, registry);
             insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
         }
     }
-    rebuild_vault_file_tags_in_tx(&transaction, vault_root, exclusions)?;
+    rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
     {
         let mut meta_statement = transaction
             .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
@@ -168,9 +170,9 @@ pub(super) fn sync_connection_from_vault_directory(
         None => !exclusions.is_empty(),
     };
 
-    let discovered = discover_nom_files(vault_root, exclusions)?;
+    let discovered = discover_vault_entries(vault_root, exclusions)?;
     let indexed_by_path = load_indexed_path_states(connection)?;
-    let partition = partition_incremental_changes(&discovered, &indexed_by_path);
+    let partition = partition_incremental_changes(&discovered.nom_files, &indexed_by_path);
 
     let nom_changed = !partition.to_parse.is_empty()
         || !partition.stale_ids.is_empty()
@@ -211,7 +213,8 @@ pub(super) fn sync_connection_from_vault_directory(
                 .map_err(wrap_sqlite_error)?;
         }
     }
-    let image_tags_changed = sync_vault_file_tags_in_tx(&transaction, vault_root, exclusions)?;
+    let image_tags_changed =
+        sync_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
     if !nom_changed && !image_tags_changed {
         return Ok(false);
     }
@@ -398,26 +401,6 @@ fn read_meta(connection: &Connection, key: &str) -> Result<Option<String>, CoreE
         .query_row(params![key], |row| row.get(0))
         .optional()
         .map_err(wrap_sqlite_error)
-}
-
-/// Executes `work` on a 4-thread capped `rayon` pool on Android to bound mobile RSS and CPU spikes.
-#[cfg(target_os = "android")]
-fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    use std::sync::OnceLock;
-
-    static ANDROID_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let pool =
-        ANDROID_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok());
-    match pool {
-        Some(bounded) => bounded.install(work),
-        None => work(),
-    }
-}
-
-/// Executes `work` on `rayon`'s global work-stealing thread pool on desktop platforms.
-#[cfg(not(target_os = "android"))]
-fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    work()
 }
 
 #[cfg(test)]

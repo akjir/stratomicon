@@ -7,6 +7,13 @@
  * `thumbnails.max_source_file_mb`), and an immediate `Clear thumbnail cache` control.
  */
 
+import {
+    createBadge,
+    createButton,
+    createCard,
+    createInput,
+} from "../stratomicon-ui/components.js";
+
 const CACHE_LIMIT_INPUT_ID = "settings-thumbnails-max-cache-mb";
 const DEFAULT_MAX_CACHE_MB = 128;
 const DEFAULT_MAX_SOURCE_MB = 50;
@@ -36,10 +43,11 @@ export function createThumbnailSettingsSection(documentObject, callbacks) {
     heading.className = "file-handling-section-title";
     heading.textContent = "Thumbnails";
 
-    const scopeBadge = documentObject.createElement("span");
-    scopeBadge.className = "settings-scope-badge";
-    scopeBadge.setAttribute("data-settings-scope-badge", "device");
-    scopeBadge.textContent = "This device";
+    const scopeBadge = createBadge(documentObject, {
+        attrs: { "data-settings-scope-badge": "device" },
+        className: "settings-scope-badge",
+        label: "This device",
+    });
 
     headerRow.append(heading, scopeBadge);
     section.appendChild(headerRow);
@@ -50,104 +58,115 @@ export function createThumbnailSettingsSection(documentObject, callbacks) {
         "Thumbnails are generated through native OS thumbnailers or approved plugin providers and stored in a disposable device-local cache.";
     section.appendChild(intro);
 
-    const panel = documentObject.createElement("div");
-    panel.className = "file-handling-panel thumbnail-settings-panel";
-
     const statsRow = documentObject.createElement("div");
-    statsRow.className = "thumbnail-settings-row thumbnail-settings-stats-row";
+    statsRow.className = "settings-panel-row thumbnail-settings-row thumbnail-settings-stats-row";
 
     const statsSummary = documentObject.createElement("span");
     statsSummary.className = "muted-note thumbnail-settings-stats-text";
     statsSummary.setAttribute("data-thumbnail-cache-stats", "true");
     statsSummary.textContent = "Cache usage unavailable.";
 
-    const clearButton = documentObject.createElement("button");
-    clearButton.type = "button";
-    clearButton.className = "btn btn-xs";
-    clearButton.setAttribute("data-action", "clear-thumbnail-cache");
-    clearButton.textContent = "Clear thumbnail cache";
-    clearButton.addEventListener("click", () => {
-        callbacks.onClearCache?.();
+    const clearButton = createButton(documentObject, {
+        attrs: { "data-action": "clear-thumbnail-cache" },
+        className: "btn btn-xs",
+        label: "Clear thumbnail cache",
+        onClick: () => {
+            callbacks.onClearCache?.();
+        },
+        size: "xs",
     });
+    const clearButtonLabel = clearButton.querySelector("span");
 
     statsRow.append(statsSummary, clearButton);
-    panel.appendChild(statsRow);
 
     const cacheLimitRow = documentObject.createElement("div");
-    cacheLimitRow.className = "thumbnail-settings-row";
+    cacheLimitRow.className = "settings-panel-row thumbnail-settings-row";
     const cacheLimitLabel = documentObject.createElement("label");
     cacheLimitLabel.className = "thumbnail-settings-label";
     cacheLimitLabel.htmlFor = CACHE_LIMIT_INPUT_ID;
     cacheLimitLabel.setAttribute("for", CACHE_LIMIT_INPUT_ID);
     cacheLimitLabel.textContent = "Max cache size (MB)";
-    const cacheLimitInput = documentObject.createElement("input");
+    const cacheLimitInput = createInput(documentObject, {
+        ariaLabel: "Max cache size (MB)",
+        attrs: {
+            "data-field": "thumbnails-max-cache-mb",
+            id: CACHE_LIMIT_INPUT_ID,
+            max: String(MAX_CACHE_MB),
+            min: String(MIN_CACHE_MB),
+            step: "1",
+        },
+        className: "text-input thumbnail-settings-input",
+        type: "number",
+        value: String(DEFAULT_MAX_CACHE_MB),
+    });
     cacheLimitInput.id = CACHE_LIMIT_INPUT_ID;
-    cacheLimitInput.type = "number";
-    cacheLimitInput.min = String(MIN_CACHE_MB);
-    cacheLimitInput.max = String(MAX_CACHE_MB);
-    cacheLimitInput.step = "1";
-    cacheLimitInput.value = String(DEFAULT_MAX_CACHE_MB);
-    cacheLimitInput.className = "text-input thumbnail-settings-input";
-    cacheLimitInput.setAttribute("aria-label", "Max cache size (MB)");
-    cacheLimitInput.setAttribute("data-field", "thumbnails-max-cache-mb");
     cacheLimitRow.append(cacheLimitLabel, cacheLimitInput);
-    panel.appendChild(cacheLimitRow);
 
     const sourceLimitRow = documentObject.createElement("div");
-    sourceLimitRow.className = "thumbnail-settings-row";
+    sourceLimitRow.className = "settings-panel-row thumbnail-settings-row";
     const sourceLimitLabel = documentObject.createElement("label");
     sourceLimitLabel.className = "thumbnail-settings-label";
     sourceLimitLabel.htmlFor = SOURCE_LIMIT_INPUT_ID;
     sourceLimitLabel.setAttribute("for", SOURCE_LIMIT_INPUT_ID);
     sourceLimitLabel.textContent = "Max source file size (MB)";
-    const sourceLimitInput = documentObject.createElement("input");
+    const sourceLimitInput = createInput(documentObject, {
+        ariaLabel: "Max source file size (MB)",
+        attrs: {
+            "data-field": "thumbnails-max-source-mb",
+            id: SOURCE_LIMIT_INPUT_ID,
+            max: String(MAX_SOURCE_MB),
+            min: String(MIN_SOURCE_MB),
+            step: "1",
+        },
+        className: "text-input thumbnail-settings-input",
+        type: "number",
+        value: String(DEFAULT_MAX_SOURCE_MB),
+    });
     sourceLimitInput.id = SOURCE_LIMIT_INPUT_ID;
-    sourceLimitInput.type = "number";
-    sourceLimitInput.min = String(MIN_SOURCE_MB);
-    sourceLimitInput.max = String(MAX_SOURCE_MB);
-    sourceLimitInput.step = "1";
-    sourceLimitInput.value = String(DEFAULT_MAX_SOURCE_MB);
-    sourceLimitInput.className = "text-input thumbnail-settings-input";
-    sourceLimitInput.setAttribute("aria-label", "Max source file size (MB)");
-    sourceLimitInput.setAttribute("data-field", "thumbnails-max-source-mb");
     sourceLimitRow.append(sourceLimitLabel, sourceLimitInput);
-    panel.appendChild(sourceLimitRow);
 
     const actionsRow = documentObject.createElement("div");
-    actionsRow.className = "thumbnail-settings-row thumbnail-settings-actions-row";
+    actionsRow.className = "settings-panel-row thumbnail-settings-row thumbnail-settings-actions-row";
     const errorNote = documentObject.createElement("span");
-    errorNote.className = "muted-note";
+    errorNote.className = "muted-note thumbnail-settings-error";
     errorNote.setAttribute("role", "alert");
     errorNote.hidden = true;
 
-    const saveButton = documentObject.createElement("button");
-    saveButton.type = "button";
-    saveButton.className = "btn btn-xs btn-primary";
-    saveButton.setAttribute("data-action", "save-thumbnail-limits");
-    saveButton.textContent = "Save limits";
-    saveButton.addEventListener("click", () => {
-        const parsedCache = clampInt(
-            Number.parseInt(String(cacheLimitInput.value ?? ""), 10),
-            MIN_CACHE_MB,
-            MAX_CACHE_MB,
-            DEFAULT_MAX_CACHE_MB
-        );
-        const parsedSource = clampInt(
-            Number.parseInt(String(sourceLimitInput.value ?? ""), 10),
-            MIN_SOURCE_MB,
-            MAX_SOURCE_MB,
-            DEFAULT_MAX_SOURCE_MB
-        );
-        cacheLimitInput.value = String(parsedCache);
-        sourceLimitInput.value = String(parsedSource);
-        callbacks.onSaveLimits?.({
-            maxCacheMb: parsedCache,
-            maxSourceFileMb: parsedSource,
-        });
+    const saveButton = createButton(documentObject, {
+        attrs: { "data-action": "save-thumbnail-limits" },
+        className: "btn btn-xs btn-primary",
+        label: "Save limits",
+        onClick: () => {
+            const parsedCache = clampInt(
+                Number.parseInt(String(cacheLimitInput.value ?? ""), 10),
+                MIN_CACHE_MB,
+                MAX_CACHE_MB,
+                DEFAULT_MAX_CACHE_MB
+            );
+            const parsedSource = clampInt(
+                Number.parseInt(String(sourceLimitInput.value ?? ""), 10),
+                MIN_SOURCE_MB,
+                MAX_SOURCE_MB,
+                DEFAULT_MAX_SOURCE_MB
+            );
+            cacheLimitInput.value = String(parsedCache);
+            sourceLimitInput.value = String(parsedSource);
+            callbacks.onSaveLimits?.({
+                maxCacheMb: parsedCache,
+                maxSourceFileMb: parsedSource,
+            });
+        },
+        size: "xs",
+        variant: "primary",
     });
 
     actionsRow.append(errorNote, saveButton);
-    panel.appendChild(actionsRow);
+
+    const panel = createCard(documentObject, {
+        children: [statsRow, cacheLimitRow, sourceLimitRow, actionsRow],
+        className: "file-handling-panel thumbnail-settings-panel",
+        padding: "none",
+    });
     section.appendChild(panel);
 
     /**
@@ -196,7 +215,12 @@ export function createThumbnailSettingsSection(documentObject, callbacks) {
         const isBusy = Boolean(snapshot?.clearing || snapshot?.saving);
         clearButton.disabled = isBusy;
         saveButton.disabled = isBusy;
-        clearButton.textContent = snapshot?.clearing ? "Clearing..." : "Clear thumbnail cache";
+        const nextClearLabel = snapshot?.clearing ? "Clearing..." : "Clear thumbnail cache";
+        if (clearButtonLabel !== null) {
+            clearButtonLabel.textContent = nextClearLabel;
+        } else {
+            clearButton.textContent = nextClearLabel;
+        }
 
         const errorText =
             typeof snapshot?.errorMessage === "string" && snapshot.errorMessage.trim().length > 0

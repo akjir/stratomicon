@@ -215,20 +215,26 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             await invoke("window_start_dragging");
             return null;
         },
-        subscribeEvents(handler) {
-            return subscribeTauriCoreEvents(tauriGlobal, handler);
+        subscribeEvents(handler, subscribeOptions = {}) {
+            const extendedOptions =
+                /** @type {SubscribeCoreEventsOptions & { onDiagnostic?: (diagnostic: { eventName: string, fields: Record<string, boolean | number | string>, level: "debug" | "error" | "info" | "warn", message: string | null }) => void }} */ (
+                    subscribeOptions ?? {}
+                );
+            return subscribeTauriCoreEvents(tauriGlobal, handler, {
+                onDiagnostic: extendedOptions.onDiagnostic,
+            });
         },
-        subscribeExternalFileDrop(handler) {
-            return subscribeTauriExternalFileDrop(tauriGlobal, handler);
+        subscribeExternalFileDrop(handler, subscribeOptions = {}) {
+            return subscribeTauriExternalFileDrop(tauriGlobal, handler, subscribeOptions);
         },
-        subscribeSystemFsJobProgress(handler) {
-            return subscribeTauriSystemFsJobProgress(tauriGlobal, handler);
+        subscribeSystemFsJobProgress(handler, subscribeOptions = {}) {
+            return subscribeTauriSystemFsJobProgress(tauriGlobal, handler, subscribeOptions);
         },
-        subscribeWindowCloseRequested(handler) {
-            return subscribeTauriWindowCloseRequested(tauriGlobal, handler);
+        subscribeWindowCloseRequested(handler, subscribeOptions = {}) {
+            return subscribeTauriWindowCloseRequested(tauriGlobal, handler, subscribeOptions);
         },
-        subscribeWindowStateChanged(handler) {
-            return subscribeTauriWindowStateChanged(tauriGlobal, handler);
+        subscribeWindowStateChanged(handler, subscribeOptions = {}) {
+            return subscribeTauriWindowStateChanged(tauriGlobal, handler, subscribeOptions);
         },
         async toggleMaximizeWindow() {
             const payload = await invoke("window_toggle_maximize");

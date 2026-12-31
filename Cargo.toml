@@ -53,7 +53,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# Optimize CPU-bound external compression, WASM, and SQLite dependencies in dev/test builds
+# Optimize CPU-bound external compression, WASM, SQLite, and pure-std leaf crates in dev/test builds
 # without touching build-override (keeps cold CI builds fast).
 [profile.dev.package.crc32fast]
 opt-level = 2
@@ -65,6 +65,12 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.stratomicon-library]
+opt-level = 2
+
+[profile.dev.package.stratomicon-ruleset]
 opt-level = 2
 
 [profile.dev.package.wasmi]

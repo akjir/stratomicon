@@ -21,65 +21,93 @@ const WINDOW_CLOSE_REQUESTED_CHANNEL = "stratomicon://window-close-requested";
 const WINDOW_STATE_CHANGED_CHANNEL = "stratomicon://window-state-changed";
 
 /**
+ * @typedef {{
+ *   eventName: string,
+ *   fields: Record<string, boolean | number | string>,
+ *   level: "debug" | "error" | "info" | "warn",
+ *   message: string | null,
+ * }} TauriEventDiagnostic
+ */
+
+/**
+ * @typedef {{
+ *   onDiagnostic?: (diagnostic: TauriEventDiagnostic) => void,
+ * }} TauriEventSubscriptionOptions
+ */
+
+/**
  * Subscribes to Tauri IPC `stratomicon://core-event` notifications and normalizes envelopes.
  * @param {unknown} tauriGlobal Global Tauri bridge object.
  * @param {(envelope: CoreEventEnvelope) => void} handler Reactive event callback.
+ * @param {TauriEventSubscriptionOptions} [options] Optional diagnostic callback options.
  * @returns {() => void}
  */
-export function subscribeTauriCoreEvents(tauriGlobal, handler) {
+export function subscribeTauriCoreEvents(tauriGlobal, handler, options = {}) {
     if (typeof handler !== "function") {
         return () => {};
     }
-    return subscribeTauriChannel(tauriGlobal, [
-        {
-            channel: CORE_EVENT_CHANNEL,
-            onEvent: (tauriEvent) => {
-                const rawPayload = extractTauriEventPayload(tauriEvent);
-                const envelope = normalizeCoreEventEnvelope(rawPayload, "tauri");
-                handler(envelope);
+    return subscribeTauriChannel(
+        tauriGlobal,
+        [
+            {
+                channel: CORE_EVENT_CHANNEL,
+                normalize: (tauriEvent) =>
+                    normalizeCoreEventEnvelope(extractTauriEventPayload(tauriEvent), "tauri"),
+                onEvent: (envelope) => {
+                    handler(/** @type {CoreEventEnvelope} */ (envelope));
+                },
             },
-        },
-    ]);
+        ],
+        options
+    );
 }
 
 /**
  * Subscribes to Tauri v2 desktop drag-and-drop channels (`tauri://drag-*`) and forwards normalized events.
  * @param {unknown} tauriGlobal Global Tauri bridge object.
  * @param {(event: ExternalFileDropTransportEvent) => void} handler Drop event callback.
+ * @param {TauriEventSubscriptionOptions} [options] Optional diagnostic callback options.
  * @returns {() => void}
  */
-export function subscribeTauriExternalFileDrop(tauriGlobal, handler) {
+export function subscribeTauriExternalFileDrop(tauriGlobal, handler, options = {}) {
     if (typeof handler !== "function") {
         return () => {};
     }
     const registrations = TAURI_DRAG_CHANNELS.map(([channel, eventKind]) => ({
         channel,
-        onEvent: (tauriEvent) => {
-            handler(normalizeTauriDragDropEvent(tauriEvent, eventKind));
+        normalize: (tauriEvent) => normalizeTauriDragDropEvent(tauriEvent, eventKind),
+        onEvent: (dropEvent) => {
+            handler(/** @type {ExternalFileDropTransportEvent} */ (dropEvent));
         },
     }));
-    return subscribeTauriChannel(tauriGlobal, registrations);
+    return subscribeTauriChannel(tauriGlobal, registrations, options);
 }
 
 /**
  * Subscribes to desktop System-FS determinate job progress events (`stratomicon://system-fs-job-progress`).
  * @param {unknown} tauriGlobal Global Tauri bridge object.
  * @param {(event: SystemFsJobProgressTransportEvent) => void} handler Progress update callback.
+ * @param {TauriEventSubscriptionOptions} [options] Optional diagnostic callback options.
  * @returns {() => void}
  */
-export function subscribeTauriSystemFsJobProgress(tauriGlobal, handler) {
+export function subscribeTauriSystemFsJobProgress(tauriGlobal, handler, options = {}) {
     if (typeof handler !== "function") {
         return () => {};
     }
-    return subscribeTauriChannel(tauriGlobal, [
-        {
-            channel: SYSTEM_FS_JOB_PROGRESS_CHANNEL,
-            onEvent: (tauriEvent) => {
-                const rawPayload = extractTauriEventPayload(tauriEvent);
-                handler(normalizeSystemFsJobProgress(rawPayload, "tauri"));
+    return subscribeTauriChannel(
+        tauriGlobal,
+        [
+            {
+                channel: SYSTEM_FS_JOB_PROGRESS_CHANNEL,
+                normalize: (tauriEvent) =>
+                    normalizeSystemFsJobProgress(extractTauriEventPayload(tauriEvent), "tauri"),
+                onEvent: (progressEvent) => {
+                    handler(/** @type {SystemFsJobProgressTransportEvent} */ (progressEvent));
+                },
             },
-        },
-    ]);
+        ],
+        options
+    );
 }
 
 /**
@@ -87,20 +115,25 @@ export function subscribeTauriSystemFsJobProgress(tauriGlobal, handler) {
  * App Shell can flush pending workspace state before confirming window close.
  * @param {unknown} tauriGlobal Global Tauri bridge object.
  * @param {() => void} handler Close-request callback.
+ * @param {TauriEventSubscriptionOptions} [options] Optional diagnostic callback options.
  * @returns {() => void}
  */
-export function subscribeTauriWindowCloseRequested(tauriGlobal, handler) {
+export function subscribeTauriWindowCloseRequested(tauriGlobal, handler, options = {}) {
     if (typeof handler !== "function") {
         return () => {};
     }
-    return subscribeTauriChannel(tauriGlobal, [
-        {
-            channel: WINDOW_CLOSE_REQUESTED_CHANNEL,
-            onEvent: () => {
-                handler();
+    return subscribeTauriChannel(
+        tauriGlobal,
+        [
+            {
+                channel: WINDOW_CLOSE_REQUESTED_CHANNEL,
+                onEvent: () => {
+                    handler();
+                },
             },
-        },
-    ]);
+        ],
+        options
+    );
 }
 
 /**
@@ -108,21 +141,27 @@ export function subscribeTauriWindowCloseRequested(tauriGlobal, handler) {
  * OS-driven maximize and restore transitions keep custom window chrome synchronized.
  * @param {unknown} tauriGlobal Global Tauri bridge object.
  * @param {(windowState: WindowState) => void} handler Window state update callback.
+ * @param {TauriEventSubscriptionOptions} [options] Optional diagnostic callback options.
  * @returns {() => void}
  */
-export function subscribeTauriWindowStateChanged(tauriGlobal, handler) {
+export function subscribeTauriWindowStateChanged(tauriGlobal, handler, options = {}) {
     if (typeof handler !== "function") {
         return () => {};
     }
-    return subscribeTauriChannel(tauriGlobal, [
-        {
-            channel: WINDOW_STATE_CHANGED_CHANNEL,
-            onEvent: (tauriEvent) => {
-                const rawPayload = extractTauriEventPayload(tauriEvent);
-                handler(normalizeWindowState(rawPayload, "tauri"));
+    return subscribeTauriChannel(
+        tauriGlobal,
+        [
+            {
+                channel: WINDOW_STATE_CHANGED_CHANNEL,
+                normalize: (tauriEvent) =>
+                    normalizeWindowState(extractTauriEventPayload(tauriEvent), "tauri"),
+                onEvent: (windowState) => {
+                    handler(/** @type {WindowState} */ (windowState));
+                },
             },
-        },
-    ]);
+        ],
+        options
+    );
 }
 
 /**
@@ -150,19 +189,66 @@ function extractTauriEventPayload(tauriEvent) {
 }
 
 /**
- * Invokes one channel callback only while active, isolating subscriber exceptions.
- * @param {{ disposed: boolean }} state Subscription lifecycle state.
- * @param {(tauriEvent: unknown) => void} callback Channel event handler.
- * @param {unknown} tauriEvent Incoming Tauri event object.
+ * Extracts a concise secret-free error message for Tauri event channel diagnostics.
+ * @param {unknown} error Caught exception or rejection.
+ * @param {string} fallback Fallback summary.
+ * @returns {string}
  */
-function invokeIsolatedTauriCallback(state, callback, tauriEvent) {
+function formatTauriEventError(error, fallback) {
+    if (error instanceof Error && error.message.trim().length > 0) {
+        return error.message.trim().slice(0, 200);
+    }
+    if (typeof error === "string" && error.trim().length > 0) {
+        return error.trim().slice(0, 200);
+    }
+    return fallback;
+}
+
+/**
+ * Invokes one channel normalizer and callback only while active, isolating exceptions and
+ * reporting payload normalization or listener diagnostics without breaking IPC dispatch.
+ * @param {{ disposed: boolean }} state Subscription lifecycle state.
+ * @param {{ channel: string, normalize?: (tauriEvent: unknown) => unknown, onEvent: (payload: unknown) => void }} registration Channel descriptor.
+ * @param {unknown} tauriEvent Incoming Tauri event object.
+ * @param {(diagnostic: TauriEventDiagnostic) => void} reportDiagnostic Diagnostic emitter.
+ */
+function invokeIsolatedTauriCallback(state, registration, tauriEvent, reportDiagnostic) {
+    if (state.disposed) {
+        return;
+    }
+    /** @type {unknown} */
+    let payload = tauriEvent;
+    if (typeof registration.normalize === "function") {
+        try {
+            payload = registration.normalize(tauriEvent);
+        } catch (error) {
+            reportDiagnostic({
+                eventName: "transport.tauri.payload_invalid",
+                fields: {
+                    channel: registration.channel,
+                    error: formatTauriEventError(error, "Invalid Tauri event payload."),
+                },
+                level: "warn",
+                message: "Failed to normalize Tauri event payload.",
+            });
+            return;
+        }
+    }
     if (state.disposed) {
         return;
     }
     try {
-        callback(tauriEvent);
-    } catch {
-        // Isolate malformed payloads and subscriber exceptions so IPC dispatch remains healthy.
+        registration.onEvent(payload);
+    } catch (error) {
+        reportDiagnostic({
+            eventName: "transport.tauri.listener_error",
+            fields: {
+                channel: registration.channel,
+                error: formatTauriEventError(error, "Tauri event listener failed."),
+            },
+            level: "warn",
+            message: "Tauri event subscriber threw an error.",
+        });
     }
 }
 
@@ -195,7 +281,7 @@ function normalizeTauriDragDropEvent(tauriEvent, eventKind) {
  * Tracks a synchronous or asynchronous unlisten handle, releasing it immediately if already disposed.
  * @param {{ disposed: boolean, unlisteners: Array<() => void> }} state Subscription lifecycle state.
  * @param {Promise<() => void> | (() => void) | unknown} pendingHandle Return value from `event.listen`.
- * @param {() => void} onFailure Cleanup callback invoked if async listener registration rejects.
+ * @param {(error: unknown) => void} onFailure Cleanup callback invoked if async listener registration rejects.
  */
 function registerPendingUnlistener(state, pendingHandle, onFailure) {
     if (typeof pendingHandle === "function") {
@@ -218,8 +304,8 @@ function registerPendingUnlistener(state, pendingHandle, onFailure) {
             }
             state.unlisteners.push(unlistenFunction);
         })
-        .catch(() => {
-            onFailure();
+        .catch((error) => {
+            onFailure(error);
         });
 }
 
@@ -257,14 +343,31 @@ function safeInvokeUnlisten(unlisten) {
  * If any channel setup throws synchronously or rejects asynchronously, all acquired unlisteners
  * are immediately invoked so no listener handle leaks, and subscriber errors are isolated.
  * @param {unknown} tauriGlobal Global Tauri bridge object.
- * @param {Array<{ channel: string, onEvent: (tauriEvent: unknown) => void }>} registrations Channel descriptors.
+ * @param {Array<{ channel: string, normalize?: (tauriEvent: unknown) => unknown, onEvent: (payload: unknown) => void }>} registrations Channel descriptors.
+ * @param {TauriEventSubscriptionOptions} [options] Optional diagnostic callback options.
  * @returns {() => void}
  */
-function subscribeTauriChannel(tauriGlobal, registrations) {
+function subscribeTauriChannel(tauriGlobal, registrations, options = {}) {
     const listenFunction = resolveTauriEventListener(tauriGlobal);
     if (listenFunction === null || registrations.length === 0) {
         return () => {};
     }
+
+    const onDiagnostic =
+        typeof options?.onDiagnostic === "function" ? options.onDiagnostic : null;
+    /**
+     * @param {TauriEventDiagnostic} diagnostic
+     */
+    const reportDiagnostic = (diagnostic) => {
+        if (onDiagnostic === null) {
+            return;
+        }
+        try {
+            onDiagnostic(diagnostic);
+        } catch {
+            // Isolate diagnostic listener errors so IPC subscription remains healthy.
+        }
+    };
 
     const state = {
         disposed: false,
@@ -280,13 +383,35 @@ function subscribeTauriChannel(tauriGlobal, registrations) {
         let pendingHandle = null;
         try {
             pendingHandle = listenFunction(registration.channel, (tauriEvent) => {
-                invokeIsolatedTauriCallback(state, registration.onEvent, tauriEvent);
+                invokeIsolatedTauriCallback(state, registration, tauriEvent, reportDiagnostic);
             });
-        } catch {
+        } catch (error) {
+            reportDiagnostic({
+                eventName: "transport.tauri.listen_failed",
+                fields: {
+                    channel: registration.channel,
+                    error: formatTauriEventError(error, "Tauri event.listen threw synchronously."),
+                },
+                level: "error",
+                message: "Failed to subscribe to Tauri event channel.",
+            });
             disposeAll();
             return () => {};
         }
-        registerPendingUnlistener(state, pendingHandle, disposeAll);
+        registerPendingUnlistener(state, pendingHandle, (error) => {
+            if (!state.disposed) {
+                reportDiagnostic({
+                    eventName: "transport.tauri.listen_failed",
+                    fields: {
+                        channel: registration.channel,
+                        error: formatTauriEventError(error, "Tauri event.listen rejected."),
+                    },
+                    level: "error",
+                    message: "Failed to subscribe to Tauri event channel.",
+                });
+            }
+            disposeAll();
+        });
     }
 
     return disposeAll;

@@ -681,8 +681,8 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     assert_eq!(excluded_sync.status_code, 404);
 
     // Optional Core plugins remain available when only required Core plugins are excluded.
-    let optional_images = resolve_protocol_response(&state, "/plugins/app-images/ui/app-images.js");
-    assert_eq!(optional_images.status_code, 200);
+    let optional_media = resolve_protocol_response(&state, "/plugins/app-media/ui/app-media.js");
+    assert_eq!(optional_media.status_code, 200);
     let optional_gallery =
         resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js");
     assert_eq!(optional_gallery.status_code, 200);
@@ -705,7 +705,7 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
         404
     );
     assert_eq!(
-        resolve_protocol_response(&skeleton_state, "/plugins/app-images/ui/app-images.js")
+        resolve_protocol_response(&skeleton_state, "/plugins/app-media/ui/app-media.js")
             .status_code,
         404
     );
@@ -769,12 +769,12 @@ fn protocol_resolver_blocks_disabled_plugin_assets_with_forbidden() {
         resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js").status_code,
         200
     );
-    let disabled_images = state
-        .set_plugin_enabled("app-images", false)
-        .expect("disabling optional app-images must succeed");
-    assert!(!disabled_images.active);
+    let disabled_media = state
+        .set_plugin_enabled("app-media", false)
+        .expect("disabling optional app-media must succeed");
+    assert!(!disabled_media.active);
     assert_eq!(
-        resolve_protocol_response(&state, "/plugins/app-images/ui/app-images.js").status_code,
+        resolve_protocol_response(&state, "/plugins/app-media/ui/app-media.js").status_code,
         403
     );
     assert_eq!(
@@ -782,8 +782,8 @@ fn protocol_resolver_blocks_disabled_plugin_assets_with_forbidden() {
         403
     );
     let _ = state
-        .set_plugin_enabled("app-images", true)
-        .expect("re-enabling app-images must succeed");
+        .set_plugin_enabled("app-media", true)
+        .expect("re-enabling app-media must succeed");
     assert_eq!(
         resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js").status_code,
         200
@@ -1559,8 +1559,9 @@ fn protocol_vault_file_ignores_range_whenever_if_range_is_present() {
         .strip_prefix("W/")
         .expect("weak ETag carries W/ prefix");
 
-    // Because vault files emit only weak ETags and no Last-Modified, ANY If-Range fails strong
-    // comparison per RFC 9110 Sections 8.8.3.2 and 13.1.5 and must suppress Range.
+    // Vault files emit weak ETags and Last-Modified; weak/quoted ETags, stale dates, empty
+    // If-Range values, and fresh (<1s) files must fail strong comparison per RFC 9110 Sec 13.1.5
+    // and suppress Range.
     for if_range_value in [
         weak_etag.as_str(),
         stripped_strong,
@@ -2672,6 +2673,341 @@ fn vault_video_protocol_serves_video_mime_and_bounded_byte_range_chunks() {
             .and_then(|value| value.to_str().ok()),
         Some("1024")
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn protocol_vault_video_honors_last_modified_http_date_if_range_on_large_sparse_file() {
+    use std::fs::File;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::time::{Duration, SystemTime};
+
+    let root = unique_temp_dir("protocol-vault-large-if-range");
+    let vault_dir = root.join("vault");
+    std::fs::create_dir_all(vault_dir.join("clips")).expect("create clips dir");
+
+    let total_size: u64 = 33 * 1024 * 1024;
+    let tail_marker = b"TAIL-MARKER-1234";
+    let video_path = vault_dir.join("clips").join("large.mp4");
+    {
+        let mut file = File::create(&video_path).expect("create large.mp4");
+        file.set_len(total_size).expect("set sparse 33 MiB length");
+        file.seek(SeekFrom::Start(total_size - 16))
+            .expect("seek tail");
+        file.write_all(tail_marker).expect("write tail marker");
+        let aged = SystemTime::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("aged mtime");
+        file.set_modified(aged).expect("backdate mtime");
+    }
+
+    let fresh_payload = b"0123456789ABCDEF";
+    std::fs::write(vault_dir.join("clips").join("fresh.mp4"), fresh_payload)
+        .expect("write fresh.mp4");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    // 1. HEAD emits Last-Modified IMF-fixdate and exact >32 MiB Content-Length.
+    let head = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/vault/clips/large.mp4",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(head.status().as_u16(), 200);
+    assert_eq!(
+        head.headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some(total_size.to_string().as_str())
+    );
+    let last_modified = head
+        .headers()
+        .get("Last-Modified")
+        .and_then(|value| value.to_str().ok())
+        .expect("HEAD /vault/* must emit Last-Modified")
+        .to_owned();
+    assert!(
+        last_modified.ends_with(" GMT"),
+        "Last-Modified must be RFC 9110 IMF-fixdate: `{last_modified}`"
+    );
+
+    // 2. GET and HEAD with matching aged HTTP-date If-Range + tail Range return 206 Partial Content.
+    let tail_start = total_size - 16;
+    let tail_end = total_size - 1;
+    let mut range_headers = HeaderMap::new();
+    range_headers.insert(ORIGIN, HeaderValue::from_static("tauri://localhost"));
+    range_headers.insert(
+        IF_RANGE,
+        HeaderValue::from_str(&last_modified).expect("valid Last-Modified"),
+    );
+    range_headers.insert(
+        RANGE,
+        HeaderValue::from_str(&format!("bytes={tail_start}-{tail_end}")).expect("valid range"),
+    );
+    let partial_get = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/vault/clips/large.mp4",
+        &range_headers,
+    );
+    assert_eq!(partial_get.status().as_u16(), 206);
+    assert_eq!(
+        partial_get
+            .headers()
+            .get("Last-Modified")
+            .and_then(|value| value.to_str().ok()),
+        Some(last_modified.as_str())
+    );
+    assert_eq!(
+        partial_get
+            .headers()
+            .get("Content-Range")
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("bytes {tail_start}-{tail_end}/{total_size}").as_str())
+    );
+    assert_eq!(partial_get.body().as_slice(), tail_marker);
+
+    let partial_head = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::HEAD,
+        "/vault/clips/large.mp4",
+        &range_headers,
+    );
+    assert_eq!(partial_head.status().as_u16(), 206);
+    assert_eq!(partial_head.body().as_slice(), b"");
+    assert_eq!(
+        partial_head
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some("16")
+    );
+
+    // 3. Freshly modified file (<1s age guard) ignores Range on HTTP-date If-Range and returns 200 OK.
+    let fresh_head = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/vault/clips/fresh.mp4",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    let fresh_lm = fresh_head
+        .headers()
+        .get("Last-Modified")
+        .and_then(|value| value.to_str().ok())
+        .expect("fresh HEAD must emit Last-Modified")
+        .to_owned();
+    let mut fresh_headers = HeaderMap::new();
+    fresh_headers.insert(ORIGIN, HeaderValue::from_static("tauri://localhost"));
+    fresh_headers.insert(
+        IF_RANGE,
+        HeaderValue::from_str(&fresh_lm).expect("valid fresh Last-Modified"),
+    );
+    fresh_headers.insert(RANGE, HeaderValue::from_static("bytes=0-3"));
+    let fresh_get = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/vault/clips/fresh.mp4",
+        &fresh_headers,
+    );
+    assert_eq!(fresh_get.status().as_u16(), 200);
+    assert_eq!(fresh_get.body().as_slice(), fresh_payload);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn protocol_non_2xx_outcomes_emit_sanitized_logs_without_tokens_or_os_paths() {
+    use serde_json::Value;
+    use stratomicon_core::LOCAL_SETTINGS_FILE_NAME;
+    use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+
+    let root = unique_temp_dir("protocol-error-logging-secret-dir");
+    let vault_dir = root.join("vault");
+    std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+    std::fs::write(vault_dir.join("sample.txt"), b"0123456789").expect("write sample.txt");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
+        name: "logging".to_owned(),
+    };
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: Value::Bool(true),
+        })
+        .expect("enable logging");
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: Value::String("debug".to_owned()),
+        })
+        .expect("set debug log level");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    let secret_token = "9SecretGrantToken0123456789abcdefghijklmnopQ";
+    assert_eq!(secret_token.len(), 44);
+
+    // 400 invalid route -> Warn
+    let r400 = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/unknown",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(r400.status().as_u16(), 400);
+
+    // 404 unknown/revoked /system-file/<token> -> Debug (must never log token)
+    let r_sys_404 = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        &format!("/system-file/{secret_token}"),
+        Some("https://evil.example"),
+        None,
+        None,
+    );
+    assert_eq!(r_sys_404.status().as_u16(), 404);
+
+    // 403 excluded vault file -> Warn
+    let core_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
+        name: "core".to_owned(),
+    };
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "vault_shared".to_owned(),
+            expected_vault_epoch: Some(1),
+            key: "excluded_paths".to_owned(),
+            scope: core_scope,
+            value: serde_json::json!(["private/**"]),
+        })
+        .expect("set excluded paths");
+    let r403 = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/vault/private/secret.txt",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(r403.status().as_u16(), 403);
+
+    // 404 missing vault file -> Debug
+    let r404 = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/vault/does-not-exist.mp4",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(r404.status().as_u16(), 404);
+
+    // 405 unsupported method -> Warn
+    let r405 = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::POST,
+        "/vault/sample.txt",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(r405.status().as_u16(), 405);
+
+    // 416 unsatisfiable range -> Debug
+    let r416 = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/vault/sample.txt",
+        Some("tauri://localhost"),
+        None,
+        Some("bytes=9999-10000"),
+    );
+    assert_eq!(r416.status().as_u16(), 416);
+
+    let logs = state.core().get_logs().expect("read logs");
+    let has_protocol_log = |status: &str, level: &str, route_kind: &str| {
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("protocol.request.failed")
+                && line.level == Some(level)
+                && line.fields.get("status").map(String::as_str) == Some(status)
+                && line.fields.get("route_kind").map(String::as_str) == Some(route_kind)
+                && line.fields.contains_key("method")
+                && line.fields.contains_key("error_code")
+        })
+    };
+    assert!(
+        has_protocol_log("400", "warn", "invalid_route"),
+        "expected 400 warn log: {:?}",
+        logs.lines
+    );
+    assert!(
+        has_protocol_log("404", "debug", "system_file"),
+        "expected 404 system_file debug log: {:?}",
+        logs.lines
+    );
+    assert!(
+        has_protocol_log("403", "warn", "vault_file"),
+        "expected 403 warn log: {:?}",
+        logs.lines
+    );
+    assert!(
+        has_protocol_log("404", "debug", "vault_file"),
+        "expected 404 debug log: {:?}",
+        logs.lines
+    );
+    assert!(
+        has_protocol_log("405", "warn", "vault_file"),
+        "expected 405 warn log: {:?}",
+        logs.lines
+    );
+    assert!(
+        has_protocol_log("416", "debug", "vault_file"),
+        "expected 416 debug log: {:?}",
+        logs.lines
+    );
+
+    let root_str = root.to_string_lossy();
+    for line in &logs.lines {
+        assert!(
+            !line.text.contains(secret_token),
+            "protocol logs must never leak raw grant tokens: {}",
+            line.text
+        );
+        assert!(
+            !line.text.contains(root_str.as_ref()),
+            "protocol logs must never leak absolute OS paths: {}",
+            line.text
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

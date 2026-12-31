@@ -8,18 +8,19 @@
 //! `std::fs` mutations against vault files.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(all(test, unix))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base};
 use stratomicon_library::{
     is_forbidden_control_or_bidi, is_valid_folder_name, is_valid_relative_path_segment,
-    rewrite_relative_path_prefix, PathExclusionSet,
+    rewrite_relative_path_prefix, PathExclusionSet, Sha256,
 };
 use stratomicon_plugin::{has_nom_extension, ActiveCoreVaultSeed, MAX_RAW_TEXT_FILE_BYTES};
 
@@ -63,8 +64,41 @@ use super::ops::{
 };
 use super::types::{
     ResolvedFolderCopyPlan, ResolvedFolderRename, VaultContainmentCheck, VaultFileEntry,
-    MAX_VAULT_BINARY_BYTES,
+    MAX_VAULT_BINARY_BYTES, MAX_VAULT_STREAM_IMPORT_BYTES,
 };
+
+/// Chunk size used when streaming desktop regular files into staged vault temp files (`64 KiB`).
+const STREAM_IMPORT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Monotonic suffix sequence preventing temp-file name collisions during concurrent stream imports.
+static STREAM_IMPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII guard deleting a staged stream-import temp file unless explicitly disarmed after commit.
+struct StreamTempFileGuard {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl StreamTempFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            remove_on_drop: true,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.remove_on_drop = false;
+    }
+}
+
+impl Drop for StreamTempFileGuard {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// Maximum number of non-hidden directories scanned inside a single vault.
 pub(crate) const MAX_VAULT_FOLDERS: usize = 50_000;
@@ -1319,6 +1353,107 @@ impl FileStore {
             false,
             CoreError::InvalidRelativeVaultPath,
         )
+    }
+
+    /// Streams bytes from `source_file` in bounded `64 KiB` chunks into a sibling temp file inside
+    /// the vault, enforces `max_bytes`, computes the streaming SHA-256 [`Revision`], and commits
+    /// `target_absolute` atomically enforcing `MustNotExist`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::BinaryFileTooLarge`] when streamed bytes exceed `max_bytes` (cleaning up
+    /// the temp file), [`CoreError::TargetPathExists`] when the target exists, or containment/I/O errors.
+    pub(crate) fn write_streamed_file_atomically_new(
+        &self,
+        target_absolute: &Path,
+        source_file: &mut File,
+        max_bytes: u64,
+    ) -> Result<(u64, Revision), CoreError> {
+        self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
+        let parent = target_absolute
+            .parent()
+            .ok_or(CoreError::InvalidRelativeVaultPath)?;
+        let effective_max = max_bytes.min(MAX_VAULT_STREAM_IMPORT_BYTES);
+
+        let mut temp_guard_and_file = None;
+        for _ in 0..32 {
+            let seq = STREAM_IMPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(
+                ".stratomicon-import-{}-{seq}.tmp",
+                std::process::id()
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    temp_guard_and_file = Some((StreamTempFileGuard::new(candidate), file));
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(CoreError::Io(error)),
+            }
+        }
+        let Some((mut temp_guard, mut temp_file)) = temp_guard_and_file else {
+            return Err(CoreError::Io(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "Failed to allocate unique temporary import file.",
+            )));
+        };
+
+        let mut buffer = vec![0_u8; STREAM_IMPORT_CHUNK_BYTES];
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+
+        loop {
+            let bytes_read = source_file.read(&mut buffer)?;
+            if bytes_read == 0 {
+                break;
+            }
+            let chunk = &buffer[..bytes_read];
+            total_bytes = total_bytes.saturating_add(u64::try_from(bytes_read).unwrap_or(u64::MAX));
+            if total_bytes > effective_max {
+                drop(temp_file);
+                return Err(CoreError::BinaryFileTooLarge {
+                    length: usize::try_from(total_bytes).unwrap_or(usize::MAX),
+                    max_length: usize::try_from(effective_max).unwrap_or(usize::MAX),
+                });
+            }
+            temp_file.write_all(chunk)?;
+            hasher.update(chunk);
+        }
+
+        temp_file.sync_all()?;
+        drop(temp_file);
+
+        match fs::hard_link(&temp_guard.path, target_absolute) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp_guard.path);
+                temp_guard.disarm();
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                return Err(CoreError::TargetPathExists);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) =>
+            {
+                match fs::symlink_metadata(target_absolute) {
+                    Ok(_) => return Err(CoreError::TargetPathExists),
+                    Err(meta_err) if meta_err.kind() == ErrorKind::NotFound => {}
+                    Err(meta_err) => return Err(CoreError::Io(meta_err)),
+                }
+                rename_with_retry(&temp_guard.path, target_absolute)?;
+                temp_guard.disarm();
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+
+        let revision = Revision::from_sha256_hex(&hasher.finalize_hex());
+        Ok((total_bytes, revision))
     }
 
     /// Atomically overwrites an existing `.nom` file at `target_absolute` after pre-commit SHA-256

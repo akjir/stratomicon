@@ -73,6 +73,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         externalChangeConflict: null,
         fileDragController: null,
         filterDirective: "all",
+        headerActionsPromoted: false,
         highlightedBlockId: null,
         inlineAutoSaved: false,
         inlineBlurState: {
@@ -85,6 +86,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         isCommittingInline: false,
         isPreservingDisplayScroll: false,
         isPrimaryDom: false,
+        isTileHidden: false,
         lastReportedActiveEntityKey: "",
         lastSavedRawSource: "",
         lastShellDirty: null,
@@ -96,6 +98,8 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         outlineFilter: "",
         outlineHeadingsOnly: false,
         paneId,
+        pendingHiddenLinksRefresh: false,
+        pendingHiddenRightPanelRefresh: false,
         pluginHostRenderSeq: 0,
         rawLineNumbersCache: {
             activeLine: 0,
@@ -221,6 +225,8 @@ export function resetPaneRuntimeState(pane) {
     pane.lastSavedRawSource = "";
     pane.lastShellDirty = null;
     pane.lastShellTitle = null;
+    pane.pendingHiddenLinksRefresh = false;
+    pane.pendingHiddenRightPanelRefresh = false;
     pane.rawLineNumbersCache = {
         activeLine: 0,
         errorEndLine: 0,

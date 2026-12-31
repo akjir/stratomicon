@@ -3,16 +3,19 @@
 
 //! Vault file routing, file handler preferences, raw-text, binary, and sync-rule IPC commands.
 
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::path::Prefix;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
-use stratomicon_core::{CoreError, MAX_VAULT_BINARY_BYTES};
+use stratomicon_core::{
+    CoreError, PluginPermission, VaultContainmentCheck, MAX_VAULT_STREAM_IMPORT_BYTES,
+};
 use stratomicon_library::is_forbidden_control_or_bidi;
+use stratomicon_protocol::{CoreBridgeError, VaultFileEntryDto};
 use tauri::ipc::Response;
 use tauri::State;
 
@@ -498,20 +501,12 @@ pub(crate) async fn plugin_import_vault_file(
         "vault",
         "Handled plugin_import_vault_file IPC request.",
         move |app_state| {
-            let expected_epoch = app_state
-                .core()
-                .preflight_core_plugin_binary_import(&plugin_id, &target_relative_path)?;
-            let bytes = read_bounded_external_import_file(&source_path, MAX_VAULT_BINARY_BYTES)?;
-            app_state
-                .core()
-                .plugin_create_binary_vault_file_bytes_for_epoch(
-                    expected_epoch,
-                    &plugin_id,
-                    true,
-                    &target_relative_path,
-                    &bytes,
-                )
-                .map_err(IpcError::from)
+            import_vault_file_for_core_plugin(
+                &app_state,
+                &plugin_id,
+                &source_path,
+                &target_relative_path,
+            )
         },
     )
     .await
@@ -655,6 +650,78 @@ pub(crate) async fn set_link_handler(
     .await
 }
 
+/// Validates, containment-checks, and streams a regular non-symlink host file into the active
+/// vault on behalf of an active verified Core plugin without buffering the full payload in RAM.
+fn import_vault_file_for_core_plugin(
+    app_state: &AppState,
+    plugin_id: &str,
+    source_path: &str,
+    target_relative_path: &str,
+) -> Result<VaultFileEntryDto, IpcError> {
+    let expected_epoch = app_state
+        .core()
+        .preflight_core_plugin_binary_import(plugin_id, target_relative_path)?;
+    let validated_path = validate_external_import_source_path(source_path)?;
+
+    let pre_open_unsafe_symlink = match app_state
+        .core()
+        .inspect_system_path_in_vault(validated_path)
+    {
+        Ok(VaultContainmentCheck::InternalOrExcluded) => {
+            return Err(IpcError::Core(CoreError::PathExcluded));
+        }
+        Ok(VaultContainmentCheck::UnsafeVaultSymlink) => true,
+        Ok(VaultContainmentCheck::OutsideVault | VaultContainmentCheck::VaultFile { .. }) => false,
+        Err(CoreBridgeError::Core(CoreError::FileNotFound)) => {
+            return Err(IpcError::SystemFsNotFound);
+        }
+        Err(error) => return Err(IpcError::from(error)),
+    };
+
+    let (mut source_file, canonical_source) =
+        open_verified_external_import_file(validated_path, MAX_VAULT_STREAM_IMPORT_BYTES)?;
+
+    match app_state
+        .core()
+        .inspect_system_path_in_vault(&canonical_source)
+    {
+        Ok(VaultContainmentCheck::InternalOrExcluded) => {
+            return Err(IpcError::Core(CoreError::PathExcluded));
+        }
+        Ok(VaultContainmentCheck::UnsafeVaultSymlink) => {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        Ok(VaultContainmentCheck::VaultFile { .. }) => {
+            if pre_open_unsafe_symlink {
+                return Err(IpcError::SystemFsInvalidPath);
+            }
+            let core = app_state.core().lock_core()?;
+            core.require_core_plugin_permission(plugin_id, PluginPermission::FileRead)?;
+        }
+        Ok(VaultContainmentCheck::OutsideVault) => {
+            if pre_open_unsafe_symlink {
+                return Err(IpcError::SystemFsInvalidPath);
+            }
+        }
+        Err(CoreBridgeError::Core(CoreError::FileNotFound)) => {
+            return Err(IpcError::SystemFsNotFound);
+        }
+        Err(error) => return Err(IpcError::from(error)),
+    }
+
+    app_state
+        .core()
+        .plugin_import_regular_file_for_epoch(
+            expected_epoch,
+            plugin_id,
+            true,
+            target_relative_path,
+            &mut source_file,
+            MAX_VAULT_STREAM_IMPORT_BYTES,
+        )
+        .map_err(IpcError::from)
+}
+
 /// Returns true when a single path segment is forbidden on Windows (traversal, NTFS Alternate
 /// Data Streams, invalid characters, trailing dots/spaces, or reserved DOS device names).
 #[cfg(any(test, windows))]
@@ -700,28 +767,26 @@ fn is_forbidden_windows_import_segment(segment: &str) -> bool {
         })
 }
 
-/// Reads an existing absolute regular non-symlink host OS file up to `max_bytes` for Core plugin import.
-fn read_bounded_external_import_file(
-    raw_source_path: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, IpcError> {
-    let path = validate_external_import_source_path(raw_source_path)?;
-
+/// Opens an existing absolute regular non-symlink host OS file up to `max_bytes` and verifies
+/// its canonical path matches the opened descriptor for streaming Core plugin import.
+fn open_verified_external_import_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(File, PathBuf), IpcError> {
     let link_metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(IpcError::SystemFsNotFound)
+            return Err(IpcError::SystemFsNotFound);
         }
         Err(_) => return Err(IpcError::SystemFsOperationFailed),
     };
     if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.file_type().is_file() {
         return Err(IpcError::SystemFsInvalidPath);
     }
-    let pre_open_len = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
-    if pre_open_len > max_bytes {
+    if link_metadata.len() > max_bytes {
         return Err(IpcError::Core(CoreError::BinaryFileTooLarge {
-            length: pre_open_len,
-            max_length: max_bytes,
+            length: usize::try_from(link_metadata.len()).unwrap_or(usize::MAX),
+            max_length: usize::try_from(max_bytes).unwrap_or(usize::MAX),
         }));
     }
 
@@ -732,7 +797,7 @@ fn read_bounded_external_import_file(
     let file = match open_options.open(path) {
         Ok(handle) => handle,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(IpcError::SystemFsNotFound)
+            return Err(IpcError::SystemFsNotFound);
         }
         Err(error) if is_symlink_open_error(&error) => return Err(IpcError::SystemFsInvalidPath),
         Err(_) => return Err(IpcError::SystemFsOperationFailed),
@@ -747,28 +812,39 @@ fn read_bounded_external_import_file(
     if link_metadata.dev() != open_metadata.dev() || link_metadata.ino() != open_metadata.ino() {
         return Err(IpcError::SystemFsInvalidPath);
     }
-    let open_len = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
-    if open_len > max_bytes {
+    if open_metadata.len() > max_bytes {
         return Err(IpcError::Core(CoreError::BinaryFileTooLarge {
-            length: open_len,
-            max_length: max_bytes,
+            length: usize::try_from(open_metadata.len()).unwrap_or(usize::MAX),
+            max_length: usize::try_from(max_bytes).unwrap_or(usize::MAX),
         }));
     }
 
-    let mut buffer = Vec::with_capacity(open_len);
-    let read_limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    file.take(read_limit)
-        .read_to_end(&mut buffer)
-        .map_err(|_| IpcError::SystemFsOperationFailed)?;
-    if buffer.len() > max_bytes {
-        return Err(IpcError::Core(CoreError::BinaryFileTooLarge {
-            length: buffer.len(),
-            max_length: max_bytes,
-        }));
+    let canonical_source = match fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(IpcError::SystemFsNotFound);
+        }
+        Err(_) => return Err(IpcError::SystemFsOperationFailed),
+    };
+    let canonical_metadata = match fs::symlink_metadata(&canonical_source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(IpcError::SystemFsNotFound);
+        }
+        Err(_) => return Err(IpcError::SystemFsOperationFailed),
+    };
+    if is_symlink_or_reparse_point(&canonical_metadata) || !canonical_metadata.file_type().is_file()
+    {
+        return Err(IpcError::SystemFsInvalidPath);
     }
-    Ok(buffer)
+    #[cfg(unix)]
+    if canonical_metadata.dev() != open_metadata.dev()
+        || canonical_metadata.ino() != open_metadata.ino()
+    {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+
+    Ok((file, canonical_source))
 }
 
 /// Validates a raw host OS file path for Core plugin import against length, control/`BiDi`,
@@ -815,13 +891,32 @@ fn validate_external_import_source_path(raw: &str) -> Result<&Path, IpcError> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use stratomicon_core::{
+        RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+        LOCAL_SETTINGS_FILE_NAME, MAX_VAULT_BINARY_BYTES, VAULT_SHARED_SETTINGS_FILE_NAME,
+    };
+
     use super::*;
 
     static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn core_plugins_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core")
+    }
+
+    fn open_verified_raw_source(raw: &str, max_bytes: u64) -> Result<(File, PathBuf), IpcError> {
+        let validated = validate_external_import_source_path(raw)?;
+        open_verified_external_import_file(validated, max_bytes)
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -836,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_external_import_file_validates_bounds_paths_and_regular_files() {
+    fn open_verified_external_import_file_validates_bounds_paths_and_regular_files() {
         #[cfg(windows)]
         let (nul_path, traversal_path, bidi_path, newline_path, overly_long_path) = (
             "C:\\temp\\bad\0path.png",
@@ -865,7 +960,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    read_bounded_external_import_file(invalid, 128),
+                    open_verified_raw_source(invalid, 128),
                     Err(IpcError::SystemFsInvalidPath)
                 ),
                 "expected SystemFsInvalidPath for `{invalid:?}`"
@@ -883,7 +978,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    read_bounded_external_import_file(windows_invalid, 128),
+                    open_verified_raw_source(windows_invalid, 128),
                     Err(IpcError::SystemFsInvalidPath)
                 ),
                 "expected Windows SystemFsInvalidPath for `{windows_invalid:?}`"
@@ -895,11 +990,11 @@ mod tests {
 
         let missing = temp_dir.join("missing.png");
         assert!(matches!(
-            read_bounded_external_import_file(missing.to_str().expect("utf8"), 128),
+            open_verified_raw_source(missing.to_str().expect("utf8"), 128),
             Err(IpcError::SystemFsNotFound)
         ));
         assert!(matches!(
-            read_bounded_external_import_file(temp_dir.to_str().expect("utf8"), 128),
+            open_verified_raw_source(temp_dir.to_str().expect("utf8"), 128),
             Err(IpcError::SystemFsInvalidPath)
         ));
 
@@ -908,14 +1003,17 @@ mod tests {
         // Whitespace-padded path must NOT be silently trimmed to resolve `sample.png`.
         let padded_path = format!(" {} ", valid_file.to_str().expect("utf8"));
         assert!(matches!(
-            read_bounded_external_import_file(&padded_path, 128),
+            open_verified_raw_source(&padded_path, 128),
             Err(IpcError::SystemFsInvalidPath)
         ));
-        let bytes = read_bounded_external_import_file(valid_file.to_str().expect("utf8"), 128)
-            .expect("read sample");
+        let (mut opened, canonical) =
+            open_verified_raw_source(valid_file.to_str().expect("utf8"), 128).expect("open sample");
+        let mut bytes = Vec::new();
+        opened.read_to_end(&mut bytes).expect("read sample");
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
+        assert_eq!(canonical, fs::canonicalize(&valid_file).expect("canonical"));
 
-        let oversized = read_bounded_external_import_file(valid_file.to_str().expect("utf8"), 4);
+        let oversized = open_verified_raw_source(valid_file.to_str().expect("utf8"), 4);
         assert!(matches!(
             oversized,
             Err(IpcError::Core(CoreError::BinaryFileTooLarge { .. }))
@@ -926,7 +1024,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_bounded_external_import_file_must_not_hang_on_fifo_toctou_swap() {
+    fn open_verified_external_import_file_must_not_hang_on_fifo_toctou_swap() {
         use std::process::Command;
         use std::sync::atomic::AtomicBool;
         use std::sync::{mpsc, Arc};
@@ -971,7 +1069,7 @@ mod tests {
         let target_read = target.clone();
         thread::spawn(move || {
             for _ in 0..2_000 {
-                let _ = read_bounded_external_import_file(target_read.to_str().expect("utf8"), 128);
+                let _ = open_verified_raw_source(target_read.to_str().expect("utf8"), 128);
             }
             let _ = done_sender.send(());
         });
@@ -982,8 +1080,202 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         assert!(
             finished,
-            "read_bounded_external_import_file hung indefinitely on FIFO swap"
+            "open_verified_external_import_file hung indefinitely on FIFO swap"
         );
+    }
+
+    #[test]
+    fn plugin_import_rejects_internal_excluded_and_symlinked_excluded_sources() {
+        let workspace = unique_temp_dir("excluded-import");
+        let vault_dir = workspace.join("vault");
+        let private_dir = vault_dir.join("Private");
+        let outside_dir = workspace.join("outside");
+        fs::create_dir_all(&private_dir).expect("create Private dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        state
+            .core()
+            .configure_settings_path(&workspace.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings");
+        state
+            .core()
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("load core plugins");
+        state
+            .core()
+            .open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("open vault");
+        {
+            let mut core = state.core().lock_core().expect("lock core");
+            let _ = core
+                .settings_set(
+                    &SettingsScope::global("core").expect("core scope"),
+                    "excluded_paths",
+                    SettingsValue::StringList(vec!["Private/".to_owned()]),
+                    SettingsWriteOptions::new(SettingsBucket::VaultShared),
+                )
+                .expect("configure excluded_paths");
+        }
+
+        let internal_config = vault_dir
+            .join(".stratomicon")
+            .join(VAULT_SHARED_SETTINGS_FILE_NAME);
+        assert!(
+            internal_config.is_file(),
+            "vault_shared config.nom must exist on disk"
+        );
+        let excluded_file = private_dir.join("secret.mp4");
+        fs::write(&excluded_file, b"classified-media").expect("write excluded file");
+        let outside_file = outside_dir.join("normal.mp4");
+        fs::write(&outside_file, b"public-media").expect("write outside file");
+
+        assert!(
+            matches!(
+                import_vault_file_for_core_plugin(
+                    &state,
+                    "app-gallery",
+                    internal_config.to_str().expect("utf8"),
+                    "Imports/stolen-config.txt",
+                ),
+                Err(IpcError::Core(CoreError::PathExcluded))
+            ),
+            "importing <vault>/.stratomicon/config.nom must fail with PathExcluded"
+        );
+
+        assert!(
+            matches!(
+                import_vault_file_for_core_plugin(
+                    &state,
+                    "app-gallery",
+                    excluded_file.to_str().expect("utf8"),
+                    "Imports/stolen-secret.mp4",
+                ),
+                Err(IpcError::Core(CoreError::PathExcluded))
+            ),
+            "importing excluded vault file must fail with PathExcluded"
+        );
+
+        #[cfg(unix)]
+        {
+            let external_symlink_parent = workspace.join("link-to-private");
+            std::os::unix::fs::symlink(&private_dir, &external_symlink_parent)
+                .expect("create external symlink to Private");
+            let via_external_link = external_symlink_parent.join("secret.mp4");
+            assert!(
+                matches!(
+                    import_vault_file_for_core_plugin(
+                        &state,
+                        "app-gallery",
+                        via_external_link.to_str().expect("utf8"),
+                        "Imports/via-ext-link.mp4",
+                    ),
+                    Err(IpcError::Core(CoreError::PathExcluded))
+                ),
+                "importing through an external symlinked parent targeting excluded files must fail with PathExcluded"
+            );
+
+            let in_vault_symlink_private = vault_dir.join("AliasPrivate");
+            std::os::unix::fs::symlink(&private_dir, &in_vault_symlink_private)
+                .expect("create in-vault symlink to Private");
+            let via_vault_link = in_vault_symlink_private.join("secret.mp4");
+            assert!(
+                matches!(
+                    import_vault_file_for_core_plugin(
+                        &state,
+                        "app-gallery",
+                        via_vault_link.to_str().expect("utf8"),
+                        "Imports/via-vault-link.mp4",
+                    ),
+                    Err(IpcError::Core(CoreError::PathExcluded))
+                ),
+                "importing through an in-vault symlinked parent targeting excluded files must fail with PathExcluded"
+            );
+
+            let in_vault_symlink_outside = vault_dir.join("AliasOutside");
+            std::os::unix::fs::symlink(&outside_dir, &in_vault_symlink_outside)
+                .expect("create in-vault symlink to outside");
+            let via_outside_link = in_vault_symlink_outside.join("normal.mp4");
+            assert!(
+                matches!(
+                    import_vault_file_for_core_plugin(
+                        &state,
+                        "app-gallery",
+                        via_outside_link.to_str().expect("utf8"),
+                        "Imports/via-outside-link.mp4",
+                    ),
+                    Err(IpcError::SystemFsInvalidPath)
+                ),
+                "importing through an unsafe in-vault symlink escaping vault must fail with SystemFsInvalidPath"
+            );
+        }
+
+        let _ = state.close_vault();
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn plugin_import_streams_sparse_video_larger_than_32_mib() {
+        let workspace = unique_temp_dir("large-video-import");
+        let vault_dir = workspace.join("vault");
+        let source_dir = workspace.join("external-media");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(&source_dir).expect("create source dir");
+
+        let large_size: u64 = u64::try_from(MAX_VAULT_BINARY_BYTES).expect("fits") + 1024 * 1024;
+        let source_video = source_dir.join("demo-4k.mp4");
+        {
+            let mut file = File::create(&source_video).expect("create sparse source video");
+            file.set_len(large_size)
+                .expect("set sparse length > 32 MiB");
+            file.seek(SeekFrom::Start(0)).expect("seek head");
+            file.write_all(b"\x00\x00\x00\x18ftypmp42HEAD")
+                .expect("write head");
+            file.seek(SeekFrom::Start(large_size - 9))
+                .expect("seek tail");
+            file.write_all(b"VIDEOTAIL").expect("write tail");
+        }
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        state
+            .core()
+            .configure_settings_path(&workspace.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings");
+        state
+            .core()
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("load core plugins");
+        state
+            .core()
+            .open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("open vault");
+
+        let imported = import_vault_file_for_core_plugin(
+            &state,
+            "app-gallery",
+            source_video.to_str().expect("utf8"),
+            "Videos/demo-4k.mp4",
+        )
+        .expect("streaming import of >32 MiB video must succeed");
+        assert_eq!(imported.relative_path, "Videos/demo-4k.mp4");
+        assert_eq!(imported.size_bytes, large_size);
+        assert_eq!(imported.mime_type, "video/mp4");
+
+        let dest_path = vault_dir.join("Videos").join("demo-4k.mp4");
+        let mut dest_file = File::open(&dest_path).expect("open imported video");
+        assert_eq!(dest_file.metadata().expect("dest meta").len(), large_size);
+        let mut head = [0_u8; 16];
+        dest_file.read_exact(&mut head).expect("read head");
+        assert_eq!(&head, b"\x00\x00\x00\x18ftypmp42HEAD");
+        dest_file
+            .seek(SeekFrom::Start(large_size - 9))
+            .expect("seek dest tail");
+        let mut tail = [0_u8; 9];
+        dest_file.read_exact(&mut tail).expect("read tail");
+        assert_eq!(&tail, b"VIDEOTAIL");
+
+        let _ = state.close_vault();
+        let _ = fs::remove_dir_all(&workspace);
     }
 
     #[test]

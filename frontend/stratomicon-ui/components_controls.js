@@ -3,13 +3,14 @@
 
 /**
  * Interactive safe-DOM form control builders (`Button`, `Field`, `IconButton`, `Input`,
- * `Select`, `Textarea`, `Toggle`) and shared component table helpers backing `components.js`.
+ * `SearchInput`, `Select`, `Textarea`, `Toggle`) and shared component table helpers backing `components.js`.
  */
 
 import {
     attachOptionalSignalListener,
     composeClasses,
     createElement,
+    createSvgIcon,
 } from "./dom_helpers.js";
 
 const ALLOWED_INPUT_TYPES = new Set(["email", "number", "password", "search", "text", "url"]);
@@ -22,6 +23,24 @@ const BUTTON_VARIANT_CLASSES = Object.freeze({
     primary: "skit-btn-primary",
     solid: "skit-btn-solid",
 });
+/** @type {ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>} */
+const CLEAR_ICON_SHAPES = Object.freeze([
+    /** @type {readonly [string, Readonly<Record<string, string>>]} */ (
+        Object.freeze(["line", Object.freeze({ x1: "6", x2: "18", y1: "6", y2: "18" })])
+    ),
+    /** @type {readonly [string, Readonly<Record<string, string>>]} */ (
+        Object.freeze(["line", Object.freeze({ x1: "18", x2: "6", y1: "6", y2: "18" })])
+    ),
+]);
+/** @type {ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>} */
+const SEARCH_ICON_SHAPES = Object.freeze([
+    /** @type {readonly [string, Readonly<Record<string, string>>]} */ (
+        Object.freeze(["circle", Object.freeze({ cx: "11", cy: "11", r: "7" })])
+    ),
+    /** @type {readonly [string, Readonly<Record<string, string>>]} */ (
+        Object.freeze(["line", Object.freeze({ x1: "16.65", x2: "21", y1: "16.65", y2: "21" })])
+    ),
+]);
 
 /**
  * Builds a themed action button supporting all canonical `STRAT-UI-013` variants and optional icon.
@@ -180,6 +199,7 @@ export function createInput(documentObject, options = {}) {
             attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
             className: composeClasses(
                 "skit-input",
+                safeOptions.size === "sm" ? "skit-input-sm" : "",
                 safeOptions.mono ? "skit-mono" : "",
                 safeOptions.invalid ? "skit-input-invalid" : "",
                 safeOptions.className
@@ -216,6 +236,222 @@ export function createInput(documentObject, options = {}) {
 }
 
 /**
+ * Builds a themed search input wrapper with monochrome magnifying-glass icon, debounced input
+ * callback, clear button (hidden while empty), and non-empty `Escape` clearing with propagation stop.
+ * @param {Document} documentObject DOM document factory.
+ * @param {UiSearchInputOptions} [options] Search input configuration.
+ * @returns {UiSearchInputHandle}
+ */
+export function createSearchInput(documentObject, options = {}) {
+    const safeOptions = options ?? {};
+    const clearLabel =
+        typeof safeOptions.clearLabel === "string" && safeOptions.clearLabel.length > 0
+            ? safeOptions.clearLabel
+            : "Clear search";
+    const debounceMs =
+        typeof safeOptions.debounceMs === "number" &&
+        Number.isFinite(safeOptions.debounceMs) &&
+        safeOptions.debounceMs > 0
+            ? safeOptions.debounceMs
+            : 0;
+    const isDisabled = Boolean(safeOptions.disabled);
+
+    const root = createElement(documentObject, "div", {
+        attrs: filterStringAttrs(safeOptions.attrs),
+        className: composeClasses(
+            "skit-search-input",
+            safeOptions.size === "sm" ? "skit-search-input-sm" : "",
+            safeOptions.className
+        ),
+        title: safeOptions.title,
+    });
+
+    const iconNode = createSvgIcon(documentObject, SEARCH_ICON_SHAPES, {
+        className: "skit-search-input-icon",
+        size: "xs",
+    });
+
+    /** @type {Record<string, string>} */
+    const inputAttrs = {};
+    if (typeof safeOptions.ariaLabel === "string" && safeOptions.ariaLabel.length > 0) {
+        inputAttrs["aria-label"] = safeOptions.ariaLabel;
+    }
+    const input = /** @type {HTMLInputElement} */ (
+        createElement(documentObject, "input", {
+            attrs: inputAttrs,
+            className: "skit-search-input-field",
+            disabled: isDisabled,
+            placeholder: safeOptions.placeholder,
+            type: "search",
+            value: safeOptions.value ?? "",
+        })
+    );
+
+    const clearButton = /** @type {HTMLButtonElement} */ (
+        createElement(documentObject, "button", {
+            attrs: { "aria-label": clearLabel },
+            className: "skit-search-input-clear",
+            disabled: isDisabled,
+            hidden: input.value.length === 0,
+            title: clearLabel,
+            type: "button",
+        })
+    );
+    clearButton.appendChild(createSvgIcon(documentObject, CLEAR_ICON_SHAPES, { size: "xs" }));
+
+    root.append(iconNode, input, clearButton);
+
+    const localController = new AbortController();
+    const externalSignal = isSearchAbortSignalLike(safeOptions.signal) ? safeOptions.signal : null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let debounceTimerId = null;
+    let disposed = false;
+
+    const clearPendingDebounce = () => {
+        if (debounceTimerId !== null) {
+            clearTimeout(debounceTimerId);
+            debounceTimerId = null;
+        }
+    };
+
+    const syncClearButton = () => {
+        clearButton.hidden = input.value.length === 0;
+    };
+
+    const performClear = (event, focusInput) => {
+        if (disposed || input.disabled || input.value.length === 0) {
+            return;
+        }
+        clearPendingDebounce();
+        input.value = "";
+        syncClearButton();
+        if (focusInput && typeof input.focus === "function") {
+            input.focus();
+        }
+        if (typeof safeOptions.onClear === "function") {
+            safeOptions.onClear();
+        }
+        if (typeof safeOptions.onInput === "function") {
+            safeOptions.onInput("", event);
+        }
+        if (typeof safeOptions.onChange === "function") {
+            safeOptions.onChange("", event);
+        }
+    };
+
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        clearPendingDebounce();
+        if (externalSignal !== null) {
+            externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+        localController.abort();
+    };
+
+    const onExternalAbort = () => {
+        dispose();
+    };
+
+    if (externalSignal?.aborted) {
+        dispose();
+    } else {
+        if (externalSignal !== null) {
+            externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+        attachOptionalSignalListener(
+            input,
+            "input",
+            (event) => {
+                if (disposed) {
+                    return;
+                }
+                syncClearButton();
+                if (typeof safeOptions.onInput !== "function") {
+                    return;
+                }
+                const onInput = safeOptions.onInput;
+                if (debounceMs <= 0) {
+                    onInput(input.value, event);
+                    return;
+                }
+                clearPendingDebounce();
+                debounceTimerId = setTimeout(() => {
+                    debounceTimerId = null;
+                    if (!disposed) {
+                        onInput(input.value, event);
+                    }
+                }, debounceMs);
+                const timerHandle = /** @type {{ unref?: () => void } | null} */ (debounceTimerId);
+                if (typeof timerHandle?.unref === "function") {
+                    timerHandle.unref();
+                }
+            },
+            localController.signal
+        );
+        attachOptionalSignalListener(
+            input,
+            "change",
+            (event) => {
+                if (disposed) {
+                    return;
+                }
+                clearPendingDebounce();
+                syncClearButton();
+                if (typeof safeOptions.onChange === "function") {
+                    safeOptions.onChange(input.value, event);
+                }
+            },
+            localController.signal
+        );
+        attachOptionalSignalListener(
+            input,
+            "keydown",
+            (event) => {
+                if (disposed || input.disabled) {
+                    return;
+                }
+                if (event?.key === "Escape" && input.value.length > 0) {
+                    event.preventDefault?.();
+                    event.stopPropagation?.();
+                    performClear(event, false);
+                }
+            },
+            localController.signal
+        );
+        attachOptionalSignalListener(
+            clearButton,
+            "click",
+            (event) => {
+                performClear(event, true);
+            },
+            localController.signal
+        );
+    }
+
+    return {
+        clearButton,
+        dispose,
+        focus() {
+            if (!disposed && typeof input.focus === "function") {
+                input.focus();
+            }
+        },
+        getValue: () => input.value,
+        input,
+        root,
+        setValue(nextValue) {
+            clearPendingDebounce();
+            input.value =
+                nextValue === null || nextValue === undefined ? "" : String(nextValue);
+            syncClearButton();
+        },
+    };
+}
+
+/**
  * Builds a themed dropdown select matching WebKitGTK-safe `.select-input` styling (`STRAT-UI-013`).
  * @param {Document} documentObject DOM document factory.
  * @param {UiSelectOptions} options Select options and handler.
@@ -233,6 +469,7 @@ export function createSelect(documentObject, options) {
             attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
             className: composeClasses(
                 "skit-select",
+                safeOptions.size === "sm" ? "skit-select-sm" : "",
                 safeOptions.invalid ? "skit-input-invalid" : "",
                 safeOptions.className
             ),
@@ -491,6 +728,22 @@ function bindFieldLabelTarget(labelNode, controlElement, controlId) {
     if (controlElement !== null && readElementId(controlElement).length === 0) {
         controlElement.setAttribute("id", controlId);
     }
+}
+
+/**
+ * Returns true when `signal` implements the `AbortSignal` subscription contract.
+ * @param {AbortSignal | null | undefined} signal Candidate signal.
+ * @returns {signal is AbortSignal}
+ */
+function isSearchAbortSignalLike(signal) {
+    return (
+        signal !== null &&
+        signal !== undefined &&
+        typeof signal === "object" &&
+        typeof signal.aborted === "boolean" &&
+        typeof signal.addEventListener === "function" &&
+        typeof signal.removeEventListener === "function"
+    );
 }
 
 /**

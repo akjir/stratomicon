@@ -7,12 +7,13 @@
 
 use std::fs::{self, File, Metadata};
 use std::io::{Error as IoError, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::{
     encode_base64, if_none_match_matches, mime_type_for_path, parse_single_byte_range,
-    ByteRangeResult, MAX_HTTP_RANGE_CHUNK_BYTES,
+    ByteRangeResult, PathExclusionSet, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 use stratomicon_plugin::{
     FileDispatchResult, PluginRegistry, ResolvedSyncRules, MAX_RAW_TEXT_FILE_BYTES,
@@ -91,6 +92,7 @@ pub struct ResolvedVaultFileHandle {
     canonical_path: PathBuf,
     canonical_root: PathBuf,
     content_type: &'static str,
+    exclusions: Arc<PathExclusionSet>,
     file_name: String,
     relative_path: String,
 }
@@ -111,6 +113,7 @@ impl ResolvedVaultFileHandle {
             canonical_path,
             canonical_root: files.canonical_root().to_path_buf(),
             content_type: mime_type_for_path(validated.as_str()),
+            exclusions: files.exclusions_arc(),
             file_name: extract_file_name(validated.as_str()),
             relative_path: validated.as_str().to_owned(),
         })
@@ -156,6 +159,19 @@ impl ResolvedVaultFileHandle {
     #[must_use]
     pub fn file_name(&self) -> &str {
         self.file_name.as_str()
+    }
+
+    /// Opens the contained regular vault file off-lock with platform no-follow/non-blocking flags,
+    /// file-identity pinning, exclusion verification, and full pre-open + post-open ancestor
+    /// containment checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::PathExcluded`] when excluded, [`CoreError::FileNotFound`] when missing,
+    /// [`CoreError::InvalidRelativeVaultPath`] when the file or any ancestor is symlinked,
+    /// non-regular, or escapes vault containment, or [`CoreError::Io`] on underlying I/O failure.
+    pub fn open_verified_file(&self) -> Result<(File, Metadata), CoreError> {
+        self.open_contained_regular_file()
     }
 
     /// Reads the bounded file bytes and encodes them as Base64 off-lock.
@@ -294,10 +310,13 @@ impl ResolvedVaultFileHandle {
         Ok(format_weak_etag_from_metadata(&metadata))
     }
 
-    /// Opens the contained regular file once with no-follow flags, `(dev, ino)` pinning, and
-    /// post-open ancestor verification, retrying briefly only when a concurrent atomic save swaps
-    /// one contained regular file for another.
+    /// Opens the contained regular file once with no-follow flags, `(dev, ino)` pinning, exclusion
+    /// verification, and pre-open + post-open ancestor verification, retrying briefly only when a
+    /// concurrent atomic save swaps one contained regular file for another.
     fn open_contained_regular_file(&self) -> Result<(File, Metadata), CoreError> {
+        if self.exclusions.is_file_excluded(&self.relative_path) {
+            return Err(CoreError::PathExcluded);
+        }
         let target_path = self.verify_parent_and_build_leaf_path()?;
         for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
             let link_metadata =
@@ -323,6 +342,9 @@ impl ResolvedVaultFileHandle {
                 }
                 Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
                     return Err(CoreError::FileNotFound);
+                }
+                Err(CoreError::Io(error)) if error.kind() == ErrorKind::InvalidInput => {
+                    return Err(CoreError::InvalidRelativeVaultPath);
                 }
                 Err(error) => return Err(error),
             }
@@ -444,6 +466,21 @@ impl ResolvedVaultFileHandle {
         let target_path = canonical_parent.join(leaf_name);
         if !is_strictly_contained_non_hidden_path(&self.canonical_root, &target_path) {
             return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        if let Ok(stripped) = target_path.strip_prefix(&self.canonical_root) {
+            let canonical_segments: Option<Vec<&str>> = stripped
+                .components()
+                .map(|component| match component {
+                    Component::Normal(segment) => segment.to_str(),
+                    _ => None,
+                })
+                .collect();
+            if let Some(segments) = canonical_segments.filter(|parts| !parts.is_empty()) {
+                let canonical_relative = segments.join("/");
+                if self.exclusions.is_file_excluded(&canonical_relative) {
+                    return Err(CoreError::PathExcluded);
+                }
+            }
         }
         Ok(target_path)
     }
@@ -732,6 +769,21 @@ impl DocumentService {
         bytes: &[u8],
     ) -> Result<VaultFileEntry, CoreError> {
         coordinator.create_binary_vault_file(relative_path, bytes)
+    }
+
+    /// Streams a desktop regular file directly into a new non-`.nom` vault file through
+    /// [`MutationCoordinator`] without buffering the full payload in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on path, exclusion, size cap, collision, or persistence failure.
+    pub(crate) fn import_regular_file_streamed(
+        coordinator: &mut MutationCoordinator<'_>,
+        relative_path: &str,
+        source_file: &mut std::fs::File,
+        max_bytes: u64,
+    ) -> Result<VaultFileEntry, CoreError> {
+        coordinator.import_regular_file_streamed(relative_path, source_file, max_bytes)
     }
 
     /// Creates a new non-`.nom` UTF-8 text file through [`MutationCoordinator`].
@@ -1258,6 +1310,44 @@ mod tests {
             })
         ));
         let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_verified_file_rejects_ancestor_swapped_to_outside_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let vault_dir = unique_temp_vault("handle-ancestor-symlink-swap");
+        let outside_dir = unique_temp_vault("handle-ancestor-outside");
+        fs::create_dir_all(vault_dir.join("nested")).expect("create nested dir");
+        fs::write(vault_dir.join("nested").join("asset.bin"), b"inside-vault")
+            .expect("write inside file");
+        fs::write(outside_dir.join("asset.bin"), b"outside-secret").expect("write outside file");
+
+        let file_store =
+            FileStore::open(vault_dir.to_str().expect("utf8 path"), &[]).expect("open file store");
+        let handle = ResolvedVaultFileHandle::resolve_from_files(&file_store, "nested/asset.bin")
+            .expect("resolve handle before swap");
+        let (opened_before, meta_before) = handle
+            .open_verified_file()
+            .expect("open verified file before swap");
+        assert_eq!(meta_before.len(), 12);
+        drop(opened_before);
+
+        // Swap the intermediate ancestor directory to a symlink pointing outside the vault.
+        fs::remove_dir_all(vault_dir.join("nested")).expect("remove real nested dir");
+        symlink(&outside_dir, vault_dir.join("nested")).expect("symlink nested to outside");
+
+        assert!(
+            matches!(
+                handle.open_verified_file(),
+                Err(CoreError::InvalidRelativeVaultPath)
+            ),
+            "open_verified_file must reject an ancestor swapped to an outside symlink"
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+        let _ = fs::remove_dir_all(&outside_dir);
     }
 
     #[test]

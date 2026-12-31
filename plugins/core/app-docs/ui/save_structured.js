@@ -12,6 +12,7 @@ import {
     commitCatalogDeltaUi,
 } from "./catalog_store.js";
 import { getPanesForDocument } from "./document_pane_sync.js";
+import { scheduleRuntimeTimer } from "./app_docs_runtime.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import {
     buildRenamedRelativePath,
@@ -277,10 +278,14 @@ export function scheduleAutoSave(runtime, controllers, paneId) {
         });
         return;
     }
-    pane.autoSaveTimerId = setTimeout(() => {
-        pane.autoSaveTimerId = null;
-        void flushPaneAutoSave(runtime, controllers, pane);
-    }, runtime.autoSaveDebounceMs);
+    pane.autoSaveTimerId = scheduleRuntimeTimer(
+        runtime,
+        () => {
+            pane.autoSaveTimerId = null;
+            void flushPaneAutoSave(runtime, controllers, pane);
+        },
+        runtime.autoSaveDebounceMs
+    );
 }
 
 /**

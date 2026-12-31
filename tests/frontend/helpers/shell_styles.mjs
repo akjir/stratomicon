@@ -7,10 +7,7 @@
 
 import { readFileSync } from "node:fs";
 
-const FRONTEND_DIR_URL = new URL("../../../frontend/", import.meta.url);
-const INDEX_HTML_URL = new URL("../../../frontend/index.html", import.meta.url);
-const STYLESHEET_LINK_PATTERN = /<link\s+rel="stylesheet"\s+href="([^"]+)">/g;
-
+const CSS_FILE_CACHE = new Map();
 export const EXPECTED_SHELL_STYLESHEETS = Object.freeze([
     "styles/tokens.css",
     "styles/tile_shell.css",
@@ -20,6 +17,10 @@ export const EXPECTED_SHELL_STYLESHEETS = Object.freeze([
     "styles/modals.css",
     "styles/views.css",
 ]);
+const FRONTEND_DIR_URL = new URL("../../../frontend/", import.meta.url);
+const INDEX_HTML_URL = new URL("../../../frontend/index.html", import.meta.url);
+const SHELL_STYLESHEET_CACHE = new Map();
+const STYLESHEET_LINK_PATTERN = /<link\s+rel="stylesheet"\s+href="([^"]+)">/g;
 
 /**
  * Extracts ordered `styles/*.css` stylesheet hrefs linked in `indexHtml`.
@@ -39,12 +40,36 @@ export function extractLinkedShellStylesheets(indexHtml) {
 
 /**
  * Reads and concatenates all `styles/*.css` sheets linked from `frontend/index.html` in exact link order.
+ * Results are memoized per URL so repeated stylesheet checks avoid redundant filesystem reads.
  * @returns {string}
  */
 export function readShellStylesheet() {
-    const indexHtml = readFileSync(INDEX_HTML_URL, "utf8");
+    const cacheKey = INDEX_HTML_URL.href;
+    const cachedStylesheet = SHELL_STYLESHEET_CACHE.get(cacheKey);
+    if (cachedStylesheet !== undefined) {
+        return cachedStylesheet;
+    }
+    const indexHtml = readCachedUtf8(INDEX_HTML_URL);
     const linkedSheets = extractLinkedShellStylesheets(indexHtml);
-    return linkedSheets
-        .map((href) => readFileSync(new URL(href, FRONTEND_DIR_URL), "utf8"))
+    const combinedStylesheet = linkedSheets
+        .map((href) => readCachedUtf8(new URL(href, FRONTEND_DIR_URL)))
         .join("\n\n");
+    SHELL_STYLESHEET_CACHE.set(cacheKey, combinedStylesheet);
+    return combinedStylesheet;
+}
+
+/**
+ * Reads and caches a UTF-8 file by URL href.
+ * @param {URL} fileUrl File URL to read.
+ * @returns {string}
+ */
+function readCachedUtf8(fileUrl) {
+    const cacheKey = fileUrl.href;
+    const cachedText = CSS_FILE_CACHE.get(cacheKey);
+    if (cachedText !== undefined) {
+        return cachedText;
+    }
+    const text = readFileSync(fileUrl, "utf8");
+    CSS_FILE_CACHE.set(cacheKey, text);
+    return text;
 }

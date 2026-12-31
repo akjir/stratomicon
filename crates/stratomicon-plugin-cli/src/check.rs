@@ -4,8 +4,7 @@
 //! Host-parity plugin directory validation (`strat-plugin check`).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
@@ -240,30 +239,7 @@ fn lint_runtime_css_files(
 
 /// Reads at most `max_bytes` from a verified non-symlink regular file as UTF-8.
 pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|error| format!("Cannot read file metadata: {error}"))?;
-    if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return Err("File must be a regular non-symlink file.".to_owned());
-    }
-    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    if file_len > max_bytes {
-        return Err(format!(
-            "File exceeds maximum allowed size ({max_bytes} bytes)."
-        ));
-    }
-    let file = File::open(path).map_err(|error| format!("Cannot open file: {error}"))?;
-    let mut bytes = Vec::with_capacity(file_len.min(64 * 1024));
-    let limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Cannot read file: {error}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!(
-            "File exceeds maximum allowed size ({max_bytes} bytes)."
-        ));
-    }
+    let bytes = js_css_lint::read_bounded_regular_bytes(path, max_bytes)?;
     String::from_utf8(bytes).map_err(|_| "File must be valid UTF-8.".to_owned())
 }
 
@@ -482,5 +458,54 @@ fn verify_declared_assets_exist(
             "wasm.path",
             errors,
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static CHECK_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn read_bounded_utf8_rejects_symlinks_and_fifos_without_blocking() {
+        let seq = CHECK_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-cli-check-safe-open-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir temp root");
+
+        let real_file = root.join("real.txt");
+        fs::write(&real_file, "hello\n").expect("write real file");
+        assert_eq!(
+            read_bounded_utf8(&real_file, 64).expect("regular file must read"),
+            "hello\n"
+        );
+
+        let link_file = root.join("link.txt");
+        symlink(&real_file, &link_file).expect("create symlink");
+        assert!(
+            read_bounded_utf8(&link_file, 64).is_err(),
+            "read_bounded_utf8 must reject symbolic links"
+        );
+
+        let fifo_path = root.join("pipe.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo must succeed on Unix");
+        assert!(status.success(), "mkfifo must create test FIFO");
+        assert!(
+            read_bounded_utf8(&fifo_path, 64).is_err(),
+            "read_bounded_utf8 must reject FIFOs without blocking"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

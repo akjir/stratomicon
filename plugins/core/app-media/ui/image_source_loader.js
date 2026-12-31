@@ -3,14 +3,18 @@
 
 /**
  * Full-resolution managed image source loader and `trimPluginMemory` lifecycle registry for
- * `app-images` (`<stratomicon-image-viewer>` vault and host-granted desktop `system` files).
+ * `app-media` (`<stratomicon-media-viewer>` vault and host-granted desktop `system` files).
  *
- * Resting `.nom` `app-images::image` blocks delegate downscaled thumbnails and animated raster
+ * Resting `.nom` `app-media::image` blocks delegate downscaled thumbnails and animated raster
  * passthrough to the central `context.thumbnails` service; this loader handles full-resolution
  * direct viewing exclusively without WebView `<canvas>` downscaling.
  */
 
-import { decodeBase64ToBytes, mimeTypeForImagePath } from "./image_model.js";
+import {
+    decodeBase64ToBytes,
+    extractLowercaseExtension,
+    mimeTypeForMediaPath,
+} from "./media_model.js";
 
 /**
  * @typedef {"lazy" | "workspace"} ImageLoaderScope
@@ -25,7 +29,9 @@ import { decodeBase64ToBytes, mimeTypeForImagePath } from "./image_model.js";
  * @typedef {{ kind: "vault", relativePath: string } | SystemImageLoaderSource} ManagedImageSource
  * @typedef {{
  *   dispose: () => void,
+ *   ownerDocument: Document | null,
  *   restoreIfTrimmed: () => void,
+ *   restoreOnVisibilityChange: () => void,
  *   scope: ImageLoaderScope,
  *   trimMemory: () => void,
  * }} ManagedImageEntry
@@ -54,6 +60,7 @@ export function clearImagePreviewCache() {
  *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
  *   imageElement: HTMLImageElement,
+ *   log?: Readonly<PluginLogApi> | null,
  *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onError?: (message: string) => void,
  *   onLoaded?: (metrics: { naturalHeight: number, naturalWidth: number }) => void,
@@ -66,6 +73,7 @@ export function createManagedImageLoader(options) {
     const canRestore = typeof options.canRestore === "function" ? options.canRestore : null;
     const globalObject = options.globalObject ?? globalThis;
     const imageElement = options.imageElement;
+    const log = options.log ?? null;
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
     const ownedMediaPool =
@@ -141,6 +149,19 @@ export function createManagedImageLoader(options) {
             ? "Could not load this system image."
             : "Could not load this image from the vault.";
 
+    const emitLoadError = (source) => {
+        const pathCandidate =
+            source?.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source?.relativePath || "";
+        void log?.warn?.("media.image_load_error", {
+            extension: extractLowercaseExtension(pathCandidate) || ".image",
+            mimeType: source !== null ? resolveBinaryMimeType(null, source) : "application/octet-stream",
+            sourceKind: source?.kind ?? "unknown",
+        });
+        options.onError?.(loadErrorMessage(source));
+    };
+
     const acquireFromMediaPool = async (source, loadGeneration, forceBlobFallback) => {
         if (mediaPool === null) {
             return;
@@ -157,7 +178,7 @@ export function createManagedImageLoader(options) {
             return;
         }
         if (handle === null || typeof handle.url !== "string" || handle.url.length === 0) {
-            options.onError?.(loadErrorMessage(source));
+            emitLoadError(source);
             return;
         }
         if (handle.isBlob) {
@@ -177,7 +198,7 @@ export function createManagedImageLoader(options) {
         const rawBase64 =
             typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
         if (rawBase64 === null || rawBase64.length === 0) {
-            options.onError?.(loadErrorMessage(source));
+            emitLoadError(source);
             return;
         }
         const bytes = decodeBase64ToBytes(rawBase64, globalObject);
@@ -190,7 +211,7 @@ export function createManagedImageLoader(options) {
             typeof BlobCtor !== "function" ||
             typeof createObjectURL !== "function"
         ) {
-            options.onError?.(loadErrorMessage(source));
+            emitLoadError(source);
             return;
         }
         const mimeType = resolveBinaryMimeType(binaryFile, source);
@@ -229,12 +250,12 @@ export function createManagedImageLoader(options) {
                     : loadFromBase64Fallback(source, loadGeneration);
             void fallbackPromise.catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
-                    options.onError?.(loadErrorMessage(source));
+                    emitLoadError(source);
                 }
             });
             return;
         }
-        options.onError?.(loadErrorMessage(source));
+        emitLoadError(source);
     };
 
     imageElement.addEventListener("load", handleLoad);
@@ -271,7 +292,7 @@ export function createManagedImageLoader(options) {
         if (mediaPool !== null) {
             void acquireFromMediaPool(normalizedSource, loadGeneration, false).catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
-                    options.onError?.(loadErrorMessage(normalizedSource));
+                    emitLoadError(normalizedSource);
                 }
             });
             return;
@@ -280,7 +301,7 @@ export function createManagedImageLoader(options) {
         fallbackAttempted = true;
         void loadFromBase64Fallback(normalizedSource, loadGeneration).catch(() => {
             if (!disposed && !trimmed && loadGeneration === generation) {
-                options.onError?.(loadErrorMessage(normalizedSource));
+                emitLoadError(normalizedSource);
             }
         });
     };
@@ -307,6 +328,13 @@ export function createManagedImageLoader(options) {
         load(currentSource, { cacheBustToken: lastCacheBustToken });
     };
 
+    const restoreOnVisibilityChange = () => {
+        if (imageElement.isConnected === false || imageElement.hidden === true) {
+            return;
+        }
+        restoreIfTrimmed();
+    };
+
     const dispose = () => {
         if (disposed) {
             return;
@@ -327,7 +355,9 @@ export function createManagedImageLoader(options) {
     /** @type {ManagedImageEntry} */
     const entry = {
         dispose,
+        ownerDocument,
         restoreIfTrimmed,
+        restoreOnVisibilityChange,
         scope,
         trimMemory: unload,
     };
@@ -436,9 +466,9 @@ function resolveBinaryMimeType(binaryFile, source) {
         return binaryFile.mimeType.trim();
     }
     if (source.kind === "system") {
-        return source.mimeType || mimeTypeForImagePath(source.fileName || source.displayPath || "");
+        return source.mimeType || mimeTypeForMediaPath(source.fileName || source.displayPath || "");
     }
-    return mimeTypeForImagePath(source.relativePath);
+    return mimeTypeForMediaPath(source.relativePath);
 }
 
 /**
@@ -516,7 +546,9 @@ function retainVisibilityListener(documentObject) {
     const handleVisibilityChange = () => {
         if (documentObject.visibilityState === "visible") {
             for (const entry of [...ACTIVE_MANAGED_LOADERS]) {
-                entry.restoreIfTrimmed();
+                if (entry.ownerDocument === documentObject) {
+                    entry.restoreOnVisibilityChange();
+                }
             }
         }
     };

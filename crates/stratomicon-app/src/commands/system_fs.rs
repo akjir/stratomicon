@@ -817,14 +817,13 @@ where
     F: FnOnce() -> Result<T, IpcError> + Send + 'static,
 {
     let app_state = state.clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state,
         IpcError::SystemFsOperationFailed,
         "system_fs",
         debug_message,
         move || {
-            app_state
-                .core()
-                .require_plugin_host_permission(&plugin_id, permission)?;
+            app_state.require_system_fs_host_permission(&plugin_id, permission)?;
             operation()
         },
     )
@@ -845,7 +844,8 @@ where
     F: FnOnce(&AtomicBool, &mut JobProgress) -> Result<T, IpcError> + Send + 'static,
 {
     let app_state = state.clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state,
         IpcError::SystemFsOperationFailed,
         "system_fs",
         debug_message,
@@ -876,7 +876,8 @@ where
     F: FnOnce(AppState) -> Result<T, IpcError> + Send + 'static,
 {
     let app_state = state.clone();
-    commands::run_blocking_ipc_with_error(
+    commands::run_blocking_ipc_for_state_with_error(
+        state,
         IpcError::SystemFsOperationFailed,
         "system_fs",
         debug_message,

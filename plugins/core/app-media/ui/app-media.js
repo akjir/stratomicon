@@ -2,13 +2,13 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Optional Core `app-images` plugin entry point for Stratomicon.
+ * Optional Core `app-media` plugin entry point for Stratomicon.
  *
  * Provides:
- * - Multi-window `Image viewer` Tile Window (`app-images:viewer`, `window_mode multi`, `placement none`, no Ribbon icon)
- * - Viewer-only `Settings -> Images` preference section (`images-settings`)
- * - Embedded `<stratomicon-image-viewer>` `file_handler` fallback custom element
- * - `.nom` `app-images::image` `<stratomicon-image-block>` `block_handler` custom element
+ * - Multi-window `Media viewer` Tile Window (`app-media:viewer`, `window_mode multi`, `placement none`, no Ribbon icon)
+ * - Viewer-only `Settings -> Media` preference section (`media-settings`)
+ * - Embedded `<stratomicon-media-viewer>` `file_handler` fallback custom element
+ * - `.nom` `app-media::image` (`<stratomicon-image-block>`) and `app-media::video` (`<stratomicon-video-block>`) `block_handler` custom elements
  * - Unified `trimPluginMemory()` and `disposePluginRuntime()` lifecycle hooks
  */
 
@@ -16,64 +16,66 @@ import {
     registerImageBlockElement,
     setBlockActiveShellHandle,
 } from "./image_block_element.js";
+import { disposeAllImageLoaders, trimAllImageMemory } from "./image_source_loader.js";
 import {
-    APP_IMAGES_BLOCK_DIRECTIVE,
-    APP_IMAGES_PLUGIN_ID,
-    APP_IMAGES_SETTINGS_SECTION_ID,
-    APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
-    APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
-    DEFAULT_IMAGE_PREFERENCES,
+    APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+    APP_MEDIA_PLUGIN_ID,
+    APP_MEDIA_SETTINGS_SECTION_ID,
+    APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
+    APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
+    DEFAULT_MEDIA_PREFERENCES,
     DEFAULT_ZOOM_PERCENT,
     IMAGE_EXTENSIONS,
     MAX_ZOOM_PERCENT,
     MEDIA_EXTENSIONS,
     MIN_ZOOM_PERCENT,
+    SUBTITLE_EXTENSIONS,
     VIDEO_EXTENSIONS,
     formatByteSize,
+    isSafeVaultImagePath,
     isSafeVaultVideoPath,
-    normalizeImagePreferences,
+    normalizeMediaPreferences,
     normalizeZoomPercent,
     readPluginPreferences,
-} from "./image_model.js";
-import { createImagesSettingsController } from "./image_settings_view.js";
-import { disposeAllImageLoaders, trimAllImageMemory } from "./image_source_loader.js";
+} from "./media_model.js";
+import { createMediaSettingsController } from "./media_settings_view.js";
 import {
-    StratomiconImageViewer,
-    registerImageViewerElement,
+    StratomiconMediaViewer,
+    registerMediaViewerElement,
     setViewerActiveShellHandle,
-} from "./image_viewer_element.js";
-import { createImageViewerWorkspaceController } from "./image_viewer_workspace.js";
+} from "./media_viewer_element.js";
+import { createMediaViewerWorkspaceController } from "./media_viewer_workspace.js";
 import {
     registerVideoBlockElement,
     setVideoBlockActiveShellHandle,
 } from "./video_block_element.js";
 import { disposeAllVideoLoaders, trimAllVideoMemory } from "./video_source_loader.js";
 
-registerImageViewerElement(globalThis);
+registerMediaViewerElement(globalThis);
 registerImageBlockElement(globalThis);
 registerVideoBlockElement(globalThis);
 
 let activeActivationCount = 0;
 
 export {
-    APP_IMAGES_BLOCK_DIRECTIVE,
-    APP_IMAGES_PLUGIN_ID,
-    APP_IMAGES_SETTINGS_SECTION_ID,
-    APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
-    APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
+    APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+    APP_MEDIA_PLUGIN_ID,
+    APP_MEDIA_SETTINGS_SECTION_ID,
+    APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
+    APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
     DEFAULT_ZOOM_PERCENT,
     IMAGE_EXTENSIONS,
     MAX_ZOOM_PERCENT,
     MEDIA_EXTENSIONS,
     MIN_ZOOM_PERCENT,
-    StratomiconImageViewer,
+    StratomiconMediaViewer,
     VIDEO_EXTENSIONS,
     formatByteSize,
     normalizeZoomPercent,
 };
 
 /**
- * Activates the optional Core `app-images` plugin inside the Stratomicon Tile App Shell.
+ * Activates the optional Core `app-media` plugin inside the Stratomicon Tile App Shell.
  * @param {ShellPluginContext} context Host-supplied plugin context.
  * @returns {Promise<{ dispose: () => void, trimMemory: () => void }>}
  */
@@ -89,8 +91,8 @@ export async function activate(context) {
 
     const scope = createPluginScope(context.ui, context.signal ?? null);
     let preferencesGeneration = 0;
-    /** @type {import("./image_model.js").ImagePreferences} */
-    let preferences = { ...DEFAULT_IMAGE_PREFERENCES };
+    /** @type {import("./media_model.js").MediaPreferences} */
+    let preferences = { ...DEFAULT_MEDIA_PREFERENCES };
 
     activeActivationCount += 1;
     setViewerActiveShellHandle(shell);
@@ -105,7 +107,7 @@ export async function activate(context) {
         }
     });
 
-    const workspaceController = createImageViewerWorkspaceController({
+    const workspaceController = createMediaViewerWorkspaceController({
         context,
         documentObject,
         getPreferences: () => preferences,
@@ -118,7 +120,7 @@ export async function activate(context) {
     });
     scope.add(() => workspaceController.dispose());
 
-    const settingsController = createImagesSettingsController({
+    const settingsController = createMediaSettingsController({
         documentObject,
         getPreferences: () => preferences,
         onUpdatePreference: async (key, value, successMessage) => {
@@ -139,11 +141,11 @@ export async function activate(context) {
                         ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
                         : null;
                 if (updatedEntries && typeof updatedEntries === "object") {
-                    preferences = normalizeImagePreferences(
+                    preferences = normalizeMediaPreferences(
                         /** @type {Record<string, unknown>} */ (updatedEntries)
                     );
                 } else {
-                    preferences = normalizeImagePreferences({
+                    preferences = normalizeMediaPreferences({
                         ...preferences,
                         [key]: value,
                     });
@@ -156,8 +158,8 @@ export async function activate(context) {
                     const reason =
                         typeof error?.message === "string" && error.message.length > 0
                             ? error.message
-                            : "Could not save image preference.";
-                    void context.log?.warn?.("images.preference_save_failed", {
+                            : "Could not save media preference.";
+                    void context.log?.warn?.("media.preference_save_failed", {
                         key,
                         reason,
                     });
@@ -187,19 +189,19 @@ export async function activate(context) {
     if (typeof shell.registerSettingsSection === "function") {
         scope.add(
             shell.registerSettingsSection({
-                id: APP_IMAGES_SETTINGS_SECTION_ID,
+                id: APP_MEDIA_SETTINGS_SECTION_ID,
                 mount: (container) => settingsController.mount(container),
                 onActivate: () => {
                     void refreshPreferences();
                 },
                 order: 25,
-                title: "Images",
+                title: "Media",
             })
         );
     }
 
     scope.add(
-        shell.mountWindowSlot(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, {
+        shell.mountWindowSlot(APP_MEDIA_VIEWER_WINDOW_TYPE_ID, {
             mount: (windowContext) => workspaceController.mount(windowContext),
             onOpenSystemFile: (payload) => workspaceController.openSystemFile(payload),
             onOpenVaultFile: (payload) => workspaceController.openVaultFile(payload),
@@ -249,7 +251,7 @@ export async function activate(context) {
                                     entry &&
                                     !entry.isDir &&
                                     typeof entry.relativePath === "string" &&
-                                    hasSupportedImageExtension(entry.relativePath)
+                                    isSafeVaultImagePath(entry.relativePath)
                             )
                             .map((entry) => entry.relativePath);
                     } else {
@@ -270,10 +272,18 @@ export async function activate(context) {
                                 )
                                 .map((entry) => entry.path);
                             if (hostPaths.length > 0) {
+                                const capturedEpoch = shell.getVaultEpoch?.() ?? null;
                                 const imported = await surfaceContext.importSystemFiles(hostPaths);
+                                if (
+                                    !scope.isAlive() ||
+                                    (capturedEpoch !== null &&
+                                        (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+                                ) {
+                                    return { accepted: false, consumeCut: false, effect: "none" };
+                                }
                                 if (Array.isArray(imported)) {
                                     targetRelativePaths = imported.filter((path) =>
-                                        hasSupportedImageExtension(path)
+                                        isSafeVaultImagePath(path)
                                     );
                                 }
                             }
@@ -288,7 +298,7 @@ export async function activate(context) {
                         const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
                         return {
                             children: [],
-                            directive: APP_IMAGES_BLOCK_DIRECTIVE,
+                            directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
                             fields: {
                                 caption: stem,
                                 src: relativePath,
@@ -309,7 +319,7 @@ export async function activate(context) {
         scope.add(
             shell.clipboard.registerAction({
                 accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
-                icon: "image",
+                icon: "video",
                 id: "insert-video-block",
                 label: "Insert video block",
                 priority: 220,
@@ -383,7 +393,7 @@ export async function activate(context) {
                         const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
                         return {
                             children: [],
-                            directive: APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
+                            directive: APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
                             fields: {
                                 caption: stem,
                                 src: relativePath,
@@ -408,7 +418,7 @@ export async function activate(context) {
             shell.watchVault(
                 {
                     debounceMs: 0,
-                    extensions: [...MEDIA_EXTENSIONS],
+                    extensions: [...MEDIA_EXTENSIONS, ...SUBTITLE_EXTENSIONS],
                     signal: scope.signal,
                 },
                 (batch) => {
@@ -439,21 +449,21 @@ export async function activate(context) {
         );
         scope.add(
             shell.on("core:index:rebuilt", () =>
-                void workspaceController.refreshVaultImages({ bustCache: true })
+                void workspaceController.refreshVaultMedia({ bustCache: true })
             )
         );
         scope.add(
             shell.on("core:sync:completed", () =>
-                void workspaceController.refreshVaultImages({ bustCache: true })
+                void workspaceController.refreshVaultMedia({ bustCache: true })
             )
         );
         scope.add(
             shell.on("core:resync", () =>
-                void workspaceController.refreshVaultImages({ bustCache: true })
+                void workspaceController.refreshVaultMedia({ bustCache: true })
             )
         );
         scope.add(
-            shell.on("core:vault:opened", () => void workspaceController.refreshVaultImages())
+            shell.on("core:vault:opened", () => void workspaceController.refreshVaultMedia())
         );
         scope.add(shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()));
     }
@@ -491,7 +501,7 @@ export async function activate(context) {
 }
 
 /**
- * Tears down lazy managed image loaders on lazy-module unload, preserving live `Image viewer`
+ * Tears down lazy managed media loaders on lazy-module unload, preserving live `Media viewer`
  * Tile Windows and shell handles whenever an `activate()` session remains active.
  */
 export function disposePluginRuntime() {
@@ -508,12 +518,12 @@ export function disposePluginRuntime() {
 }
 
 /**
- * Registers `<stratomicon-image-viewer>`, `<stratomicon-image-block>`, and `<stratomicon-video-block>`
+ * Registers `<stratomicon-media-viewer>`, `<stratomicon-image-block>`, and `<stratomicon-video-block>`
  * on `globalObject`.
  * @param {StratomiconGlobalObject} [globalObject] Target window or test global scope.
  */
 export function registerNomComponents(globalObject = globalThis) {
-    registerImageViewerElement(globalObject);
+    registerMediaViewerElement(globalObject);
     registerImageBlockElement(globalObject);
     registerVideoBlockElement(globalObject);
 }
@@ -585,13 +595,13 @@ function createPluginScope(ui, parentSignal) {
 }
 
 /**
- * Routes one coalesced `shell.watchVault` lifecycle batch into the image viewer workspace controller.
- * @param {ReturnType<typeof createImageViewerWorkspaceController>} workspaceController Active workspace controller.
+ * Routes one coalesced `shell.watchVault` lifecycle batch into the media viewer workspace controller.
+ * @param {ReturnType<typeof createMediaViewerWorkspaceController>} workspaceController Active workspace controller.
  * @param {Readonly<PluginVaultWatchBatch>} batch Coalesced vault lifecycle batch.
  */
 function handleVaultWatchBatch(workspaceController, batch) {
     if (batch.kind === "vault_opened") {
-        void workspaceController.refreshVaultImages();
+        void workspaceController.refreshVaultMedia();
         return;
     }
     if (batch.kind === "vault_closed") {
@@ -609,7 +619,7 @@ function handleVaultWatchBatch(workspaceController, batch) {
                 workspaceController.handleVaultFileEvent(envelope);
             }
         }
-        void workspaceController.refreshVaultImages({ bustCache: batch.bustCache });
+        void workspaceController.refreshVaultMedia({ bustCache: batch.bustCache });
         return;
     }
     if (batch.events.length > 0) {
@@ -624,7 +634,7 @@ function handleVaultWatchBatch(workspaceController, batch) {
 }
 
 /**
- * Returns true when a `core:settings:changed` event may affect `app-images` plugin preferences.
+ * Returns true when a `core:settings:changed` event may affect `app-media` plugin preferences.
  * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped settings-changed event.
  * @returns {boolean}
  */
@@ -638,7 +648,7 @@ function isRelevantSettingsChangeEvent(envelope) {
     if (!scope || typeof scope !== "object") {
         return true;
     }
-    if (scope.kind === "plugin" && scope.name === APP_IMAGES_PLUGIN_ID) {
+    if (scope.kind === "plugin" && scope.name === APP_MEDIA_PLUGIN_ID) {
         return true;
     }
     return Array.isArray(payload.keys) && payload.keys.length === 0;

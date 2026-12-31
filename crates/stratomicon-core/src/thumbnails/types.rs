@@ -20,6 +20,9 @@ pub const DEFAULT_THUMBNAIL_CACHE_MAX_MB: u64 = 128;
 /// Default maximum source file size eligible for thumbnail generation (`50 MiB`).
 pub const DEFAULT_THUMBNAIL_MAX_SOURCE_MB: u64 = 50;
 
+/// Default maximum source file size eligible for seekable OS `video/*` thumbnail generation (`2 GiB`).
+pub const DEFAULT_VIDEO_THUMBNAIL_MAX_SOURCE_MB: u64 = 2048;
+
 /// Maximum configurable thumbnail disk cache budget (`2048 MiB`).
 pub const MAX_THUMBNAIL_CACHE_MAX_MB: u64 = 2048;
 
@@ -37,6 +40,9 @@ pub const THUMBNAIL_JOB_TIMEOUT_SECS: u64 = 5;
 
 /// Maximum wall-clock duration permitted for a cold Windows STA helper startup (`12 seconds`).
 pub const THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS: u64 = 12;
+
+/// Maximum wall-clock duration permitted for a seekable OS `video/*` thumbnailer invocation (`15 seconds`).
+pub const VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS: u64 = 15;
 
 /// Maximum excerpt lines included in a Tier B [`FilePreview`].
 pub const MAX_PREVIEW_EXCERPT_LINES: usize = 16;

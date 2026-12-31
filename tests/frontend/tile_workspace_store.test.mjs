@@ -6571,3 +6571,313 @@ test("regression: fast_switcher command focus restore, context_menu chord/Tab/fo
         assert.equal(svg.childNodes.length >= 2, true);
     }
 });
+
+test("window drawers coalesce ResizeObserver into 1 rAF restricted to resized side, cancel rAF on dispose, and support keyboard separator resizing", (t) => {
+    const documentObject = createMockDocument();
+    /** @type {Array<(entries: Array<{ target: HTMLElement }>) => void>} */
+    const observerCallbacks = [];
+    /** @type {Map<number, () => void>} */
+    const pendingFrames = new Map();
+    let nextFrameId = 1;
+    let cancelCalls = 0;
+
+    documentObject.defaultView = {
+        ResizeObserver: class MockResizeObserver {
+            constructor(callback) {
+                observerCallbacks.push(callback);
+            }
+            observe() {}
+            disconnect() {}
+        },
+        cancelAnimationFrame(frameId) {
+            cancelCalls += 1;
+            pendingFrames.delete(frameId);
+        },
+        requestAnimationFrame(callback) {
+            const id = nextFrameId;
+            nextFrameId += 1;
+            pendingFrames.set(id, callback);
+            return id;
+        },
+    };
+
+    const stateChanges = [];
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (_windowId, patch) => stateChanges.push(patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: {
+            badge: null,
+            dirty: false,
+            drawerState: createDefaultDrawerState({ bottomOpen: true, leftOpen: true, rightOpen: true }),
+            icon: "documents",
+            pluginId: "app-docs",
+            subtitle: "",
+            title: "Drawer a11y + rAF",
+            typeId: "app-docs:documents",
+            windowId: "win-drawer-raf",
+            workspaceId: 1,
+        },
+    });
+    documentObject.body.appendChild(shell.root);
+    t.after(() => shell.dispose());
+
+    shell.applyGeometry({ height: 700, width: 1200, x: 0, y: 0 }, { headerMode: "pinned" });
+    for (const side of /** @type {const} */ (["left", "right", "bottom"])) {
+        shell.windowShellApi.registerDrawerView(side, {
+            default: true,
+            icon: "folder",
+            id: `${side}-1`,
+            mount() {},
+            order: 10,
+            title: `${side} One`,
+        });
+        shell.windowShellApi.registerDrawerView(side, {
+            icon: "search",
+            id: `${side}-2`,
+            mount() {},
+            order: 20,
+            title: `${side} Two`,
+        });
+    }
+
+    const leftDrawer = shell.root.querySelector(".tile-drawer-left");
+    const rightDrawer = shell.root.querySelector(".tile-drawer-right");
+    const leftTabs = shell.root.querySelector(".tile-drawer-left .tile-drawer-tabs");
+    const rightTabs = shell.root.querySelector(".tile-drawer-right .tile-drawer-tabs");
+    assert.ok(leftDrawer !== null && rightDrawer !== null && leftTabs !== null && rightTabs !== null);
+
+    let leftReads = 0;
+    let rightReads = 0;
+    Object.defineProperty(leftTabs, "clientWidth", {
+        configurable: true,
+        get() {
+            leftReads += 1;
+            return 220;
+        },
+    });
+    Object.defineProperty(rightTabs, "clientWidth", {
+        configurable: true,
+        get() {
+            rightReads += 1;
+            return 220;
+        },
+    });
+
+    // Fire multiple ResizeObserver callbacks targeting ONLY leftDrawer -> coalesced into ONE rAF and touches ONLY left!
+    assert.equal(observerCallbacks.length, 1);
+    observerCallbacks[0]([{ target: leftDrawer }]);
+    observerCallbacks[0]([{ target: leftDrawer }]);
+    assert.equal(pendingFrames.size, 1, "multiple ResizeObserver callbacks must coalesce into 1 rAF");
+    assert.equal(leftReads, 0, "tab layout measurement must wait for rAF");
+
+    for (const cb of [...pendingFrames.values()]) {
+        pendingFrames.clear();
+        cb();
+    }
+    assert.equal(leftReads >= 1, true, "rAF pass must sync resized left drawer");
+    assert.equal(rightReads, 0, "rAF pass must NOT touch un-resized right drawer");
+
+    // Keyboard resizing on left, right, and bottom drawer separator handles.
+    const leftHandle = shell.root.querySelector(".tile-drawer-resize-left");
+    const rightHandle = shell.root.querySelector(".tile-drawer-resize-right");
+    const bottomHandle = shell.root.querySelector(".tile-drawer-resize-bottom");
+    assert.ok(leftHandle !== null && rightHandle !== null && bottomHandle !== null);
+    assert.equal(leftHandle.tabIndex, 0, "left drawer resize handle must be keyboard focusable");
+    assert.equal(rightHandle.tabIndex, 0, "right drawer resize handle must be keyboard focusable");
+    assert.equal(bottomHandle.tabIndex, 0, "bottom drawer resize handle must be keyboard focusable");
+    assert.equal(leftHandle.getAttribute("role"), "separator");
+
+    const initialLeft = shell.getDrawerState().leftWidthPx;
+    leftHandle.dispatchEvent({ key: "ArrowRight", type: "keydown" });
+    assert.equal(shell.getDrawerState().leftWidthPx, initialLeft + 16, "ArrowRight widens left drawer");
+    leftHandle.dispatchEvent({ key: "ArrowLeft", shiftKey: true, type: "keydown" });
+    assert.equal(shell.getDrawerState().leftWidthPx, initialLeft + 16 - 40, "Shift+ArrowLeft narrows by large step");
+    leftHandle.dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.equal(shell.getDrawerState().leftWidthPx, 228, "Enter resets left drawer width to default");
+
+    const initialRight = shell.getDrawerState().rightWidthPx;
+    rightHandle.dispatchEvent({ key: "ArrowLeft", type: "keydown" });
+    assert.equal(shell.getDrawerState().rightWidthPx, initialRight + 16, "ArrowLeft widens right drawer");
+    rightHandle.dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.equal(shell.getDrawerState().rightWidthPx, 236, "Enter resets right drawer width to default");
+
+    const initialBottom = shell.getDrawerState().bottomHeightPx;
+    bottomHandle.dispatchEvent({ key: "ArrowUp", type: "keydown" });
+    assert.equal(shell.getDrawerState().bottomHeightPx, initialBottom + 16, "ArrowUp grows bottom drawer");
+    bottomHandle.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(shell.getDrawerState().bottomHeightPx, initialBottom, "ArrowDown shrinks bottom drawer");
+    bottomHandle.dispatchEvent({ key: "Enter", type: "keydown" });
+    assert.equal(shell.getDrawerState().bottomHeightPx, 160, "Enter resets bottom drawer height to default");
+    assert.equal(stateChanges.length >= 7, true, "keyboard drawer resize must persist via onDrawerStateChange");
+
+    // Pending rAF is cancelled cleanly on dispose().
+    observerCallbacks[0]([{ target: rightDrawer }]);
+    assert.equal(pendingFrames.size, 1);
+    shell.dispose();
+    assert.equal(cancelCalls >= 1, true, "dispose() must cancel pending drawer resize rAF");
+    assert.equal(pendingFrames.size, 0);
+});
+
+test("fast switcher wires combobox/listbox ARIA attributes and syncs Commands scope aria-pressed on > prefix", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    const store = createWorkspaceStore({
+        windowTypes: [
+            { default: true, icon: "documents", id: "app-docs:documents", order: 10, pluginId: "app-docs", title: "Documents", windowMode: "multi" },
+        ],
+    });
+    store.spawnWindow("app-docs:documents");
+    store.spawnWindow("app-docs:documents");
+
+    const switcher = createFastSwitcher({
+        documentObject,
+        getCommands: () => [
+            { category: "Tiling", id: "shell:balance", title: "Balance splits" },
+            { category: "Tiling", id: "shell:close", title: "Close focused window" },
+        ],
+        globalObject,
+        onCloseWindow: () => {},
+        onExecuteCommand: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    t.after(() => switcher.dispose());
+
+    const input = documentObject.querySelector(".tile-switcher-input");
+    const listHost = documentObject.querySelector(".tile-switcher-list");
+    const scopeButtons = [...documentObject.querySelectorAll(".tile-switcher-scope-btn")];
+    assert.ok(input !== null && listHost !== null && scopeButtons.length === 4);
+
+    assert.equal(input.getAttribute("role"), "combobox");
+    assert.equal(input.getAttribute("aria-controls"), listHost.id);
+    assert.equal(input.getAttribute("aria-expanded"), "false");
+
+    switcher.open({ initialScope: "workspace" });
+    assert.equal(input.getAttribute("aria-expanded"), "true");
+
+    const rows = [...documentObject.querySelectorAll(".tile-switcher-row")];
+    assert.equal(rows.length, 2);
+    assert.ok(rows[0].id.length > 0 && rows[1].id.length > 0 && rows[0].id !== rows[1].id);
+    assert.equal(input.getAttribute("aria-activedescendant"), rows[0].id);
+
+    const dialog = documentObject.querySelector(".tile-switcher-dialog");
+    dialog.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(input.getAttribute("aria-activedescendant"), rows[1].id);
+
+    // Typing '>' in workspace scope syncs Commands button aria-pressed="true" and Current workspace="false".
+    input.value = ">";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(scopeButtons[0].getAttribute("aria-pressed"), "false", "workspace scope button unpressed on > prefix");
+    assert.equal(scopeButtons[3].getAttribute("aria-pressed"), "true", "commands scope button pressed on > prefix");
+
+    // Clearing '>' restores workspace scope aria-pressed="true".
+    input.value = "";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(scopeButtons[0].getAttribute("aria-pressed"), "true");
+    assert.equal(scopeButtons[3].getAttribute("aria-pressed"), "false");
+
+    switcher.close();
+    assert.equal(input.getAttribute("aria-expanded"), "false");
+    assert.equal(input.getAttribute("aria-activedescendant"), null);
+});
+
+test("shortcuts cheat-sheet includes Alt+Shift+\\ (Split below), uses .skit-kbd, and traps focus via attachModalFocusTrap", (t) => {
+    const hasSplitBelow = SHORTCUT_CHEAT_SHEET.some((section) =>
+        section.items.some(
+            (item) => item.description === "Split below" && item.keys.includes("Alt+Shift+\\")
+        )
+    );
+    assert.equal(hasSplitBelow, true, "SHORTCUT_CHEAT_SHEET must list Alt+Shift+\\ (Split below)");
+
+    const documentObject = createMockDocument();
+    const trigger = documentObject.createElement("button");
+    trigger.textContent = "Help";
+    documentObject.body.appendChild(trigger);
+    trigger.focus();
+
+    const modal = createShortcutsModal(documentObject);
+    t.after(() => modal.dispose());
+
+    const keycaps = [...documentObject.querySelectorAll(".tile-shortcuts-dialog kbd")];
+    assert.equal(keycaps.length > 0, true);
+    assert.equal(
+        keycaps.every((el) => el.className === "skit-kbd"),
+        true,
+        "all shortcuts modal keycaps must use shared .skit-kbd class"
+    );
+    assert.equal(
+        keycaps.some((el) => el.textContent === "Alt+Shift+\\"),
+        true,
+        "rendered shortcuts modal must show Alt+Shift+\\"
+    );
+
+    modal.open();
+    const closeButton = documentObject.querySelector('.tile-shortcuts-dialog button[aria-label="Close shortcuts"]');
+    assert.ok(closeButton !== null);
+    assert.equal(documentObject.activeElement === closeButton, true);
+
+    // Focus trap catches capture-phase Tab even if focus strayed outside the modal dialog.
+    trigger.focus();
+    const tabEvent = documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(tabEvent.defaultPrevented, true, "attachModalFocusTrap must trap document Tab");
+    assert.equal(documentObject.activeElement === closeButton, true, "Tab must pull focus back inside modal");
+
+    modal.close();
+    assert.equal(documentObject.activeElement === trigger, true, "closing modal must restore previous focus");
+});
+
+test("window shell reports throwing onBeforeClose guard via onBeforeCloseError while still allowing close", async (t) => {
+    const documentObject = createMockDocument();
+    /** @type {Array<{ error: unknown, pluginId: string, windowId: string }>} */
+    const guardErrors = [];
+    const shell = createWindowShell({
+        callbacks: {
+            onBeforeCloseError: (windowId, pluginId, error) => {
+                guardErrors.push({ error, pluginId, windowId });
+            },
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: {
+            badge: null,
+            dirty: false,
+            drawerState: createDefaultDrawerState(),
+            icon: "documents",
+            pluginId: "flaky-plugin",
+            subtitle: "",
+            title: "Flaky",
+            typeId: "flaky-plugin:main",
+            windowId: "win-flaky-close",
+            workspaceId: 1,
+        },
+    });
+    t.after(() => shell.dispose());
+
+    shell.windowShellApi.onBeforeClose(() => {
+        throw new Error("Guard boom");
+    });
+
+    const allowed = await shell.canClose();
+    assert.equal(allowed, true, "throwing onBeforeClose guard must not trap user from closing window");
+    assert.equal(guardErrors.length, 1, "throwing onBeforeClose guard must invoke onBeforeCloseError");
+    assert.equal(guardErrors[0].windowId, "win-flaky-close");
+    assert.equal(guardErrors[0].pluginId, "flaky-plugin");
+});

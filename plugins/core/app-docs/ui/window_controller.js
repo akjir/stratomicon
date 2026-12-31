@@ -6,6 +6,7 @@
  * spawning/splitting, and Window Shell title, subtitle, icon, and dirty synchronization for `app-docs`.
  */
 
+import { evictRemoteEntityBlocksCache } from "./app_docs_runtime.js";
 import { applyEntityDeletedCatalogDelta, commitCatalogDeltaUi } from "./catalog_store.js";
 import { detachPaneFromDocument } from "./document_pane_sync.js";
 import {
@@ -76,6 +77,7 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
     }
     try {
         await transport.deleteEntity(targetId);
+        evictRemoteEntityBlocksCache(runtime, targetId);
         controllers.hoverPreview?.invalidateEntity?.(targetId, { closeIfShowing: true });
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return;
@@ -105,7 +107,11 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
             pane.inlineAutoSaved = false;
             if (pane.viewport) {
                 pane.viewport.deleteConfirmGroup.hidden = true;
-                pane.viewport.deleteDocButton.hidden = false;
+                pane.viewport.workspaceActions.hidden = true;
+                if (pane.viewport.docMorePopover) {
+                    pane.viewport.docMorePopover.hidden = true;
+                }
+                pane.viewport.docMoreButton?.setAttribute("aria-expanded", "false");
             }
         }
         deletedDoc?.close();
@@ -342,6 +348,48 @@ export function refreshHistoryButtons(runtime, paneId) {
 }
 
 /**
+ * Promotes window-level navigation and utility actions (`Back`, `Forward`, `Bookmark`, `Split right`,
+ * and `More`) into `pane.windowShell.setHeaderActions` when supported, keeping the in-viewport
+ * fallback bar intact for standalone harnesses without a `WindowShell`.
+ * @param {AppBasePaneRuntime} pane Mounted window runtime.
+ */
+export function syncWindowShellHeaderActions(pane) {
+    const viewport = pane?.viewport;
+    if (!pane || !viewport) {
+        return;
+    }
+    const supportsHeaderActions = typeof pane.windowShell?.setHeaderActions === "function";
+    if (!supportsHeaderActions) {
+        if (viewport.historyGroup) {
+            viewport.historyGroup.hidden = false;
+        }
+        if (viewport.viewHeaderPaneActions) {
+            viewport.viewHeaderPaneActions.hidden = false;
+        }
+        viewport.viewHeader?.classList?.remove("view-header-promoted");
+        return;
+    }
+    if (!pane.headerActionsPromoted) {
+        const promotedButtons = [
+            viewport.historyBackButton,
+            viewport.historyForwardButton,
+            viewport.bookmarkToggleButton,
+            viewport.splitViewportButton,
+            viewport.docMoreButton,
+        ].filter(Boolean);
+        pane.windowShell.setHeaderActions(promotedButtons);
+        pane.headerActionsPromoted = true;
+    }
+    if (viewport.historyGroup) {
+        viewport.historyGroup.hidden = true;
+    }
+    if (viewport.viewHeaderPaneActions) {
+        viewport.viewHeaderPaneActions.hidden = true;
+    }
+    viewport.viewHeader?.classList?.add("view-header-promoted");
+}
+
+/**
  * Synchronizes each mounted window's `WindowShell` title and dirty indicator with memoization.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -425,6 +473,7 @@ function resolveWindowShellTitle(view, entityLookup) {
  * @param {AppBasePaneRuntime} pane Target window runtime.
  */
 function updateOneWindowShellMeta(runtime, controllers, pane) {
+    syncWindowShellHeaderActions(pane);
     if (!pane.windowShell) {
         return;
     }
@@ -440,6 +489,7 @@ function updateOneWindowShellMeta(runtime, controllers, pane) {
         pane.lastShellSubtitle = nextSubtitle;
         pane.windowShell.setSubtitle?.(nextSubtitle);
     }
+    syncPathChipRedundancy(pane, nextSubtitle);
     const nextIcon = resolveWindowShellIcon(view, runtime.state.entityLookup);
     if (pane.lastShellIcon !== nextIcon) {
         pane.lastShellIcon = nextIcon;
@@ -470,5 +520,30 @@ function updateOneWindowShellMeta(runtime, controllers, pane) {
                   }
                 : null
         );
+    }
+}
+
+/**
+ * Demotes the duplicate path chip beneath the Window Shell header whenever `WindowShell.setSubtitle`
+ * already displays the exact same vault-relative path, while preserving `docPathButton.textContent`.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {string} subtitle Active Window Shell subtitle string.
+ */
+function syncPathChipRedundancy(pane, subtitle) {
+    const pathButton = pane.viewport?.docPathButton ?? null;
+    if (!pathButton) {
+        return;
+    }
+    const hasSubtitleChannel = typeof pane.windowShell?.setSubtitle === "function";
+    const activePath =
+        pane.activeDetail?.relativePath ?? pane.activeInvalidNom?.relativePath ?? "";
+    const redundant =
+        hasSubtitleChannel &&
+        subtitle.length > 0 &&
+        activePath.length > 0 &&
+        subtitle === activePath;
+    pathButton.hidden = redundant;
+    if (pathButton.dataset) {
+        pathButton.dataset.demotedBySubtitle = redundant ? "true" : "false";
     }
 }

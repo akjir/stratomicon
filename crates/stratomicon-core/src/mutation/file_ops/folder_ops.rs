@@ -250,20 +250,22 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |files, index, _rulesets, folder| {
                 let relative_path = folder.as_str().to_owned();
                 let delete_result = index.delete_entities_in_folder(folder.as_str());
-                if !index.is_degraded() {
-                    let _ = index.delete_vault_file_tags_under_folder(folder.as_str());
-                }
+                let tag_delete_result = if delete_result.is_ok() && !index.is_degraded() {
+                    index.delete_vault_file_tags_under_folder(folder.as_str())
+                } else {
+                    Ok(())
+                };
                 let folders = files
                     .discover_folders()
                     .unwrap_or_else(|_| files.discover_folders_best_effort());
-                match delete_result {
-                    Ok(deleted_entity_count) => Stage4Outcome::Synced(DeletedFolder {
+                match (delete_result, tag_delete_result) {
+                    (Ok(deleted_entity_count), Ok(())) => Stage4Outcome::Synced(DeletedFolder {
                         deleted_entity_count,
                         folders,
                         index_status: index.health_status(),
                         relative_path,
                     }),
-                    Err(error) => Stage4Outcome::CommittedWithIndexError {
+                    (Err(error), _) => Stage4Outcome::CommittedWithIndexError {
                         error,
                         output: DeletedFolder {
                             deleted_entity_count: 0,
@@ -272,6 +274,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             relative_path,
                         },
                     },
+                    (Ok(deleted_entity_count), Err(error)) => {
+                        Stage4Outcome::CommittedWithIndexError {
+                            error,
+                            output: DeletedFolder {
+                                deleted_entity_count,
+                                folders,
+                                index_status: IndexHealthStatus::Dirty,
+                                relative_path,
+                            },
+                        }
+                    }
                 }
             },
             |sink, deleted| {
@@ -469,7 +482,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             if let Ok(prepared) =
                                 inspect_vault_image_tags_on_disk(files, copied_path)
                             {
-                                let _ = index.upsert_vault_file_tags(&prepared);
+                                if let Err(error) = index.upsert_vault_file_tags(&prepared) {
+                                    index_error = Some(error);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -701,12 +717,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         .apply_folder_prefix_rename(&planned_updates)
                         .map(|()| planned_updates.len())
                 };
-                if index_update_result.is_ok() && !index.is_degraded() {
-                    let _ = index.rename_vault_file_tags_folder(
+                let tag_rename_result = if index_update_result.is_ok() && !index.is_degraded() {
+                    index.rename_vault_file_tags_folder(
                         source_folder.as_str(),
                         target_folder.as_str(),
-                    );
-                }
+                    )
+                } else {
+                    Ok(())
+                };
                 let folders = files.discover_folders().unwrap_or_else(|_| {
                     derive_relocated_folders(
                         &previous_folders,
@@ -714,15 +732,15 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         target_folder.as_str(),
                     )
                 });
-                match index_update_result {
-                    Ok(moved_entity_count) => Stage4Outcome::Synced(RenamedFolder {
+                match (index_update_result, tag_rename_result) {
+                    (Ok(moved_entity_count), Ok(())) => Stage4Outcome::Synced(RenamedFolder {
                         folders,
                         index_status: index.health_status(),
                         moved_entity_count,
                         new_relative_path: target_folder.as_str().to_owned(),
                         old_relative_path: source_folder.as_str().to_owned(),
                     }),
-                    Err(error) => {
+                    (Err(error), _) => {
                         let status = if matches!(error, CoreError::IndexDegraded) {
                             IndexHealthStatus::Degraded
                         } else {
@@ -734,6 +752,18 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                                 folders,
                                 index_status: status,
                                 moved_entity_count: 0,
+                                new_relative_path: target_folder.as_str().to_owned(),
+                                old_relative_path: source_folder.as_str().to_owned(),
+                            },
+                        }
+                    }
+                    (Ok(moved_entity_count), Err(error)) => {
+                        Stage4Outcome::CommittedWithIndexError {
+                            error,
+                            output: RenamedFolder {
+                                folders,
+                                index_status: IndexHealthStatus::Dirty,
+                                moved_entity_count,
                                 new_relative_path: target_folder.as_str().to_owned(),
                                 old_relative_path: source_folder.as_str().to_owned(),
                             },

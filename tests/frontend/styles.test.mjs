@@ -15,8 +15,8 @@ import {
 const APP_BASE_CSS_URL = new URL("../../plugins/core/app-docs/ui/app-docs.css", import.meta.url);
 const APP_BASE_DOM_URL = new URL("../../plugins/core/app-docs/ui/workspace_dom.js", import.meta.url);
 const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", import.meta.url);
+const APP_MEDIA_CSS_URL = new URL("../../plugins/core/app-media/ui/app-media.css", import.meta.url);
 const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
-const APP_IMAGES_CSS_URL = new URL("../../plugins/core/app-images/ui/app-images.css", import.meta.url);
 const APP_GALLERY_CSS_URL = new URL("../../plugins/core/app-gallery/ui/app-gallery.css", import.meta.url);
 const APP_GRAPH_CSS_URL = new URL("../../plugins/core/app-graph/ui/app-graph.css", import.meta.url);
 const APP_TABLE_CSS_URL = new URL("../../plugins/core/app-table/ui/app-table.css", import.meta.url);
@@ -32,7 +32,7 @@ const TILE_SHELL_CSS_URL = new URL("../../frontend/styles/tile_shell.css", impor
 const TOKENS_CSS_URL = new URL("../../frontend/styles/tokens.css", import.meta.url);
 const VIEWS_CSS_URL = new URL("../../frontend/styles/views.css", import.meta.url);
 const WINDOW_SHELL_CSS_URL = new URL("../../frontend/styles/window_shell.css", import.meta.url);
-const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--topbar-height", "--ribbon-width", "--backdrop", "--scrim"]);
+const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--topbar-height", "--ribbon-width"]);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
@@ -541,8 +541,9 @@ test("Tile Shell Top Bar CSS aligns workspace strip, active switcher pill, and d
         "tile_shell.css must remove retired Top Bar pill and Ribbon desktop-only balance rules"
     );
     assert.ok(
-        tokensCss.includes(".tile-topbar-icon-btn") && !tokensCss.includes(".tile-topbar-pill-btn"),
-        "tokens.css reduced-motion selectors must cover .tile-topbar-icon-btn instead of removed .tile-topbar-pill-btn"
+        tokensCss.includes('html:not([data-motion="no-preference"]) *') &&
+            !tokensCss.includes(".tile-topbar-pill-btn"),
+        "tokens.css must apply scoped universal reduced-motion suppression without removed .tile-topbar-pill-btn"
     );
 });
 
@@ -793,8 +794,8 @@ test("styles.css defines themed rules for File handling settings rows and binary
 
     const rowBody = extractRuleBody(
         stylesheet,
-        /(?:^|\n)\.file-handling-row\s*\{([^}]*)\}/,
-        ".file-handling-row"
+        /(?:^|\n)\.settings-panel-row,\s*\n\.file-handling-row[\s\S]*?\{([^}]*)\}/,
+        ".settings-panel-row / .file-handling-row"
     );
     assert.ok(
         rowBody.includes("justify-content: space-between;"),
@@ -803,7 +804,7 @@ test("styles.css defines themed rules for File handling settings rows and binary
 
     const selectBody = extractRuleBody(
         stylesheet,
-        /(?:^|\n)\.file-handling-select\s*\{([^}]*)\}/,
+        /(?:^|\n)\.skit-select\.file-handling-select,\s*\n\.file-handling-select\s*\{([^}]*)\}/,
         ".file-handling-select"
     );
     assert.ok(
@@ -1621,10 +1622,10 @@ test("shell stylesheets remove dead pre-Tile-Shell selectors and keep modal resp
     }
 });
 
-test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
+test("app-docs.css, app-sync.css, app-media.css, and app-gallery.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
     const appDocsStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
     const appSyncStyles = readFileSync(APP_SYNC_CSS_URL, "utf8");
-    const appImagesStyles = readFileSync(APP_IMAGES_CSS_URL, "utf8");
+    const appMediaStyles = readFileSync(APP_MEDIA_CSS_URL, "utf8");
     const appGalleryStyles = readFileSync(APP_GALLERY_CSS_URL, "utf8");
     const appGraphStyles = readFileSync(APP_GRAPH_CSS_URL, "utf8");
     const appTableStyles = readFileSync(APP_TABLE_CSS_URL, "utf8");
@@ -1674,27 +1675,27 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
         );
     }
 
-    for (const imageSelector of [
-        ".image-viewer-shell",
-        ".image-viewer-toolbar",
-        ".image-viewer-canvas",
-        '.image-viewer-stage[data-checkerboard="true"]',
-        ".image-viewer-img-fit",
-        ".app-images-viewer-root",
-        ".image-block-resting",
-        ".image-block-field-group",
+    for (const mediaSelector of [
+        ".media-viewer-shell",
+        ".media-viewer-toolbar",
+        ".media-viewer-canvas",
+        '.media-viewer-stage[data-checkerboard="true"]',
+        ".media-viewer-img-fit",
+        ".app-media-viewer-root",
+        ".media-block-resting",
+        ".media-block-field-group",
         "@container tile-window-body (max-width: 560px)",
         "@media (prefers-reduced-motion: reduce)",
     ]) {
         assert.ok(
-            appImagesStyles.includes(imageSelector),
-            `app-images.css must define ${imageSelector}`
+            appMediaStyles.includes(mediaSelector),
+            `app-media.css must define ${mediaSelector}`
         );
     }
     assert.equal(
-        appImagesStyles.includes(".app-images-grid"),
+        appMediaStyles.includes(".app-media-grid"),
         false,
-        "app-images.css must omit gallery grid styles moved to app-gallery.css"
+        "app-media.css must omit gallery grid styles moved to app-gallery.css"
     );
 
     for (const gallerySelector of [
@@ -1782,7 +1783,7 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
     );
 });
 
-test("reduced-motion media queries respect data-motion=no-preference and override hover-reveal headers", () => {
+test("reduced-motion media queries apply scoped universal suppression, respect data-motion=no-preference, and retain static progress fallback", () => {
     const tokensStyles = readFileSync(TOKENS_CSS_URL, "utf8");
     const tileShellStyles = readFileSync(TILE_SHELL_CSS_URL, "utf8");
     const uiKitStyles = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
@@ -1792,34 +1793,28 @@ test("reduced-motion media queries respect data-motion=no-preference and overrid
         /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?\n)\}/,
         "@media (prefers-reduced-motion: reduce) in tokens.css"
     );
-    assert.ok(
-        tokensMotionMedia.includes(
-            'html:not([data-motion="no-preference"]) .tile-window[data-header-mode="hover-reveal"] .tile-window-header'
-        ),
-        "tokens.css reduced-motion media query must override hover-reveal header specificity"
+    assert.equal(
+        tokensMotionMedia.includes('html:not([data-motion="no-preference"]) *') &&
+            tokensMotionMedia.includes('html:not([data-motion="no-preference"]) *::before') &&
+            tokensMotionMedia.includes('html:not([data-motion="no-preference"]) *::after') &&
+            tokensMotionMedia.includes("transition: none !important;") &&
+            tokensMotionMedia.includes("animation-duration: 0.001ms !important;") &&
+            tokensMotionMedia.includes("animation-iteration-count: 1 !important;"),
+        true,
+        "tokens.css reduced-motion media query must apply scoped universal motion suppression"
     );
     assert.equal(
-        /\bhtml\s+\./.test(tokensMotionMedia),
-        false,
-        'tokens.css reduced-motion media query must scope every selector with html:not([data-motion="no-preference"])'
-    );
-    assert.ok(
-        tokensStyles.includes(
-            'html[data-motion="reduce"] .tile-window[data-header-mode="hover-reveal"] .tile-window-header'
-        ),
-        'tokens.css html[data-motion="reduce"] must override hover-reveal header specificity'
+        tokensStyles.includes('html[data-motion="reduce"] *') &&
+            tokensStyles.includes('html[data-motion="reduce"] *::before') &&
+            tokensStyles.includes('html[data-motion="reduce"] *::after'),
+        true,
+        'tokens.css must apply matching universal motion suppression for html[data-motion="reduce"]'
     );
 
-    const tileShellMotionMedia = extractRuleBody(
-        tileShellStyles,
-        /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?\n)\}/,
-        "@media (prefers-reduced-motion: reduce) in tile_shell.css"
-    );
-    assert.ok(
-        tileShellMotionMedia.includes(
-            'html:not([data-motion="no-preference"]) .tile-connection-pill[data-state="reconnecting"]'
-        ),
-        'tile_shell.css reduced-motion media query must honor data-motion="no-preference"'
+    assert.equal(
+        tileShellStyles.includes("prefers-reduced-motion"),
+        false,
+        "tile_shell.css must remove redundant per-class reduced-motion allowlist now covered universally by tokens.css"
     );
 
     const uiKitMotionMedia = extractRuleBody(
@@ -1827,12 +1822,21 @@ test("reduced-motion media queries respect data-motion=no-preference and overrid
         /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?\n)\}/,
         "@media (prefers-reduced-motion: reduce) in stratomicon-ui.css"
     );
-    assert.ok(
-        uiKitMotionMedia.includes('html:not([data-motion="no-preference"]) .skit-btn') &&
+    assert.equal(
+        uiKitMotionMedia.includes('html:not([data-motion="no-preference"]) *') &&
+            uiKitMotionMedia.includes('html:not([data-motion="no-preference"]) *::before') &&
+            uiKitMotionMedia.includes('html:not([data-motion="no-preference"]) *::after') &&
             uiKitMotionMedia.includes(
                 'html:not([data-motion="no-preference"]) .skit-progress-indeterminate'
             ),
-        'stratomicon-ui.css reduced-motion media query must honor data-motion="no-preference"'
+        true,
+        'stratomicon-ui.css reduced-motion media query must apply universal suppression and retain static progress fallback'
+    );
+    assert.equal(
+        uiKitStyles.includes('html[data-motion="reduce"] *') &&
+            uiKitStyles.includes('html[data-motion="reduce"] .skit-progress-indeterminate'),
+        true,
+        'stratomicon-ui.css html[data-motion="reduce"] must apply universal suppression and static progress fallback'
     );
     assert.equal(
         /^\s*\.skit-/m.test(uiKitMotionMedia),
@@ -2160,9 +2164,11 @@ test("drawer tab bars never silently clip overflow and define adaptive icon-only
         windowShellStyles.includes(".tile-drawer-tab:focus-visible"),
         "window_shell.css must define keyboard focus-visible styling for .tile-drawer-tab"
     );
-    assert.ok(
-        tokensStyles.includes(".tile-drawer-tab"),
-        "tokens.css must include .tile-drawer-tab in reduced-motion transition suppression"
+    assert.equal(
+        tokensStyles.includes('html:not([data-motion="no-preference"]) *') &&
+            tokensStyles.includes('html[data-motion="reduce"] *'),
+        true,
+        "tokens.css must universally suppress transitions including .tile-drawer-tab under reduced motion"
     );
     assert.ok(
         sandboxHtml.includes(".tile-sandbox-drawer-tabs") && sandboxHtml.includes("flex-wrap: wrap"),
@@ -2801,4 +2807,360 @@ test("Shell square icon buttons reset UA button padding and Ribbon compartments 
         true,
         "mobile bottom .tile-ribbon-btn must retain symmetric padding: 2px 6px override"
     );
+});
+
+test("WCAG 2.1 AA contrast check passes >= 4.5:1 for all semantic fg/soft-bg pairs in dark and light themes", () => {
+    const tokensCss = readFileSync(TOKENS_CSS_URL, "utf8");
+    const parseTokenBlock = (blockBody) => {
+        /** @type {Map<string, string>} */
+        const map = new Map();
+        for (const match of blockBody.matchAll(/^\s*(--[a-z0-9-]+)\s*:\s*(.+?)\s*;\s*$/gm)) {
+            map.set(match[1], match[2]);
+        }
+        return map;
+    };
+    const parseHex = (hex) => {
+        const clean = hex.trim().replace(/^#/, "");
+        assert.equal(clean.length, 6, `expected 6-digit hex color, got ${hex}`);
+        return [
+            Number.parseInt(clean.slice(0, 2), 16),
+            Number.parseInt(clean.slice(2, 4), 16),
+            Number.parseInt(clean.slice(4, 6), 16),
+        ];
+    };
+    const parseRgba = (expr) => {
+        const match = expr.match(
+            /rgba\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)/
+        );
+        assert.equal(match !== null, true, `expected rgba() tint token, got ${expr}`);
+        return {
+            alpha: Number(match[4]),
+            rgb: [Number(match[1]), Number(match[2]), Number(match[3])],
+        };
+    };
+    const blendOver = (fgRgb, alpha, bgRgb) => [
+        fgRgb[0] * alpha + bgRgb[0] * (1 - alpha),
+        fgRgb[1] * alpha + bgRgb[1] * (1 - alpha),
+        fgRgb[2] * alpha + bgRgb[2] * (1 - alpha),
+    ];
+    const relativeLuminance = (rgb) => {
+        const channels = rgb.map((channel) => {
+            const normalized = channel / 255;
+            return normalized <= 0.04045
+                ? normalized / 12.92
+                : ((normalized + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+    };
+    const contrastRatio = (rgbA, rgbB) => {
+        const lumA = relativeLuminance(rgbA);
+        const lumB = relativeLuminance(rgbB);
+        return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
+    };
+
+    const darkTokens = parseTokenBlock(
+        extractRuleBody(tokensCss, ROOT_BLOCK_PATTERN, ":root dark tokens")
+    );
+    const lightTokens = parseTokenBlock(
+        extractRuleBody(tokensCss, LIGHT_THEME_BLOCK_PATTERN, 'html[data-theme="light"] tokens')
+    );
+
+    assert.equal(
+        lightTokens.get("--danger"),
+        "#b42c2c",
+        "light-theme --danger must be darkened to #b42c2c for WCAG 2.1 AA contrast"
+    );
+
+    const semanticPairs = [
+        ["--accent", "--accent-soft"],
+        ["--success", "--success-soft"],
+        ["--danger", "--danger-soft"],
+        ["--warn", "--warn-soft"],
+        ["--template", "--template-soft"],
+    ];
+
+    for (const [themeName, tokens, restingPlanes] of [
+        ["dark", darkTokens, ["--bg", "--surface", "--surface-alt"]],
+        ["light", lightTokens, ["--surface", "--surface-alt", "--bg"]],
+    ]) {
+        for (const planeName of restingPlanes) {
+            const planeRgb = parseHex(tokens.get(planeName) ?? "");
+            for (const textToken of ["--text", "--text-muted"]) {
+                const textRgb = parseHex(tokens.get(textToken) ?? "");
+                const ratio = contrastRatio(textRgb, planeRgb);
+                assert.equal(
+                    ratio >= 4.5,
+                    true,
+                    `${themeName} ${textToken} on ${planeName} contrast ${ratio.toFixed(2)} must be >= 4.5:1`
+                );
+            }
+            for (const [fgToken, softToken] of semanticPairs) {
+                const fgRgb = parseHex(tokens.get(fgToken) ?? "");
+                const { alpha, rgb: softRgb } = parseRgba(tokens.get(softToken) ?? "");
+                const compositedBg = blendOver(softRgb, alpha, planeRgb);
+                const plainRatio = contrastRatio(fgRgb, planeRgb);
+                const softRatio = contrastRatio(fgRgb, compositedBg);
+                assert.equal(
+                    plainRatio >= 4.5,
+                    true,
+                    `${themeName} ${fgToken} on ${planeName} contrast ${plainRatio.toFixed(2)} must be >= 4.5:1`
+                );
+                assert.equal(
+                    softRatio >= 4.5,
+                    true,
+                    `${themeName} ${fgToken} on ${softToken} over ${planeName} contrast ${softRatio.toFixed(2)} must be >= 4.5:1`
+                );
+            }
+        }
+
+        // Solid button foreground pairs must also exceed 4.5:1.
+        const onAccentRatio = contrastRatio(
+            parseHex(tokens.get("--on-accent") ?? ""),
+            parseHex(tokens.get("--accent") ?? "")
+        );
+        const onDangerRatio = contrastRatio(
+            parseHex(tokens.get("--on-danger") ?? ""),
+            parseHex(tokens.get("--danger") ?? "")
+        );
+        assert.equal(onAccentRatio >= 4.5, true, `${themeName} --on-accent on --accent must be >= 4.5:1`);
+        assert.equal(onDangerRatio >= 4.5, true, `${themeName} --on-danger on --danger must be >= 4.5:1`);
+    }
+
+    // Light --danger over --danger-soft must even pass on --surface-hover.
+    const lightDangerRgb = parseHex(lightTokens.get("--danger") ?? "");
+    const lightDangerSoft = parseRgba(lightTokens.get("--danger-soft") ?? "");
+    const lightHoverRgb = parseHex(lightTokens.get("--surface-hover") ?? "");
+    const dangerOnHoverSoft = contrastRatio(
+        lightDangerRgb,
+        blendOver(lightDangerSoft.rgb, lightDangerSoft.alpha, lightHoverRgb)
+    );
+    assert.equal(
+        dangerOnHoverSoft >= 4.5,
+        true,
+        `light --danger over --danger-soft on --surface-hover (${dangerOnHoverSoft.toFixed(2)}) must be >= 4.5:1`
+    );
+});
+
+test("Wave 3C CSS guardrails: composited drop preview, zero backdrop-filter, stacked toasts, single tile border, plane continuity, focus rings, and UI kit builders", () => {
+    const shellStyles = readShellStylesheet();
+    const tileShellCss = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+    const windowShellCss = readFileSync(WINDOW_SHELL_CSS_URL, "utf8");
+    const overlaysCss = readFileSync(OVERLAYS_CSS_URL, "utf8");
+    const modalsCss = readFileSync(MODALS_CSS_URL, "utf8");
+    const primitivesCss = readFileSync(PRIMITIVES_CSS_URL, "utf8");
+    const viewsCss = readFileSync(VIEWS_CSS_URL, "utf8");
+    const uiKitCss = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
+
+    // 1. .tile-drop-preview must NOT transition layout geometry (left/top/width/height).
+    const dropPreviewBody = extractRuleBody(
+        tileShellCss,
+        /(?:^|\n)\.tile-drop-preview\s*\{([^}]*)\}/,
+        ".tile-drop-preview"
+    );
+    assert.equal(
+        /\b(?:left|top|width|height)\b/.test(dropPreviewBody),
+        false,
+        ".tile-drop-preview must not transition layout properties left/top/width/height"
+    );
+    assert.equal(
+        dropPreviewBody.includes("transition: opacity"),
+        true,
+        ".tile-drop-preview must transition composited opacity only"
+    );
+
+    // 2. Zero backdrop-filter across shell and UI kit stylesheets (avoid full-viewport GPU readback).
+    assert.equal(
+        shellStyles.includes("backdrop-filter"),
+        false,
+        "shell CSS must omit expensive full-viewport backdrop-filter"
+    );
+    assert.equal(
+        uiKitCss.includes("backdrop-filter"),
+        false,
+        "stratomicon-ui.css must omit expensive full-viewport backdrop-filter"
+    );
+
+    // 3. Stacked .tile-toast-host flex column + mobile bottom Ribbon clearance.
+    const toastHostBody = extractRuleBody(
+        overlaysCss,
+        /(?:^|\n)\.tile-toast-host\s*\{([^}]*)\}/,
+        ".tile-toast-host"
+    );
+    assert.equal(
+        toastHostBody.includes("display: flex;") &&
+            toastHostBody.includes("flex-direction: column;") &&
+            toastHostBody.includes("align-items: flex-end;") &&
+            toastHostBody.includes("gap: 8px;"),
+        true,
+        ".tile-toast-host must stack multiple toasts vertically with flex column gap"
+    );
+    assert.equal(
+        /@media\s*\(max-width:\s*639px\)\s*\{[\s\S]*?\.tile-toast-host\s*\{[\s\S]*?bottom:\s*calc\(54px\s*\+\s*12px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\);/.test(
+            overlaysCss
+        ),
+        true,
+        ".tile-toast-host must clear the 54px mobile bottom Ribbon with safe-area-inset-bottom"
+    );
+
+    // 4. Single crisp 1px focused tile border without redundant inset box-shadow.
+    const focusedTileBody = extractRuleBody(
+        windowShellCss,
+        /(?:^|\n)\.tile-window\[data-focused="true"\]\s*\{([^}]*)\}/,
+        '.tile-window[data-focused="true"]'
+    );
+    assert.equal(
+        focusedTileBody.includes("border-color: var(--accent);"),
+        true,
+        ".tile-window[data-focused=true] must keep 1px accent border"
+    );
+    assert.equal(
+        focusedTileBody.includes("box-shadow"),
+        false,
+        ".tile-window[data-focused=true] must remove redundant inset 1px accent box-shadow"
+    );
+
+    // 5. Light-mode plane continuity via var(--chrome-bg) on hover-reveal header and drawer tabs.
+    const hoverHeaderBody = extractRuleBody(
+        windowShellCss,
+        /(?:^|\n)\.tile-window\[data-header-mode="hover-reveal"\]\s+\.tile-window-header\s*\{([^}]*)\}/,
+        "hover-reveal .tile-window-header"
+    );
+    assert.equal(
+        hoverHeaderBody.includes("var(--chrome-bg)"),
+        true,
+        "hover-reveal .tile-window-header must use var(--chrome-bg) for plane continuity"
+    );
+    const drawerTabsBody = extractRuleBody(
+        windowShellCss,
+        /(?:^|\n)\.tile-drawer-tabs\s*\{([^}]*)\}/,
+        ".tile-drawer-tabs"
+    );
+    assert.equal(
+        drawerTabsBody.includes("background: var(--chrome-bg);"),
+        true,
+        ".tile-drawer-tabs must use var(--chrome-bg) for plane continuity"
+    );
+
+    // 6. Desktop .tile-ribbon-actions vertical scroll containment.
+    const ribbonActionsBody = extractRuleBody(
+        tileShellCss,
+        /(?:^|\n)\.tile-ribbon-actions\s*\{([^}]*)\}/,
+        ".tile-ribbon-actions"
+    );
+    assert.equal(
+        ribbonActionsBody.includes("overflow-y: auto;") &&
+            ribbonActionsBody.includes("overflow-x: hidden;") &&
+            ribbonActionsBody.includes("scrollbar-width: none;"),
+        true,
+        "desktop .tile-ribbon-actions must allow vertical scrolling without horizontal overflow or visible scrollbar"
+    );
+
+    // 7. Complete :focus-visible / :focus-within coverage and Forced-Colors-compatible input focus rings.
+    for (const selector of [
+        ".tile-empty-card:focus-visible",
+        ".tile-switcher-header:focus-within",
+        ".plugin-row-disclosure:focus-visible",
+    ]) {
+        assert.equal(shellStyles.includes(selector), true, `shell CSS must define ${selector}`);
+    }
+    for (const selector of [
+        ".skit-card-interactive:focus-visible",
+        ".skit-list-row:focus-visible",
+        ".skit-chip:focus-visible",
+        ".skit-chip-remove:focus-visible",
+        ".skit-status-pill-interactive:focus-visible",
+        ".skit-search-input-clear:focus-visible",
+        ".skit-kv-copy-btn:focus-visible",
+    ]) {
+        assert.equal(uiKitCss.includes(selector), true, `stratomicon-ui.css must define ${selector}`);
+    }
+    assert.equal(
+        primitivesCss.includes("outline: 2px solid transparent;") &&
+            uiKitCss.includes("outline: 2px solid transparent;"),
+        true,
+        "input focus rules must use Forced-Colors-compatible outline: 2px solid transparent"
+    );
+    assert.equal(
+        primitivesCss.includes('.btn[aria-pressed="true"]:not(:disabled)'),
+        true,
+        ".btn pressed state must guard against :disabled"
+    );
+    assert.equal(
+        primitivesCss.includes("background: var(--surface-hover);"),
+        true,
+        ".btn hover must use var(--surface-hover)"
+    );
+
+    // 8. Zero nested scroll-trap on File handling extension list + containment + missing classes + zero stray 3px/5px radii.
+    assert.equal(
+        viewsCss.includes('[data-section="file-handling"] .file-handling-row-list'),
+        false,
+        "views.css must remove nested scroll-trap on [data-section=file-handling] .file-handling-row-list"
+    );
+    assert.equal(
+        modalsCss.includes("contain: layout paint;") && viewsCss.includes("contain: layout paint;"),
+        true,
+        "settings body and scrollable lists must declare contain: layout paint"
+    );
+    for (const requiredClass of [
+        ".image-tag-storage-settings-error",
+        ".image-tag-storage-select",
+        ".image-tag-storage-label",
+        ".plugin-host-permission-readonly-item",
+        ".settings-search-row",
+        ".settings-panel-row",
+    ]) {
+        assert.equal(viewsCss.includes(requiredClass), true, `views.css must define ${requiredClass}`);
+    }
+    assert.equal(
+        windowShellCss.includes(".plugin-sandbox-error-actions") &&
+            windowShellCss.includes("margin-top: 10px;"),
+        true,
+        "window_shell.css must define .plugin-sandbox-error-actions with margin-top: 10px"
+    );
+    assert.equal(
+        /border-radius:\s*(?:3px|5px)\b/.test(shellStyles),
+        false,
+        "shell CSS must normalize stray 3px/5px border-radius values onto tokens"
+    );
+    const exclusionsInputBody = extractRuleBody(
+        viewsCss,
+        /(?:^|\n)\.skit-textarea\.vault-exclusions-input,\s*\n\.vault-exclusions-input\s*\{([^}]*)\}/,
+        ".vault-exclusions-input"
+    );
+    assert.equal(
+        exclusionsInputBody.includes("border-radius: var(--radius-sm);"),
+        true,
+        ".vault-exclusions-input must use var(--radius-sm)"
+    );
+
+    // 9. Compact UI kit variants + 4 pinned new builders in stratomicon-ui.css.
+    for (const kitSelector of [
+        ".skit-input-sm",
+        ".skit-select-sm",
+        ".skit-toolbar-compact",
+        ".skit-empty-state-compact",
+        ".skit-search-input",
+        ".skit-search-input-field",
+        ".skit-search-input-clear",
+        ".skit-kv-list",
+        ".skit-kv-row",
+        ".skit-kv-key",
+        ".skit-kv-value",
+        ".skit-kv-copy-btn",
+        ".skit-chip-list",
+        ".skit-chip-remove",
+        "@media (pointer: coarse)",
+        ".skit-status-pill",
+        ".skit-status-pill-interactive",
+        ".skit-status-pill-dot",
+        ".skit-status-pill-success",
+        ".skit-status-pill-danger",
+    ]) {
+        assert.equal(
+            uiKitCss.includes(kitSelector),
+            true,
+            `stratomicon-ui.css must define ${kitSelector}`
+        );
+    }
 });

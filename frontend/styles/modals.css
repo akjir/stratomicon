@@ -37,6 +37,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     border-right: 1px solid var(--border);
     padding: 12px 8px;
     overflow-y: auto;
+    contain: layout paint;
     display: flex;
     flex-direction: column;
 }
@@ -247,6 +248,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     max-width: 448px;
 }
 
+.skit-card.vault-subview,
 .vault-subview {
     display: flex;
     flex-direction: column;
@@ -432,6 +434,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     min-height: 0;
     overflow-y: auto;
     padding: 16px;
+    contain: layout paint;
     container-type: inline-size;
 }
 
@@ -470,6 +473,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     color: var(--text);
 }
 
+.skit-badge.settings-scope-badge,
 .settings-scope-badge {
     display: inline-flex;
     align-items: center;
@@ -484,6 +488,7 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     white-space: nowrap;
 }
 
+.skit-badge.settings-scope-badge[data-settings-scope-badge="vault_shared"],
 .settings-scope-badge[data-settings-scope-badge="vault_shared"] {
     border-color: var(--accent);
     background: var(--accent-soft);
@@ -513,7 +518,27 @@ html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
     width: 100%;
 }
 
-.server-controls-header,
+.server-controls-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.server-controls-heading-group {
+    min-width: 0;
+}
+
+.server-controls-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.32;
+    color: var(--text);
+}
+
+.server-controls-header-actions,
 .server-controls-row {
     display: flex;
     flex-wrap: wrap;

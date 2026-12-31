@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.19.0
+**Version:** 0.20.0
 **Status:** Active (Unified Domain-Scoped Settings Store on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `config` (`vault_shared` synced tier, `config_spec 1.0.0`)
@@ -257,7 +257,7 @@ Every built-in Global Store domain defines canonical defaults and domain validat
    - `plugin:app-docs`: `bookmarks` (`Record` keyed by stable entry ID) in `vault_shared` (enabling lossless concurrent multi-device bookmark merges).
    - `plugin:app-gallery`: `import_folder` in `vault_shared`; `gallery_grid_size` in `device`.
    - `plugin:app-graph`: `presets` (`Record` keyed by preset ID) and `default_preset_id` in `vault_shared`; display and physics preferences in `device`.
-   - `plugin:app-images`: `default_fit_mode`, `default_backdrop`, `pixelated_rendering` in `device`.
+   - `plugin:app-media`: `default_fit_mode`, `default_backdrop`, `pixelated_rendering`, `video_autoplay`, `video_loop`, `video_muted` in `device`.
    - `plugin:app-log`: `timestamp_mode`, `wrap_lines`, `confirm_clear` in `device`.
 3. **Manifest `config_section` UI Metadata:** A plugin MAY declare optional `config_section` blocks in `plugin.nom` ([STRAT-PLUGIN](strat-plugin-spec.md)) specifying `storage_bucket` (`device` | `vault_local` | `vault_shared`, default `device`), `auto_form` (`bool`), `settings_title`, `settings_order`, and `description`. `storage_bucket` binds declarative `auto_form` (`STRATOMICON_UI.components.createConfigForm`) to its default storage bucket and displays `"Synced with vault"` or `"Local to this device"` indicators; it does NOT artificially prevent the plugin from writing other keys to other buckets via `context.settings`.
 4. **Open-Vault Requirement:** Writing to `vault_local` or `vault_shared` while no vault is open MUST fail with `CoreError::VaultNotOpen`.

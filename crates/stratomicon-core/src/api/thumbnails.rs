@@ -17,6 +17,7 @@ use stratomicon_plugin::{
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
+use crate::logging::{LogLevel, LogSubsystem};
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 use crate::services::DocumentService;
 use crate::storage::files::OpenedVaultFile;
@@ -36,7 +37,25 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] if the cache root directory is symlinked.
     pub fn clear_thumbnail_cache(&self) -> Result<ThumbnailClearReport, CoreError> {
-        self.thumbnails.clear_all()
+        let report = self.thumbnails.clear_all()?;
+        let _ = self.logging.record_readonly_lazy(
+            LogLevel::Info,
+            LogSubsystem::Core,
+            "thumbnail.cache.cleared",
+            None,
+            |fields| {
+                fields.insert(
+                    "deleted_files".to_owned(),
+                    report.removed_entries.to_string(),
+                );
+                fields.insert(
+                    "reclaimed_bytes".to_owned(),
+                    report.removed_bytes.to_string(),
+                );
+                fields.insert("scope".to_owned(), "all".to_owned());
+            },
+        );
+        Ok(report)
     }
 
     /// Returns live disk usage statistics across both `vault/` and `system/` thumbnail cache partitions.
@@ -58,8 +77,18 @@ impl CoreApi {
         caller_plugin_id: Option<&str>,
     ) -> Result<FilePreview, CoreError> {
         if let Some(plugin_id) = caller_plugin_id {
-            self.plugins
-                .require_permission(plugin_id, PluginPermission::FileRead)?;
+            if let Err(error) = self
+                .plugins
+                .require_permission(plugin_id, PluginPermission::FileRead)
+            {
+                self.log_plugin_permission_denied_readonly(
+                    plugin_id,
+                    PluginPermission::FileRead,
+                    "inspect_vault_file_preview",
+                    &error,
+                );
+                return Err(error);
+            }
         }
         let open_vault = self.vault_session.open_vault_ref()?;
         let trimmed = relative_path.trim().trim_end_matches('/');
@@ -189,8 +218,18 @@ impl CoreApi {
         caller_plugin_id: Option<&str>,
     ) -> Result<PreparedThumbnailJob, CoreError> {
         if let Some(plugin_id) = caller_plugin_id {
-            self.plugins
-                .require_permission(plugin_id, PluginPermission::FileRead)?;
+            if let Err(error) = self
+                .plugins
+                .require_permission(plugin_id, PluginPermission::FileRead)
+            {
+                self.log_plugin_permission_denied_readonly(
+                    plugin_id,
+                    PluginPermission::FileRead,
+                    "prepare_vault_thumbnail",
+                    &error,
+                );
+                return Err(error);
+            }
         }
         let open_vault = self.vault_session.open_vault_ref()?;
         let handle = DocumentService::resolve_vault_file_handle(open_vault, relative_path)?;

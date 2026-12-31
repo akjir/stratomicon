@@ -6,12 +6,14 @@
  * and assembly of the `app-base` reactive synchronization controller.
  */
 
+import { clearRemoteEntityBlocksCache } from "./app_docs_runtime.js";
 import { createEmptyBookmarksStore } from "./bookmarks_model.js";
 import { clearCutDimmingState } from "./clipboard_actions.js";
 import { registerCoreEventHandlers } from "./core_event_handlers.js";
 import {
     clearReactiveRefreshTimer,
     hideExternalChangeBanner,
+    refreshActiveEntityLinks,
     reloadActiveEntityFromDisk,
     reloadActiveVaultFileFromDisk,
     scheduleReactiveSync,
@@ -46,6 +48,8 @@ export function createReactiveSyncController(runtime, controllers) {
         hideExternalChangeBanner: (paneId) =>
             hideExternalChangeBanner(runtime, controllers, paneId),
         openDefaultInitialView: () => openDefaultInitialView(runtime, controllers),
+        refreshActiveEntityLinks: (paneId = null) =>
+            refreshActiveEntityLinks(runtime, controllers, paneId),
         registerCoreEventHandlers: (disposers) =>
             registerCoreEventHandlers(runtime, controllers, disposers),
         reloadActiveEntityFromDisk: (reloadOptions = {}) =>
@@ -111,6 +115,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
         pane.tagsFilter = "";
     }
     clearCutDimmingState(runtime);
+    clearRemoteEntityBlocksCache(runtime);
     state.vaultGeneration += 1;
     controllers.undo?.clearAll();
     const expectedGeneration = state.vaultGeneration;

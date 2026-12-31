@@ -10,12 +10,11 @@
 import { mountDeclarativeView } from "../declarative/controller.js";
 import { defaultIconForViewType } from "../declarative/query.js";
 import { isPluginActive } from "../plugin-host/helpers.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 import { formatShellError, runCleanup } from "./dom.js";
 import { createWindowTypeRegistrar } from "./plugin_registrars.js";
 
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_FILTER_QUERY_LENGTH = 256;
-const MAX_PERSISTED_VIEW_WINDOWS = 32;
 
 /**
  * Creates the host-managed declarative views registrar integrated with `shell/plugins.js`.
@@ -29,7 +28,6 @@ export function createShellDeclarativeViewsManager(context) {
         notify,
         on,
         openEntity,
-        sessionStateController,
         state,
     } = context;
 
@@ -60,117 +58,6 @@ export function createShellDeclarativeViewsManager(context) {
         const disposers = [];
         /** @type {Set<string>} */
         const seenViewIds = new Set();
-        /** @type {Map<string, { filterQuery: string, sort: QuerySort | null }>} */
-        const persistedByWindowId = new Map();
-        let persistedVaultEpoch = -1;
-        /** @type {Map<string, { applyRestoredState: (nextState: { filterQuery: string, sort: QuerySort | null } | null) => void, getLiveState: () => { filterQuery: string, sort: QuerySort | null } }>} */
-        const mountedWindows = new Map();
-
-        if (typeof on === "function") {
-            const unsubscribeVaultClosed = on("core:vault:closed", () => {
-                persistedByWindowId.clear();
-                persistedVaultEpoch = -1;
-            });
-            if (typeof unsubscribeVaultClosed === "function") {
-                disposers.push(unsubscribeVaultClosed);
-            }
-        }
-
-        let stateAlive = true;
-        /** @type {Readonly<PluginStateApi> | null} */
-        let pluginStateApi = null;
-        const hasJsEntry = typeof plugin.ui?.entry === "string" && plugin.ui.entry.length > 0;
-        if (
-            !hasJsEntry &&
-            sessionStateController &&
-            typeof sessionStateController.createPluginStateApi === "function"
-        ) {
-            /** @type {Set<(() => void) & { isRevocation?: boolean }>} */
-            const stateDisposers = new Set();
-            pluginStateApi = sessionStateController.createPluginStateApi(
-                plugin,
-                stateDisposers,
-                () => stateAlive && !state.disposed
-            );
-            const unregisterProvider = pluginStateApi.registerProvider({
-                capture() {
-                    /** @type {Record<string, { filterQuery: string, sort: QuerySort | null }>} */
-                    const windowsRecord = Object.create(null);
-                    let count = 0;
-                    for (const [windowId, mounted] of mountedWindows.entries()) {
-                        if (count >= MAX_PERSISTED_VIEW_WINDOWS || FORBIDDEN_KEYS.has(windowId)) {
-                            continue;
-                        }
-                        const liveState = mounted.getLiveState();
-                        windowsRecord[windowId] = {
-                            filterQuery: liveState.filterQuery,
-                            sort: liveState.sort ? { ...liveState.sort } : null,
-                        };
-                        count += 1;
-                    }
-                    return { windows: windowsRecord };
-                },
-                resetToDefault() {
-                    persistedByWindowId.clear();
-                    persistedVaultEpoch = -1;
-                    for (const mounted of mountedWindows.values()) {
-                        mounted.applyRestoredState(null);
-                    }
-                },
-                restore(saved) {
-                    persistedByWindowId.clear();
-                    persistedVaultEpoch = Number.isFinite(state.activeVaultEpoch)
-                        ? state.activeVaultEpoch
-                        : 0;
-                    const rawWindows =
-                        saved?.data && typeof saved.data === "object"
-                            ? /** @type {Record<string, unknown>} */ (saved.data).windows
-                            : null;
-                    if (!rawWindows || typeof rawWindows !== "object" || Array.isArray(rawWindows)) {
-                        for (const mounted of mountedWindows.values()) {
-                            mounted.applyRestoredState(null);
-                        }
-                        return true;
-                    }
-                    let count = 0;
-                    for (const [windowId, rawWindowState] of Object.entries(rawWindows)) {
-                        if (count >= MAX_PERSISTED_VIEW_WINDOWS || FORBIDDEN_KEYS.has(windowId)) {
-                            continue;
-                        }
-                        const normalized = normalizeDeclarativeWindowState(rawWindowState);
-                        if (normalized === null) {
-                            continue;
-                        }
-                        persistedByWindowId.set(windowId, normalized);
-                        count += 1;
-                    }
-                    for (const [windowId, mounted] of mountedWindows.entries()) {
-                        const restored = persistedByWindowId.get(windowId) ?? null;
-                        if (restored !== null) {
-                            if (!areViewStatesEqual(mounted.getLiveState(), restored)) {
-                                mounted.applyRestoredState(restored);
-                            }
-                        } else {
-                            mounted.applyRestoredState(null);
-                        }
-                    }
-                    return true;
-                },
-                version: 1,
-            });
-            disposers.push(() => {
-                stateAlive = false;
-                unregisterProvider();
-                for (const disposeState of [...stateDisposers]) {
-                    try {
-                        disposeState();
-                    } catch {
-                        // Isolate declarative state provider teardown errors.
-                    }
-                }
-                stateDisposers.clear();
-            });
-        }
 
         try {
             for (const viewSpec of views) {
@@ -198,34 +85,20 @@ export function createShellDeclarativeViewsManager(context) {
                         if (!transport || !windowContext?.container) {
                             return () => {};
                         }
-                        const windowId =
-                            typeof windowContext.windowId === "string" ? windowContext.windowId : "";
-                        const currentVaultEpoch = Number.isFinite(state.activeVaultEpoch)
-                            ? state.activeVaultEpoch
-                            : 0;
-                        if (persistedVaultEpoch !== currentVaultEpoch) {
-                            persistedByWindowId.clear();
-                            persistedVaultEpoch = -1;
-                        }
                         const initialFromRestored = normalizeDeclarativeWindowState(
                             windowContext.restoredState
                         );
-                        const initialFromPersisted =
-                            windowId &&
-                            persistedVaultEpoch === currentVaultEpoch &&
-                            persistedByWindowId.has(windowId)
-                                ? persistedByWindowId.get(windowId)
-                                : null;
-                        const resolvedInitial = initialFromRestored ?? initialFromPersisted ?? null;
                         /** @type {{ filterQuery: string, sort: QuerySort | null }} */
-                        let liveState = resolvedInitial
-                            ? cloneViewState(resolvedInitial)
+                        let liveState = initialFromRestored
+                            ? cloneViewState(initialFromRestored)
                             : { filterQuery: "", sort: null };
                         let windowDisposed = false;
                         /** @type {ReturnType<typeof mountDeclarativeView> | null} */
                         let activeHandle = null;
                         /** @type {(() => void) | null} */
                         let unregisterCloseCapture = null;
+                        /** @type {WindowStateProviderHandle | null} */
+                        let stateProviderHandle = null;
 
                         const mountCurrentHandle = (initialStateOverride, isInitialMount = false) => {
                             if (unregisterCloseCapture !== null) {
@@ -238,6 +111,9 @@ export function createShellDeclarativeViewsManager(context) {
                                 getVaultEpoch: () => state.activeVaultEpoch ?? 0,
                                 globalObject,
                                 initialState: initialStateOverride,
+                                onDiagnostic: (level, eventName, fields, message) => {
+                                    logShellDiagnostic(state, level, "ui", eventName, fields, message);
+                                },
                                 onEvent: on,
                                 onNotify: (message, tone) => notify(message, tone ?? "info"),
                                 onOpenEntity: (entityId, blockId, openOptions) => {
@@ -249,7 +125,7 @@ export function createShellDeclarativeViewsManager(context) {
                                         return;
                                     }
                                     liveState = normalized;
-                                    pluginStateApi?.markDirty();
+                                    stateProviderHandle?.markDirty();
                                 },
                                 restoredState: isInitialMount
                                     ? (windowContext.restoredState ?? null)
@@ -271,26 +147,48 @@ export function createShellDeclarativeViewsManager(context) {
                             }
                         };
 
-                        mountCurrentHandle(resolvedInitial, true);
-                        if (windowId && !FORBIDDEN_KEYS.has(windowId)) {
-                            mountedWindows.set(windowId, {
-                                applyRestoredState(nextState) {
+                        mountCurrentHandle(initialFromRestored, true);
+                        if (typeof windowContext.windowShell?.registerStateProvider === "function") {
+                            stateProviderHandle = windowContext.windowShell.registerStateProvider({
+                                autoRestore: initialFromRestored === null,
+                                capture() {
+                                    return cloneViewState(liveState);
+                                },
+                                resetToDefault() {
                                     if (windowDisposed) {
                                         return;
                                     }
-                                    liveState = nextState
-                                        ? cloneViewState(nextState)
-                                        : { filterQuery: "", sort: null };
-                                    mountCurrentHandle(nextState ? liveState : null, false);
+                                    liveState = { filterQuery: "", sort: null };
+                                    mountCurrentHandle(null, false);
                                 },
-                                getLiveState: () => cloneViewState(liveState),
+                                restore(saved) {
+                                    if (windowDisposed) {
+                                        return false;
+                                    }
+                                    const restored = normalizeDeclarativeWindowState(saved?.data);
+                                    if (restored !== null) {
+                                        if (!areViewStatesEqual(liveState, restored)) {
+                                            liveState = cloneViewState(restored);
+                                            mountCurrentHandle(liveState, false);
+                                        }
+                                    } else {
+                                        liveState = { filterQuery: "", sort: null };
+                                        mountCurrentHandle(null, false);
+                                    }
+                                    return true;
+                                },
+                                version: 1,
                             });
                         }
                         return () => {
                             windowDisposed = true;
-                            if (windowId) {
-                                mountedWindows.delete(windowId);
-                                persistedByWindowId.delete(windowId);
+                            if (stateProviderHandle !== null) {
+                                try {
+                                    stateProviderHandle();
+                                } catch {
+                                    // Isolate declarative window state provider teardown errors.
+                                }
+                                stateProviderHandle = null;
                             }
                             if (unregisterCloseCapture !== null) {
                                 unregisterCloseCapture();

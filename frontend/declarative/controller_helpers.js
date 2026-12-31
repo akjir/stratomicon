@@ -192,9 +192,11 @@ export function buildViewToolbar(spec) {
         viewSpec,
     } = spec;
 
-    const titleWrap = documentObject.createElement("div");
-    titleWrap.className = "dview-title-group";
+    /** @type {Array<HTMLElement> | null} */
+    let leftControls = null;
     if (!hasWindowShell) {
+        const titleWrap = documentObject.createElement("div");
+        titleWrap.className = "dview-title-group";
         const heading = documentObject.createElement("h2");
         heading.className = "dview-title";
         heading.textContent = viewSpec.title;
@@ -206,18 +208,22 @@ export function buildViewToolbar(spec) {
             subtitle.textContent = viewSpec.description;
             titleWrap.appendChild(subtitle);
         }
+        leftControls = [titleWrap];
     }
 
-    const filterInput = STRATOMICON_UI.components.createInput(documentObject, {
+    /** @type {UiInputOptions & { size?: "md" | "sm" }} */
+    const filterInputOptions = {
         ariaLabel: `Filter ${viewSpec.title}`,
         className: "dview-filter-input",
         onInput: (value) => {
             onFilterInput(value ?? "");
         },
         placeholder: "Filter items...",
+        size: "sm",
         type: "search",
         value: initialFilterText,
-    });
+    };
+    const filterInput = STRATOMICON_UI.components.createInput(documentObject, filterInputOptions);
     filterInput.dataset.nomPlainInput = "true";
 
     /** @type {Array<HTMLElement>} */
@@ -244,7 +250,7 @@ export function buildViewToolbar(spec) {
 
     return STRATOMICON_UI.components.createToolbar(documentObject, {
         className: "dview-toolbar",
-        left: hasWindowShell ? [] : [titleWrap],
+        left: leftControls,
         right: endControls,
     });
 }

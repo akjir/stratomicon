@@ -1115,3 +1115,373 @@ test("app-sync hydrates, validates, saves tombstone_retention_days in vault_shar
         "dispose must unsubscribe all app-sync settings watchers"
     );
 });
+
+test("app-sync coalesces paired vault:opened and burst core:sync events and cancels pending refresh on close or dispose", async () => {
+    const abortController = new AbortController();
+    const harness = createAppSyncHarness();
+    let statusCalls = 0;
+    let listConflictsCalls = 0;
+    let configCalls = 0;
+
+    const origStatus = harness.transport.getSyncStatus.bind(harness.transport);
+    harness.transport.getSyncStatus = async () => {
+        statusCalls += 1;
+        return origStatus();
+    };
+    const origList = harness.transport.listSyncConflicts.bind(harness.transport);
+    harness.transport.listSyncConflicts = async () => {
+        listConflictsCalls += 1;
+        return origList();
+    };
+    const origConfig = harness.transport.getWebdavSyncConfig.bind(harness.transport);
+    harness.transport.getWebdavSyncConfig = async () => {
+        configCalls += 1;
+        return origConfig();
+    };
+
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+    const settingsContainer = harness.documentObject.createElement("div");
+    const unmountSettings = harness.getSettingsRegistration().mount(settingsContainer, {});
+    try {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // 1. Paired vault:opened + core:vault:opened for the same vaultEpoch coalesce to 1 refresh and 1 conflict reset.
+        statusCalls = 0;
+        listConflictsCalls = 0;
+        configCalls = 0;
+        harness.emittedEvents.length = 0;
+        harness.state.vaultEpoch = 2;
+        harness.shell.emit("vault:opened", { vaultEpoch: 2 });
+        harness.shell.emit("core:vault:opened", { vaultEpoch: 2 });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        assert.equal(statusCalls, 1, "paired vault open events must invoke getSyncStatus once");
+        assert.equal(
+            listConflictsCalls,
+            1,
+            "paired vault open events must invoke listSyncConflicts once"
+        );
+        assert.equal(
+            configCalls,
+            1,
+            "paired vault open events must refresh WebDAV settings once"
+        );
+        const conflictUpdateCount = harness.emittedEvents.filter(
+            (entry) => entry.eventName === "app-sync:conflicts-updated"
+        ).length;
+        assert.equal(
+            conflictUpdateCount,
+            2,
+            "paired vault open events must reset conflicts once for the epoch plus once after refresh"
+        );
+
+        // 2. Back-to-back core:sync:* events coalesce into a single refreshAll pass.
+        statusCalls = 0;
+        listConflictsCalls = 0;
+        harness.shell.emit("core:sync:completed", {});
+        harness.shell.emit("core:sync:failed", {});
+        harness.shell.emit("core:sync:conflicts_detected", {});
+        harness.shell.emit("core:sync:conflicts_changed", {});
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        assert.equal(statusCalls, 1, "burst core:sync events must invoke getSyncStatus once");
+        assert.equal(
+            listConflictsCalls,
+            1,
+            "burst core:sync events must invoke listSyncConflicts once"
+        );
+
+        // 3. core:vault:closed cancels any pending coalesced refresh before it runs.
+        statusCalls = 0;
+        listConflictsCalls = 0;
+        harness.shell.emit("core:sync:completed", {});
+        harness.shell.emit("core:vault:closed", {});
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        assert.equal(statusCalls, 0, "vault close must cancel pending scheduled status refresh");
+        assert.equal(
+            listConflictsCalls,
+            0,
+            "vault close must cancel pending scheduled conflicts refresh"
+        );
+
+        // 4. dispose cancels any pending coalesced refresh before it runs.
+        statusCalls = 0;
+        listConflictsCalls = 0;
+        harness.shell.emit("core:sync:conflicts_changed", {});
+        unmountSettings();
+        activated.dispose();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        assert.equal(statusCalls, 0, "dispose must cancel pending scheduled status refresh");
+        assert.equal(
+            listConflictsCalls,
+            0,
+            "dispose must cancel pending scheduled conflicts refresh"
+        );
+    } finally {
+        unmountSettings();
+        activated.dispose();
+        abortController.abort();
+    }
+});
+
+test("app-sync emits secret-free structured logs across conflict and settings flows", async () => {
+    const abortController = new AbortController();
+    const fakeUsername = "alice-secret-user";
+    const fakePassword = "secret-pass-999";
+    const fakeUserinfoUrl = `https://${fakeUsername}:${fakePassword}@dav.example.com/dav`;
+
+    /** @type {Array<{ event: string, fields: any, level: string, message: any }>} */
+    const logEntries = [];
+    const log = {
+        debug(event, fields, message) {
+            logEntries.push({ event, fields, level: "debug", message });
+        },
+        error(event, fields, message) {
+            logEntries.push({ event, fields, level: "error", message });
+        },
+        info(event, fields, message) {
+            logEntries.push({ event, fields, level: "info", message });
+        },
+        warn(event, fields, message) {
+            logEntries.push({ event, fields, level: "warn", message });
+        },
+    };
+
+    const harness = createAppSyncHarness({
+        conflicts: [
+            {
+                conflictId: "conf-1",
+                detail: "Concurrent edits on blk001.",
+                detectedAt: "2026-12-25T10:02:00Z",
+                entityId: "Entity0001",
+                kind: "block_content_conflict",
+                localPath: null,
+                localRevision: "sha256:local1234567890",
+                relativePath: "notes/plan.nom",
+                remotePath: null,
+                remoteRevision: "sha256:remote1234567890",
+            },
+        ],
+    });
+
+    let failListOnce = true;
+    const origList = harness.transport.listSyncConflicts.bind(harness.transport);
+    harness.transport.listSyncConflicts = async () => {
+        if (failListOnce) {
+            failListOnce = false;
+            throw Object.assign(
+                new Error(`List failed for ${fakeUserinfoUrl}`),
+                { code: "sync_index_unavailable" }
+            );
+        }
+        return origList();
+    };
+
+    let failDetailOnce = true;
+    const origDetail = harness.transport.getSyncConflict.bind(harness.transport);
+    harness.transport.getSyncConflict = async (conflictId) => {
+        if (failDetailOnce) {
+            failDetailOnce = false;
+            throw Object.assign(
+                new Error(`Detail failed for ${fakeUsername}:${fakePassword}`),
+                { code: "conflict_not_found" }
+            );
+        }
+        return origDetail(conflictId);
+    };
+
+    let failResolveOnce = true;
+    const origResolve = harness.transport.resolveSyncConflict.bind(harness.transport);
+    harness.transport.resolveSyncConflict = async (request) => {
+        if (failResolveOnce) {
+            failResolveOnce = false;
+            throw Object.assign(
+                new Error(`OCC mismatch for ${fakePassword}`),
+                { code: "occ_conflict" }
+            );
+        }
+        return origResolve(request);
+    };
+
+    harness.transport.configureWebdavSync = async () => {
+        throw Object.assign(
+            new Error(`Invalid URL ${fakeUserinfoUrl} (Authorization: Basic dXNlcjpwYXNz)`),
+            { code: "invalid_url_userinfo" }
+        );
+    };
+
+    let testConnectionAttempt = 0;
+    harness.transport.testWebdavConnection = async () => {
+        testConnectionAttempt += 1;
+        if (testConnectionAttempt === 1) {
+            return {
+                baseCollectionExists: false,
+                basePath: "/vault",
+                davHeader: null,
+                endpointUrl: fakeUserinfoUrl,
+                errorCode: "auth_failed",
+                httpStatus: 401,
+                latencyMs: 14,
+                message: `Unauthorized for ${fakeUsername}:${fakePassword}`,
+                ok: false,
+            };
+        }
+        throw Object.assign(
+            new Error(`Timeout contacting ${fakeUserinfoUrl}`),
+            { code: "network_timeout" }
+        );
+    };
+
+    const settings = {
+        async get() {
+            return 30;
+        },
+        async set() {
+            throw Object.assign(
+                new Error(`Retention save rejected for ${fakeUsername}`),
+                { code: "vault_read_only" }
+            );
+        },
+        watch() {
+            return () => {};
+        },
+    };
+
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        log,
+        settings,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+    const settingsContainer = harness.documentObject.createElement("div");
+    const unmountSettings = harness.getSettingsRegistration().mount(settingsContainer, {});
+
+    try {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // 1. sync.conflicts_list_failed already emitted on initial activate refresh.
+        // 2. Trigger sync.conflict_detail_failed, then open detail successfully.
+        harness.shell.emit("app-sync:open-conflicts", { conflictId: "conf-1" });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        harness.shell.emit("app-sync:open-conflicts", { conflictId: "conf-1" });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const dialog = harness.getCurrentDialog();
+        assert.equal(dialog !== null, true, "second conflict detail open must succeed");
+
+        // 3. Trigger sync.conflict_resolve_failed, then sync.conflict_resolved.
+        const keepLocalButton = dialog.bodyHost.querySelector(
+            '[data-conflict-action="sync-keep_local"]'
+        );
+        assert.equal(keepLocalButton !== null, true);
+        keepLocalButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        keepLocalButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // 4. Fill credentials and trigger sync.config_save_failed, both sync.connection_test_failed branches, and sync.retention_save_failed.
+        const urlInput = settingsContainer.querySelector('[data-sync-field="url"]');
+        const usernameInput = settingsContainer.querySelector('[data-sync-field="username"]');
+        const passwordInput = settingsContainer.querySelector('[data-sync-field="password"]');
+        const saveButton = settingsContainer.querySelector('[data-sync-action="save-config"]');
+        const testButton = settingsContainer.querySelector('[data-sync-action="test-connection"]');
+        const retentionInput = settingsContainer.querySelector(
+            '[data-sync-field="tombstoneRetentionDays"]'
+        );
+        const saveRetentionButton = settingsContainer.querySelector(
+            '[data-sync-action="save-tombstone-retention"]'
+        );
+        assert.equal(
+            urlInput !== null &&
+                usernameInput !== null &&
+                passwordInput !== null &&
+                saveButton !== null &&
+                testButton !== null &&
+                retentionInput !== null &&
+                saveRetentionButton !== null,
+            true
+        );
+
+        urlInput.value = fakeUserinfoUrl;
+        usernameInput.value = fakeUsername;
+        passwordInput.value = fakePassword;
+        saveButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        testButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        testButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        retentionInput.value = "90";
+        saveRetentionButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        const listFailed = logEntries.find((e) => e.event === "sync.conflicts_list_failed");
+        const detailFailed = logEntries.find((e) => e.event === "sync.conflict_detail_failed");
+        const resolveFailed = logEntries.find((e) => e.event === "sync.conflict_resolve_failed");
+        const resolved = logEntries.find((e) => e.event === "sync.conflict_resolved");
+        const configFailed = logEntries.find((e) => e.event === "sync.config_save_failed");
+        const testFailures = logEntries.filter((e) => e.event === "sync.connection_test_failed");
+        const retentionFailed = logEntries.find((e) => e.event === "sync.retention_save_failed");
+
+        assert.equal(listFailed?.level, "warn");
+        assert.equal(listFailed?.fields?.code, "sync_index_unavailable");
+        assert.equal(detailFailed?.level, "warn");
+        assert.equal(detailFailed?.fields?.code, "conflict_not_found");
+        assert.equal(resolveFailed?.level, "error");
+        assert.equal(resolveFailed?.fields?.code, "occ_conflict");
+        assert.equal(resolveFailed?.fields?.strategy, "keep_local");
+        assert.equal(resolved?.level, "info");
+        assert.equal(resolved?.fields?.strategy, "keep_local");
+        assert.equal(resolved?.fields?.remainingConflictCount, 0);
+        assert.equal(configFailed?.level, "warn");
+        assert.equal(configFailed?.fields?.code, "invalid_url_userinfo");
+        assert.equal(testFailures.length, 2);
+        assert.equal(testFailures[0]?.level, "warn");
+        assert.equal(testFailures[0]?.fields?.code, "auth_failed");
+        assert.equal(testFailures[0]?.fields?.httpStatus, 401);
+        assert.equal(testFailures[1]?.level, "warn");
+        assert.equal(testFailures[1]?.fields?.code, "network_timeout");
+        assert.equal(testFailures[1]?.fields?.httpStatus, null);
+        assert.equal(retentionFailed?.level, "warn");
+        assert.equal(retentionFailed?.fields?.code, "vault_read_only");
+
+        const serializedLogs = JSON.stringify(logEntries);
+        assert.equal(
+            serializedLogs.includes(fakePassword),
+            false,
+            "sync logs must never contain passwords"
+        );
+        assert.equal(
+            serializedLogs.includes(fakeUsername),
+            false,
+            "sync logs must never contain usernames"
+        );
+        assert.equal(
+            serializedLogs.includes("dav.example.com"),
+            false,
+            "sync logs must never contain raw URLs or URL userinfo"
+        );
+        assert.equal(
+            serializedLogs.includes("Authorization"),
+            false,
+            "sync logs must never contain Authorization headers"
+        );
+    } finally {
+        unmountSettings();
+        activated.dispose();
+        abortController.abort();
+    }
+});

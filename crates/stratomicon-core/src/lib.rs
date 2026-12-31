@@ -157,10 +157,13 @@ pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFI
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode, CORE_VERSION};
 pub use crate::services::{
     build_plugin_secret_account_key, validate_plugin_secret_key, ConditionalFileRead,
-    CoreReadHandle, CoreReadSession, MemoryTrimReport, PluginSecretScope,
-    PreparedCorePluginCommand, ResolvedVaultFileHandle, MAX_CACHED_PLUGIN_SECRETS,
-    MAX_DEV_PLUGIN_DIRS, MAX_PLUGIN_SECRET_KEY_BYTES, MAX_PLUGIN_SECRET_VALUE_BYTES,
-    MAX_SESSION_SECRETS_PER_PLUGIN, MAX_TOTAL_SESSION_SECRETS, PLUGIN_SECRET_NAMESPACE,
+    CoreReadHandle, CoreReadSession, MemoryTrimReport, PluginSecretDeleteOutcome,
+    PluginSecretGetOutcome, PluginSecretHasOutcome, PluginSecretScope, PluginSecretSetOutcome,
+    PreparedCorePluginCommand, PreparedPluginSecretDelete, PreparedPluginSecretGet,
+    PreparedPluginSecretHas, PreparedPluginSecretSet, ResolvedVaultFileHandle,
+    MAX_CACHED_PLUGIN_SECRETS, MAX_DEV_PLUGIN_DIRS, MAX_PLUGIN_SECRET_KEY_BYTES,
+    MAX_PLUGIN_SECRET_VALUE_BYTES, MAX_SESSION_SECRETS_PER_PLUGIN, MAX_TOTAL_SESSION_SECRETS,
+    PLUGIN_SECRET_NAMESPACE,
 };
 pub use crate::settings::{
     json_to_settings_value, settings_value_to_json, FiniteFloat, McpEnabledGate,
@@ -186,7 +189,7 @@ pub use crate::storage::files::{
     RawTextFileDetail, RenamedFolder, SystemFileDispatch, VaultBinaryFile, VaultContainmentCheck,
     VaultFileEntry, VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT,
     MAX_COPY_FOLDER_BYTES, MAX_COPY_FOLDER_FILES, MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
-    MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
+    MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES, MAX_VAULT_STREAM_IMPORT_BYTES,
 };
 pub use crate::storage::index::{
     EntityFilter, EntityPage, IndexRepairReport, LinkGraph, LinkGraphDirection, LinkGraphEdge,
@@ -251,11 +254,12 @@ pub use crate::thumbnails::{
     OsThumbnailOutcome, OsThumbnailRequest, PreparedThumbnailJob, PreviewKind, PreviewMetadataItem,
     ThumbnailArtifact, ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailDomain,
     ThumbnailHeadMetadata, ThumbnailHeadResolution, ThumbnailResolution, ThumbnailRuntime,
-    DEFAULT_THUMBNAIL_CACHE_MAX_MB, DEFAULT_THUMBNAIL_MAX_SOURCE_MB, MAX_PREVIEW_EXCERPT_LINES,
+    DEFAULT_THUMBNAIL_CACHE_MAX_MB, DEFAULT_THUMBNAIL_MAX_SOURCE_MB,
+    DEFAULT_VIDEO_THUMBNAIL_MAX_SOURCE_MB, MAX_PREVIEW_EXCERPT_LINES,
     MAX_PREVIEW_FOLDER_SCAN_ENTRIES, MAX_PREVIEW_METADATA_ITEMS, MAX_PREVIEW_SAMPLE_ITEMS,
     MAX_PREVIEW_TEXT_BYTES, MAX_THUMBNAIL_CACHE_MAX_MB, MAX_THUMBNAIL_MAX_SOURCE_MB,
     MIN_THUMBNAIL_CACHE_MAX_MB, MIN_THUMBNAIL_MAX_SOURCE_MB, THUMBNAIL_JOB_TIMEOUT_SECS,
-    THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
+    THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS, VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS,
 };
 pub use crate::workspace_state::{
     WorkspaceStateBatchUpdate, WorkspaceStateEntry, WorkspaceStatePayload, WorkspaceStateSnapshot,

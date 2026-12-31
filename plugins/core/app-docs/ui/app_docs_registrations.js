@@ -7,6 +7,7 @@
  * and global keyboard listeners for `app-docs`.
  */
 
+import { cancelRuntimeTimer } from "./app_docs_runtime.js";
 import { createBlockDragController } from "./block_drag.js";
 import {
     buildPasteAsSubmenuItems,
@@ -31,6 +32,7 @@ import { displayOpenedInvalidNom, displayOpenedVaultFile } from "./pane_loader.j
 import { openOrRenderCachedSearch } from "./search_inspector_controller.js";
 import { toggleUnlinkedMentionsExpanded } from "./unlinked_mentions_controller.js";
 import { buildUnlinkedMentionsSectionDom } from "./unlinked_mentions_view.js";
+import { syncWindowShellHeaderActions } from "./window_controller.js";
 import {
     addListener,
     bindFilesPaneListeners,
@@ -466,6 +468,7 @@ export function registerEditorSettings(runtime, controllers, disposers) {
             updateHistoryConfigOption(runtime, controllers, key, value, successMessage),
         onUpdateOption: (key, value, successMessage) =>
             updateEditorConfigOption(runtime, controllers, key, value, successMessage),
+        ui: runtime.ui ?? null,
     });
     if (typeof shell.registerSettingsSection !== "function") {
         return;
@@ -522,7 +525,51 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     scrollContainer: pane.viewport.workspaceScroll,
                 });
                 bindViewportListeners(runtime, controllers, pane);
+                syncWindowShellHeaderActions(pane);
                 registerWindowDrawers(runtime, controllers, pane, idPrefix);
+
+                const handleVisibilityChanged = (visible) => {
+                    pane.isTileHidden = !visible;
+                    if (!visible || runtime.disposed || runtime.windows.get(windowId) !== pane) {
+                        return;
+                    }
+                    const needsLinksRefresh = Boolean(pane.pendingHiddenLinksRefresh);
+                    const needsRightPanelRefresh = Boolean(pane.pendingHiddenRightPanelRefresh);
+                    pane.pendingHiddenLinksRefresh = false;
+                    pane.pendingHiddenRightPanelRefresh = false;
+                    if (needsLinksRefresh) {
+                        void controllers.reactive.refreshActiveEntityLinks?.(pane.paneId);
+                    } else if (needsRightPanelRefresh) {
+                        controllers.explorer.syncRightPanelViews(pane.paneId);
+                    }
+                };
+                if (typeof runtime.ui?.dom?.observeTileVisibility === "function") {
+                    const visibilityHandle = runtime.ui.dom.observeTileVisibility(container, {
+                        onTrim: () => {
+                            pane.activeDisplayView?.trimMemory?.();
+                        },
+                        onVisibilityChange: handleVisibilityChanged,
+                    });
+                    pane.disposers.push(() => visibilityHandle.dispose());
+                } else if (typeof container?.addEventListener === "function") {
+                    const onTileVisibilityEvent = (event) => {
+                        const detail = event?.detail ?? null;
+                        const nextHidden =
+                            detail && typeof detail.hidden === "boolean"
+                                ? detail.hidden
+                                : detail && typeof detail.visible === "boolean"
+                                  ? !detail.visible
+                                  : false;
+                        handleVisibilityChanged(!nextHidden);
+                    };
+                    container.addEventListener("stratomicon:tile-visibility", onTileVisibilityEvent);
+                    pane.disposers.push(() =>
+                        container.removeEventListener(
+                            "stratomicon:tile-visibility",
+                            onTileVisibilityEvent
+                        )
+                    );
+                }
 
                 pane.disposers.push(
                     windowShell.onBeforeClose(() =>
@@ -609,7 +656,7 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     pane.renamingFilePath = null;
                     pane.renamingFolderPath = null;
                     if (pane.searchTimerId !== null) {
-                        clearTimeout(pane.searchTimerId);
+                        cancelRuntimeTimer(runtime, pane.searchTimerId);
                         pane.searchTimerId = null;
                     }
                     runtime.ownedContainers.delete(container);
@@ -923,6 +970,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                 controllers.explorer.renderFileTree(pane.paneId);
                 controllers.conflict?.syncIndicators();
                 return () => {
+                    controllers.hoverPreview?.close?.();
                     for (const disposeFn of drawerDisposers) {
                         disposeFn();
                     }
@@ -958,6 +1006,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                 controllers.bookmarksTags?.bindBookmarksPaneListeners(pane, drawerDisposers);
                 controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
                 return () => {
+                    controllers.hoverPreview?.close?.();
                     for (const disposeFn of drawerDisposers) {
                         disposeFn();
                     }
@@ -988,6 +1037,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                 controllers.bookmarksTags?.bindTagsPaneListeners(pane, drawerDisposers);
                 controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
                 return () => {
+                    controllers.hoverPreview?.close?.();
                     for (const disposeFn of drawerDisposers) {
                         disposeFn();
                     }
@@ -1027,6 +1077,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                 bindSearchPaneListeners(runtime, controllers, pane, drawerDisposers);
                 controllers.explorer.syncSearchFilters(pane.paneId);
                 return () => {
+                    controllers.hoverPreview?.close?.();
                     for (const disposeFn of drawerDisposers) {
                         disposeFn();
                     }
@@ -1129,6 +1180,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                 );
                 void refreshHistoryDrawer(runtime, controllers, pane.paneId);
                 return () => {
+                    controllers.hoverPreview?.close?.();
                     for (const disposeFn of drawerDisposers) {
                         disposeFn();
                     }
@@ -1224,6 +1276,7 @@ function registerWindowRightDrawer(runtime, controllers, pane, idPrefix, descrip
                 );
                 controllers.explorer.syncRightPanelViews(pane.paneId);
                 return () => {
+                    controllers.hoverPreview?.close?.();
                     for (const disposeFn of drawerDisposers) {
                         disposeFn();
                     }

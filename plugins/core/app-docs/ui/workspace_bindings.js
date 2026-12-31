@@ -5,6 +5,7 @@
  * DOM event listener wiring for per-window Files explorer, Search drawer, and Workspace viewport panes.
  */
 
+import { cancelRuntimeTimer, scheduleRuntimeTimer } from "./app_docs_runtime.js";
 import { reconcileDocumentDirtyFromPanes } from "./document_pane_sync.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { RAW_EDITOR_LINE_HEIGHT_PX, syncRawEditorScroll } from "./raw_editor.js";
@@ -192,12 +193,16 @@ export function bindSearchPaneListeners(runtime, controllers, pane, disposers) {
         }
         runtime.markSessionStateDirty();
         if (pane.searchTimerId !== null) {
-            clearTimeout(pane.searchTimerId);
+            cancelRuntimeTimer(runtime, pane.searchTimerId);
         }
-        pane.searchTimerId = setTimeout(() => {
-            pane.searchTimerId = null;
-            void controllers.explorer.applySearchAndFilter(pane.paneId);
-        }, SEARCH_DEBOUNCE_MS);
+        pane.searchTimerId = scheduleRuntimeTimer(
+            runtime,
+            () => {
+                pane.searchTimerId = null;
+                void controllers.explorer.applySearchAndFilter(pane.paneId);
+            },
+            SEARCH_DEBOUNCE_MS
+        );
     };
     addListener(
         searchElements.searchInput,
@@ -250,7 +255,7 @@ export function bindSearchPaneListeners(runtime, controllers, pane, disposers) {
  * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
 export function bindViewportListeners(runtime, controllers, pane) {
-    bindViewportHeaderListeners(controllers, pane);
+    bindViewportHeaderListeners(runtime, controllers, pane);
     bindViewportBodyListeners(runtime, controllers, pane);
 }
 
@@ -329,19 +334,23 @@ function bindWorkspaceScrollTracking(runtime, pane) {
             activeView.scrollTop = Math.max(0, Math.round(scrollContainer.scrollTop));
         }
         if (scrollTimerId !== null) {
-            clearTimeout(scrollTimerId);
+            cancelRuntimeTimer(runtime, scrollTimerId);
         }
-        scrollTimerId = setTimeout(() => {
-            scrollTimerId = null;
-            if (!runtime.disposed) {
-                runtime.markSessionStateDirty();
-            }
-        }, SCROLL_STATE_DEBOUNCE_MS);
+        scrollTimerId = scheduleRuntimeTimer(
+            runtime,
+            () => {
+                scrollTimerId = null;
+                if (!runtime.disposed) {
+                    runtime.markSessionStateDirty();
+                }
+            },
+            SCROLL_STATE_DEBOUNCE_MS
+        );
     };
     scrollContainer.addEventListener("scroll", handleScroll, { passive: true });
     pane.disposers.push(() => {
         if (scrollTimerId !== null) {
-            clearTimeout(scrollTimerId);
+            cancelRuntimeTimer(runtime, scrollTimerId);
             scrollTimerId = null;
         }
         scrollContainer.removeEventListener("scroll", handleScroll);
@@ -624,13 +633,43 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
 }
 
 /**
- * Wires empty-window actions, navigation history, move/delete controls, mode buttons, split button, and conflict actions.
+ * Wires empty-window actions, navigation history, move/delete controls, mode buttons, split button, More popover, and conflict actions.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Mounted window runtime.
  */
-function bindViewportHeaderListeners(controllers, pane) {
+function bindViewportHeaderListeners(runtime, controllers, pane) {
     const viewport = pane.viewport;
     const paneId = pane.paneId;
+
+    const closeMorePopover = () => {
+        if (viewport.docMorePopover && !viewport.docMorePopover.hidden) {
+            viewport.docMorePopover.hidden = true;
+        }
+        viewport.docMoreButton?.setAttribute("aria-expanded", "false");
+    };
+
+    const positionMorePopover = () => {
+        const popover = viewport.docMorePopover;
+        const anchor = viewport.docMoreButton;
+        if (!popover || !anchor || typeof anchor.getBoundingClientRect !== "function") {
+            return;
+        }
+        const rect = anchor.getBoundingClientRect();
+        if (!rect || (!Number.isFinite(rect.bottom) && !Number.isFinite(rect.right))) {
+            return;
+        }
+        const viewportWidth =
+            Number.isFinite(runtime.globalObject?.innerWidth) && runtime.globalObject.innerWidth > 0
+                ? runtime.globalObject.innerWidth
+                : 1280;
+        const popoverWidth = 172;
+        const rightEdge = Number.isFinite(rect.right) && rect.right > 0 ? rect.right : viewportWidth - 12;
+        const left = Math.max(8, Math.min(viewportWidth - popoverWidth - 8, Math.round(rightEdge - popoverWidth)));
+        const top = Number.isFinite(rect.bottom) && rect.bottom > 0 ? Math.round(rect.bottom + 4) : 40;
+        popover.style.left = `${left}px`;
+        popover.style.top = `${top}px`;
+    };
 
     addListener(
         viewport.emptyDocApplyTemplateButton,
@@ -761,13 +800,48 @@ function bindViewportHeaderListeners(controllers, pane) {
         pane.disposers
     );
     addListener(
-        viewport.deleteDocButton,
+        viewport.docMoreButton,
+        "click",
+        (event) => {
+            event?.stopPropagation?.();
+            if (pane.activeDetail === null || !viewport.docMorePopover) {
+                closeMorePopover();
+                return;
+            }
+            const nextOpen = Boolean(viewport.docMorePopover.hidden);
+            if (nextOpen) {
+                positionMorePopover();
+                viewport.docMorePopover.hidden = false;
+                viewport.docMoreButton.setAttribute("aria-expanded", "true");
+            } else {
+                closeMorePopover();
+            }
+        },
+        pane.disposers
+    );
+    addListener(
+        viewport.renameDocButton,
         "click",
         () => {
+            closeMorePopover();
             if (pane.activeDetail === null || !pane.viewport) {
                 return;
             }
-            pane.viewport.deleteDocButton.hidden = true;
+            pane.viewport.moveFileForm.hidden = false;
+            pane.viewport.movePathInput.value = pane.activeDetail.relativePath;
+            focusAndPlaceCaret(pane.viewport.movePathInput);
+        },
+        pane.disposers
+    );
+    addListener(
+        viewport.deleteDocButton,
+        "click",
+        () => {
+            closeMorePopover();
+            if (pane.activeDetail === null || !pane.viewport) {
+                return;
+            }
+            pane.viewport.workspaceActions.hidden = false;
             pane.viewport.deleteConfirmGroup.hidden = false;
         },
         pane.disposers
@@ -780,7 +854,7 @@ function bindViewportHeaderListeners(controllers, pane) {
                 return;
             }
             pane.viewport.deleteConfirmGroup.hidden = true;
-            pane.viewport.deleteDocButton.hidden = false;
+            pane.viewport.workspaceActions.hidden = true;
         },
         pane.disposers
     );
@@ -788,12 +862,47 @@ function bindViewportHeaderListeners(controllers, pane) {
         viewport.confirmDeleteButton,
         "click",
         () => {
+            closeMorePopover();
             if (pane.activeDetail !== null) {
                 void controllers.navigation.deleteEntityById(pane.activeDetail.file.entity.id);
             }
         },
         pane.disposers
     );
+    addListener(
+        runtime.documentObject,
+        "pointerdown",
+        (event) => {
+            if (!viewport.docMorePopover || viewport.docMorePopover.hidden) {
+                return;
+            }
+            const target = event?.target ?? null;
+            if (
+                target !== null &&
+                (viewport.docMorePopover.contains?.(target) ||
+                    viewport.docMoreButton?.contains?.(target))
+            ) {
+                return;
+            }
+            closeMorePopover();
+        },
+        pane.disposers,
+        true
+    );
+    addListener(
+        runtime.documentObject,
+        "keydown",
+        (event) => {
+            if (event?.key === "Escape" && viewport.docMorePopover && !viewport.docMorePopover.hidden) {
+                event.preventDefault?.();
+                event.stopPropagation?.();
+                closeMorePopover();
+            }
+        },
+        pane.disposers,
+        true
+    );
+    addListener(runtime.globalObject, "blur", closeMorePopover, pane.disposers);
 }
 
 /**

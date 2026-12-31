@@ -25,6 +25,10 @@ import { renderInlineFragment } from "./inline.js";
  *   globalObject?: StratomiconGlobalObject | null,
  *   onNavigate: (targetId: string, blockId: string | null, inNewWindow?: boolean) => void,
  *   onOpenExternalLink?: NomHandlerViewContext["onOpenExternalLink"] | null,
+ *   onOpenVaultFile?: ((relativePath: string, inNewWindow?: boolean) => void) | null,
+ *   onRegisterDisposer?: ((disposer: () => void) => void) | null,
+ *   signal?: AbortSignal | null,
+ *   thumbnails?: Readonly<PluginThumbnailsApi> | null,
  * }} options Rendering callbacks and icon factory.
  * @returns {DocumentFragment}
  */
@@ -88,7 +92,12 @@ export function renderHoverPreviewCard(documentObject, model, options) {
             model,
             entityLookup,
             handleInlineNavigate,
-            inlineOptions
+            inlineOptions,
+            {
+                onRegisterDisposer: options.onRegisterDisposer ?? null,
+                signal: options.signal ?? null,
+                thumbnails: options.thumbnails ?? null,
+            }
         );
     }
 
@@ -111,7 +120,8 @@ function appendPreviewBodyContent(
     model,
     entityLookup,
     onNavigateLink,
-    inlineOptions
+    inlineOptions,
+    mediaOptions = {}
 ) {
     let renderedAnything = false;
 
@@ -161,7 +171,8 @@ function appendPreviewBodyContent(
                     blockItem,
                     entityLookup,
                     onNavigateLink,
-                    inlineOptions
+                    inlineOptions,
+                    mediaOptions
                 )
             );
         }
@@ -188,7 +199,7 @@ function appendPreviewBodyContent(
  * Builds the sticky preview card header with title, directive badge, open actions, and vault path.
  * @param {Document} documentObject DOM document factory.
  * @param {HoverPreviewModel} model Preview model.
- * @param {{ createIcon?: ShellPluginApi["createIcon"] | null, onNavigate: (targetId: string, blockId: string | null, inNewWindow?: boolean) => void }} options Header options.
+ * @param {{ createIcon?: ShellPluginApi["createIcon"] | null, onNavigate: (targetId: string, blockId: string | null, inNewWindow?: boolean) => void, onOpenVaultFile?: ((relativePath: string, inNewWindow?: boolean) => void) | null }} options Header options.
  * @returns {HTMLDivElement}
  */
 function buildCardHeader(documentObject, model, options) {
@@ -205,12 +216,25 @@ function buildCardHeader(documentObject, model, options) {
     titleGroup.className = "hover-preview-title-group";
 
     if (typeof options.createIcon === "function") {
-        const iconName = model.directive === "template" ? "template" : "documents";
+        const iconName =
+            model.status === "media_file"
+                ? "image"
+                : model.directive === "template"
+                  ? "template"
+                  : "documents";
         const iconNode = options.createIcon(iconName, "ui-icon-xs hover-preview-icon");
         if (iconNode) {
             titleGroup.appendChild(iconNode);
         }
     }
+
+    const triggerOpen = (inNewWindow) => {
+        if (model.status === "media_file") {
+            options.onOpenVaultFile?.(model.relativePath, inNewWindow);
+            return;
+        }
+        options.onNavigate(model.entityId, model.blockPath, inNewWindow);
+    };
 
     if (model.status === "broken") {
         const titleSpan = documentObject.createElement("span");
@@ -225,12 +249,12 @@ function buildCardHeader(documentObject, model, options) {
         titleButton.className = "hover-preview-title-btn";
         titleButton.dataset.hoverPreviewAction = "open";
         titleButton.textContent = model.title;
-        titleButton.title = "Open document";
+        titleButton.title = model.status === "media_file" ? "Open file" : "Open document";
         titleButton.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
             const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
-            options.onNavigate(model.entityId, model.blockPath, openInNewWindow);
+            triggerOpen(openInNewWindow);
         });
         titleButton.addEventListener("auxclick", (event) => {
             if (event.button !== 1) {
@@ -238,7 +262,7 @@ function buildCardHeader(documentObject, model, options) {
             }
             event.preventDefault();
             event.stopPropagation();
-            options.onNavigate(model.entityId, model.blockPath, true);
+            triggerOpen(true);
         });
         titleGroup.appendChild(titleButton);
     }
@@ -261,11 +285,11 @@ function buildCardHeader(documentObject, model, options) {
 
         const openButton = buildHeaderActionButton(documentObject, {
             action: "open",
-            ariaLabel: "Open document",
+            ariaLabel: model.status === "media_file" ? "Open file" : "Open document",
             createIcon: options.createIcon ?? null,
             fallbackText: "Open",
             iconName: "arrow-right",
-            onClick: () => options.onNavigate(model.entityId, model.blockPath, false),
+            onClick: () => triggerOpen(false),
             title: "Open",
         });
         const newWindowButton = buildHeaderActionButton(documentObject, {
@@ -274,7 +298,7 @@ function buildCardHeader(documentObject, model, options) {
             createIcon: options.createIcon ?? null,
             fallbackText: "Split",
             iconName: "split-column",
-            onClick: () => options.onNavigate(model.entityId, model.blockPath, true),
+            onClick: () => triggerOpen(true),
             title: "Open in new window",
         });
         actions.append(openButton, newWindowButton);
@@ -378,6 +402,130 @@ function buildHeaderActionButton(documentObject, spec) {
 }
 
 /**
+ * Builds a bounded lazy-loaded thumbnail media preview for an entity-blind media block (`src`)
+ * or vault media file row, registering thumbnail handle cleanup via `mediaOptions.onRegisterDisposer`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HoverPreviewBlockItem} blockItem Media preview descriptor.
+ * @param {{ onRegisterDisposer?: ((disposer: () => void) => void) | null, signal?: AbortSignal | null, thumbnails?: Readonly<PluginThumbnailsApi> | null }} mediaOptions Thumbnail binding options.
+ * @returns {HTMLElement}
+ */
+function buildMediaPreviewNode(documentObject, blockItem, mediaOptions) {
+    const src = typeof blockItem.src === "string" ? blockItem.src : "";
+    const mediaKind = blockItem.mediaKind === "video" ? "video" : "image";
+    const fileName = src.split("/").pop() || src;
+
+    const figure = documentObject.createElement("figure");
+    figure.className = blockItem.isSectionFollow
+        ? "hover-preview-media hover-preview-section-follow"
+        : "hover-preview-media";
+    figure.dataset.mediaKind = mediaKind;
+    figure.dataset.mediaSrc = src;
+
+    const frame = documentObject.createElement("div");
+    frame.className = "hover-preview-media-frame hover-preview-media-loading";
+
+    const img = /** @type {HTMLImageElement} */ (documentObject.createElement("img"));
+    img.className = "hover-preview-media-thumb";
+    img.alt = blockItem.caption || fileName;
+    img.setAttribute("loading", "lazy");
+
+    const fallback = documentObject.createElement("div");
+    fallback.className = "hover-preview-media-fallback-label muted-note";
+    fallback.textContent = fileName;
+    fallback.hidden = true;
+
+    const showFallback = () => {
+        frame.classList.remove("hover-preview-media-loading");
+        frame.classList.add("hover-preview-media-fallback");
+        img.hidden = true;
+        fallback.hidden = false;
+    };
+
+    frame.append(img, fallback);
+
+    if (mediaKind === "video") {
+        const videoPill = documentObject.createElement("span");
+        videoPill.className = "hover-preview-video-pill";
+        videoPill.setAttribute("data-hover-preview-video-pill", "true");
+        videoPill.setAttribute("aria-label", "Video");
+        videoPill.textContent = "\u25B6 Video";
+        frame.appendChild(videoPill);
+    }
+
+    const thumbnails = mediaOptions?.thumbnails ?? null;
+    if (src.length > 0 && typeof thumbnails?.bindImage === "function") {
+        const binding = thumbnails.bindImage(img, {
+            lazy: true,
+            onError: showFallback,
+            onLoaded: () => {
+                frame.classList.remove("hover-preview-media-loading");
+                frame.classList.remove("hover-preview-media-fallback");
+                img.hidden = false;
+                fallback.hidden = true;
+            },
+            onUnsupported: showFallback,
+            signal: mediaOptions.signal ?? null,
+            size: "md",
+            target: { kind: "vault", relativePath: src },
+        });
+        if (typeof binding?.dispose === "function") {
+            mediaOptions.onRegisterDisposer?.(() => binding.dispose());
+        }
+    } else if (src.length > 0 && typeof thumbnails?.request === "function") {
+        let disposed = false;
+        /** @type {(() => void) | null} */
+        let releaseHandle = null;
+        mediaOptions.onRegisterDisposer?.(() => {
+            disposed = true;
+            if (releaseHandle !== null) {
+                const fn = releaseHandle;
+                releaseHandle = null;
+                fn();
+            }
+        });
+        void thumbnails
+            .request({
+                signal: mediaOptions.signal ?? null,
+                size: "md",
+                target: { kind: "vault", relativePath: src },
+            })
+            .then((result) => {
+                if (disposed || mediaOptions.signal?.aborted) {
+                    if (result?.status === "ready") {
+                        result.release?.();
+                    }
+                    return;
+                }
+                if (result?.status === "ready" && typeof result.url === "string") {
+                    releaseHandle = typeof result.release === "function" ? result.release : null;
+                    img.src = result.url;
+                    frame.classList.remove("hover-preview-media-loading");
+                } else {
+                    showFallback();
+                }
+            })
+            .catch(() => {
+                if (!disposed) {
+                    showFallback();
+                }
+            });
+    } else {
+        showFallback();
+    }
+
+    figure.appendChild(frame);
+
+    if (typeof blockItem.caption === "string" && blockItem.caption.length > 0) {
+        const caption = documentObject.createElement("figcaption");
+        caption.className = "hover-preview-media-caption";
+        caption.textContent = blockItem.caption;
+        figure.appendChild(caption);
+    }
+
+    return figure;
+}
+
+/**
  * Builds a muted overflow indicator (`+N more ...`).
  * @param {Document} documentObject DOM document factory.
  * @param {number} count Hidden count.
@@ -405,7 +553,8 @@ function buildPreviewBlockNode(
     blockItem,
     entityLookup,
     onNavigateLink,
-    inlineOptions
+    inlineOptions,
+    mediaOptions = {}
 ) {
     if (blockItem.kind === "text") {
         const paragraph = documentObject.createElement("p");
@@ -566,6 +715,10 @@ function buildPreviewBlockNode(
         rule.className = "hover-preview-divider";
         wrapper.appendChild(rule);
         return wrapper;
+    }
+
+    if (blockItem.kind === "media") {
+        return buildMediaPreviewNode(documentObject, blockItem, mediaOptions);
     }
 
     // Generic entity-blind plugin/unknown block summary.

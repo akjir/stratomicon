@@ -23,6 +23,7 @@ import {
     serializeNomContextSnapshot,
 } from "./iframe_assets.js";
 import {
+    MAX_RPC_PAYLOAD_BYTES,
     createPluginBridgeRpcDispatcher,
     createSlidingWindowRateLimiter,
     extractValidRequestId,
@@ -71,6 +72,9 @@ const MAX_QUEUED_PRE_MOUNT_EVENTS = 16;
 const MAX_REPORTED_FRAME_HEIGHT_PX = 2_400;
 const DEFAULT_STATE_FLUSH_TIMEOUT_MS = 250;
 const MAX_SANDBOX_FOCUS_PER_SECOND = 20;
+const MAX_SECURITY_WARN_LOGS_PER_SECOND = 10;
+const MAX_TRANSFER_CONTROL_EVENTS_PER_SECOND = 30;
+const MAX_TRANSFER_MOVE_EVENTS_PER_SECOND = 120;
 const MIN_REPORTED_FRAME_HEIGHT_PX = 48;
 const MIN_REPORTED_SETTINGS_FRAME_HEIGHT_PX = 120;
 const PLUGIN_ERROR_RATE_WINDOW_MS = 1_000;
@@ -85,6 +89,7 @@ const QUEUEABLE_PRE_MOUNT_EVENTS = new Set([
     "slot:activate",
 ]);
 const SANDBOX_FOCUS_RATE_WINDOW_MS = 1_000;
+const TRANSFER_EVENT_RATE_WINDOW_MS = 1_000;
 
 export { SANDBOX_IFRAME_ATTRIBUTE, serializeNomContextSnapshot };
 
@@ -162,8 +167,17 @@ export function mountSandboxedPluginIframe(container, options) {
             ? options.unmountTimeoutMs
             : DEFAULT_UNMOUNT_TIMEOUT_MS;
 
+    const getPluginDescriptor =
+        typeof options.getPluginDescriptor === "function" ? options.getPluginDescriptor : null;
+    const maxPayloadBytes =
+        typeof options.maxPayloadBytes === "number" &&
+        Number.isSafeInteger(options.maxPayloadBytes) &&
+        options.maxPayloadBytes > 0
+            ? options.maxPayloadBytes
+            : MAX_RPC_PAYLOAD_BYTES;
     const scopedTransport =
-        options.scopedTransport ?? createScopedPluginTransport(options.transport, plugin);
+        options.scopedTransport ??
+        createScopedPluginTransport(options.transport, plugin, getPluginDescriptor);
     const scopedSettings =
         options.scopedSettings ?? createScopedPluginSettingsApi(scopedTransport, plugin);
     const scopedFiles =
@@ -171,8 +185,6 @@ export function mountSandboxedPluginIframe(container, options) {
             ? options.scopedFiles
             : createScopedPluginFilesApi(scopedTransport, plugin);
     const scopedLog = options.scopedLog ?? createPluginLogApi(scopedTransport, pluginId);
-    const getPluginDescriptor =
-        typeof options.getPluginDescriptor === "function" ? options.getPluginDescriptor : null;
     const scopedSecrets =
         options.scopedSecrets !== undefined
             ? options.scopedSecrets
@@ -182,9 +194,11 @@ export function mountSandboxedPluginIframe(container, options) {
             ? options.scopedSystemFs
             : createScopedPluginSystemFsApi(options.transport, plugin, getPluginDescriptor);
     const scopedPreviews =
-        options.scopedPreviews ?? createScopedPluginPreviewsApi(options.transport, plugin);
+        options.scopedPreviews ??
+        createScopedPluginPreviewsApi(options.transport, plugin, getPluginDescriptor);
     const scopedThumbnailRpc =
-        options.scopedThumbnailRpc ?? createSandboxThumbnailRpcHandler(options.transport, plugin);
+        options.scopedThumbnailRpc ??
+        createSandboxThumbnailRpcHandler(options.transport, plugin, getPluginDescriptor);
 
     const frameDocument = buildSandboxFrameDocument();
     const initialElements = buildSandboxHostElements(documentObject, {
@@ -250,6 +264,21 @@ export function mountSandboxedPluginIframe(container, options) {
     const focusRateLimiter = createSlidingWindowRateLimiter(
         MAX_SANDBOX_FOCUS_PER_SECOND,
         SANDBOX_FOCUS_RATE_WINDOW_MS,
+        nowFunction
+    );
+    const securityWarnRateLimiter = createSlidingWindowRateLimiter(
+        MAX_SECURITY_WARN_LOGS_PER_SECOND,
+        PLUGIN_ERROR_RATE_WINDOW_MS,
+        nowFunction
+    );
+    const transferMoveRateLimiter = createSlidingWindowRateLimiter(
+        MAX_TRANSFER_MOVE_EVENTS_PER_SECOND,
+        TRANSFER_EVENT_RATE_WINDOW_MS,
+        nowFunction
+    );
+    const transferControlRateLimiter = createSlidingWindowRateLimiter(
+        MAX_TRANSFER_CONTROL_EVENTS_PER_SECOND,
+        TRANSFER_EVENT_RATE_WINDOW_MS,
         nowFunction
     );
     const isModalOpen = () =>
@@ -398,6 +427,99 @@ export function mountSandboxedPluginIframe(container, options) {
         } catch {
             // Isolate diagnostics observer failures from iframe lifecycle.
         }
+    };
+
+    /**
+     * Records a metadata-only security denial on the Bridge Inspector collector and emits a
+     * rate-limited structured `scopedLog.warn` without capturing untrusted payload contents.
+     * @param {string} method Bridge message or reverse-RPC type.
+     * @param {string} reason Concise denial reason code.
+     */
+    const recordSecurityDenial = (method, reason) => {
+        const sink = options.onBridgeDiagnostic ?? null;
+        if (sink) {
+            const denialEvent = {
+                method,
+                pluginId,
+                reason,
+                slotId,
+                surface,
+                timestampMs: nowFunction(),
+                windowId,
+            };
+            try {
+                if (typeof sink === "function") {
+                    /** @type {any} */ (sink)({ ...denialEvent, kind: "denial" });
+                } else if (typeof sink.recordDenial === "function") {
+                    sink.recordDenial(denialEvent);
+                }
+            } catch {
+                // Isolate diagnostics observer failures.
+            }
+        }
+        if (securityWarnRateLimiter.allow() && typeof scopedLog?.warn === "function") {
+            try {
+                void Promise.resolve(
+                    scopedLog.warn(
+                        "plugin_sandbox.security_denied",
+                        { method, reason, surface },
+                        `Rejected sandbox ${method} (${reason}).`
+                    )
+                ).catch(() => {});
+            } catch {
+                // Isolate structured security logging failures.
+            }
+        }
+    };
+
+    const sanitizeReverseRpcResult = (messageType, rawResult, fallback) => {
+        if (rawResult === undefined) {
+            return fallback;
+        }
+        const inspected = inspectUntrustedPayloadBounds(rawResult, maxPayloadBytes);
+        if (!inspected.ok) {
+            recordSecurityDenial(messageType, inspected.code ?? "invalid_payload");
+            return fallback;
+        }
+        return rawResult;
+    };
+
+    const sanitizeTransferEventPayload = (rawPayload, requireCoordinates) => {
+        const sessionId = rawPayload?.sessionId;
+        if (
+            typeof sessionId !== "number" ||
+            !Number.isSafeInteger(sessionId) ||
+            sessionId <= 0
+        ) {
+            return null;
+        }
+        if (!requireCoordinates) {
+            return {
+                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                sessionId,
+                type: rawPayload.type,
+            };
+        }
+        const clientX = rawPayload?.clientX;
+        const clientY = rawPayload?.clientY;
+        if (
+            typeof clientX !== "number" ||
+            !Number.isFinite(clientX) ||
+            typeof clientY !== "number" ||
+            !Number.isFinite(clientY)
+        ) {
+            return null;
+        }
+        return {
+            altKey: Boolean(rawPayload.altKey),
+            clientX,
+            clientY,
+            ctrlKey: Boolean(rawPayload.ctrlKey),
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            sessionId,
+            shiftKey: Boolean(rawPayload.shiftKey),
+            type: rawPayload.type,
+        };
     };
 
     const createSessionRpcDispatcher = (sessionId, loadPluginModule) =>
@@ -561,6 +683,9 @@ export function mountSandboxedPluginIframe(container, options) {
         pendingPreMountEvents.length = 0;
         errorLogRateLimiter.reset();
         focusRateLimiter.reset();
+        securityWarnRateLimiter.reset();
+        transferMoveRateLimiter.reset();
+        transferControlRateLimiter.reset();
         if (activePort !== null) {
             if (notifyUnmount) {
                 try {
@@ -1205,27 +1330,38 @@ export function mountSandboxedPluginIframe(container, options) {
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:focus") {
-                if (
-                    canAcceptSandboxFocus(documentObject, sessionIframe, isModalOpen) &&
-                    focusRateLimiter.allow()
-                ) {
-                    options.onFocusFromSandbox?.();
+                if (!canAcceptSandboxFocus(documentObject, sessionIframe, isModalOpen)) {
+                    recordSecurityDenial("sandbox:focus", "not_interactive");
+                    return;
                 }
+                if (!focusRateLimiter.allow()) {
+                    recordSecurityDenial("sandbox:focus", "rate_limit_exceeded");
+                    return;
+                }
+                options.onFocusFromSandbox?.();
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:shortcut") {
                 const normalizedShortcut = normalizeSandboxShortcutPayload(payload);
+                if (normalizedShortcut === null) {
+                    recordSecurityDenial("sandbox:shortcut", "invalid_shortcut");
+                    return;
+                }
                 if (
-                    normalizedShortcut !== null &&
-                    canAcceptSandboxFocus(
+                    !canAcceptSandboxFocus(
                         documentObject,
                         sessionIframe,
                         normalizedShortcut.key === "Escape" ? null : isModalOpen
-                    ) &&
-                    focusRateLimiter.allow()
+                    )
                 ) {
-                    options.onSandboxShortcut?.(normalizedShortcut);
+                    recordSecurityDenial("sandbox:shortcut", "not_interactive");
+                    return;
                 }
+                if (!focusRateLimiter.allow()) {
+                    recordSecurityDenial("sandbox:shortcut", "rate_limit_exceeded");
+                    return;
+                }
+                options.onSandboxShortcut?.(normalizedShortcut);
                 return;
             }
             if (
@@ -1316,14 +1452,18 @@ export function mountSandboxedPluginIframe(container, options) {
                     if (pending.timerId !== null) {
                         clearTimeout(pending.timerId);
                     }
-                    pending.resolve(
-                        payload.result ?? {
-                            accepted: false,
-                            consumeCut: false,
-                            effect: "none",
-                            message: null,
-                        }
+                    const fallback = {
+                        accepted: false,
+                        consumeCut: false,
+                        effect: "none",
+                        message: null,
+                    };
+                    const sanitized = sanitizeReverseRpcResult(
+                        "sandbox:clipboard-action-result",
+                        payload.result,
+                        fallback
                     );
+                    pending.resolve(sanitized ?? fallback);
                 }
                 return;
             }
@@ -1338,7 +1478,11 @@ export function mountSandboxedPluginIframe(container, options) {
                         clearTimeout(pending.timerId);
                     }
                     pending.resolve(
-                        payload.result === undefined ? pending.fallback : payload.result
+                        sanitizeReverseRpcResult(
+                            "sandbox:clipboard-target-result",
+                            payload.result,
+                            pending.fallback
+                        )
                     );
                 }
                 return;
@@ -1353,7 +1497,13 @@ export function mountSandboxedPluginIframe(container, options) {
                     if (pending.timerId !== null) {
                         clearTimeout(pending.timerId);
                     }
-                    pending.resolve(payload.result ?? { accepted: false, effect: "none", label: null });
+                    const fallback = { accepted: false, effect: "none", label: null };
+                    const sanitized = sanitizeReverseRpcResult(
+                        "sandbox:transfer-over-result",
+                        payload.result,
+                        fallback
+                    );
+                    pending.resolve(sanitized ?? fallback);
                 }
                 return;
             }
@@ -1367,7 +1517,13 @@ export function mountSandboxedPluginIframe(container, options) {
                     if (pending.timerId !== null) {
                         clearTimeout(pending.timerId);
                     }
-                    pending.resolve(payload.result ?? { accepted: false, effect: "none" });
+                    const fallback = { accepted: false, effect: "none" };
+                    const sanitized = sanitizeReverseRpcResult(
+                        "sandbox:transfer-drop-result",
+                        payload.result,
+                        fallback
+                    );
+                    pending.resolve(sanitized ?? fallback);
                 }
                 return;
             }
@@ -1375,21 +1531,48 @@ export function mountSandboxedPluginIframe(container, options) {
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:transfer-move"
             ) {
-                options.onTransferMove?.(payload);
+                if (!transferMoveRateLimiter.allow()) {
+                    recordSecurityDenial("sandbox:transfer-move", "rate_limit_exceeded");
+                    return;
+                }
+                const sanitized = sanitizeTransferEventPayload(payload, true);
+                if (sanitized === null) {
+                    recordSecurityDenial("sandbox:transfer-move", "invalid_params");
+                    return;
+                }
+                options.onTransferMove?.(sanitized);
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:transfer-end"
             ) {
-                options.onTransferEnd?.(payload);
+                if (!transferControlRateLimiter.allow()) {
+                    recordSecurityDenial("sandbox:transfer-end", "rate_limit_exceeded");
+                    return;
+                }
+                const sanitized = sanitizeTransferEventPayload(payload, true);
+                if (sanitized === null) {
+                    recordSecurityDenial("sandbox:transfer-end", "invalid_params");
+                    return;
+                }
+                options.onTransferEnd?.(sanitized);
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:transfer-cancel"
             ) {
-                options.onTransferCancel?.(payload);
+                if (!transferControlRateLimiter.allow()) {
+                    recordSecurityDenial("sandbox:transfer-cancel", "rate_limit_exceeded");
+                    return;
+                }
+                const sanitized = sanitizeTransferEventPayload(payload, false);
+                if (sanitized === null) {
+                    recordSecurityDenial("sandbox:transfer-cancel", "invalid_params");
+                    return;
+                }
+                options.onTransferCancel?.(sanitized);
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "plugin:error") {

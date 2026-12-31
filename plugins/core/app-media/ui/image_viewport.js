@@ -2,32 +2,38 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Reusable interactive image viewport shared by the multi-window `app-images:viewer` Tile Window
- * and the embedded `<stratomicon-image-viewer>` `file_handler` fallback custom element.
+ * Reusable interactive image viewport shared by the multi-window `app-media:viewer` Tile Window
+ * and the embedded `<stratomicon-media-viewer>` `file_handler` fallback custom element.
  *
- * Provides zoom (`10%` to `1600%`, fit, fit width, `100%`, cursor-anchored `Ctrl/Meta+Wheel`),
- * pointer drag-to-pan, 90-degree rotation with swapped axis layout, horizontal/vertical flip,
- * four contrast backdrops, pixelated rendering toggle, keyboard shortcuts, sibling navigation,
- * metadata readout, and safe `<img>` rendering with `bytesBase64` fallback and `trimPluginMemory`.
+ * Provides a compact icon-first top utility toolbar (`createToolbar({ compact: true })`,
+ * `createIconButton`, `More` overflow popover), zoom (`10%` to `1600%`, fit, fit width, `100%`,
+ * cursor-anchored `Ctrl/Meta+Wheel`, cursor-anchored double-click zoom, two-finger touch pinch),
+ * drag-to-pan and arrow-key panning while zoomed (`Shift+Arrow` for siblings), Copy Image
+ * (`Ctrl+C`), Fullscreen (`F`), rotation, flip H/V, four contrast backdrops, pixelated toggle,
+ * metadata readout, and safe `<img>` loading with `trimPluginMemory`.
  */
 
+import { createManagedImageLoader } from "./image_source_loader.js";
+import { createMediaIcon } from "./media_icons.js";
 import {
     DEFAULT_ZOOM_PERCENT,
     buildTransformCss,
     extractFileName,
+    extractLowercaseExtension,
     formatByteSize,
     formatDimensionsSummary,
-    getImageFormatBadge,
+    getMediaFormatBadge,
     isEditableEventTarget,
     nextBackdropMode,
-    normalizeImagePreferences,
+    normalizeMediaPreferences,
     normalizeRotationDegrees,
     normalizeZoomPercent,
     resolveSiblingNavigation,
     stepZoomPercent,
-} from "./image_model.js";
-import { createManagedImageLoader } from "./image_source_loader.js";
+} from "./media_model.js";
+import { openAnchoredMenuPopover } from "./video_hud.js";
 
+const ARROW_PAN_STEP_PX = 48;
 const BACKDROP_LABELS = Object.freeze({
     checkerboard: "Checkerboard",
     dark: "Dark",
@@ -41,6 +47,7 @@ const BACKDROP_LABELS = Object.freeze({
  *   fitMode: "fit" | "width" | "actual" | "custom",
  *   flipHorizontal: boolean,
  *   flipVertical: boolean,
+ *   isFullscreen: boolean,
  *   naturalHeight: number,
  *   naturalWidth: number,
  *   pixelated: boolean,
@@ -74,20 +81,26 @@ const BACKDROP_LABELS = Object.freeze({
  *   globalObject?: StratomiconGlobalObject,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
+ *   log?: Readonly<PluginLogApi> | null,
  *   onDimensionsLoaded?: ((metrics: { naturalHeight: number, naturalWidth: number, relativePath: string }) => void) | null,
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
- *   preferences?: Partial<import("./image_model.js").ImagePreferences> | null,
+ *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
+ *   shell?: Partial<ShellPluginApi> | null,
  *   siblings?: Array<VaultFileEntry>,
  *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Viewport configuration.
  */
 export function createImageViewportController(options) {
     const documentObject = options.documentObject ?? options.container.ownerDocument;
     const globalObject = options.globalObject ?? globalThis;
-    const prefs = normalizeImagePreferences(options.preferences);
+    const ui = options.ui ?? null;
+    const log = options.log ?? null;
+    const shell = options.shell ?? null;
+    const prefs = normalizeMediaPreferences(options.preferences);
 
     /** @type {Array<() => void>} */
     const disposers = [];
@@ -96,6 +109,20 @@ export function createImageViewportController(options) {
     let disposed = false;
     let systemNavigationPending = false;
     let systemNavigationToken = 0;
+    /** @type {{ close: () => void } | null} */
+    let activePopover = null;
+
+    const overlayService =
+        typeof ui?.overlays?.createOverlayService === "function"
+            ? ui.overlays.createOverlayService({
+                  documentObject,
+                  globalObject,
+                  shell: shell ?? null,
+              })
+            : null;
+    if (overlayService !== null) {
+        disposers.push(() => overlayService.dispose());
+    }
 
     const userOverrides = {
         backdrop: false,
@@ -109,6 +136,7 @@ export function createImageViewportController(options) {
         fitMode: prefs.defaultFitMode,
         flipHorizontal: false,
         flipVertical: false,
+        isFullscreen: false,
         naturalHeight: 0,
         naturalWidth: 0,
         pixelated: prefs.pixelatedRendering,
@@ -117,10 +145,19 @@ export function createImageViewportController(options) {
         zoomPercent: DEFAULT_ZOOM_PERCENT,
     };
 
-    const dom = buildViewportDom(documentObject, {
+    const dom = buildImageViewportDom(documentObject, {
         hasOpenInWindow: typeof options.onOpenInWindow === "function",
+        ui,
     });
     options.container.replaceChildren(dom.shell);
+
+    const closeActivePopover = () => {
+        if (activePopover !== null) {
+            const handle = activePopover;
+            activePopover = null;
+            handle.close();
+        }
+    };
 
     const setStatusError = (message) => {
         if (typeof message === "string" && message.length > 0) {
@@ -137,6 +174,7 @@ export function createImageViewportController(options) {
         files: options.files ?? null,
         globalObject,
         imageElement: dom.image,
+        log,
         onError: (message) => {
             setStatusError(message);
         },
@@ -164,7 +202,7 @@ export function createImageViewportController(options) {
         if (dims.length > 0) {
             parts.push(dims);
         }
-        parts.push(getImageFormatBadge(currentFile.fileName || currentFile.displayPath));
+        parts.push(getMediaFormatBadge(currentFile.fileName || currentFile.displayPath));
         if (typeof currentFile.sizeBytes === "number" && currentFile.sizeBytes >= 0) {
             parts.push(formatByteSize(currentFile.sizeBytes));
         }
@@ -199,12 +237,6 @@ export function createImageViewportController(options) {
         dom.nextButton.disabled = nav.nextPath === null;
         dom.siblingReadout.textContent =
             nav.currentIndex >= 0 ? `${nav.currentIndex + 1} / ${nav.totalCount}` : "";
-    };
-
-    const syncExternalActionVisibility = () => {
-        const isSystemGrant = currentFile.sourceKind === "system";
-        dom.openExternalButton.hidden = isSystemGrant;
-        dom.openExternalButton.disabled = isSystemGrant;
     };
 
     const computeStageAvailableBox = () => {
@@ -261,9 +293,9 @@ export function createImageViewportController(options) {
         const swapped = state.rotationDegrees === 90 || state.rotationDegrees === 270;
         const transformCss = buildTransformCss(state);
 
-        dom.image.classList?.toggle("image-viewer-img-fit", isFit && !swapped);
-        dom.image.classList?.toggle("image-viewer-img-fit-width", isFitWidth && !swapped);
-        dom.image.classList?.toggle("image-viewer-img-pixelated", state.pixelated);
+        dom.image.classList?.toggle("media-viewer-img-fit", isFit && !swapped);
+        dom.image.classList?.toggle("media-viewer-img-fit-width", isFitWidth && !swapped);
+        dom.image.classList?.toggle("media-viewer-img-pixelated", state.pixelated);
         dom.image.style.transform = transformCss;
 
         if (isManualZoom) {
@@ -308,21 +340,13 @@ export function createImageViewportController(options) {
               : `${state.zoomPercent}%`;
         dom.fitButton.classList?.toggle("is-active", isFit);
         dom.fitButton.setAttribute("aria-pressed", isFit ? "true" : "false");
-        dom.fitWidthButton.classList?.toggle("is-active", isFitWidth);
-        dom.fitWidthButton.setAttribute("aria-pressed", isFitWidth ? "true" : "false");
         const isActual = isManualZoom && state.zoomPercent === 100;
         dom.actualButton.classList?.toggle("is-active", isActual);
         dom.actualButton.setAttribute("aria-pressed", isActual ? "true" : "false");
-        dom.backdropButton.textContent = `Backdrop: ${BACKDROP_LABELS[state.backdrop] ?? "Theme"}`;
-        dom.backdropButton.classList?.toggle("is-active", state.backdrop !== "theme");
-        dom.backdropButton.setAttribute(
-            "aria-pressed",
-            state.backdrop !== "theme" ? "true" : "false"
-        );
-        dom.pixelatedButton.classList?.toggle("is-active", state.pixelated);
-        dom.pixelatedButton.setAttribute("aria-pressed", state.pixelated ? "true" : "false");
         dom.infoButton.classList?.toggle("is-active", state.showMeta);
         dom.infoButton.setAttribute("aria-pressed", state.showMeta ? "true" : "false");
+        dom.fullscreenButton.classList?.toggle("is-active", state.isFullscreen);
+        dom.fullscreenButton.setAttribute("aria-pressed", state.isFullscreen ? "true" : "false");
     };
 
     const setManualZoom = (nextPercent, anchorPoint = null) => {
@@ -376,6 +400,95 @@ export function createImageViewportController(options) {
         applyImagePresentation();
     };
 
+    const copyCurrentImage = async () => {
+        const width = Math.round(Number(dom.image.naturalWidth ?? state.naturalWidth));
+        const height = Math.round(Number(dom.image.naturalHeight ?? state.naturalHeight));
+        const ClipboardItemCtor = /** @type {any} */ (
+            globalObject?.ClipboardItem ?? globalThis.ClipboardItem
+        );
+        if (
+            width > 0 &&
+            height > 0 &&
+            typeof ClipboardItemCtor === "function" &&
+            typeof globalObject?.navigator?.clipboard?.write === "function"
+        ) {
+            try {
+                const canvas = documentObject.createElement("canvas");
+                canvas.width = width;
+                canvas.height = height;
+                const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+                if (ctx && typeof ctx.drawImage === "function" && typeof canvas.toBlob === "function") {
+                    ctx.drawImage(dom.image, 0, 0, width, height);
+                    const blob = await new Promise((resolve) => {
+                        canvas.toBlob((result) => resolve(result), "image/png");
+                    });
+                    if (blob) {
+                        await globalObject.navigator.clipboard.write([
+                            new ClipboardItemCtor({ "image/png": blob }),
+                        ]);
+                        if (!disposed) {
+                            shell?.notify?.("Copied image to clipboard.", "info");
+                        }
+                        return true;
+                    }
+                }
+            } catch (error) {
+                void log?.warn?.("media.image_copy_fallback", {
+                    extension: extractLowercaseExtension(
+                        currentFile.fileName || currentFile.displayPath
+                    ),
+                    reason: String(error?.name ?? "clipboard_png_failed"),
+                });
+            }
+        }
+        if (
+            currentFile.sourceKind === "vault" &&
+            currentFile.relativePath.length > 0 &&
+            typeof shell?.clipboard?.write === "function"
+        ) {
+            await shell.clipboard.write({
+                dataByType: {
+                    "stratomicon/vault-files": {
+                        entries: [
+                            {
+                                isDir: false,
+                                mimeType: currentFile.mimeType || null,
+                                relativePath: currentFile.relativePath,
+                            },
+                        ],
+                    },
+                    "text/plain": currentFile.relativePath,
+                },
+                effect: "copy",
+                types: ["stratomicon/vault-files", "text/plain"],
+            });
+            if (!disposed) {
+                shell?.notify?.(`Copied ${currentFile.fileName} to clipboard.`, "info");
+            }
+            return true;
+        }
+        return false;
+    };
+
+    const toggleFullscreen = async () => {
+        const docAny = /** @type {any} */ (documentObject);
+        const shellAny = /** @type {any} */ (dom.shell);
+        try {
+            if (docAny.fullscreenElement === dom.shell) {
+                if (typeof docAny.exitFullscreen === "function") {
+                    await docAny.exitFullscreen();
+                }
+                state.isFullscreen = false;
+            } else if (typeof shellAny.requestFullscreen === "function") {
+                await shellAny.requestFullscreen();
+                state.isFullscreen = true;
+            }
+            applyImagePresentation();
+        } catch {
+            // Fullscreen API unavailable or denied.
+        }
+    };
+
     const openCurrentExternally = async () => {
         if (currentFile.sourceKind === "system") {
             return;
@@ -401,11 +514,31 @@ export function createImageViewportController(options) {
             if (disposed || currentFile.relativePath !== relativePath) {
                 return;
             }
-            const message =
+            setStatusError(
                 typeof error?.message === "string" && error.message.length > 0
                     ? error.message
-                    : "Could not open this image externally.";
-            setStatusError(message);
+                    : "Could not open this image externally."
+            );
+        }
+    };
+
+    const revealCurrentInExplorer = async () => {
+        if (currentFile.sourceKind === "system" || !currentFile.relativePath) {
+            return;
+        }
+        try {
+            if (typeof options.transport?.revealFileInExplorer === "function") {
+                await options.transport.revealFileInExplorer(currentFile.relativePath);
+            }
+        } catch (error) {
+            if (!disposed) {
+                shell?.notify?.(
+                    typeof error?.message === "string" && error.message.length > 0
+                        ? error.message
+                        : "Could not reveal this image in explorer.",
+                    "warn"
+                );
+            }
         }
     };
 
@@ -447,15 +580,84 @@ export function createImageViewportController(options) {
         }
     };
 
+    const openMoreMenu = () => {
+        if (activePopover !== null) {
+            closeActivePopover();
+            return;
+        }
+        dom.moreButton.setAttribute("aria-expanded", "true");
+        activePopover = openAnchoredMenuPopover({
+            anchor: dom.moreButton,
+            ariaLabel: "More image controls",
+            documentObject,
+            mount: (popoverContainer, close) => {
+                mountImageMoreMenu(documentObject, popoverContainer, close, {
+                    actions: {
+                        copyImage: () => {
+                            void copyCurrentImage();
+                        },
+                        cycleBackdrop: () => {
+                            userOverrides.backdrop = true;
+                            state.backdrop = nextBackdropMode(state.backdrop);
+                            applyImagePresentation();
+                        },
+                        fitWidth: () => {
+                            userOverrides.fitMode = true;
+                            state.fitMode = "width";
+                            applyImagePresentation();
+                        },
+                        flipHorizontal: () => {
+                            state.flipHorizontal = !state.flipHorizontal;
+                            applyImagePresentation();
+                        },
+                        flipVertical: () => {
+                            state.flipVertical = !state.flipVertical;
+                            applyImagePresentation();
+                        },
+                        openExternal: () => {
+                            void openCurrentExternally();
+                        },
+                        revealInExplorer: () => {
+                            void revealCurrentInExplorer();
+                        },
+                        rotateCcw: () => {
+                            state.rotationDegrees = normalizeRotationDegrees(
+                                state.rotationDegrees - 90
+                            );
+                            applyImagePresentation();
+                        },
+                        togglePixelated: () => {
+                            userOverrides.pixelated = true;
+                            state.pixelated = !state.pixelated;
+                            applyImagePresentation();
+                        },
+                    },
+                    isSystemFile: currentFile.sourceKind === "system",
+                    state,
+                    ui,
+                });
+            },
+            onClose: () => {
+                activePopover = null;
+                dom.moreButton.setAttribute("aria-expanded", "false");
+            },
+            overlayService,
+            placement: "bottom",
+        });
+    };
+
     const cancelActivePan = bindViewportInteractions({
+        computeEffectiveScalePercent,
+        copyCurrentImage,
         disposers,
+        documentObject,
         dom,
         isInteractionBlocked: options.isInteractionBlocked ?? null,
         navigateSiblingByOffset,
-        onOpenExternally: openCurrentExternally,
         onOpenInWindow: options.onOpenInWindow
             ? () => options.onOpenInWindow?.(currentFile.relativePath)
             : null,
+        openMoreMenu,
         resetView,
         rotateBy: (deltaDegrees) => {
             state.rotationDegrees = normalizeRotationDegrees(state.rotationDegrees + deltaDegrees);
@@ -485,6 +687,7 @@ export function createImageViewportController(options) {
             state.flipVertical = !state.flipVertical;
             applyImagePresentation();
         },
+        toggleFullscreen,
         toggleInfo: () => {
             state.showMeta = !state.showMeta;
             updateMetadataBar();
@@ -501,6 +704,7 @@ export function createImageViewportController(options) {
         if (disposed) {
             return;
         }
+        closeActivePopover();
         cancelActivePan();
         systemNavigationToken += 1;
         systemNavigationPending = false;
@@ -515,7 +719,6 @@ export function createImageViewportController(options) {
         state.zoomPercent = DEFAULT_ZOOM_PERCENT;
         dom.image.alt = currentFile.fileName;
         setStatusError("");
-        syncExternalActionVisibility();
         updateSiblingControls();
         updateMetadataBar();
         applyImagePresentation();
@@ -559,7 +762,7 @@ export function createImageViewportController(options) {
 
     return {
         applyPreferences(nextPreferences) {
-            const normalized = normalizeImagePreferences(nextPreferences);
+            const normalized = normalizeMediaPreferences(nextPreferences);
             prefs.defaultBackdrop = normalized.defaultBackdrop;
             prefs.defaultFitMode = normalized.defaultFitMode;
             prefs.pixelatedRendering = normalized.pixelatedRendering;
@@ -584,6 +787,7 @@ export function createImageViewportController(options) {
                 return;
             }
             disposed = true;
+            closeActivePopover();
             cancelActivePan();
             for (const dispose of disposers) {
                 dispose();
@@ -617,6 +821,7 @@ export function createImageViewportController(options) {
             updateSiblingControls();
         },
         loadFile,
+        openMoreMenu,
         reload(cacheBustToken = Date.now()) {
             loadFile(currentFile, { cacheBustToken });
         },
@@ -634,14 +839,13 @@ export function createImageViewportController(options) {
 }
 
 /**
- * Binds toolbar buttons, drag-to-pan pointer handlers, cursor-anchored wheel zoom,
- * double-click toggle, and keyboard shortcuts onto the mounted viewport DOM.
- * Returns a disposer releasing any in-flight pointer pan capture.
- * @param {Record<string, any>} config Bound interaction callbacks and DOM elements.
+ * Binds toolbar buttons, drag-to-pan, two-finger touch pinch-to-zoom, cursor-anchored wheel &
+ * double-click zoom, and keyboard shortcuts (including arrow panning while zoomed).
+ * @param {Record<string, any>} config Bound callbacks and DOM elements.
  * @returns {() => void}
  */
 function bindViewportInteractions(config) {
-    const { disposers, dom, state } = config;
+    const { disposers, documentObject, dom, state } = config;
     const on = (target, type, handler, listenerOptions = undefined) => {
         target.addEventListener(type, handler, listenerOptions);
         disposers.push(() => target.removeEventListener(type, handler, listenerOptions));
@@ -652,26 +856,38 @@ function bindViewportInteractions(config) {
     on(dom.zoomOutButton, "click", () => config.stepZoom(-1));
     on(dom.zoomInButton, "click", () => config.stepZoom(1));
     on(dom.fitButton, "click", () => config.setFitMode("fit"));
-    on(dom.fitWidthButton, "click", () => config.setFitMode("width"));
     on(dom.actualButton, "click", () => config.setManualZoom(100));
-    on(dom.rotateCcwButton, "click", () => config.rotateBy(-90));
     on(dom.rotateCwButton, "click", () => config.rotateBy(90));
-    on(dom.flipHorizontalButton, "click", () => config.toggleFlipHorizontal());
-    on(dom.flipVerticalButton, "click", () => config.toggleFlipVertical());
     on(dom.resetButton, "click", () => config.resetView());
-    on(dom.backdropButton, "click", () => config.toggleBackdrop());
-    on(dom.pixelatedButton, "click", () => config.togglePixelated());
-    on(dom.infoButton, "click", () => config.toggleInfo());
-    on(dom.openExternalButton, "click", () => {
-        void config.onOpenExternally();
+    on(dom.copyImageButton, "click", () => {
+        void config.copyCurrentImage();
     });
+    on(dom.fullscreenButton, "click", () => {
+        void config.toggleFullscreen();
+    });
+    on(dom.infoButton, "click", () => config.toggleInfo());
+    on(dom.moreButton, "click", () => config.openMoreMenu());
     if (dom.openInWindowButton && typeof config.onOpenInWindow === "function") {
         on(dom.openInWindowButton, "click", () => config.onOpenInWindow());
     }
 
-    on(dom.image, "dblclick", () => {
+    on(documentObject, "fullscreenchange", () => {
+        state.isFullscreen = /** @type {any} */ (documentObject).fullscreenElement === dom.shell;
+    });
+
+    on(dom.image, "dblclick", (event) => {
+        const mouseEvent = /** @type {MouseEvent} */ (event);
         if (state.fitMode === "fit" || state.fitMode === "width") {
-            config.setManualZoom(100);
+            const rect =
+                typeof dom.stage.getBoundingClientRect === "function"
+                    ? dom.stage.getBoundingClientRect()
+                    : { left: 0, top: 0 };
+            const anchorPoint = {
+                offsetX: Math.max(0, (mouseEvent.clientX ?? 0) - rect.left),
+                offsetY: Math.max(0, (mouseEvent.clientY ?? 0) - rect.top),
+            };
+            const effectiveScale = config.computeEffectiveScalePercent();
+            config.setManualZoom(effectiveScale >= 95 ? 200 : 100, anchorPoint);
         } else {
             config.setFitMode("fit");
         }
@@ -699,10 +915,17 @@ function bindViewportInteractions(config) {
         { passive: false }
     );
 
+    /** @type {Map<number, { x: number, y: number }>} */
+    const activeTouchPointers = new Map();
+    /** @type {{ baseDistance: number, baseZoomPercent: number } | null} */
+    let pinchSession = null;
+
     /** @type {{ pointerId: number | undefined, startScrollLeft: number, startScrollTop: number, startX: number, startY: number } | null} */
     let dragState = null;
 
     const releasePanState = () => {
+        activeTouchPointers.clear();
+        pinchSession = null;
         if (dragState === null) {
             return;
         }
@@ -723,6 +946,25 @@ function bindViewportInteractions(config) {
 
     on(dom.stage, "pointerdown", (event) => {
         const pointerEvent = /** @type {PointerEvent} */ (event);
+        if (pointerEvent.pointerType === "touch" && pointerEvent.pointerId !== undefined) {
+            activeTouchPointers.set(pointerEvent.pointerId, {
+                x: pointerEvent.clientX ?? 0,
+                y: pointerEvent.clientY ?? 0,
+            });
+            if (activeTouchPointers.size === 2) {
+                const points = [...activeTouchPointers.values()];
+                const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+                if (distance > 1) {
+                    pinchSession = {
+                        baseDistance: distance,
+                        baseZoomPercent: config.computeEffectiveScalePercent(),
+                    };
+                    dragState = null;
+                    dom.stage.removeAttribute("data-panning");
+                }
+                return;
+            }
+        }
         if (dragState !== null || pointerEvent.button !== 0 || state.fitMode === "fit") {
             return;
         }
@@ -751,11 +993,40 @@ function bindViewportInteractions(config) {
             }
         }
     });
+
     on(dom.stage, "pointermove", (event) => {
+        const pointerEvent = /** @type {PointerEvent} */ (event);
+        if (
+            pointerEvent.pointerType === "touch" &&
+            pointerEvent.pointerId !== undefined &&
+            activeTouchPointers.has(pointerEvent.pointerId)
+        ) {
+            activeTouchPointers.set(pointerEvent.pointerId, {
+                x: pointerEvent.clientX ?? 0,
+                y: pointerEvent.clientY ?? 0,
+            });
+            if (pinchSession !== null && activeTouchPointers.size === 2) {
+                const points = [...activeTouchPointers.values()];
+                const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+                if (distance > 1 && pinchSession.baseDistance > 1) {
+                    const rect =
+                        typeof dom.stage.getBoundingClientRect === "function"
+                            ? dom.stage.getBoundingClientRect()
+                            : { left: 0, top: 0 };
+                    const midpoint = {
+                        offsetX: Math.max(0, (points[0].x + points[1].x) / 2 - rect.left),
+                        offsetY: Math.max(0, (points[0].y + points[1].y) / 2 - rect.top),
+                    };
+                    const nextZoom =
+                        pinchSession.baseZoomPercent * (distance / pinchSession.baseDistance);
+                    config.setManualZoom(nextZoom, midpoint);
+                }
+                return;
+            }
+        }
         if (dragState === null) {
             return;
         }
-        const pointerEvent = /** @type {PointerEvent} */ (event);
         if (
             dragState.pointerId !== undefined &&
             pointerEvent.pointerId !== undefined &&
@@ -766,11 +1037,18 @@ function bindViewportInteractions(config) {
         dom.stage.scrollLeft = dragState.startScrollLeft - (pointerEvent.clientX - dragState.startX);
         dom.stage.scrollTop = dragState.startScrollTop - (pointerEvent.clientY - dragState.startY);
     });
+
     const endPan = (event) => {
+        const pointerEvent = /** @type {PointerEvent} */ (event);
+        if (pointerEvent.pointerId !== undefined && activeTouchPointers.has(pointerEvent.pointerId)) {
+            activeTouchPointers.delete(pointerEvent.pointerId);
+            if (activeTouchPointers.size < 2) {
+                pinchSession = null;
+            }
+        }
         if (dragState === null) {
             return;
         }
-        const pointerEvent = /** @type {PointerEvent} */ (event);
         if (
             dragState.pointerId !== undefined &&
             pointerEvent.pointerId !== undefined &&
@@ -778,7 +1056,19 @@ function bindViewportInteractions(config) {
         ) {
             return;
         }
-        releasePanState();
+        const activePointerId = dragState.pointerId;
+        dragState = null;
+        dom.stage.removeAttribute("data-panning");
+        if (
+            typeof dom.stage.releasePointerCapture === "function" &&
+            activePointerId !== undefined
+        ) {
+            try {
+                dom.stage.releasePointerCapture(activePointerId);
+            } catch {
+                // Ignore already-released capture.
+            }
+        }
     };
     on(dom.stage, "pointerup", endPan);
     on(dom.stage, "pointercancel", endPan);
@@ -793,10 +1083,18 @@ function bindViewportInteractions(config) {
         ) {
             return;
         }
-        if (keyboardEvent.ctrlKey || keyboardEvent.metaKey || keyboardEvent.altKey) {
+        const key = keyboardEvent.key;
+        if ((keyboardEvent.ctrlKey || keyboardEvent.metaKey) && !keyboardEvent.altKey) {
+            if (key === "c" || key === "C") {
+                keyboardEvent.preventDefault();
+                void config.copyCurrentImage();
+            }
             return;
         }
-        const key = keyboardEvent.key;
+        if (keyboardEvent.altKey) {
+            return;
+        }
+        const isZoomed = state.fitMode === "actual" || state.fitMode === "custom";
         if (key === "+" || key === "=") {
             keyboardEvent.preventDefault();
             config.stepZoom(1);
@@ -824,15 +1122,32 @@ function bindViewportInteractions(config) {
         } else if (key === "p" || key === "P") {
             keyboardEvent.preventDefault();
             config.togglePixelated();
+        } else if (key === "f" || key === "F") {
+            keyboardEvent.preventDefault();
+            void config.toggleFullscreen();
         } else if (key === "i" || key === "I") {
             keyboardEvent.preventDefault();
             config.toggleInfo();
         } else if (key === "ArrowLeft") {
             keyboardEvent.preventDefault();
-            config.navigateSiblingByOffset(-1);
+            if (isZoomed && !keyboardEvent.shiftKey) {
+                dom.stage.scrollLeft = Math.max(0, dom.stage.scrollLeft - ARROW_PAN_STEP_PX);
+            } else {
+                config.navigateSiblingByOffset(-1);
+            }
         } else if (key === "ArrowRight") {
             keyboardEvent.preventDefault();
-            config.navigateSiblingByOffset(1);
+            if (isZoomed && !keyboardEvent.shiftKey) {
+                dom.stage.scrollLeft = dom.stage.scrollLeft + ARROW_PAN_STEP_PX;
+            } else {
+                config.navigateSiblingByOffset(1);
+            }
+        } else if (key === "ArrowUp" && isZoomed) {
+            keyboardEvent.preventDefault();
+            dom.stage.scrollTop = Math.max(0, dom.stage.scrollTop - ARROW_PAN_STEP_PX);
+        } else if (key === "ArrowDown" && isZoomed) {
+            keyboardEvent.preventDefault();
+            dom.stage.scrollTop = dom.stage.scrollTop + ARROW_PAN_STEP_PX;
         }
     });
 
@@ -840,146 +1155,171 @@ function bindViewportInteractions(config) {
 }
 
 /**
- * Builds the complete safe-DOM structure for the image viewport shell, toolbar, stage, and metadata bar.
+ * Builds the compact icon-first safe-DOM structure for the image viewport shell, toolbar, stage, and metadata bar.
  * @param {Document} documentObject DOM factory.
- * @param {{ hasOpenInWindow: boolean }} flags Optional action flags.
+ * @param {{ hasOpenInWindow: boolean, ui?: Readonly<StratomiconUiApi> | null }} options Builder flags.
  */
-function buildViewportDom(documentObject, flags) {
+function buildImageViewportDom(documentObject, options) {
+    const ui = options.ui ?? null;
     const shell = documentObject.createElement("div");
-    shell.className = "image-viewer-shell";
+    shell.className = "media-viewer-shell";
     shell.tabIndex = 0;
 
-    const toolbar = documentObject.createElement("div");
-    toolbar.className = "image-viewer-toolbar";
-    toolbar.setAttribute("role", "toolbar");
-    toolbar.setAttribute("aria-label", "Image viewer controls");
-
     const navGroup = documentObject.createElement("div");
-    navGroup.className = "image-viewer-toolbar-group";
+    navGroup.className = "media-viewer-toolbar-group";
     navGroup.hidden = true;
-    const prevButton = makeToolbarButton(documentObject, "Prev", "Previous image (Left arrow)");
-    prevButton.setAttribute("data-action", "prev");
+    const prevButton = makeIconBtn(documentObject, ui, {
+        action: "prev",
+        ariaLabel: "Previous image (Left arrow)",
+        icon: "prev",
+    });
     const siblingReadout = documentObject.createElement("span");
-    siblingReadout.className = "image-viewer-meta";
-    const nextButton = makeToolbarButton(documentObject, "Next", "Next image (Right arrow)");
-    nextButton.setAttribute("data-action", "next");
+    siblingReadout.className = "media-viewer-meta skit-tabular";
+    const nextButton = makeIconBtn(documentObject, ui, {
+        action: "next",
+        ariaLabel: "Next image (Right arrow)",
+        icon: "next",
+    });
     navGroup.append(prevButton, siblingReadout, nextButton);
 
-    const zoomGroup = documentObject.createElement("div");
-    zoomGroup.className = "image-viewer-toolbar-group";
-    const zoomOutButton = makeToolbarButton(documentObject, "-", "Zoom out (-)");
-    zoomOutButton.setAttribute("data-action", "zoom-out");
+    const centerGroup = documentObject.createElement("div");
+    centerGroup.className = "media-viewer-toolbar-group";
+    const zoomOutButton = makeIconBtn(documentObject, ui, {
+        action: "zoom-out",
+        ariaLabel: "Zoom out (-)",
+        icon: "zoom-out",
+    });
     const zoomReadout = documentObject.createElement("span");
-    zoomReadout.className = "image-viewer-zoom-readout";
+    zoomReadout.className = "media-viewer-zoom-readout skit-tabular";
     zoomReadout.textContent = "Fit";
-    const zoomInButton = makeToolbarButton(documentObject, "+", "Zoom in (+)");
-    zoomInButton.setAttribute("data-action", "zoom-in");
-    const fitButton = makeToolbarButton(documentObject, "Fit", "Fit to window (0)");
-    fitButton.setAttribute("data-action", "fit");
-    const fitWidthButton = makeToolbarButton(documentObject, "Width", "Fit width");
-    fitWidthButton.setAttribute("data-action", "fit-width");
-    const actualButton = makeToolbarButton(documentObject, "100%", "Actual size (1)");
-    actualButton.setAttribute("data-action", "actual");
-    zoomGroup.append(
+    const zoomInButton = makeIconBtn(documentObject, ui, {
+        action: "zoom-in",
+        ariaLabel: "Zoom in (+)",
+        icon: "zoom-in",
+    });
+    const fitButton = makeCompactButton(documentObject, ui, {
+        action: "fit",
+        label: "Fit",
+        pressed: true,
+        title: "Fit to window (0)",
+    });
+    const actualButton = makeCompactButton(documentObject, ui, {
+        action: "actual",
+        label: "100%",
+        pressed: false,
+        title: "Actual size (1)",
+    });
+    const rotateCwButton = makeIconBtn(documentObject, ui, {
+        action: "rotate-cw",
+        ariaLabel: "Rotate right (R)",
+        icon: "rotate-cw",
+    });
+    const resetButton = makeIconBtn(documentObject, ui, {
+        action: "reset",
+        ariaLabel: "Reset zoom and orientation",
+        icon: "reset",
+    });
+    centerGroup.append(
         zoomOutButton,
         zoomReadout,
         zoomInButton,
         fitButton,
-        fitWidthButton,
-        actualButton
-    );
-
-    const transformGroup = documentObject.createElement("div");
-    transformGroup.className = "image-viewer-toolbar-group";
-    const rotateCcwButton = makeToolbarButton(documentObject, "↺", "Rotate left (Shift+R)");
-    rotateCcwButton.setAttribute("data-action", "rotate-ccw");
-    const rotateCwButton = makeToolbarButton(documentObject, "↻", "Rotate right (R)");
-    rotateCwButton.setAttribute("data-action", "rotate-cw");
-    const flipHorizontalButton = makeToolbarButton(documentObject, "Flip H", "Flip horizontal (H)");
-    flipHorizontalButton.setAttribute("data-action", "flip-h");
-    const flipVerticalButton = makeToolbarButton(documentObject, "Flip V", "Flip vertical (V)");
-    flipVerticalButton.setAttribute("data-action", "flip-v");
-    const resetButton = makeToolbarButton(documentObject, "Reset", "Reset zoom and orientation");
-    resetButton.setAttribute("data-action", "reset");
-    transformGroup.append(
-        rotateCcwButton,
+        actualButton,
         rotateCwButton,
-        flipHorizontalButton,
-        flipVerticalButton,
         resetButton
     );
 
-    const viewGroup = documentObject.createElement("div");
-    viewGroup.className = "image-viewer-toolbar-group";
-    const backdropButton = makeToolbarButton(documentObject, "Backdrop: Theme", "Cycle backdrop (B)");
-    backdropButton.setAttribute("data-action", "backdrop");
-    const pixelatedButton = makeToolbarButton(documentObject, "Pixels", "Toggle pixelated zoom (P)");
-    pixelatedButton.setAttribute("data-action", "pixelated");
-    const infoButton = makeToolbarButton(documentObject, "Info", "Toggle metadata bar (I)");
-    infoButton.setAttribute("data-action", "info");
-    let openInWindowButton = null;
-    if (flags.hasOpenInWindow) {
-        openInWindowButton = makeToolbarButton(
-            documentObject,
-            "Open in window",
-            "Open this image in an Image viewer window"
-        );
-        openInWindowButton.setAttribute("data-action", "open-in-window");
-        viewGroup.appendChild(openInWindowButton);
-    }
-    const openExternalButton = makeToolbarButton(
-        documentObject,
-        "Open externally",
-        "Open image in default system application"
-    );
-    openExternalButton.setAttribute("data-action", "open-external");
-    viewGroup.append(backdropButton, pixelatedButton, infoButton, openExternalButton);
+    const rightControls = [];
+    const copyImageButton = makeIconBtn(documentObject, ui, {
+        action: "copy-image",
+        ariaLabel: "Copy image (Ctrl+C)",
+        icon: "copy",
+    });
+    const fullscreenButton = makeIconBtn(documentObject, ui, {
+        action: "fullscreen",
+        ariaLabel: "Fullscreen (F)",
+        icon: "fullscreen",
+        pressed: false,
+    });
+    const infoButton = makeIconBtn(documentObject, ui, {
+        action: "info",
+        ariaLabel: "Toggle metadata bar (I)",
+        icon: "info",
+        pressed: true,
+    });
+    rightControls.push(copyImageButton, fullscreenButton, infoButton);
 
-    toolbar.append(navGroup, zoomGroup, transformGroup, viewGroup);
+    let openInWindowButton = null;
+    if (options.hasOpenInWindow) {
+        openInWindowButton = makeIconBtn(documentObject, ui, {
+            action: "open-in-window",
+            ariaLabel: "Open in Media viewer window",
+            icon: "external",
+        });
+        rightControls.push(openInWindowButton);
+    }
+
+    const moreButton = makeIconBtn(documentObject, ui, {
+        action: "more",
+        ariaLabel: "More image controls",
+        icon: "more",
+    });
+    moreButton.setAttribute("aria-haspopup", "menu");
+    moreButton.setAttribute("aria-expanded", "false");
+    rightControls.push(moreButton);
+
+    const toolbar =
+        typeof ui?.components?.createToolbar === "function"
+            ? ui.components.createToolbar(documentObject, {
+                  attrs: { "aria-label": "Image viewer controls" },
+                  center: centerGroup,
+                  className: "media-viewer-toolbar",
+                  compact: true,
+                  left: navGroup,
+                  right: rightControls,
+              })
+            : createFallbackToolbar(documentObject, navGroup, centerGroup, rightControls);
 
     const statusBanner = documentObject.createElement("div");
-    statusBanner.className = "image-viewer-status";
+    statusBanner.className = "media-viewer-status";
     statusBanner.setAttribute("role", "alert");
     statusBanner.hidden = true;
 
     const stage = documentObject.createElement("div");
-    stage.className = "image-viewer-stage";
+    stage.className = "media-viewer-stage";
     stage.setAttribute("data-backdrop", "theme");
     stage.setAttribute("data-checkerboard", "false");
+    stage.setAttribute("data-zoomed", "false");
 
     const canvas = documentObject.createElement("div");
-    canvas.className = "image-viewer-canvas";
+    canvas.className = "media-viewer-canvas";
 
     const image = documentObject.createElement("img");
-    image.className = "image-viewer-img image-viewer-img-fit";
+    image.className = "media-viewer-img media-viewer-img-fit";
     image.draggable = false;
     canvas.appendChild(image);
     stage.appendChild(canvas);
 
     const metaBar = documentObject.createElement("div");
-    metaBar.className = "image-viewer-meta-bar image-viewer-meta";
+    metaBar.className = "media-viewer-meta-bar media-viewer-meta";
 
     shell.append(toolbar, statusBanner, stage, metaBar);
 
     return {
         actualButton,
-        backdropButton,
         canvas,
+        copyImageButton,
         fitButton,
-        fitWidthButton,
-        flipHorizontalButton,
-        flipVerticalButton,
+        fullscreenButton,
         image,
         infoButton,
         metaBar,
+        moreButton,
         navGroup,
         nextButton,
-        openExternalButton,
         openInWindowButton,
-        pixelatedButton,
         prevButton,
         resetButton,
-        rotateCcwButton,
         rotateCwButton,
         shell,
         siblingReadout,
@@ -993,7 +1333,174 @@ function buildViewportDom(documentObject, flags) {
 }
 
 /**
- * Returns true when a pointerdown on `stage` landed on its native vertical or horizontal scrollbar.
+ * Mounts the `More` overflow menu for image viewer secondary actions.
+ * @param {Document} documentObject DOM factory.
+ * @param {HTMLElement} container Popover host container.
+ * @param {() => void} closePopover Closes the popover.
+ * @param {{
+ *   actions: Record<string, () => void>,
+ *   isSystemFile: boolean,
+ *   state: ImageViewportState,
+ *   ui?: Readonly<StratomiconUiApi> | null,
+ * }} config Menu actions and state.
+ */
+function mountImageMoreMenu(documentObject, container, closePopover, config) {
+    const { actions, isSystemFile, state, ui = null } = config;
+    const menu = documentObject.createElement("div");
+    menu.className = "media-overflow-menu";
+    menu.setAttribute("role", "menu");
+
+    const addItem = (item) => {
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = item.active
+            ? "media-overflow-item is-active"
+            : "media-overflow-item";
+        button.setAttribute("role", "menuitem");
+        button.setAttribute("data-action", item.action);
+        if (item.disabled) {
+            button.disabled = true;
+        }
+        if (item.hidden) {
+            button.hidden = true;
+        }
+        const leading = documentObject.createElement("span");
+        leading.className = "media-overflow-item-leading";
+        leading.append(
+            createMediaIcon(documentObject, item.icon, { size: "xs", ui }),
+            documentObject.createTextNode(item.label)
+        );
+        button.appendChild(leading);
+        if (typeof item.shortcut === "string" && item.shortcut.length > 0) {
+            const kbd =
+                typeof ui?.dom?.createKbdBadge === "function"
+                    ? ui.dom.createKbdBadge(documentObject, item.shortcut)
+                    : createFallbackKbd(documentObject, item.shortcut);
+            button.appendChild(kbd);
+        }
+        button.addEventListener("click", () => {
+            closePopover();
+            item.onSelect();
+        });
+        menu.appendChild(button);
+    };
+
+    const addDivider = () => {
+        const divider = documentObject.createElement("div");
+        divider.className = "media-overflow-divider";
+        divider.setAttribute("role", "separator");
+        menu.appendChild(divider);
+    };
+
+    addItem({
+        action: "fit-width",
+        active: state.fitMode === "width",
+        icon: "cover",
+        label: "Fit width",
+        onSelect: actions.fitWidth,
+    });
+    addItem({
+        action: "rotate-ccw",
+        icon: "rotate-ccw",
+        label: "Rotate left 90°",
+        onSelect: actions.rotateCcw,
+        shortcut: "Shift+R",
+    });
+    addItem({
+        action: "flip-h",
+        active: state.flipHorizontal,
+        icon: "flip-h",
+        label: "Flip horizontal",
+        onSelect: actions.flipHorizontal,
+        shortcut: "H",
+    });
+    addItem({
+        action: "flip-v",
+        active: state.flipVertical,
+        icon: "flip-v",
+        label: "Flip vertical",
+        onSelect: actions.flipVertical,
+        shortcut: "V",
+    });
+
+    addDivider();
+
+    addItem({
+        action: "pixelated",
+        active: state.pixelated,
+        icon: "pixelated",
+        label: "Pixelated zoom",
+        onSelect: actions.togglePixelated,
+        shortcut: "P",
+    });
+    addItem({
+        action: "backdrop",
+        active: state.backdrop !== "theme",
+        icon: "backdrop",
+        label: `Backdrop: ${BACKDROP_LABELS[state.backdrop] ?? "Theme"}`,
+        onSelect: actions.cycleBackdrop,
+        shortcut: "B",
+    });
+
+    addDivider();
+
+    addItem({
+        action: "open-external",
+        disabled: isSystemFile,
+        hidden: isSystemFile,
+        icon: "external",
+        label: "Open externally",
+        onSelect: actions.openExternal,
+    });
+    addItem({
+        action: "reveal",
+        disabled: isSystemFile,
+        hidden: isSystemFile,
+        icon: "folder",
+        label: "Reveal in explorer",
+        onSelect: actions.revealInExplorer,
+    });
+
+    container.replaceChildren(menu);
+}
+
+/**
+ * Fallback `<kbd>` element when `context.ui.dom` is unavailable.
+ * @param {Document} documentObject DOM factory.
+ * @param {string} label Key label.
+ * @returns {HTMLElement}
+ */
+function createFallbackKbd(documentObject, label) {
+    const kbd = documentObject.createElement("kbd");
+    kbd.className = "skit-kbd";
+    kbd.textContent = label;
+    return kbd;
+}
+
+/**
+ * Fallback toolbar wrapper when `context.ui.components.createToolbar` is unavailable.
+ * @param {Document} documentObject DOM factory.
+ * @param {HTMLElement} left Left group.
+ * @param {HTMLElement} center Center group.
+ * @param {Array<HTMLElement>} right Right controls.
+ * @returns {HTMLDivElement}
+ */
+function createFallbackToolbar(documentObject, left, center, right) {
+    const toolbar = documentObject.createElement("div");
+    toolbar.className = "media-viewer-toolbar";
+    toolbar.setAttribute("role", "toolbar");
+    toolbar.setAttribute("aria-label", "Image viewer controls");
+    const rightGroup = documentObject.createElement("div");
+    rightGroup.className = "media-viewer-toolbar-group";
+    for (const child of right) {
+        rightGroup.appendChild(child);
+    }
+    toolbar.append(left, center, rightGroup);
+    return toolbar;
+}
+
+/**
+ * Returns true when a pointerdown on `stage` landed on its native scrollbar.
  * @param {HTMLElement} stage Scrollable stage element.
  * @param {PointerEvent} pointerEvent Pointer event.
  * @returns {boolean}
@@ -1011,52 +1518,73 @@ function isPointerOnStageScrollbar(stage, pointerEvent) {
 }
 
 /**
- * Creates one compact Sentence-case toolbar button.
+ * Builds a compact text button via `context.ui.components.createButton` or fallback.
  * @param {Document} documentObject DOM factory.
- * @param {string} label Visible button label.
- * @param {string} title Accessible title tooltip.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ action: string, label: string, pressed?: boolean, title: string }} config Button config.
  * @returns {HTMLButtonElement}
  */
-function makeToolbarButton(documentObject, label, title) {
+function makeCompactButton(documentObject, ui, config) {
+    if (typeof ui?.components?.createButton === "function") {
+        return ui.components.createButton(documentObject, {
+            ariaLabel: config.title,
+            attrs: { "data-action": config.action },
+            className: "media-viewer-btn",
+            label: config.label,
+            pressed: config.pressed,
+            size: "xs",
+            title: config.title,
+            variant: "ghost",
+        });
+    }
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = "btn btn-xs image-viewer-btn";
-    button.textContent = label;
-    button.title = title;
-    button.setAttribute("aria-label", title);
+    button.className = "btn btn-xs btn-ghost media-viewer-btn";
+    button.textContent = config.label;
+    button.title = config.title;
+    button.setAttribute("data-action", config.action);
+    button.setAttribute("aria-label", config.title);
+    if (typeof config.pressed === "boolean") {
+        button.setAttribute("aria-pressed", String(config.pressed));
+    }
+    return button;
+}
+
+/**
+ * Builds a monochrome icon button via `context.ui.components.createIconButton` or fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ action: string, ariaLabel: string, icon: string, pressed?: boolean }} config Icon button config.
+ * @returns {HTMLButtonElement}
+ */
+function makeIconBtn(documentObject, ui, config) {
+    const iconNode = createMediaIcon(documentObject, config.icon, { size: "sm", ui });
+    if (typeof ui?.components?.createIconButton === "function") {
+        return ui.components.createIconButton(documentObject, {
+            ariaLabel: config.ariaLabel,
+            attrs: { "data-action": config.action },
+            icon: iconNode,
+            pressed: config.pressed,
+            size: "sm",
+            title: config.ariaLabel,
+        });
+    }
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "skit-icon-btn skit-icon-btn-sm";
+    button.setAttribute("data-action", config.action);
+    button.setAttribute("aria-label", config.ariaLabel);
+    button.title = config.ariaLabel;
+    if (typeof config.pressed === "boolean") {
+        button.setAttribute("aria-pressed", String(config.pressed));
+    }
+    button.appendChild(iconNode);
     return button;
 }
 
 /**
  * Normalizes a partial vault or host-granted system image descriptor.
- * @param {{
- *   canNavigateSiblings?: boolean,
- *   displayPath?: string,
- *   fileName?: string,
- *   fileUrl?: string | null,
- *   grantToken?: string | null,
- *   mimeType?: string,
- *   readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
- *   relativePath: string,
- *   siblingCount?: number,
- *   siblingIndex?: number,
- *   sizeBytes?: number,
- *   sourceKind?: "vault" | "system",
- * } | null | undefined} file Candidate file metadata.
- * @returns {{
- *   canNavigateSiblings: boolean,
- *   displayPath: string,
- *   fileName: string,
- *   fileUrl: string | null,
- *   grantToken: string | null,
- *   mimeType: string,
- *   readBase64: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
- *   relativePath: string,
- *   siblingCount: number,
- *   siblingIndex: number,
- *   sizeBytes: number,
- *   sourceKind: "vault" | "system",
- * }}
+ * @param {any} file Candidate file metadata.
  */
 function normalizeFileDescriptor(file) {
     const sourceKind = file?.sourceKind === "system" ? "system" : "vault";
@@ -1074,14 +1602,12 @@ function normalizeFileDescriptor(file) {
             ? file.sizeBytes
             : 0;
     const siblingCount =
-        Number.isInteger(file?.siblingCount) && /** @type {number} */ (file?.siblingCount) >= 1
-            ? /** @type {number} */ (file?.siblingCount)
-            : 1;
+        Number.isInteger(file?.siblingCount) && file.siblingCount >= 1 ? file.siblingCount : 1;
     const siblingIndex =
         Number.isInteger(file?.siblingIndex) &&
-        /** @type {number} */ (file?.siblingIndex) >= 0 &&
-        /** @type {number} */ (file?.siblingIndex) < siblingCount
-            ? /** @type {number} */ (file?.siblingIndex)
+        file.siblingIndex >= 0 &&
+        file.siblingIndex < siblingCount
+            ? file.siblingIndex
             : 0;
     return {
         canNavigateSiblings: Boolean(file?.canNavigateSiblings),

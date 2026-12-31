@@ -15,6 +15,7 @@ use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+use stratomicon_library::{is_taggable_media_path, is_xmp_sidecar_path};
 
 use crate::error::CoreError;
 use crate::fs_util::{
@@ -25,7 +26,7 @@ use crate::index_health::{
     DirtyLedgerScope, IndexHealthSnapshot, IndexHealthStatus, INDEX_RECOVERY_LEDGER_FILE_NAME,
     MAX_RECOVERY_LEDGER_BYTES, MAX_RECOVERY_LEDGER_ENTRIES,
 };
-use crate::runtime::{RelativeFolderPath, RelativeNomPath};
+use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
 
 use super::schema::ensure_safe_internal_metadata_dir;
 
@@ -842,14 +843,18 @@ fn parse_safe_folder_prefix_set(value: &Value) -> Option<BTreeSet<String>> {
     Some(entries)
 }
 
-/// Validates a JSON array of exact canonical vault-relative `.nom` file paths.
+/// Validates a JSON array of exact canonical indexed vault paths (`.nom`, taggable media, or
+/// companion `.xmp` sidecars).
 fn parse_safe_nom_path_set(value: &Value) -> Option<BTreeSet<String>> {
     let array = value.as_array()?;
     let mut entries = BTreeSet::new();
     for item in array {
         let text = item.as_str()?;
-        let parsed = RelativeNomPath::parse(text).ok()?;
-        if parsed.as_str() != text {
+        let valid_nom = RelativeNomPath::parse(text).is_ok_and(|parsed| parsed.as_str() == text);
+        let valid_media_or_sidecar = !valid_nom
+            && (is_taggable_media_path(text) || is_xmp_sidecar_path(text))
+            && RelativeVaultPath::parse(text).is_ok_and(|parsed| parsed.as_str() == text);
+        if !valid_nom && !valid_media_or_sidecar {
             return None;
         }
         entries.insert(text.to_owned());

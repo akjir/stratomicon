@@ -231,6 +231,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         /** @type {(() => void) | null} */
         remeasureAutoHeight: null,
         stateDirty: false,
+        stateSaveDebounceMs: STATE_SAVE_DEBOUNCE_MS,
         /** @type {ReturnType<typeof setTimeout> | null} */
         stateSaveTimerId: null,
         /** @type {(() => void) | null} */
@@ -463,7 +464,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             reportPluginError,
             rootElement,
             sendRpcRequest,
-            stateSaveDebounceMs: STATE_SAVE_DEBOUNCE_MS,
+            stateSaveDebounceMs: runtime.stateSaveDebounceMs,
             windowObject,
         });
 
@@ -1374,6 +1375,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 ? initPayload.plugin.id
                 : "plugin";
         runtime.activeVaultEpoch = Number.isFinite(initPayload.vaultEpoch) ? initPayload.vaultEpoch : 0;
+        if (
+            typeof initPayload.stateSaveDebounceMs === "number" &&
+            Number.isFinite(initPayload.stateSaveDebounceMs) &&
+            initPayload.stateSaveDebounceMs >= 0
+        ) {
+            runtime.stateSaveDebounceMs = initPayload.stateSaveDebounceMs;
+        }
         if (initPayload.initialClipboardInfo && typeof initPayload.initialClipboardInfo === "object") {
             runtime.activeClipboardInfo = Object.freeze({ ...initPayload.initialClipboardInfo });
         }
@@ -1483,7 +1491,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             slotActionHandlers,
             slotActivateHandlers,
             stateProviders,
-            stateSaveDebounceMs: STATE_SAVE_DEBOUNCE_MS,
+            stateSaveDebounceMs: runtime.stateSaveDebounceMs,
             windowObject,
             windowOpenEntityHandlers,
             windowOpenLinkHandlers,

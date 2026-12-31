@@ -167,7 +167,7 @@
   <rect x="934" y="204" width="16" height="14" rx="3" fill="#2260c4" />
   <text x="956" y="215" class="label-dark-muted">--accent       #2260c4</text>
 
-  <text x="676" y="253" class="label-muted">Overlays: polarity-aware --backdrop &amp; --scrim tokens; consistent :focus-visible rings.</text>
+  <text x="676" y="253" class="label-muted">Overlays: --backdrop &amp; --scrim (0 blur); :focus-visible; STRAT-UI-017..019 UX.</text>
   <text x="676" y="269" class="label-muted">Rule: Plugins use Tier 2 CSS vars or readThemeSnapshot(); zero hardcoded UI hex colors.</text>
 
   <!-- Card 2: context.ui 7 Namespaces -->
@@ -177,16 +177,16 @@
   <!-- Row 1 -->
   <rect x="676" y="332" width="234" height="36" rx="5" class="ns-tile" />
   <text x="688" y="348" class="mono">components</text>
-  <text x="688" y="362" class="label-muted">21 .skit-* (ConfigForm, VList/VGrid)</text>
+  <text x="688" y="362" class="label-muted">25 .skit-* (Search, KV, Chips, VGrid)</text>
 
   <rect x="922" y="332" width="234" height="36" rx="5" class="ns-tile" />
   <text x="934" y="348" class="mono">theme</text>
-  <text x="934" y="362" class="label-muted">UI_TOKENS, UI_Z_INDEX, scopes</text>
+  <text x="934" y="362" class="label-muted">30 UI_TOKENS, UI_Z_INDEX, scopes</text>
 
   <!-- Row 2 -->
   <rect x="676" y="376" width="234" height="36" rx="5" class="ns-tile" />
   <text x="688" y="392" class="mono-green">dom</text>
-  <text x="688" y="406" class="label-muted">Safe builders &amp; SVG (0 innerHTML)</text>
+  <text x="688" y="406" class="label-muted">16 safe DOM, lifecycle &amp; SVG helpers</text>
 
   <rect x="922" y="376" width="234" height="36" rx="5" class="ns-tile" />
   <text x="934" y="392" class="mono-green">overlays</text>

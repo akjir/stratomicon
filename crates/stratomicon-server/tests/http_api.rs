@@ -4999,4 +4999,427 @@ mod tests {
 
         let _ = fs::remove_dir_all(&workspace);
     }
+
+    #[tokio::test]
+    async fn raw_vault_video_streams_over_32_mib_and_honors_last_modified_if_range_206() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::time::Duration;
+
+        use stratomicon_core::MAX_VAULT_BINARY_BYTES;
+
+        let workspace = unique_temp_dir("large-video-stream");
+        let vault_dir = workspace.join("vault");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+
+        // Create a 33 MiB sparse video (> 32 MiB MAX_VAULT_BINARY_BYTES) with distinct head/tail bytes.
+        let large_size: u64 = u64::try_from(MAX_VAULT_BINARY_BYTES).expect("fits") + 1024 * 1024;
+        let video_path = vault_dir.join("movie.mp4");
+        {
+            let mut file = fs::File::create(&video_path).expect("create sparse mp4");
+            file.set_len(large_size).expect("set sparse length");
+            file.seek(SeekFrom::Start(0)).expect("seek head");
+            file.write_all(b"\x00\x00\x00\x18ftypmp42HEAD")
+                .expect("write head");
+            file.seek(SeekFrom::Start(large_size - 8))
+                .expect("seek tail");
+            file.write_all(b"TAILEND!").expect("write tail");
+            let aged_mtime = SystemTime::now() - Duration::from_secs(10);
+            file.set_modified(aged_mtime)
+                .expect("age video mtime >= 1s");
+        }
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_settings_path(&workspace.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings");
+        state
+            .open_vault(Some(vault_dir.to_str().expect("utf8")), false)
+            .expect("open vault");
+        let router = build_router(state);
+
+        // 1. HEAD exposes Last-Modified IMF-fixdate, exact Content-Length > 32 MiB, and video/mp4 MIME.
+        let (head_status, head_headers, head_body) = send_raw(
+            &router,
+            Method::HEAD,
+            "/api/files/raw/movie.mp4",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(head_status, StatusCode::OK);
+        assert_eq!(head_body.as_slice(), b"");
+        assert_eq!(
+            head_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            head_headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(large_size.to_string().as_str())
+        );
+        let last_modified = head_headers
+            .get(header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .expect("HEAD /api/files/raw/* must emit Last-Modified")
+            .to_owned();
+        assert!(
+            last_modified.ends_with(" GMT"),
+            "Last-Modified must be RFC 9110 IMF-fixdate: `{last_modified}`"
+        );
+
+        // 2. Ranged seek with matching aged HTTP-date If-Range returns 206 Partial Content!
+        let tail_start = large_size - 8;
+        let tail_end = large_size - 1;
+        let range_value = format!("bytes={tail_start}-{tail_end}");
+        let (seek_status, seek_headers, seek_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/files/raw/movie.mp4",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("if-range", last_modified.as_str()),
+                ("range", range_value.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(seek_status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(seek_body.as_slice(), b"TAILEND!");
+        assert_eq!(
+            seek_headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("bytes {tail_start}-{tail_end}/{large_size}").as_str())
+        );
+        assert_eq!(
+            seek_headers
+                .get(header::LAST_MODIFIED)
+                .and_then(|value| value.to_str().ok()),
+            Some(last_modified.as_str())
+        );
+
+        // 3. Unranged GET /api/files/raw/movie.mp4 streams > 32 MiB as 200 OK without hitting 413!
+        let full_request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/files/raw/movie.mp4")
+            .header(header::HOST, "127.0.0.1:3847")
+            .body(Body::empty())
+            .expect("build full streaming request");
+        let full_response = router
+            .clone()
+            .oneshot(full_request)
+            .await
+            .expect("streaming response");
+        assert_eq!(full_response.status(), StatusCode::OK);
+        assert_eq!(
+            full_response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(large_size.to_string().as_str())
+        );
+        assert_eq!(
+            full_response
+                .headers()
+                .get(header::LAST_MODIFIED)
+                .and_then(|value| value.to_str().ok()),
+            Some(last_modified.as_str())
+        );
+        let mut body_stream = full_response.into_body();
+        let mut streamed_total: u64 = 0;
+        let mut first_16 = Vec::new();
+        let mut trailing_8 = Vec::new();
+        while let Some(frame_result) = body_stream.frame().await {
+            let frame = frame_result.expect("stream frame must not fail");
+            if let Ok(chunk) = frame.into_data() {
+                if first_16.len() < 16 {
+                    let take = (16 - first_16.len()).min(chunk.len());
+                    first_16.extend_from_slice(&chunk[..take]);
+                }
+                if chunk.len() >= 8 {
+                    trailing_8.clear();
+                    trailing_8.extend_from_slice(&chunk[chunk.len() - 8..]);
+                } else {
+                    trailing_8.extend_from_slice(&chunk);
+                    if trailing_8.len() > 8 {
+                        let excess = trailing_8.len() - 8;
+                        trailing_8.drain(..excess);
+                    }
+                }
+                streamed_total =
+                    streamed_total.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+            }
+        }
+        assert_eq!(streamed_total, large_size);
+        assert_eq!(first_16.as_slice(), b"\x00\x00\x00\x18ftypmp42HEAD");
+        assert_eq!(trailing_8.as_slice(), b"TAILEND!");
+
+        // 4. Freshly modified file (age < 1s) fails RFC 9110 >=1s If-Range guard and returns 200 OK.
+        let fresh_path = vault_dir.join("fresh.bin");
+        fs::write(&fresh_path, b"0123456789abcdef").expect("write fresh file");
+        let (fresh_head_status, fresh_head_headers, _) = send_raw(
+            &router,
+            Method::HEAD,
+            "/api/files/raw/fresh.bin",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(fresh_head_status, StatusCode::OK);
+        let fresh_lm = fresh_head_headers
+            .get(header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .expect("fresh Last-Modified")
+            .to_owned();
+        let (fresh_status, _, fresh_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/files/raw/fresh.bin",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("if-range", fresh_lm.as_str()),
+                ("range", "bytes=0-3"),
+            ],
+        )
+        .await;
+        assert_eq!(fresh_status, StatusCode::OK);
+        assert_eq!(fresh_body.as_slice(), b"0123456789abcdef");
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn server_http_and_mcp_emit_sanitized_diagnostic_logs_with_zero_secret_leakage() {
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+        use stratomicon_server::{
+            handle_mcp_value, run_stdio_loop, McpOutcome, MAX_MCP_MESSAGE_BYTES,
+            MAX_SSE_CONNECTIONS, MCP_PROTOCOL_VERSION,
+        };
+        use tokio::io::BufReader;
+
+        let secret_token = "ultra-secret-bearer-token-99887766";
+        let wrong_token = "attacker-wrong-token-11223344";
+        let state = ServerState::new(RuntimeMode::LocalVault)
+            .with_auth_token(Some(secret_token.to_owned()));
+        let logging_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: Value::Bool(true),
+            })
+            .expect("enable logging");
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope,
+                value: Value::String("debug".to_owned()),
+            })
+            .expect("set debug log level");
+
+        let router = build_router(state.clone());
+
+        // 1. 421 host denied.
+        let (host_status, _) = send_json(
+            &router,
+            Method::GET,
+            "/health",
+            None,
+            &[("host", "evil.example.com:3847")],
+        )
+        .await;
+        assert_eq!(host_status, StatusCode::MISDIRECTED_REQUEST);
+
+        // 2. 403 origin denied.
+        let (origin_status, _) = send_json(
+            &router,
+            Method::GET,
+            "/health",
+            None,
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("origin", "https://evil.example.com"),
+            ],
+        )
+        .await;
+        assert_eq!(origin_status, StatusCode::FORBIDDEN);
+
+        // 3. 401 auth denied (both missing and wrong bearer token).
+        let (auth_status, _) = send_json(
+            &router,
+            Method::GET,
+            "/api/runtime/status",
+            None,
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("authorization", &format!("Bearer {wrong_token}")),
+            ],
+        )
+        .await;
+        assert_eq!(auth_status, StatusCode::UNAUTHORIZED);
+
+        // 4. 5xx server error (501 external open unsupported on a resolved file? Use /api/events 503 cap!).
+        let mut active_streams = Vec::with_capacity(MAX_SSE_CONNECTIONS);
+        for _ in 0..MAX_SSE_CONNECTIONS {
+            let sse_req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/events")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::AUTHORIZATION, format!("Bearer {secret_token}"))
+                .body(Body::empty())
+                .expect("build sse req");
+            let resp = router.clone().oneshot(sse_req).await.expect("sse resp");
+            assert_eq!(resp.status(), StatusCode::OK);
+            active_streams.push(resp);
+        }
+        let (cap_status, _) = send_json(
+            &router,
+            Method::GET,
+            "/api/events",
+            None,
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("authorization", &format!("Bearer {secret_token}")),
+            ],
+        )
+        .await;
+        assert_eq!(cap_status, StatusCode::SERVICE_UNAVAILABLE);
+        drop(active_streams);
+
+        // 5. MCP HTTP rejected header (415 unsupported media type) + stdio oversized frame.
+        let (mcp_415_status, _, _) = send_raw(
+            &router,
+            Method::POST,
+            "/mcp",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("authorization", &format!("Bearer {secret_token}")),
+                ("content-type", "text/plain"),
+            ],
+        )
+        .await;
+        assert_eq!(mcp_415_status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let mut oversized_stdio = vec![b'z'; MAX_MCP_MESSAGE_BYTES + 16];
+        oversized_stdio.push(b'\n');
+        let mut stdio_out = Vec::new();
+        run_stdio_loop(
+            &state,
+            BufReader::new(oversized_stdio.as_slice()),
+            &mut stdio_out,
+        )
+        .await
+        .expect("stdio oversized frame handled");
+
+        // 6. MCP tool calls: unknown tool, failed tool (isError: true), and successful tool (Debug).
+        let mcp_meta = json!({
+            "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": { "name": "log-test", "version": "1.0.0" }
+        });
+        let unknown_outcome = handle_mcp_value(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "nonexistent_tool", "arguments": {}, "_meta": &mcp_meta }
+            }),
+        );
+        assert!(matches!(unknown_outcome, McpOutcome::Response { .. }));
+
+        let failed_outcome = handle_mcp_value(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_entity",
+                    "arguments": { "entityId": "secret-arg-value-xyz" },
+                    "_meta": &mcp_meta
+                }
+            }),
+        );
+        assert!(matches!(failed_outcome, McpOutcome::Response { .. }));
+
+        let ok_outcome = handle_mcp_value(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_runtime_status",
+                    "arguments": {},
+                    "_meta": &mcp_meta
+                }
+            }),
+        );
+        assert!(matches!(ok_outcome, McpOutcome::Response { .. }));
+
+        let logs = state.core().get_logs().expect("read diagnostic logs");
+        for expected_event in [
+            "server.http.host_denied",
+            "server.http.origin_denied",
+            "server.http.auth_denied",
+            "server.sse.limit_exceeded",
+            "server.http.server_error",
+            "mcp.request.rejected",
+            "mcp.tool.not_found",
+            "mcp.tool.failed",
+            "mcp.tool.called",
+        ] {
+            assert!(
+                logs.lines
+                    .iter()
+                    .any(|line| line.event.as_deref() == Some(expected_event)),
+                "expected diagnostic event `{expected_event}` in logs: {:?}",
+                logs.lines
+                    .iter()
+                    .map(|line| (
+                        line.level,
+                        line.source_label.as_deref(),
+                        line.event.as_deref()
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            logs.lines.iter().any(|line| {
+                line.event.as_deref() == Some("mcp.tool.failed")
+                    && line.level == Some("warn")
+                    && line.fields.get("tool").map(String::as_str) == Some("get_entity")
+                    && line.fields.contains_key("error_code")
+                    && line.fields.contains_key("duration_ms")
+            }),
+            "mcp.tool.failed must record tool, error_code, and duration_ms"
+        );
+        assert!(
+            logs.lines.iter().any(|line| {
+                line.event.as_deref() == Some("mcp.tool.called")
+                    && line.level == Some("debug")
+                    && line.fields.get("tool").map(String::as_str) == Some("get_runtime_status")
+            }),
+            "mcp.tool.called must log at debug with tool name"
+        );
+        for line in &logs.lines {
+            assert!(
+                !line.text.contains(secret_token)
+                    && !line.text.contains(wrong_token)
+                    && !line.text.contains("secret-arg-value-xyz"),
+                "diagnostic logs must never leak bearer tokens or raw tool arguments: {}",
+                line.text
+            );
+        }
+    }
 }

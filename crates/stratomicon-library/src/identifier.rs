@@ -300,34 +300,34 @@ mod tests {
         assert!(is_valid_lowercase_identifier("blocks-outline"));
         assert!(!is_valid_lowercase_identifier("0invalid"));
         assert!(!is_valid_lowercase_identifier("_invalid"));
-        assert!(!is_valid_lowercase_identifier("app-images::image"));
+        assert!(!is_valid_lowercase_identifier("app-media::image"));
 
         assert!(is_valid_lowercase_directive("document"));
-        assert!(is_valid_lowercase_directive("app-images::image"));
+        assert!(is_valid_lowercase_directive("app-media::image"));
         assert!(is_valid_lowercase_directive("acme-ext::item_ref"));
-        assert!(!is_valid_lowercase_directive("app-images:image"));
-        assert!(!is_valid_lowercase_directive("app-images::"));
+        assert!(!is_valid_lowercase_directive("app-media:image"));
+        assert!(!is_valid_lowercase_directive("app-media::"));
         assert!(!is_valid_lowercase_directive("::image"));
-        assert!(!is_valid_lowercase_directive("app-images::0bad"));
-        assert!(!is_valid_lowercase_directive("app-images::a::b"));
+        assert!(!is_valid_lowercase_directive("app-media::0bad"));
+        assert!(!is_valid_lowercase_directive("app-media::a::b"));
         assert!(!is_valid_lowercase_directive("App::image"));
 
         assert!(is_validly_prefixed_directive(
-            "app-images::image",
-            "app-images"
+            "app-media::image",
+            "app-media"
         ));
         assert!(is_validly_prefixed_directive(
             "acme-ext::item_ref",
             "acme-ext"
         ));
         assert!(!is_validly_prefixed_directive(
-            "app-images_image",
-            "app-images"
+            "app-media_image",
+            "app-media"
         ));
-        assert!(!is_validly_prefixed_directive("app-images::", "app-images"));
+        assert!(!is_validly_prefixed_directive("app-media::", "app-media"));
         assert!(!is_validly_prefixed_directive(
-            "app-images::0bad",
-            "app-images"
+            "app-media::0bad",
+            "app-media"
         ));
         assert!(!is_validly_prefixed_directive("core::doc", "core"));
         assert!(!is_validly_prefixed_directive("acme-ext::card", "acme"));

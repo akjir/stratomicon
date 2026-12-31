@@ -17,6 +17,7 @@ const MAX_SYNC_INTERVAL_SECONDS = 86_400;
 const MAX_TOMBSTONE_RETENTION_DAYS = 3_650;
 const MIN_SYNC_INTERVAL_SECONDS = 30;
 const MIN_TOMBSTONE_RETENTION_DAYS = 1;
+const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const TOMBSTONE_RETENTION_SETTINGS_KEY = "tombstone_retention_days";
 
 /**
@@ -27,6 +28,7 @@ const TOMBSTONE_RETENTION_SETTINGS_KEY = "tombstone_retention_days";
  *   getStatus: () => SyncStatus | null,
  *   getVaultEpoch: () => number,
  *   isDisposed: () => boolean,
+ *   log?: ShellPluginContext["log"] | null,
  *   onOpenConflicts: () => void,
  *   onRefreshAll: () => Promise<void>,
  *   onTriggerSync: () => Promise<SyncCycleSummary | null>,
@@ -50,6 +52,7 @@ export function createSyncSettingsViewController(options) {
         getStatus,
         getVaultEpoch,
         isDisposed,
+        log = null,
         onOpenConflicts,
         onRefreshAll,
         onTriggerSync,
@@ -325,6 +328,11 @@ export function createSyncSettingsViewController(options) {
                 getVaultEpoch() === capturedEpoch &&
                 currentSaveGeneration === saveGeneration
             ) {
+                emitSyncLog(log, "warn", "sync.config_save_failed", {
+                    code: extractSafeSyncErrorCode(error),
+                    enabled: request.enabled,
+                    syncMode: request.syncMode,
+                });
                 const message = formatSyncError(error, "Unable to save WebDAV sync settings.");
                 showFeedbackBanner(message, "danger");
             }
@@ -372,6 +380,10 @@ export function createSyncSettingsViewController(options) {
                     "success"
                 );
             } else {
+                emitSyncLog(log, "warn", "sync.connection_test_failed", {
+                    code: extractSafeSyncErrorCode({ code: outcome.errorCode }),
+                    httpStatus: outcome.httpStatus ?? null,
+                });
                 showFeedbackBanner(
                     outcome.message || "WebDAV connection test failed.",
                     "danger"
@@ -379,6 +391,10 @@ export function createSyncSettingsViewController(options) {
             }
         } catch (error) {
             if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
+                emitSyncLog(log, "warn", "sync.connection_test_failed", {
+                    code: extractSafeSyncErrorCode(error),
+                    httpStatus: null,
+                });
                 showFeedbackBanner(formatSyncError(error, "Connection test failed."), "danger");
             }
         } finally {
@@ -474,6 +490,9 @@ export function createSyncSettingsViewController(options) {
                 getVaultEpoch() === capturedEpoch &&
                 currentSaveGeneration === retentionSaveGeneration
             ) {
+                emitSyncLog(log, "warn", "sync.retention_save_failed", {
+                    code: extractSafeSyncErrorCode(error),
+                });
                 const message = formatSyncError(error, "Unable to save tombstone retention.");
                 showFeedbackBanner(message, "danger");
                 shell.notify(message, "error");
@@ -929,6 +948,38 @@ function createSettingsScopeBadge(documentObject, bucket, label) {
     badge.setAttribute("data-settings-scope-badge", bucket);
     badge.textContent = label;
     return badge;
+}
+
+/**
+ * Emits a secret-free structured plugin log entry when the host log bridge is available.
+ * @param {ShellPluginContext["log"] | null | undefined} log Optional plugin log API.
+ * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {string} event Structured event name.
+ * @param {Record<string, boolean | number | string | null>} fields Sanitized scalar metadata.
+ */
+function emitSyncLog(log, level, event, fields) {
+    const sink = log?.[level];
+    if (typeof sink === "function") {
+        void Promise.resolve(sink.call(log, event, fields)).catch(() => {});
+    }
+}
+
+/**
+ * Extracts a sanitized machine-readable error code without leaking credentials or raw messages.
+ * @param {unknown} error Caught error object.
+ * @returns {string}
+ */
+function extractSafeSyncErrorCode(error) {
+    if (error && typeof error === "object") {
+        const rawCode = /** @type {{ code?: unknown }} */ (error).code;
+        if (typeof rawCode === "string") {
+            const trimmed = rawCode.trim();
+            if (SAFE_ERROR_CODE_PATTERN.test(trimmed)) {
+                return trimmed;
+            }
+        }
+    }
+    return "unknown_error";
 }
 
 function normalizeRetentionDays(rawValue) {

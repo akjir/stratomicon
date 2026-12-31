@@ -38,6 +38,16 @@ mod tests {
         WasmPluginInfo, WasmSandboxLimits,
     };
 
+    const NON_DOC_CORE_PLUGINS: [&str; 7] = [
+        "app-gallery",
+        "app-graph",
+        "app-log",
+        "app-media",
+        "app-pdf",
+        "app-sync",
+        "app-table",
+    ];
+
     static SIM_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn repo_core_plugins_dir() -> PathBuf {
@@ -182,10 +192,18 @@ mod tests {
             SyncSimulator::new(temp.path(), utc(initial)).expect("create simulator");
         let plugins_dir = repo_core_plugins_dir();
         simulator
-            .add_device(DeviceConfig::new("vault-a").with_core_plugins_dir(&plugins_dir))
+            .add_device(
+                DeviceConfig::new("vault-a")
+                    .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
+            )
             .expect("add vault-a");
         simulator
-            .add_device(DeviceConfig::new("vault-b").with_core_plugins_dir(&plugins_dir))
+            .add_device(
+                DeviceConfig::new("vault-b")
+                    .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
+            )
             .expect("add vault-b");
         (temp, simulator)
     }
@@ -307,6 +325,7 @@ mod tests {
             .add_device(
                 DeviceConfig::new("vault-a")
                     .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS)
                     .with_sync_config(strict_cfg),
             )
             .expect("add strict A");
@@ -314,6 +333,7 @@ mod tests {
             .add_device(
                 DeviceConfig::new("vault-b")
                     .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS)
                     .with_sync_config(strict_cfg),
             )
             .expect("add strict B");
@@ -656,21 +676,24 @@ mod tests {
             .add_device(
                 DeviceConfig::new("vault-a")
                     .with_clock_skew(0)
-                    .with_core_plugins_dir(&plugins_dir),
+                    .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
             )
             .expect("add vault-a");
         simulator
             .add_device(
                 DeviceConfig::new("vault-b")
                     .with_clock_skew(-7_200)
-                    .with_core_plugins_dir(&plugins_dir),
+                    .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
             )
             .expect("add vault-b (-2h skew)");
         simulator
             .add_device(
                 DeviceConfig::new("vault-c")
                     .with_clock_skew(7_200)
-                    .with_core_plugins_dir(&plugins_dir),
+                    .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
             )
             .expect("add vault-c (+2h skew)");
 
@@ -2501,13 +2524,17 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
 
         simulator
             .add_device_with_wasm_engine(
-                DeviceConfig::new("vault-a").with_core_plugins_dir(&plugins_dir),
+                DeviceConfig::new("vault-a")
+                    .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
                 Arc::clone(&wasm_engine),
             )
             .expect("add vault-a");
         simulator
             .add_device_with_wasm_engine(
-                DeviceConfig::new("vault-b").with_core_plugins_dir(&plugins_dir),
+                DeviceConfig::new("vault-b")
+                    .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
                 wasm_engine,
             )
             .expect("add vault-b");
@@ -3388,6 +3415,7 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
                 .add_device(
                     DeviceConfig::new(id)
                         .with_core_plugins_dir(&plugins_dir)
+                        .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS)
                         .with_tombstone_retention_days(30),
                 )
                 .expect("add device");
@@ -4078,7 +4106,9 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
         for id in ["vault-a", "vault-b"] {
             simulator
                 .add_device_with_wasm_engine(
-                    DeviceConfig::new(id).with_core_plugins_dir(&plugins_dir),
+                    DeviceConfig::new(id)
+                        .with_core_plugins_dir(&plugins_dir)
+                        .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS),
                     Arc::clone(&wasm_engine),
                 )
                 .expect("add device");

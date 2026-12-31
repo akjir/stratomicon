@@ -1720,9 +1720,20 @@ test("sandbox host enforces focus validation, error truncation/rate-limit, ribbo
         frameWin1.dispatchEvent("error", { message: `${i}:${longMsg}` });
     }
     await settleSandboxMessages(25);
-    assert.equal(warnLogs.length, 20, "plugin:error logging must be rate-limited to 20/sec");
+    const runtimeErrorWarns = warnLogs.filter(
+        (entry) => entry.event === "plugin_sandbox.runtime_error"
+    );
+    const securityDeniedWarns = warnLogs.filter(
+        (entry) => entry.event === "plugin_sandbox.security_denied"
+    );
+    assert.equal(runtimeErrorWarns.length, 20, "plugin:error logging must be rate-limited to 20/sec");
+    assert.equal(
+        securityDeniedWarns.length,
+        2,
+        "rejected sandbox:focus calls must emit structured metadata-only security warnings"
+    );
     assert.ok(
-        warnLogs.every((entry) => entry.message.length <= 512),
+        runtimeErrorWarns.every((entry) => entry.message.length <= 512),
         "plugin:error messages must be truncated to <= 512 chars"
     );
 

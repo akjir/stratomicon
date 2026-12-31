@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { subscribeHttpCoreEvents } from "../../frontend/transport/http_sse.js";
 import {
     TransportError,
     createHttpTransport,
@@ -20,6 +21,7 @@ import {
     normalizeNomFile,
 } from "../../frontend/transport/norm_nom.js";
 import { normalizeIndexStats } from "../../frontend/transport/normalizers.js";
+import { subscribeTauriCoreEvents } from "../../frontend/transport/tauri_events.js";
 import {
     MAX_IDENTIFIER_BYTES,
     MAX_INLINE_SPANS,
@@ -1889,9 +1891,9 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     assert.ok(appBaseFiles.includes("views.js"));
     assert.ok(appBaseFiles.includes("workspace_model.js"));
 
-    const appImagesDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-images", "ui");
-    const appImagesFiles = fs
-        .readdirSync(appImagesDirectory)
+    const appMediaDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-media", "ui");
+    const appMediaFiles = fs
+        .readdirSync(appMediaDirectory)
         .filter((fileName) => fileName.endsWith(".js"));
     const appGalleryDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-gallery", "ui");
     const appGalleryFiles = fs
@@ -1922,10 +1924,10 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             label: `plugins/core/app-docs/ui/${fileName}`,
             path: path.join(appBaseDirectory, fileName),
         })),
-        ...appImagesFiles.map((fileName) => ({
+        ...appMediaFiles.map((fileName) => ({
             allowTauri: false,
-            label: `plugins/core/app-images/ui/${fileName}`,
-            path: path.join(appImagesDirectory, fileName),
+            label: `plugins/core/app-media/ui/${fileName}`,
+            path: path.join(appMediaDirectory, fileName),
         })),
         ...appGalleryFiles.map((fileName) => ({
             allowTauri: false,
@@ -4614,12 +4616,12 @@ test("transport parity: createBinaryVaultFile, pluginCreateBinaryVaultFile, and 
     assert.deepEqual(tauriCreated, httpCreated);
 
     const tauriPluginCreated = await tauriAdapter.pluginCreateBinaryVaultFile(
-        "app-images",
+        "app-media",
         "assets/images/logo.webp",
         "UklGRg=="
     );
     const httpPluginCreated = await httpAdapter.pluginCreateBinaryVaultFile(
-        "app-images",
+        "app-media",
         "assets/images/logo.webp",
         "UklGRg=="
     );
@@ -4627,13 +4629,13 @@ test("transport parity: createBinaryVaultFile, pluginCreateBinaryVaultFile, and 
 
     const tauriCallCreated = await tauriAdapter.call("plugin_create_binary_vault_file", {
         bytesBase64: "UklGRg==",
-        pluginId: "app-images",
+        pluginId: "app-media",
         relativePath: "assets/images/logo.webp",
     });
     assert.equal(tauriCallCreated.relativePath, "assets/images/logo.webp");
 
     const tauriImported = await tauriAdapter.pluginImportVaultFile(
-        "app-images",
+        "app-media",
         "/tmp/photo.webp",
         "assets/images/logo.webp"
     );
@@ -4641,12 +4643,12 @@ test("transport parity: createBinaryVaultFile, pluginCreateBinaryVaultFile, and 
     assert.equal(tauriCalls.at(-1).command, "plugin_import_vault_file");
 
     await assert.rejects(
-        () => httpAdapter.pluginImportVaultFile("app-images", "/tmp/photo.webp", "assets/images/logo.webp"),
+        () => httpAdapter.pluginImportVaultFile("app-media", "/tmp/photo.webp", "assets/images/logo.webp"),
         (error) => error instanceof TransportError && error.code === "external_open_unsupported"
     );
     await assert.rejects(
         () => tauriAdapter.call("plugin_import_vault_file", {
-            pluginId: "app-images",
+            pluginId: "app-media",
             sourcePath: "/tmp/photo.webp",
             targetRelativePath: "assets/images/logo.webp",
         }),
@@ -5064,12 +5066,12 @@ test("transport parity: Tauri IPC and HTTP adapters normalize plugin requires, m
             globalWriteDomains: [],
             hasWasm: false,
             id: "app-gallery",
-            missingDependencies: ["app-images"],
+            missingDependencies: ["app-media"],
             name: "Gallery",
             origin: "core",
             permissions: ["file:read", "file:write"],
             required: false,
-            requires: ["app-images"],
+            requires: ["app-media"],
             riskLevel: "low",
             status: "disabled_by_dependency",
             ui: { entry: "ui/app-gallery.js", styles: "ui/app-gallery.css", tagName: null },
@@ -5091,11 +5093,11 @@ test("transport parity: Tauri IPC and HTTP adapters normalize plugin requires, m
         },
         hasWasm: false,
         kind: "plugin_handled",
-        pluginId: "app-images",
+        pluginId: "app-media",
         relativePath: "assets/hero.jpg",
         sizeBytes: 4096,
         syncRules: {
-            pluginId: "app-images",
+            pluginId: "app-media",
             rules: {
                 memoryAuthority: "disk_first",
                 onConflict: "keep_both",
@@ -5103,9 +5105,9 @@ test("transport parity: Tauri IPC and HTTP adapters normalize plugin requires, m
                 watchExternalChanges: "reload",
             },
         },
-        uiEntry: "ui/app-images.js",
-        uiStyles: "ui/app-images.css",
-        uiTagName: "stratomicon-image-viewer",
+        uiEntry: "ui/app-media.js",
+        uiStyles: "ui/app-media.css",
+        uiTagName: "stratomicon-media-viewer",
         wasmEnabled: false,
     };
 
@@ -5141,8 +5143,8 @@ test("transport parity: Tauri IPC and HTTP adapters normalize plugin requires, m
         assert.equal(plugins.length, 1);
         assert.equal(plugins[0].status, "disabled_by_dependency");
         assert.equal(plugins[0].active, false);
-        assert.deepEqual(plugins[0].requires, ["app-images"]);
-        assert.deepEqual(plugins[0].missingDependencies, ["app-images"]);
+        assert.deepEqual(plugins[0].requires, ["app-media"]);
+        assert.deepEqual(plugins[0].missingDependencies, ["app-media"]);
 
         const opened = await adapter.openVaultFile("assets/hero.jpg");
         assert.equal(opened.kind, "plugin_handled");
@@ -5629,4 +5631,202 @@ test("normalizeNomFile and normalizeEntityMutationResult sanitize header attribu
         "http"
     );
     assert.deepEqual(mutation.affectedBlock?.attributes, { fixed: "bottom" });
+});
+
+test("subscribeHttpCoreEvents supports initialVaultEpoch, resetSequence, and emits diagnostics for failures, malformed frames, buffer overflow, and transitions", async (t) => {
+    const encoder = new TextEncoder();
+    /** @type {Array<string>} */
+    const requestedUrls = [];
+    /** @type {Array<CoreEventEnvelope>} */
+    const receivedEnvelopes = [];
+    /** @type {Array<{ eventName: string, fields: Record<string, unknown>, level: string }>} */
+    const diagnostics = [];
+
+    let attempt = 0;
+    const makeChunkStream = (chunks) =>
+        new ReadableStream({
+            start(controller) {
+                for (const chunk of chunks) {
+                    controller.enqueue(chunk);
+                }
+                controller.close();
+            },
+        });
+
+    /** @type {(() => void) | null} */
+    let releaseSecondStream = null;
+    const fetchImpl = async (url) => {
+        requestedUrls.push(String(url));
+        attempt += 1;
+        if (attempt === 1) {
+            // Initial connect: sends malformed frame, then closes to trigger reconnect.
+            return {
+                body: makeChunkStream([encoder.encode("data: {bad-json\n\n")]),
+                ok: true,
+                status: 200,
+            };
+        }
+        if (attempt === 2) {
+            // Non-OK status error.
+            return { body: null, ok: false, status: 503 };
+        }
+        if (attempt === 3) {
+            // Overflow > 1 MiB without frame delimiter.
+            return {
+                body: makeChunkStream([new Uint8Array(1_048_577)]),
+                ok: true,
+                status: 200,
+            };
+        }
+        // Reconnected stream staying open until released.
+        return {
+            body: new ReadableStream({
+                start(controller) {
+                    releaseSecondStream = () => {
+                        try {
+                            controller.close();
+                        } catch {
+                            // Ignore already closed stream.
+                        }
+                    };
+                },
+            }),
+            ok: true,
+            status: 200,
+        };
+    };
+
+    const dispose = subscribeHttpCoreEvents({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchFunction: /** @type {any} */ (fetchImpl),
+        handler: (envelope) => receivedEnvelopes.push(envelope),
+        options: {
+            initialVaultEpoch: 7,
+            onDiagnostic: (diag) => diagnostics.push(diag),
+            retryDelayMs: 5,
+            since: 42,
+        },
+    });
+    t.after(() => {
+        releaseSecondStream?.();
+        dispose();
+    });
+
+    // Wait until attempt 4 connects cleanly.
+    const deadline = Date.now() + 2000;
+    while (attempt < 4 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(attempt >= 4, true, "SSE subscriber must reconnect through error and overflow attempts");
+
+    const reconnectEnvelope = receivedEnvelopes.find(
+        (env) => env.event?.type === "resync_required" && env.event?.reason === "sse_reconnected"
+    );
+    assert.ok(reconnectEnvelope !== undefined, "reconnected stream must emit synthetic sse_reconnected");
+    assert.equal(
+        reconnectEnvelope.vaultEpoch,
+        7,
+        "sse_reconnected must carry initialVaultEpoch even when no prior event arrived"
+    );
+    assert.equal(
+        requestedUrls[0].endsWith("/api/events?since=42"),
+        true,
+        "initial connect must send configured since sequence"
+    );
+
+    // Verify resetSequence updates lastSeq so next reconnect requests the reset cursor (e.g., after server restart).
+    dispose.resetSequence(3, 1);
+    releaseSecondStream?.();
+    const prevAttempt = attempt;
+    const resetDeadline = Date.now() + 2000;
+    while (attempt <= prevAttempt && Date.now() < resetDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(
+        requestedUrls.at(-1)?.endsWith("/api/events?since=3"),
+        true,
+        "reconnect after resetSequence(3, 1) must send ?since=3"
+    );
+
+    dispose();
+    const eventNames = diagnostics.map((entry) => entry.eventName);
+    assert.equal(eventNames.includes("transport.sse.malformed_frame"), true);
+    assert.equal(eventNames.includes("transport.sse.connection_failed"), true);
+    assert.equal(eventNames.includes("transport.sse.buffer_overflow"), true);
+    assert.equal(eventNames.includes("transport.sse.reconnecting"), true);
+    assert.equal(eventNames.includes("transport.sse.recovered"), true);
+    assert.equal(eventNames.includes("transport.sse.disconnected"), true);
+});
+
+test("subscribeTauriCoreEvents emits diagnostics on payload normalization throws, listener throws, and listen failures", async () => {
+    /** @type {Array<{ eventName: string, fields: Record<string, unknown>, level: string }>} */
+    const diagnostics = [];
+    /** @type {((event: unknown) => void) | null} */
+    let capturedListener = null;
+
+    // 1. Payload normalization failure and listener exception.
+    const disposeOk = subscribeTauriCoreEvents(
+        {
+            event: {
+                listen(_channel, cb) {
+                    capturedListener = cb;
+                    return () => {};
+                },
+            },
+        },
+        () => {
+            throw new Error("Subscriber crashed");
+        },
+        { onDiagnostic: (diag) => diagnostics.push(diag) }
+    );
+    assert.ok(capturedListener !== null);
+
+    // Invalid payload triggers normalizeCoreEventEnvelope throw -> transport.tauri.payload_invalid.
+    capturedListener({ payload: { invalid: true } });
+    // Valid payload triggers subscriber throw -> transport.tauri.listener_error.
+    capturedListener({
+        payload: {
+            event: { type: "logs_updated" },
+            seq: 1,
+            source: "core",
+            vaultEpoch: 1,
+        },
+    });
+    disposeOk();
+
+    // 2. Async event.listen rejection -> transport.tauri.listen_failed.
+    subscribeTauriCoreEvents(
+        {
+            event: {
+                listen() {
+                    return Promise.reject(new Error("IPC channel denied"));
+                },
+            },
+        },
+        () => {},
+        { onDiagnostic: (diag) => diagnostics.push(diag) }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // 3. Sync event.listen throw -> transport.tauri.listen_failed.
+    subscribeTauriCoreEvents(
+        {
+            event: {
+                listen() {
+                    throw new Error("Sync listen throw");
+                },
+            },
+        },
+        () => {},
+        { onDiagnostic: (diag) => diagnostics.push(diag) }
+    );
+
+    const names = diagnostics.map((entry) => entry.eventName);
+    assert.equal(names.includes("transport.tauri.payload_invalid"), true);
+    assert.equal(names.includes("transport.tauri.listener_error"), true);
+    assert.equal(
+        names.filter((name) => name === "transport.tauri.listen_failed").length,
+        2,
+        "both sync throw and async rejection from event.listen must emit transport.tauri.listen_failed"
+    );
 });

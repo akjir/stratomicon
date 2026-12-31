@@ -5,12 +5,12 @@
 //! snapshots, rolling 20% pruning, coalesced rate-limit warnings, lock-free filter gate,
 //! daily file listing/reading, and batched `Debug` file flushes.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use stratomicon_library::{sha256_hex, UtcTimestamp};
 
@@ -23,10 +23,11 @@ use super::files::{
     list_log_files, open_append_log_file, prune_expired_log_files, read_log_file_by_name,
     read_trailing_file_utf8, write_full_log_file,
 };
-use super::sanitize::{
-    build_formatted_log_entry, format_log_file_name, format_meta_header_lines,
-    parse_log_line_entry, sanitize_log_text, LogEntryFormatInput,
+use super::format::{
+    build_formatted_log_entry, format_log_file_name, format_meta_header_lines, LogEntryFormatInput,
 };
+use super::parse::parse_log_line_entry;
+use super::sanitize::sanitize_log_text;
 use super::types::{
     classify_entry_counts, current_platform_slug, derive_vault_slug, is_header_line,
     utc_timestamp_seconds, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogLevel,
@@ -47,6 +48,9 @@ const LOG_GATE_INCLUDE_PLUGINS_BIT: u8 = 0b0100_0000;
 /// Bit mask encoding the active minimum [`LogLevel::rank`] inside [`LogFilterGate`].
 const LOG_GATE_LEVEL_MASK: u8 = 0b0000_0111;
 
+/// Maximum buffered deferred log records retained from off-lock workers before dropping oldest.
+const MAX_DEFERRED_LOG_ENTRIES: usize = 256;
+
 /// Maximum buffered `Debug` lines held in `BufWriter` before forcing a write flush.
 const MAX_UNFLUSHED_DEBUG_LINES: usize = 8;
 
@@ -55,6 +59,106 @@ static NEXT_SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Byte length of the lowercase hexadecimal session identifier written to `@meta`.
 const SESSION_ID_HEX_LENGTH: usize = 8;
+
+/// Queued off-lock diagnostic record awaiting flush into [`LogStore`].
+struct DeferredLogRecord {
+    event: &'static str,
+    fields: BTreeMap<String, String>,
+    level: LogLevel,
+    message: Option<String>,
+    subsystem: LogSubsystem,
+}
+
+/// Thread-safe, lock-free-fast-path deferred diagnostic log queue for off-lock runtimes
+/// (`ThumbnailRuntime`, read-only `PluginService` helpers) wired to [`LogStore`].
+#[derive(Clone)]
+pub(crate) struct DeferredLogQueue {
+    filter_gate: LogFilterGate,
+    has_pending: Arc<AtomicBool>,
+    pending: Arc<Mutex<VecDeque<DeferredLogRecord>>>,
+}
+
+impl DeferredLogQueue {
+    /// Creates an empty deferred log queue gated by `filter_gate`.
+    #[must_use]
+    pub(crate) fn new(filter_gate: LogFilterGate) -> Self {
+        Self {
+            filter_gate,
+            has_pending: Arc::new(AtomicBool::new(false)),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Returns true when core subsystem logging is enabled and accepts `level`.
+    #[must_use]
+    pub(crate) fn allows_core(&self, level: LogLevel) -> bool {
+        self.filter_gate.allows_core(level)
+    }
+
+    /// Drains all queued records into `store`, returning `true` when at least one entry was recorded.
+    pub(crate) fn drain_into(&self, store: &mut LogStore) -> bool {
+        if !self.has_pending.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let drained: Vec<DeferredLogRecord> = {
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.drain(..).collect()
+        };
+        let mut recorded_any = false;
+        for record in drained {
+            if store.record(
+                record.level,
+                &LogSource::CoreSubsystem(record.subsystem),
+                record.event,
+                &record.fields,
+                record.message.as_deref(),
+            ) {
+                recorded_any = true;
+            }
+        }
+        recorded_any
+    }
+
+    /// Returns true when diagnostic logging is currently enabled.
+    #[must_use]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.filter_gate.is_enabled()
+    }
+
+    /// Enqueues a structured core diagnostic record lazily with zero allocations when disabled
+    /// or filtered out by the active threshold.
+    pub(crate) fn record_lazy<F>(
+        &self,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &'static str,
+        message: Option<&str>,
+        build_fields: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut BTreeMap<String, String>),
+    {
+        if !self.filter_gate.allows_core(level) {
+            return false;
+        }
+        let mut fields = BTreeMap::new();
+        build_fields(&mut fields);
+        let record = DeferredLogRecord {
+            event,
+            fields,
+            level,
+            message: message.map(str::to_owned),
+            subsystem,
+        };
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_DEFERRED_LOG_ENTRIES {
+            let _ = guard.pop_front();
+        }
+        guard.push_back(record);
+        self.has_pending.store(true, Ordering::Release);
+        true
+    }
+}
 
 /// Lock-free atomic snapshot of active diagnostic logging filter settings shared with transport bridges.
 #[derive(Clone, Debug)]
@@ -146,6 +250,7 @@ pub struct LogStore {
     minimum_level: LogLevel,
     next_seq: u64,
     plugin_rate_limiter: PluginRateLimiter,
+    plugin_source_counts: BTreeMap<String, usize>,
     pruned_count: u64,
     registered_secrets: RegisteredSecretSet,
     revision: u64,
@@ -197,6 +302,7 @@ impl LogStore {
             minimum_level: LogLevel::Info,
             next_seq: 0,
             plugin_rate_limiter: PluginRateLimiter::default(),
+            plugin_source_counts: BTreeMap::new(),
             pruned_count: 0,
             registered_secrets: RegisteredSecretSet::default(),
             revision: 0,
@@ -274,18 +380,25 @@ impl LogStore {
         minimum_level: LogLevel,
         include_plugins: bool,
     ) {
-        self.configure_from_settings_with_context(enabled, minimum_level, include_plugins, None);
+        let _ = self.configure_from_settings_with_context(
+            enabled,
+            minimum_level,
+            include_plugins,
+            None,
+        );
     }
 
     /// Synchronizes logging policy from `config.nom` and attaches optional runtime state fields to
     /// the initial `session.start` entry when logging transitions from disabled to enabled.
+    ///
+    /// Returns `true` when `session.start` or `logging.config` was recorded into the log stream.
     pub(crate) fn configure_from_settings_with_context(
         &mut self,
         enabled: bool,
         minimum_level: LogLevel,
         include_plugins: bool,
         session_context: Option<SessionStartContext>,
-    ) {
+    ) -> bool {
         let was_enabled = self.enabled;
         let settings_changed =
             self.minimum_level != minimum_level || self.include_plugins != include_plugins;
@@ -299,10 +412,10 @@ impl LogStore {
             self.filter_gate
                 .store(false, include_plugins, minimum_level);
             if !was_enabled && self.is_directory_already_cleaned() {
-                return;
+                return false;
             }
             self.disable_and_delete_logs();
-            return;
+            return false;
         }
 
         self.enabled = true;
@@ -330,7 +443,7 @@ impl LogStore {
                     fields.insert("index_status".to_owned(), index_status.to_owned());
                 }
             }
-            let _ = self.record_at(
+            return self.record_at(
                 &now,
                 LogLevel::Info,
                 &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -338,7 +451,6 @@ impl LogStore {
                 &fields,
                 None,
             );
-            return;
         }
 
         if settings_changed {
@@ -349,7 +461,7 @@ impl LogStore {
             let mut fields = BTreeMap::new();
             fields.insert("level".to_owned(), minimum_level.label().to_owned());
             fields.insert("include_plugins".to_owned(), include_plugins.to_string());
-            let _ = self.record_at(
+            return self.record_at(
                 &now,
                 LogLevel::Info,
                 &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -358,6 +470,8 @@ impl LogStore {
                 None,
             );
         }
+
+        false
     }
 
     /// Returns a cloned lock-free [`LogFilterGate`] tracking this logger's active threshold.
@@ -550,12 +664,8 @@ impl LogStore {
         } else if after_seq == self.next_seq {
             (false, after_seq, Vec::new())
         } else {
-            let appended: Vec<LogLineEntry> = self
-                .entries
-                .iter()
-                .filter(|entry| entry.seq > after_seq)
-                .cloned()
-                .collect();
+            let start = self.entries.partition_point(|entry| entry.seq <= after_seq);
+            let appended: Vec<LogLineEntry> = self.entries.range(start..).cloned().collect();
             (false, after_seq, appended)
         };
 
@@ -692,10 +802,11 @@ impl LogStore {
         self.revision = self.revision.saturating_add(1);
     }
 
-    /// Clears all in-memory buffered lines and resets byte and summary counters.
+    /// Clears all in-memory buffered lines and resets byte, summary, and plugin-source counters.
     fn clear_buffer(&mut self) {
         self.entries.clear();
         self.line_bytes.clear();
+        self.plugin_source_counts.clear();
         self.buffer_bytes = 0;
         self.total_entries = 0;
         self.warning_count = 0;
@@ -703,19 +814,10 @@ impl LogStore {
         self.crash_count = 0;
     }
 
-    /// Collects sorted unique plugin IDs observed across currently buffered entries.
+    /// Collects sorted unique plugin IDs observed across currently buffered entries in
+    /// `O(unique_plugins)` time from the incrementally maintained count map.
     fn collect_plugin_sources(&self) -> Vec<String> {
-        let mut plugin_set = BTreeSet::new();
-        for entry in &self.entries {
-            if let Some(source) = entry.source_label.as_deref() {
-                if let Some(plugin_id) = source.strip_prefix("PLUGIN:") {
-                    if !plugin_id.is_empty() {
-                        plugin_set.insert(plugin_id.to_owned());
-                    }
-                }
-            }
-        }
-        plugin_set.into_iter().collect()
+        self.plugin_source_counts.keys().cloned().collect()
     }
 
     /// Disables logging, clears memory buffers, and deletes all local log files for this platform.
@@ -752,6 +854,7 @@ impl LogStore {
         let mut next_warning_count: usize = 0;
         let mut next_error_count: usize = 0;
         let mut next_crash_count: usize = 0;
+        let mut next_plugin_sources: BTreeMap<String, usize> = BTreeMap::new();
         let mut removed: usize = 0;
 
         for (entry, byte_length) in self.entries.drain(..).zip(self.line_bytes.drain(..)) {
@@ -767,12 +870,14 @@ impl LogStore {
             next_warning_count = next_warning_count.saturating_add(delta.warnings);
             next_error_count = next_error_count.saturating_add(delta.errors);
             next_crash_count = next_crash_count.saturating_add(delta.crashes);
+            increment_plugin_source_count(&mut next_plugin_sources, &entry);
             kept_entries.push_back(entry);
             kept_bytes.push_back(byte_length);
         }
 
         self.entries = kept_entries;
         self.line_bytes = kept_bytes;
+        self.plugin_source_counts = next_plugin_sources;
         self.buffer_bytes = next_total_bytes;
         self.total_entries = next_total_entries;
         self.warning_count = next_warning_count;
@@ -920,7 +1025,8 @@ impl LogStore {
         pruned_any
     }
 
-    /// Appends one pre-parsed entry into the in-memory ring buffer and updates byte and summary counters.
+    /// Appends one pre-parsed entry into the in-memory ring buffer and updates byte, summary, and
+    /// incremental plugin-source counters.
     fn push_entry_unchecked(&mut self, entry: LogLineEntry) {
         let delta = classify_entry_counts(&entry);
         let line_length = entry.text.len().saturating_add(1);
@@ -929,6 +1035,7 @@ impl LogStore {
         self.warning_count = self.warning_count.saturating_add(delta.warnings);
         self.error_count = self.error_count.saturating_add(delta.errors);
         self.crash_count = self.crash_count.saturating_add(delta.crashes);
+        increment_plugin_source_count(&mut self.plugin_source_counts, &entry);
         self.line_bytes.push_back(line_length);
         self.entries.push_back(entry);
     }
@@ -1081,6 +1188,7 @@ impl LogStore {
             .filter(|entry| !entry.is_header && !is_header_line(&entry.text))
             .collect();
         self.line_bytes.clear();
+        self.plugin_source_counts.clear();
         self.buffer_bytes = 0;
         self.total_entries = 0;
         self.warning_count = 0;
@@ -1105,6 +1213,24 @@ impl LogStore {
         write_full_log_file(path, &entry_refs, self.buffer_bytes)?;
         self.last_write_error = None;
         Ok(())
+    }
+}
+
+/// Increments the incremental `PLUGIN:<id>` count map when `entry` originated from a plugin.
+fn increment_plugin_source_count(counts: &mut BTreeMap<String, usize>, entry: &LogLineEntry) {
+    let Some(source) = entry.source_label.as_deref() else {
+        return;
+    };
+    let Some(plugin_id) = source.strip_prefix("PLUGIN:") else {
+        return;
+    };
+    if plugin_id.is_empty() {
+        return;
+    }
+    if let Some(existing) = counts.get_mut(plugin_id) {
+        *existing = existing.saturating_add(1);
+    } else {
+        counts.insert(plugin_id.to_owned(), 1);
     }
 }
 
@@ -2197,5 +2323,138 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_since_partition_point_and_plugin_source_counts_match_full_scan_across_appends_prunes_and_clears(
+    ) {
+        let mut store = LogStore::new();
+        store.configure_from_settings(true, LogLevel::Debug, true);
+
+        let now = UtcTimestamp::now();
+        let alpha = LogSource::Plugin("alpha".to_owned());
+        let beta = LogSource::Plugin("beta".to_owned());
+        let core = LogSource::CoreSubsystem(LogSubsystem::Core);
+
+        let _ = store.record_at(
+            &now,
+            LogLevel::Info,
+            &alpha,
+            "alpha.one",
+            &BTreeMap::new(),
+            None,
+        );
+        let cursor_after_alpha = store.snapshot().latest_seq;
+        let _ = store.record_at(
+            &now,
+            LogLevel::Info,
+            &core,
+            "core.mid",
+            &BTreeMap::new(),
+            None,
+        );
+        let _ = store.record_at(
+            &now,
+            LogLevel::Info,
+            &beta,
+            "beta.one",
+            &BTreeMap::new(),
+            None,
+        );
+
+        let delta = store.snapshot_since(cursor_after_alpha);
+        assert!(
+            !delta.reset,
+            "incremental delta after valid cursor must not reset"
+        );
+        assert_eq!(delta.lines.len(), 2);
+        assert_eq!(delta.lines[0].event.as_deref(), Some("core.mid"));
+        assert_eq!(delta.lines[1].event.as_deref(), Some("beta.one"));
+        assert_eq!(
+            delta.plugin_sources,
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+
+        let empty_delta = store.snapshot_since(delta.latest_seq);
+        assert!(!empty_delta.reset);
+        assert_eq!(empty_delta.lines.len(), 0);
+
+        // Push enough lines to force rolling 20% prune evicting early `alpha` entry while
+        // keeping newer `beta` entries; verify incremental plugin_sources matches linear scan.
+        let later = UtcTimestamp {
+            second: (now.second + 10) % 60,
+            minute: now.minute + u8::from(now.second >= 50),
+            ..now
+        };
+        for index in 0..MAX_LOG_LINES {
+            let source = if index + 5 >= MAX_LOG_LINES {
+                &beta
+            } else {
+                &core
+            };
+            let _ = store.record_at(
+                &later,
+                LogLevel::Info,
+                source,
+                "bulk.line",
+                &BTreeMap::new(),
+                None,
+            );
+        }
+
+        let after_prune = store.snapshot();
+        assert!(after_prune.pruned_count > 0, "expected rolling 20% prune");
+        let expected_plugins: Vec<String> = {
+            let mut set = std::collections::BTreeSet::new();
+            for line in &after_prune.lines {
+                if let Some(id) = line
+                    .source_label
+                    .as_deref()
+                    .and_then(|label| label.strip_prefix("PLUGIN:"))
+                {
+                    if !id.is_empty() {
+                        set.insert(id.to_owned());
+                    }
+                }
+            }
+            set.into_iter().collect()
+        };
+        assert_eq!(
+            after_prune.plugin_sources, expected_plugins,
+            "incremental plugin_source_counts must match linear scan after rolling prune"
+        );
+        assert_eq!(after_prune.plugin_sources, vec!["beta".to_owned()]);
+
+        // Pre-prune cursor must request a full reset; post-prune cursor returns exact tail.
+        let stale_delta = store.snapshot_since(cursor_after_alpha);
+        assert!(
+            stale_delta.reset,
+            "stale pre-prune cursor must trigger reset"
+        );
+
+        let post_prune_cursor = after_prune.latest_seq;
+        let _ = store.record_at(
+            &later,
+            LogLevel::Warn,
+            &alpha,
+            "alpha.back",
+            &BTreeMap::new(),
+            None,
+        );
+        let tail_delta = store.snapshot_since(post_prune_cursor);
+        assert!(!tail_delta.reset);
+        assert_eq!(tail_delta.lines.len(), 1);
+        assert_eq!(tail_delta.lines[0].event.as_deref(), Some("alpha.back"));
+        assert_eq!(
+            tail_delta.plugin_sources,
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+
+        // Clear resets plugin_sources and forces reset on prior cursors.
+        let cleared = store.clear().expect("clear log store");
+        assert_eq!(cleared.plugin_sources.len(), 0);
+        let after_clear_delta = store.snapshot_since(tail_delta.latest_seq);
+        assert!(after_clear_delta.reset);
+        assert_eq!(after_clear_delta.plugin_sources.len(), 0);
     }
 }

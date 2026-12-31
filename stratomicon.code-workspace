@@ -652,8 +652,8 @@
                     "plugins/core/app-docs",
                     "plugins/core/app-gallery",
                     "plugins/core/app-graph",
-                    "plugins/core/app-images",
                     "plugins/core/app-log",
+                    "plugins/core/app-media",
                     "plugins/core/app-pdf",
                     "plugins/core/app-sync",
                     "plugins/core/app-table"

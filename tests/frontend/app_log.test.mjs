@@ -428,9 +428,8 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         assert.equal(doc.getElementById("settings-pane-diagnostics").hidden, false);
         assert.equal(doc.getElementById("settings-open-logs-button").hidden, true);
 
-        const enableCheckbox = doc.getElementById("settings-logging-enabled");
-        enableCheckbox.checked = true;
-        enableCheckbox.dispatchEvent({ type: "change" });
+        const enableToggle = doc.getElementById("settings-logging-enabled");
+        enableToggle.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
         // Bottom ribbon icon must appear inside tile-ribbon-bottom-plugins above vault switcher.
@@ -487,8 +486,16 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         assert.equal(consoleNode.textContent.includes("sync.retry"), false);
         assert.ok(consoleNode.textContent.includes("pdf.corrupt"));
 
-        // Copy filtered writes only the filtered lines to clipboard.
-        doc.getElementById("log-viewer-copy-filtered-button").dispatchEvent({ type: "click" });
+        // Copy filtered is consolidated into the Export menu and copies only filtered lines.
+        assert.equal(doc.getElementById("log-viewer-copy-filtered-button") === null, true);
+        assert.equal(doc.getElementById("log-viewer-copy-all-button") === null, true);
+        assert.equal(doc.getElementById("log-viewer-reveal-folder-button") === null, true);
+        doc.getElementById("log-viewer-export-button").dispatchEvent({ type: "click" });
+        const copyFilteredMenuItem = doc
+            .querySelectorAll('[role="menuitem"]')
+            .find((item) => item.textContent.includes("Copy filtered"));
+        assert.ok(copyFilteredMenuItem, "Export menu must include Copy filtered");
+        copyFilteredMenuItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(clipboardWrites.length, 1);
         assert.ok(clipboardWrites[0].includes("pdf.corrupt"));
@@ -502,8 +509,7 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         );
 
         // Disabling logging in Settings removes the bottom ribbon launcher and closes the single app-log window cleanly.
-        enableCheckbox.checked = false;
-        enableCheckbox.dispatchEvent({ type: "change" });
+        enableToggle.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'), null);
         assert.equal(ribbonBottomPlugins.hidden, true);
@@ -2146,7 +2152,7 @@ test("app-log 0.10.0 supports structured search queries, incremental deltas, ret
         assert.ok(diagText.includes("list_entities"), "Diagnostics drawer must render lock operations");
         mockShell.drawerContainers.right.querySelector("#log-diag-index-rebuild-button").dispatchEvent({ type: "click" });
         mockShell.drawerContainers.right.querySelector("#log-diag-lock-reset-button").dispatchEvent({ type: "click" });
-        container.querySelector("#log-viewer-reveal-folder-button").dispatchEvent({ type: "click" });
+        mockShell.drawerContainers.right.querySelector("#log-diag-reveal-folder-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(rebuildIndexCalls, 1);
         assert.equal(resetLockCalls, 1);
@@ -2935,4 +2941,292 @@ test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile tr
     unmountViewer();
     handle.dispose();
     assert.equal(watchDisposals, 2, "dispose must unsubscribe both settings.watch handles");
+});
+
+test("app-log removes config.nom copy, adopts stratomicon-ui components, streamlines toolbar, virtualizes large bridge streams, and surfaces probe failures without recursive logging", async (t) => {
+    let lockShouldFail = true;
+    let indexShouldFail = true;
+    let bridgeShouldFail = true;
+    let logEmitCalls = 0;
+    const exportMenus = [];
+    const clipboardWrites = [];
+
+    const largeBridgeEntries = Array.from({ length: 400 }, (_, index) => ({
+        durationMs: 2 + (index % 7),
+        errorCode: index % 10 === 0 ? "permission_denied" : null,
+        kind: index % 10 === 0 ? "denial" : "rpc",
+        method: `files.op_${index}`,
+        payloadBytes: 64 + index,
+        pluginId: index % 2 === 0 ? "ext-alpha" : "ext-beta",
+        reason: index % 10 === 0 ? "missing permission" : null,
+        status: index % 10 === 0 ? "denied" : "ok",
+        surface: "slot",
+        timestampMs: 1_700_000_000_000 + index * 100,
+    }));
+    const largeBridgeSnapshot = {
+        entries: largeBridgeEntries,
+        plugins: [
+            {
+                activeFrames: 1,
+                clipboardActions: 0,
+                clipboardTargets: 0,
+                commands: 1,
+                denialCount: 20,
+                devMode: false,
+                dropTargets: 0,
+                errorCount: 0,
+                moduleBlobUrls: 1,
+                peakReqPerSec: 12,
+                pluginId: "ext-alpha",
+                rateLimit: 60,
+                rateLimitHits: 0,
+                reqPerSec: 4,
+                stateBytes: 1024,
+                stateQuotaBytes: 65_536,
+                thumbnailBlobUrls: 0,
+                thumbnailPoolEntries: 0,
+                totalCalls: 200,
+            },
+        ],
+        totals: {
+            activeFrames: 1,
+            denialCount: 40,
+            moduleBlobUrls: 1,
+            rateLimitHits: 0,
+            reqPerSec: 8,
+            stateBytes: 1024,
+            stateQuotaBytes: 262_144,
+            thumbnailBlobUrls: 0,
+            totalCalls: 400,
+        },
+    };
+
+    const harness = createDirectPluginTestHarness({
+        configGet: async (scope) =>
+            scope?.kind === "plugin"
+                ? { confirm_clear: false, timestamp_mode: "utc", wrap_lines: false }
+                : { enabled: true, include_plugins: true, level: "info" },
+        configSetOption: async (key, value) => ({
+            enabled: key === "enabled" ? Boolean(value) : true,
+            include_plugins: key === "include_plugins" ? Boolean(value) : true,
+            level: key === "level" ? String(value) : "info",
+        }),
+        pluginGetLogs: async () => ({
+            activeFileName: "stratomicon.log",
+            activeFilePath: "/tmp/stratomicon.log",
+            bufferBytes: 512,
+            crashCount: 0,
+            enabled: true,
+            errorCount: 0,
+            headerSummary: "Logs ready",
+            includePlugins: true,
+            latestSeq: 1,
+            lines: [
+                {
+                    event: "core.ready",
+                    fields: {},
+                    isHeader: false,
+                    level: "info",
+                    message: "ready",
+                    seq: 1,
+                    sourceLabel: "CORE",
+                    text: "2026-12-30T10:00:00.000Z [INFO] [CORE] core.ready ready",
+                    timestampUtc: "2026-12-30T10:00:00.000Z",
+                },
+            ],
+            pluginSources: [],
+            revision: 1,
+            totalEntries: 1,
+            warningCount: 0,
+        }),
+    });
+    harness.context.ui = STRATOMICON_UI;
+    harness.context.log = {
+        debug: async () => {
+            logEmitCalls += 1;
+            return { recorded: true };
+        },
+        error: async () => {
+            logEmitCalls += 1;
+            return { recorded: true };
+        },
+        info: async () => {
+            logEmitCalls += 1;
+            return { recorded: true };
+        },
+        warn: async () => {
+            logEmitCalls += 1;
+            return { recorded: true };
+        },
+    };
+    harness.context.transport.pluginGetLockTelemetry = async () => {
+        if (lockShouldFail) {
+            throw new Error("Lock telemetry channel offline");
+        }
+        return {
+            operations: [],
+            overall: { count: 1, p50HoldMs: 1, p50WaitMs: 0.5, p95HoldMs: 1, p95WaitMs: 0.5, p99HoldMs: 1, p99WaitMs: 0.5, waitOver20msCount: 0, waitOver5msCount: 0 },
+            parallelReads: { count: 1 },
+            writerLockedReads: { count: 0 },
+            writes: { count: 0 },
+        };
+    };
+    harness.context.transport.getIndexHealth = async () => {
+        if (indexShouldFail) {
+            throw new Error("Index health probe timed out");
+        }
+        return { dirtyPaths: [], lastError: null, recoveryRequired: false, revision: 1, status: "current" };
+    };
+    harness.context.shell.getBridgeDiagnosticsSnapshot = async () => {
+        if (bridgeShouldFail) {
+            throw new Error("Bridge collector unavailable");
+        }
+        return largeBridgeSnapshot;
+    };
+    harness.context.shell.copyText = async (text) => {
+        clipboardWrites.push(text);
+        return true;
+    };
+    harness.context.shell.showContextMenu = (_x, _y, items) => {
+        exportMenus.push(items);
+    };
+
+    const handle = await appLogPlugin.activate(harness.context);
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    // 1. Settings -> Diagnostics adopts stratomicon-ui components and emits zero "config.nom" toast text.
+    const settingsContainer = harness.doc.createElement("div");
+    harness.doc.body.appendChild(settingsContainer);
+    const unmountSettings = harness.getSettingsSpec().mount(settingsContainer);
+    t.after(() => unmountSettings());
+
+    const sectionTitles = settingsContainer
+        .querySelectorAll(".skit-section-title")
+        .map((node) => node.textContent);
+    assert.deepEqual(sectionTitles, ["Diagnostic capture", "Log viewer"]);
+    const scopeBadge = settingsContainer.querySelector('[data-settings-scope-badge="device"]');
+    assert.equal(scopeBadge !== null && scopeBadge.classList.contains("skit-badge"), true);
+    assert.equal(settingsContainer.querySelectorAll(".skit-field").length >= 2, true);
+    assert.equal(settingsContainer.querySelectorAll(".skit-select").length >= 2, true);
+
+    const enabledSwitch = settingsContainer.querySelector("#settings-logging-enabled");
+    const includePluginsSwitch = settingsContainer.querySelector("#settings-logging-include-plugins");
+    const levelSelect = settingsContainer.querySelector("#settings-logging-level");
+    assert.equal(enabledSwitch?.getAttribute("role"), "switch");
+    assert.equal(includePluginsSwitch?.getAttribute("role"), "switch");
+
+    levelSelect.value = "warn";
+    levelSelect.dispatchEvent({ type: "change" });
+    includePluginsSwitch.dispatchEvent({ type: "click" });
+    includePluginsSwitch.dispatchEvent({ type: "click" });
+    enabledSwitch.dispatchEvent({ type: "click" });
+    enabledSwitch.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    for (const entry of harness.statusHistory) {
+        assert.equal(
+            entry.message.toLowerCase().includes("config.nom"),
+            false,
+            `app-log toast must never reference config.nom (saw: ${entry.message})`
+        );
+    }
+
+    // 2. Streamlined toolbar uses createToolbar(compact) + createTabs(segmented), fixes capture tooltip,
+    //    omits redundant buttons, and exposes Copy filtered / Copy all inside Export menu.
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(harness.doc);
+    const unmountViewer = harness.getWindowTypeSpec().mount({
+        container,
+        signal: harness.abortController.signal,
+        windowId: "win-log-polish",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
+    t.after(() => unmountViewer());
+    await flushMicrotasks();
+
+    assert.equal(
+        container.querySelector(".log-viewer-header.skit-toolbar.skit-toolbar-compact") !== null,
+        true,
+        ".log-viewer-header must adopt createToolbar({ compact: true })"
+    );
+    assert.equal(
+        container.querySelector(".log-view-mode-switch.skit-tabs.skit-tabs-segmented") !== null,
+        true,
+        "mode switcher must adopt createTabs({ variant: 'segmented' })"
+    );
+    assert.equal(container.querySelector("#log-viewer-copy-filtered-button") === null, true);
+    assert.equal(container.querySelector("#log-viewer-copy-all-button") === null, true);
+    assert.equal(container.querySelector("#log-viewer-reveal-folder-button") === null, true);
+    const captureTooltip = container.querySelector("#log-viewer-capture-level-select")?.title ?? "";
+    assert.equal(
+        captureTooltip.toLowerCase().includes("config.nom"),
+        false,
+        "capture level select tooltip must not reference config.nom"
+    );
+
+    container.querySelector("#log-viewer-export-button")?.dispatchEvent({ type: "click" });
+    assert.equal(exportMenus.length, 1);
+    const copyFilteredItem = exportMenus[0].find((item) => item.label === "Copy filtered");
+    const copyAllItem = exportMenus[0].find((item) => item.label === "Copy all");
+    assert.ok(copyFilteredItem && copyAllItem, "Export menu must contain Copy filtered and Copy all");
+    copyFilteredItem.onSelect();
+    copyAllItem.onSelect();
+    await flushMicrotasks();
+    assert.equal(clipboardWrites.length, 2);
+
+    // 3. Diagnostics & Bridge Inspector probe failures surface clean warning banners with 0 recursive log calls.
+    mockShell.windowShell.setDrawerOpen("right", true);
+    await flushMicrotasks();
+    const diagBanner = mockShell.drawerContainers.right.querySelector(".skit-banner.log-diag-probe-banner");
+    assert.ok(diagBanner !== null, "Diagnostics drawer must surface failed probes via warning banner");
+    assert.ok(diagBanner.textContent.includes("Lock telemetry"));
+    assert.ok(diagBanner.textContent.includes("Index health"));
+
+    // Keyboard ArrowRight switches segmented tab to Bridge inspector.
+    const logsTab = container.querySelector("#log-viewer-mode-logs");
+    logsTab.dispatchEvent({ bubbles: true, key: "ArrowRight", preventDefault() {}, type: "keydown" });
+    await flushMicrotasks();
+    const bridgeRoot = container.querySelector("#log-bridge-inspector");
+    assert.equal(bridgeRoot.hidden, false, "ArrowRight must switch mode to Bridge inspector");
+    const bridgeBanner = bridgeRoot.querySelector(".skit-banner.log-bridge-probe-banner");
+    assert.ok(bridgeBanner !== null, "Bridge Inspector must surface transient probe failure banner");
+    assert.ok(bridgeBanner.textContent.includes("Bridge collector unavailable"));
+    assert.equal(logEmitCalls, 0, "probe failures must never emit recursive context.log entries");
+
+    // 4. Recovering probes clears banners and virtualizes 400 bridge events to bounded DOM nodes.
+    lockShouldFail = false;
+    indexShouldFail = false;
+    bridgeShouldFail = false;
+    const bridgeList = container.querySelector("#log-bridge-event-list");
+    assert.equal(
+        bridgeList?.classList.contains("skit-virtual-list"),
+        true,
+        "Bridge Inspector event stream must adopt createVirtualList"
+    );
+    bridgeList.clientHeight = 280;
+    container.querySelector("#log-bridge-refresh-button")?.dispatchEvent({ type: "click" });
+    mockShell.drawerContainers.right
+        .querySelector("#log-diag-index-refresh-button")
+        ?.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    assert.equal(
+        bridgeRoot.querySelector(".log-bridge-probe-banner") === null,
+        true,
+        "Bridge Inspector probe banner must clear on successful refresh"
+    );
+    assert.equal(
+        mockShell.drawerContainers.right.querySelector(".log-diag-probe-banner") === null,
+        true,
+        "Diagnostics drawer probe banner must clear when probes succeed"
+    );
+    const renderedBridgeRows = bridgeRoot.querySelectorAll(".log-bridge-event-row");
+    assert.ok(renderedBridgeRows.length > 0, "virtualized bridge list must render visible rows");
+    assert.ok(
+        renderedBridgeRows.length < 40,
+        `virtualized 400-event bridge stream must bound DOM rows (<40, got ${renderedBridgeRows.length})`
+    );
 });

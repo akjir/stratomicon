@@ -8,6 +8,10 @@
  */
 
 import {
+    evictRemoteEntityBlocksCache,
+    logDocsDiagnostic,
+} from "./app_docs_runtime.js";
+import {
     buildOccBlockDiffs,
     buildOccConflictList,
     formatNomBlockForDiff,
@@ -276,6 +280,13 @@ async function buildLiveOccComparison(runtime, pane) {
             deletedOnDisk = true;
             currentDiskRevision = null;
             diskText = null;
+        } else {
+            logDocsDiagnostic(runtime, "warn", "docs.conflict_failed", error, {
+                action: "inspect_conflict",
+                entityId,
+                paneId: pane.paneId,
+                relativePath,
+            });
         }
     }
 
@@ -446,6 +457,12 @@ async function executeOccManualMergeSave(runtime, controllers, pane, comparison,
                 baseRevision
             );
         } catch (error) {
+            logDocsDiagnostic(runtime, "error", "docs.conflict_failed", error, {
+                action: "manual_merge_save",
+                entityId: comparison.entityId,
+                paneId: pane.paneId,
+                relativePath: comparison.relativePath,
+            });
             if (isRevisionConflictError(error)) {
                 reportRevisionConflict(runtime, controllers, pane, error, {
                     entityId: comparison.entityId,
@@ -457,6 +474,7 @@ async function executeOccManualMergeSave(runtime, controllers, pane, comparison,
         if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
             return;
         }
+        evictRemoteEntityBlocksCache(runtime, savedDetail.file.entity.id);
         recordEntityRevision(runtime.state, savedDetail);
         if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
             if (doc.status === DOCUMENT_STATES.CONFLICT) {
@@ -689,6 +707,11 @@ async function reconcileOpenDocumentsAfterSyncResolution(runtime, controllers, p
             doc.status === DOCUMENT_STATES.LOADING &&
             doc.loadSeq === loadSeq
         ) {
+            logDocsDiagnostic(runtime, "error", "docs.conflict_failed", lastError, {
+                action: "sync_conflict_reconcile",
+                entityId: payload.entityId ?? doc.state.entityId ?? undefined,
+                relativePath: payload.relativePath ?? doc.state.relativePath ?? undefined,
+            });
             doc.transition({
                 code: /** @type {{ code?: string }} */ (lastError)?.code ?? null,
                 loadSeq,

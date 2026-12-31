@@ -652,4 +652,52 @@ mod tests {
         let _ = fs::remove_dir_all(&vault_a);
         let _ = fs::remove_dir_all(&vault_b);
     }
+
+    #[test]
+    fn moving_xmp_sidecar_to_media_extension_refreshes_paired_image_indexed_tags() {
+        let (vault_dir, mut core) = open_test_core("xmp-move-to-media");
+        let jpeg = minimal_jpeg_bytes();
+        let _ = core
+            .create_binary_vault_file_bytes("photo.jpg", &jpeg)
+            .expect("create photo.jpg");
+        let tagged = core
+            .set_vault_file_tags("photo.jpg", &["Nature/Forest".to_owned()])
+            .expect("set sidecar tag");
+        assert_eq!(tagged.source, FileTagSource::Sidecar);
+        assert_eq!(tagged.sidecar_path.as_deref(), Some("photo.jpg.xmp"));
+
+        let before = core
+            .list_vault_file_tags(&VaultFileTagFilter {
+                folder_prefix: None,
+                include_untagged: false,
+                tag_prefix: Some("nature/forest".to_owned()),
+            })
+            .expect("list tags before sidecar move");
+        assert_eq!(before.files.len(), 1);
+        assert_eq!(before.files[0].relative_path, "photo.jpg");
+
+        let moved = core
+            .move_vault_file("photo.jpg.xmp", "other.png", None)
+            .expect("move photo.jpg.xmp to other.png");
+        assert_eq!(moved.old_relative_path, "photo.jpg.xmp");
+        assert_eq!(moved.new_relative_path, "other.png");
+
+        let photo_after = core
+            .get_vault_file_tags("photo.jpg")
+            .expect("get photo.jpg tags after sidecar move");
+        assert_eq!(photo_after.tags, Vec::<String>::new());
+        assert_eq!(photo_after.source, FileTagSource::None);
+        assert_eq!(photo_after.sidecar_path, None);
+
+        let after_listing = core
+            .list_vault_file_tags(&VaultFileTagFilter {
+                folder_prefix: None,
+                include_untagged: false,
+                tag_prefix: Some("nature/forest".to_owned()),
+            })
+            .expect("list tags after sidecar move");
+        assert_eq!(after_listing.files.len(), 0);
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

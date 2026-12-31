@@ -924,3 +924,76 @@ test("regression: context_menu_host suppresses trailing contextmenu after >400ms
     assert.equal(targetContextMenuHits, 1, "target element contextmenu listener must not fire on suppressed trailing event");
     assert.equal(host.isOpen(), false);
 });
+
+test("radial context menu attaches global listeners dynamically only while open and uses passive capture pointermove", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    /** @type {Array<{ opts: unknown, type: string }>} */
+    const recordedAdds = [];
+    const origAdd = documentObject.addEventListener.bind(documentObject);
+    documentObject.addEventListener = (type, handler, opts) => {
+        recordedAdds.push({ opts, type });
+        return origAdd(type, handler, opts);
+    };
+
+    const radialMenu = createRadialContextMenu({
+        documentObject,
+        globalObject,
+        isMarkingModeEnabled: () => true,
+    });
+    t.after(() => radialMenu.dispose());
+
+    assert.equal(
+        documentObject.listenerCount(),
+        0,
+        "closed radial menu must attach zero document listeners"
+    );
+    assert.equal(
+        globalObject.listenerCount(),
+        0,
+        "closed radial menu must attach zero global listeners"
+    );
+
+    radialMenu.open(300, 300, [
+        { actionId: "a", label: "Alpha", onSelect() {} },
+        { actionId: "b", label: "Beta", onSelect() {} },
+    ]);
+    assert.equal(radialMenu.isOpen(), true);
+    assert.equal(documentObject.listenerCount(), 5, "open radial menu attaches 5 document listeners");
+    assert.equal(globalObject.listenerCount(), 2, "open radial menu attaches resize and blur listeners");
+
+    const pointerMoveReg = recordedAdds.find((entry) => entry.type === "pointermove");
+    assert.ok(pointerMoveReg !== undefined, "open radial menu must attach pointermove");
+    assert.equal(
+        /** @type {{ capture?: boolean }} */ (pointerMoveReg.opts)?.capture,
+        true,
+        "pointermove listener must use capture phase"
+    );
+    assert.equal(
+        /** @type {{ passive?: boolean }} */ (pointerMoveReg.opts)?.passive,
+        true,
+        "pointermove listener must be passive"
+    );
+
+    radialMenu.close();
+    assert.equal(radialMenu.isOpen(), false);
+    assert.equal(
+        documentObject.listenerCount(),
+        0,
+        "closing radial menu must detach all document listeners"
+    );
+    assert.equal(
+        globalObject.listenerCount(),
+        0,
+        "closing radial menu must detach all global listeners"
+    );
+
+    // Reopening re-attaches listeners cleanly and dispose() detaches them cleanly.
+    radialMenu.open(300, 300, [{ actionId: "a", label: "Alpha", onSelect() {} }]);
+    assert.equal(documentObject.listenerCount(), 5);
+    assert.equal(globalObject.listenerCount(), 2);
+
+    radialMenu.dispose();
+    assert.equal(documentObject.listenerCount(), 0, "dispose must leave zero document listeners");
+    assert.equal(globalObject.listenerCount(), 0, "dispose must leave zero global listeners");
+});

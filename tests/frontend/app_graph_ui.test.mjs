@@ -329,10 +329,24 @@ function createFakeGraphHarness(options = {}) {
         },
     };
 
+    const logEntries = [];
     const context = {
         documentObject,
         globalObject,
-        log: { warn: async () => ({ recorded: true }) },
+        log: {
+            error: async (event, fields, message) => {
+                logEntries.push({ event, fields: fields ?? {}, level: "error", message: message ?? null });
+                return { recorded: true };
+            },
+            info: async (event, fields, message) => {
+                logEntries.push({ event, fields: fields ?? {}, level: "info", message: message ?? null });
+                return { recorded: true };
+            },
+            warn: async (event, fields, message) => {
+                logEntries.push({ event, fields: fields ?? {}, level: "warn", message: message ?? null });
+                return { recorded: true };
+            },
+        },
         settings: {
             async get(key = null, readOptions = null) {
                 const view = readOptions?.view ?? readOptions?.bucket ?? "effective";
@@ -523,6 +537,7 @@ function createFakeGraphHarness(options = {}) {
         getRegisteredWindowType: () => registeredWindowType,
         getStateDirtyCount: () => stateDirtyCount,
         graphRequests,
+        logEntries,
         mountWindow,
         notifications,
         openedEntities,
@@ -776,16 +791,16 @@ test("app-graph local mode syncs to shell:active-entity-changed, honors pin togg
     });
     await flushMicrotasks();
 
-    // Degraded index surfaces warning banner with Rebuild index button.
+    // Degraded index surfaces warning banner with Rebuild index button via header Refresh action.
     harness.setGraphResponder(async () => {
         const error = new Error("Index degraded");
         error.code = "index_degraded";
         throw error;
     });
-    const refreshButton = findAllDescendants(
-        mounted.container,
-        (element) => element.tagName === "BUTTON" && element.textContent === "Refresh"
-    )[0];
+    const refreshButton = mounted.headerState.actions.find(
+        (element) => element.getAttribute?.("aria-label") === "Reload graph from index"
+    );
+    assert.ok(refreshButton, "header actions must expose Refresh button");
     refreshButton.dispatchEvent({ type: "click" });
     await flushMicrotasks();
 
@@ -1916,9 +1931,9 @@ test("app-graph 0.7.0-0.10.0 physics drawer, dynamic field refetch, local direct
     const mounted = harness.mountWindow("graph-v10-1");
     await flushMicrotasks();
 
-    // 1. Header actions mount cleanly (Back, Forward, Fit, Refresh, Export).
-    assert.equal(mounted.headerState.actions.length, 5);
-    const [backBtn, forwardBtn, , , exportBtn] = mounted.headerState.actions;
+    // 1. Header actions mount cleanly (Back, Forward, Refresh, Export — no duplicate Fit).
+    assert.equal(mounted.headerState.actions.length, 4);
+    const [backBtn, forwardBtn, , exportBtn] = mounted.headerState.actions;
     assert.equal(backBtn.disabled, true);
     assert.equal(forwardBtn.disabled, true);
 
@@ -2598,5 +2613,191 @@ test("app-graph preset persistence falls back to set/remove when setBatch is omi
         ),
         true,
         "fallback persistence must call settings.remove for unset default_preset_id"
+    );
+});
+
+test("app-graph deduplicates Fit/Refresh controls, adopts stratomicon-ui components, and emits structured loader/export logs", async (t) => {
+    const harness = createFakeGraphHarness();
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const mounted = harness.mountWindow("graph-polish-1");
+    await flushMicrotasks();
+
+    // 1. UI minimalism: Header actions hold Back, Forward, Refresh, Export (no duplicate Fit);
+    //    toolbar holds canvas controls Fit, +, -, Pause, Unpin all (no duplicate Refresh).
+    const headerLabels = mounted.headerState.actions.map((btn) => btn.getAttribute("aria-label"));
+    assert.deepEqual(headerLabels, [
+        "Navigate back (Alt+Left)",
+        "Navigate forward (Alt+Right)",
+        "Reload graph from index",
+        "Export graph as PNG or SVG",
+    ]);
+    const toolbarEl = findAllDescendants(
+        mounted.container,
+        (element) => element.classList?.contains("app-graph-toolbar")
+    )[0];
+    assert.ok(toolbarEl);
+    const toolbarButtons = findAllDescendants(
+        toolbarEl,
+        (element) => element.tagName === "BUTTON"
+    );
+    assert.equal(
+        toolbarButtons.some((btn) => btn.getAttribute?.("aria-label") === "Reload graph from index"),
+        false,
+        "toolbar must not duplicate the header Refresh button"
+    );
+    assert.equal(
+        toolbarButtons.some((btn) => btn.getAttribute?.("aria-label") === "Fit graph to window (F)"),
+        true,
+        "toolbar must retain canvas Fit button"
+    );
+
+    // 2. Inspector drawer adopts createKeyValueList (.skit-kv-list.skit-kv-list-compact).
+    const inspectorRoot = mounted.drawers.right.get("inspector").container;
+    assert.equal(
+        findAllDescendants(
+            inspectorRoot,
+            (element) =>
+                element.tagName === "DL" &&
+                element.classList?.contains("skit-kv-list") &&
+                element.classList?.contains("skit-kv-list-compact")
+        ).length > 0,
+        true,
+        "inspector summary must adopt createKeyValueList"
+    );
+
+    // 3. Settings -> Graph adopts createSection (3 sections), createBadge, createField, createSelect, createInput, createToggle.
+    const settingsContainer = harness.documentObject.createElement("div");
+    const unmountSettings = harness.getRegisteredSettingsSection().mount(settingsContainer);
+    t.after(() => unmountSettings());
+
+    const sectionTitles = findAllDescendants(
+        settingsContainer,
+        (element) => element.classList?.contains("skit-section-title")
+    ).map((node) => node.textContent);
+    assert.deepEqual(sectionTitles, ["Mode and layout", "Physics and canvas", "Visibility"]);
+    const graphScopeBadge = settingsContainer.querySelector('[data-settings-scope-badge="device"]');
+    assert.equal(
+        graphScopeBadge !== null && graphScopeBadge.classList.contains("skit-badge"),
+        true,
+        "Settings -> Graph scope indicator must adopt createBadge"
+    );
+    assert.ok(
+        findAllDescendants(settingsContainer, (el) => el.classList?.contains("skit-field")).length >= 11,
+        "Settings -> Graph must wrap select and numeric inputs in createField"
+    );
+    assert.ok(
+        findAllDescendants(settingsContainer, (el) => el.classList?.contains("skit-select")).length >= 4
+    );
+    assert.ok(
+        findAllDescendants(settingsContainer, (el) => el.classList?.contains("skit-input")).length >= 7
+    );
+    const orphansSwitch = findAllDescendants(
+        settingsContainer,
+        (el) => el.id === "settings-graph-show-orphans"
+    )[0];
+    assert.ok(orphansSwitch);
+    assert.equal(orphansSwitch.getAttribute("role"), "switch", "visibility preferences must adopt createToggle");
+    orphansSwitch.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(harness.configStore.show_orphans, false, "clicking createToggle must persist preference");
+
+    // 4. Empty overlay adopts createEmptyState and degraded banner adopts createBanner + logs graph.index_degraded & graph.truncated.
+    harness.setGraphResponder(async (request) => {
+        const graph = makeFixtureGraph(request.centerEntityId ?? null, request.maxHops ?? null);
+        return { ...graph, indexStatus: "degraded", totalEntityCount: 5000, truncated: true };
+    });
+    const refreshHeaderBtn = mounted.headerState.actions[2];
+    refreshHeaderBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const bannerEl = findAllDescendants(
+        mounted.container,
+        (element) => element.classList?.contains("app-graph-banner")
+    )[0];
+    assert.equal(bannerEl.hidden, false);
+    assert.equal(
+        findAllDescendants(bannerEl, (el) => el.classList?.contains("skit-banner-warn")).length,
+        1,
+        "degraded banner must adopt createBanner"
+    );
+    assert.equal(
+        harness.logEntries.some(
+            (entry) => entry.event === "graph.index_degraded" && entry.fields.indexStatus === "degraded"
+        ),
+        true,
+        "degraded graph snapshot must emit graph.index_degraded"
+    );
+    assert.equal(
+        harness.logEntries.some(
+            (entry) =>
+                entry.event === "graph.truncated" &&
+                entry.fields.mode === "global" &&
+                entry.fields.totalEntityCount === 5000
+        ),
+        true,
+        "truncated graph snapshot must emit graph.truncated"
+    );
+
+    harness.setVaultOpen(false);
+    refreshHeaderBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const emptyOverlayEl = findAllDescendants(
+        mounted.container,
+        (element) => element.classList?.contains("app-graph-empty-overlay")
+    )[0];
+    assert.equal(emptyOverlayEl.hidden, false);
+    assert.equal(
+        findAllDescendants(emptyOverlayEl, (el) => el.classList?.contains("skit-empty-state")).length,
+        1,
+        "empty graph overlay must adopt createEmptyState"
+    );
+
+    // 5. Failed PNG and SVG exports emit graph.export_failed via context.log.
+    harness.setVaultOpen(true);
+    harness.setGraphResponder(async (request) =>
+        makeFixtureGraph(request.centerEntityId ?? null, request.maxHops ?? null)
+    );
+    refreshHeaderBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const origBlob = harness.context.globalObject.Blob;
+    const origUrl = harness.context.globalObject.URL;
+    const origCopyText = harness.context.shell.copyText;
+    harness.context.globalObject.Blob = undefined;
+    harness.context.globalObject.URL = undefined;
+    harness.context.shell.copyText = async () => false;
+
+    const exportHeaderBtn = mounted.headerState.actions[3];
+    exportHeaderBtn.dispatchEvent({ type: "click" });
+    const exportMenu = harness.contextMenus.at(-1);
+    const pngItem = exportMenu.items.find((item) => item.label === "Export as PNG");
+    const svgItem = exportMenu.items.find((item) => item.label === "Export as SVG");
+    assert.ok(pngItem && svgItem);
+    pngItem.onSelect();
+    svgItem.onSelect();
+    await flushMicrotasks();
+
+    harness.context.globalObject.Blob = origBlob;
+    harness.context.globalObject.URL = origUrl;
+    harness.context.shell.copyText = origCopyText;
+
+    assert.equal(
+        harness.logEntries.some(
+            (entry) => entry.event === "graph.export_failed" && entry.fields.format === "png"
+        ),
+        true,
+        "unavailable PNG export must emit graph.export_failed"
+    );
+    assert.equal(
+        harness.logEntries.some(
+            (entry) => entry.event === "graph.export_failed" && entry.fields.format === "svg"
+        ),
+        true,
+        "unavailable SVG export must emit graph.export_failed"
     );
 });

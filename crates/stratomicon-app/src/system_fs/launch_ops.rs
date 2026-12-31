@@ -64,12 +64,14 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".jsx", "text/javascript"),
     (".kt", "text/plain"),
     (".m4a", "audio/mp4"),
+    (".m4v", "video/x-m4v"),
     (".mkv", "video/x-matroska"),
     (".mov", "video/quicktime"),
     (".mp3", "audio/mpeg"),
     (".mp4", "video/mp4"),
     (".odt", "application/vnd.oasis.opendocument.text"),
     (".ogg", "audio/ogg"),
+    (".ogv", "video/ogg"),
     (".opus", "audio/opus"),
     (".py", "text/plain"),
     (".qml", "text/plain"),
@@ -83,6 +85,7 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".toml", "text/plain"),
     (".ts", "text/plain"),
     (".tsx", "text/plain"),
+    (".vtt", "text/vtt"),
     (".wav", "audio/wav"),
     (".webm", "video/webm"),
     (".webp", "image/webp"),
@@ -475,6 +478,26 @@ mod tests {
     use super::*;
 
     static LAUNCH_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn desktop_mime_table_is_sorted_and_resolves_video_and_vtt_essences() {
+        for pair in DESKTOP_MIME_TABLE.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "DESKTOP_MIME_TABLE must be strictly sorted ascending: `{}` >= `{}`",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        assert!(DESKTOP_MIME_TABLE.contains(&(".m4v", "video/x-m4v")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".ogv", "video/ogg")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".vtt", "text/vtt")));
+
+        assert_eq!(resolve_desktop_mime_essence("clip.m4v"), "video/x-m4v");
+        assert_eq!(resolve_desktop_mime_essence("CLIP.OGV"), "video/ogg");
+        assert_eq!(resolve_desktop_mime_essence("captions.vtt"), "text/vtt");
+        assert_eq!(resolve_desktop_mime_essence("SUBTITLES.VTT"), "text/vtt");
+    }
 
     #[test]
     fn windows_terminal_command_uses_dot_dir_and_requires_existing_working_directory() {

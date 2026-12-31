@@ -4,11 +4,11 @@
 //! Hardened RFC 4918 `WebDAV` remote adapter ([`WebDavRemote`]) implementing [`SyncRemote`].
 //!
 //! Supports `PROPFIND` (`Depth: 1` BFS discovery across arbitrary XML namespace prefixes),
-//! `MKCOL` parent-collection creation on `409 Conflict`, `GET` with bounded body reads,
-//! Compare-And-Swap `PUT` (`If-None-Match: *` / `If-Match: <etag>` -> deterministic `412` mapping
-//! to [`RemoteError::PreconditionFailed`]), idempotent CAS `DELETE`, strict `rustls` TLS
-//! enforcement, disabled redirects, bounded transient backoff retries (`423`, `429`, `503`,
-//! socket resets/timeouts), and full credential redaction.
+//! `MKCOL` parent-collection creation on `409 Conflict` or `404 Not Found`, `GET` with bounded
+//! body reads, Compare-And-Swap `PUT` (`If-None-Match: *` / `If-Match: <etag>` -> deterministic
+//! `412` mapping to [`RemoteError::PreconditionFailed`]), idempotent CAS `DELETE`, strict `rustls`
+//! TLS enforcement, disabled redirects, bounded transient backoff retries (`423`, `429`, `502`,
+//! `503`, `504`, socket resets/timeouts), and full credential redaction.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
@@ -561,7 +561,7 @@ impl WebDavRemote {
     }
 
     /// Executes one HTTP/WebDAV request with bounded exponential backoff on transient failures
-    /// (`423`, `429`, `503`, timeouts, connection resets).
+    /// (`423`, `429`, `503`, and `502`/`504`/timeouts/connection resets when transport retry is allowed).
     fn send_with_retry(
         &self,
         method_str: &str,
@@ -603,12 +603,15 @@ impl WebDavRemote {
             match self.agent.run(request) {
                 Ok(response) => {
                     let status = response.status().as_u16();
-                    let is_transient_status = matches!(status, 423 | 429 | 503);
+                    let is_transient_status = matches!(status, 423 | 429 | 503)
+                        || (allow_transport_retry && matches!(status, 502 | 504));
                     if is_transient_status && attempt + 1 < total_attempts {
                         let delay = compute_retry_delay_ms(&response, base_delay_ms, attempt);
                         let reason = match status {
                             423 => "http_423_locked",
                             429 => "http_429_rate_limited",
+                            502 => "http_502_bad_gateway",
+                            504 => "http_504_gateway_timeout",
                             _ => "http_503_unavailable",
                         };
                         self.record_retry_diagnostic(
@@ -978,9 +981,10 @@ impl SyncRemote for WebDavRemote {
         let mut response = self.execute_put_once(&url, bytes, &condition)?;
         let mut status = response.status().as_u16();
 
-        if status == 409 {
-            // RFC 4918: 409 Conflict on PUT indicates either missing parent collection(s) or
-            // a true server-side race/conflict. Ensure all parents exist via MKCOL and retry once.
+        if status == 409 || status == 404 {
+            // RFC 4918: 409 Conflict (and 404 Not Found on servers such as Nginx WebDAV) on PUT
+            // indicates missing parent collection(s). Ensure all parents exist via MKCOL and retry
+            // once; root-level paths with no parent collections fall through to status mapping.
             let ensured_parents = self.ensure_parent_collections(&normalized)?;
             if ensured_parents {
                 response = self.execute_put_once(&url, bytes, &condition)?;

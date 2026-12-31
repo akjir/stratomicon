@@ -4,7 +4,7 @@
 //! Entity-blind vault link-graph and local `N`-hop neighborhood queries over the disposable
 //! `SQLite` v7 index (`entities`, `entity_fields`, and `links`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Formatter, Result as FmtResult, Write as _};
 use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
@@ -725,50 +725,75 @@ fn load_global_graph_edges_with_limit(
 }
 
 /// Loads up to `max_edges` deduplicated directed edges strictly connecting entities in `nodes`,
-/// filtering BOTH endpoints and applying `ORDER BY weight DESC LIMIT (max_edges + 1)` inside
-/// `SQLite` so hub-heavy graphs never materialize millions of Rust edge rows.
+/// chunking source-endpoint queries by [`GRAPH_SQL_CHUNK_SIZE`] to avoid `SQLite` parameter
+/// limits, filtering target endpoints against an in-memory `HashSet<&str>`, and keeping bounded
+/// top-`max_edges` retention in deterministic `(weight DESC, source ASC, target ASC)` order.
 fn load_subgraph_edges_with_limit(
     connection: &Connection,
     nodes: &[LinkGraphNode],
     max_edges: usize,
 ) -> Result<(Vec<LinkGraphEdge>, bool), CoreError> {
-    if nodes.len() < 2 {
+    if nodes.len() < 2 || max_edges == 0 {
         return Ok((Vec::new(), false));
     }
-    let numbered_placeholders = build_numbered_placeholder_list(nodes.len());
-    let limit_param_index = nodes.len().saturating_add(1);
-    let sql = format!(
-        "SELECT
-             l.source_entity_id,
-             l.target_entity_id,
-             COUNT(*) AS weight,
-             MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
-             MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
-         FROM links l
-         WHERE l.source_entity_id IN ({numbered_placeholders})
-           AND l.target_entity_id IN ({numbered_placeholders})
-           AND l.target_entity_id != l.source_entity_id
-         GROUP BY l.source_entity_id, l.target_entity_id
-         ORDER BY weight DESC, l.source_entity_id ASC, l.target_entity_id ASC
-         LIMIT ?{limit_param_index}"
-    );
-    let fetch_limit = i64::try_from(max_edges.saturating_add(1)).unwrap_or(i64::MAX);
-    let mut parameters: Vec<SqlValue> = Vec::with_capacity(nodes.len().saturating_add(1));
-    for node in nodes {
-        parameters.push(SqlValue::Text(node.id.clone()));
-    }
-    parameters.push(SqlValue::Integer(fetch_limit));
+    let node_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let compact_threshold = max_edges.saturating_mul(2).max(256);
+    let mut edges: Vec<LinkGraphEdge> = Vec::new();
+    let mut truncated = false;
 
-    let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
-    let rows = statement
-        .query_map(params_from_iter(parameters), map_link_graph_edge_row)
-        .map_err(wrap_sqlite_error)?;
-    let mut edges = collect_rows(rows)?;
-    let truncated = edges.len() > max_edges;
-    if truncated {
+    for chunk in nodes.chunks(GRAPH_SQL_CHUNK_SIZE) {
+        let placeholders = build_placeholder_list(chunk.len());
+        let sql = format!(
+            "SELECT
+                 l.source_entity_id,
+                 l.target_entity_id,
+                 COUNT(*) AS weight,
+                 MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
+                 MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
+             FROM links l
+             WHERE l.source_entity_id IN ({placeholders})
+               AND l.target_entity_id != l.source_entity_id
+             GROUP BY l.source_entity_id, l.target_entity_id"
+        );
+        let parameters: Vec<SqlValue> = chunk
+            .iter()
+            .map(|node| SqlValue::Text(node.id.clone()))
+            .collect();
+        let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params_from_iter(parameters), map_link_graph_edge_row)
+            .map_err(wrap_sqlite_error)?;
+        for row_result in rows {
+            let edge = row_result.map_err(wrap_sqlite_error)?;
+            if !node_ids.contains(edge.target_id.as_str()) {
+                continue;
+            }
+            edges.push(edge);
+            if edges.len() > compact_threshold {
+                sort_link_graph_edges(&mut edges);
+                edges.truncate(max_edges);
+                truncated = true;
+            }
+        }
+    }
+
+    sort_link_graph_edges(&mut edges);
+    if edges.len() > max_edges {
+        truncated = true;
         edges.truncate(max_edges);
     }
     Ok((edges, truncated))
+}
+
+/// Sorts directed graph edges into canonical `(weight DESC, source_id ASC, target_id ASC)` order.
+fn sort_link_graph_edges(edges: &mut [LinkGraphEdge]) {
+    edges.sort_unstable_by(|left, right| {
+        right
+            .weight
+            .cmp(&left.weight)
+            .then_with(|| left.source_id.cmp(&right.source_id))
+            .then_with(|| left.target_id.cmp(&right.target_id))
+    });
 }
 
 /// Runs a bounded BFS from `center_id` up to `max_hops` over `links` indexes honoring `direction`.

@@ -30,7 +30,10 @@ use crate::sync::store::{
     MAX_STORED_SYNC_CONFLICTS,
 };
 
-use super::rollback::is_nom_timestamp_rollback_with_baseline_bytes;
+use super::rollback::{
+    is_nom_timestamp_rollback_with_baseline_bytes, record_corrupt_remote_nom_log,
+    record_rollback_detected_log,
+};
 use super::types::{SyncCoreAccess, SyncEngine, SYNC_ENGINE_HANDLER_ID};
 
 /// Result produced by Phase 0 shared settings sync before Phase 1 content sync begins.
@@ -125,6 +128,18 @@ pub(super) fn sync_shared_vault_settings_phase0<A: SyncCoreAccess>(
             .is_some_and(|meta| base.has_prior_etag(&meta.etag))
     });
     if ctx.vault_rollback_detected || ctx.unresolved_rollback || etag_rolled_back {
+        if !ctx.vault_rollback_detected && !ctx.unresolved_rollback && etag_rolled_back {
+            record_rollback_detected_log(
+                ctx.core_access,
+                "prior_etag",
+                Some(SHARED_VAULT_CONFIG_REMOTE_PATH),
+                baseline
+                    .as_ref()
+                    .and_then(|entry| entry.entity_id.as_deref()),
+                None,
+                None,
+            )?;
+        }
         handle_shared_under_rollback(
             ctx,
             &mut outcome,
@@ -610,6 +625,19 @@ fn check_and_record_shared_rollback<A: SyncCoreAccess>(
     }
 
     outcome.rollback_detected = true;
+    let layer = if etag_rolled_back {
+        "prior_etag"
+    } else {
+        "nom_timestamp"
+    };
+    record_rollback_detected_log(
+        ctx.core_access,
+        layer,
+        Some(SHARED_VAULT_CONFIG_REMOTE_PATH),
+        base.entity_id.as_deref(),
+        None,
+        None,
+    )?;
     let detected_at = ctx.core_access.with_core(|core| Ok(core.now_utc()))?;
     let report = SyncConflictReport::build(SyncConflictBuilder {
         base_bytes: base_bytes.as_deref(),
@@ -688,6 +716,12 @@ fn record_corrupt_remote_shared<A: SyncCoreAccess>(
         remote_etag: Some(remote_etag.as_str().to_owned()),
         remote_path: None,
     });
+    record_corrupt_remote_nom_log(
+        ctx.core_access,
+        SHARED_VAULT_CONFIG_REMOTE_PATH,
+        &report.conflict_id,
+        remote_bytes.len(),
+    )?;
     record_shared_conflict(ctx, outcome, report, None, local_bytes, Some(remote_bytes))
 }
 

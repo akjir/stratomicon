@@ -7,6 +7,8 @@
  * live `plugin-bridge/1` RPC and capability denial stream.
  */
 
+const BRIDGE_EVENT_OVERSCAN_ROWS = 6;
+const BRIDGE_EVENT_ROW_HEIGHT_PX = 28;
 const BYTES_PER_KIB = 1024;
 const EVENT_FILTER_MODES = Object.freeze([
     ["all", "All"],
@@ -17,10 +19,13 @@ const EVENT_FILTER_MODES = Object.freeze([
 /**
  * @typedef {{
  *   clearButton: HTMLButtonElement,
- *   eventList: HTMLDivElement,
+ *   dispose: () => void,
+ *   eventList: HTMLElement,
+ *   eventVirtualList: UiVirtualListHandle<Readonly<BridgeDiagnosticsEntry>> | null,
  *   filterButtons: Map<"all" | "denials" | "errors", HTMLButtonElement>,
  *   pluginFilterSelect: HTMLSelectElement,
  *   pluginList: HTMLDivElement,
+ *   probeBannerHost: HTMLDivElement,
  *   refreshButton: HTMLButtonElement,
  *   root: HTMLDivElement,
  *   summaryStats: HTMLSpanElement,
@@ -28,11 +33,14 @@ const EVENT_FILTER_MODES = Object.freeze([
  */
 
 /**
- * Builds the safe-DOM central Bridge Inspector view container for `app-log`.
+ * Builds the safe-DOM central Bridge Inspector view container for `app-log`, adopting
+ * `context.ui.components.createVirtualList` for bounded DOM rendering on busy sandboxes.
  * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} [ui] Optional UI kit namespace.
+ * @param {AbortSignal | null} [signal] Optional unmount abort signal.
  * @returns {LogBridgeInspectorElements}
  */
-export function buildBridgeInspectorViewDom(documentObject) {
+export function buildBridgeInspectorViewDom(documentObject, ui = null, signal = null) {
     const root = documentObject.createElement("div");
     root.className = "log-bridge-inspector";
     root.id = "log-bridge-inspector";
@@ -102,6 +110,10 @@ export function buildBridgeInspectorViewDom(documentObject) {
     actionsGroup.append(summaryStats, refreshButton, clearButton);
     toolbar.append(controlsGroup, actionsGroup);
 
+    const probeBannerHost = documentObject.createElement("div");
+    probeBannerHost.className = "log-bridge-probe-banner-host";
+    probeBannerHost.hidden = true;
+
     const pluginsSection = documentObject.createElement("section");
     pluginsSection.className = "log-bridge-section";
     const pluginsHeading = documentObject.createElement("h3");
@@ -117,19 +129,45 @@ export function buildBridgeInspectorViewDom(documentObject) {
     const streamHeading = documentObject.createElement("h3");
     streamHeading.className = "log-bridge-section-title";
     streamHeading.textContent = "Bridge RPC and denial stream";
-    const eventList = documentObject.createElement("div");
-    eventList.className = "log-bridge-event-list";
-    eventList.id = "log-bridge-event-list";
-    eventList.setAttribute("role", "log");
+
+    /** @type {UiVirtualListHandle<Readonly<BridgeDiagnosticsEntry>> | null} */
+    let eventVirtualList = null;
+    /** @type {HTMLElement} */
+    let eventList;
+    if (typeof ui?.components?.createVirtualList === "function") {
+        eventVirtualList = ui.components.createVirtualList(documentObject, {
+            ariaLabel: "Bridge RPC and denial stream",
+            className: "log-bridge-event-list",
+            emptyState: "No bridge RPC or denial events match the active filter.",
+            itemHeight: BRIDGE_EVENT_ROW_HEIGHT_PX,
+            items: [],
+            overscan: BRIDGE_EVENT_OVERSCAN_ROWS,
+            renderItem: (entry) => buildBridgeEventRow(documentObject, entry),
+            signal: signal ?? undefined,
+        });
+        eventList = eventVirtualList.root;
+        eventList.id = "log-bridge-event-list";
+        eventList.setAttribute("role", "log");
+    } else {
+        eventList = documentObject.createElement("div");
+        eventList.className = "log-bridge-event-list";
+        eventList.id = "log-bridge-event-list";
+        eventList.setAttribute("role", "log");
+    }
     streamSection.append(streamHeading, eventList);
 
-    root.append(toolbar, pluginsSection, streamSection);
+    root.append(toolbar, probeBannerHost, pluginsSection, streamSection);
     return {
         clearButton,
+        dispose() {
+            eventVirtualList?.dispose();
+        },
         eventList,
+        eventVirtualList,
         filterButtons,
         pluginFilterSelect,
         pluginList,
+        probeBannerHost,
         refreshButton,
         root,
         summaryStats,
@@ -182,7 +220,9 @@ export function filterBridgeDiagnosticEntries(entries, pluginFilter, filterMode)
  * @param {{
  *   filterMode: "all" | "denials" | "errors",
  *   pluginFilter: string,
+ *   probeError?: string | null,
  *   snapshot: Readonly<BridgeDiagnosticsSnapshot> | null,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  *   unavailable?: boolean,
  * }} state Latest view state and snapshot.
  */
@@ -194,6 +234,8 @@ export function renderBridgeInspectorView(documentObject, elements, state) {
             ? "btn btn-xs log-bridge-filter-btn log-bridge-filter-btn-active"
             : "btn btn-xs log-bridge-filter-btn";
     }
+
+    renderProbeErrorBanner(documentObject, elements.probeBannerHost, state.probeError ?? null, state.ui ?? null);
 
     const snapshot = state.snapshot;
     if (!snapshot) {
@@ -207,10 +249,14 @@ export function renderBridgeInspectorView(documentObject, elements, state) {
             : "Click Refresh to inspect active plugin sandboxes and RPC traffic.";
         elements.pluginList.replaceChildren(emptyPlugins);
 
-        const emptyEvents = documentObject.createElement("p");
-        emptyEvents.className = "muted-note log-bridge-empty";
-        emptyEvents.textContent = "No plugin-bridge/1 RPC or denial events recorded.";
-        elements.eventList.replaceChildren(emptyEvents);
+        if (elements.eventVirtualList !== null) {
+            elements.eventVirtualList.setItems([]);
+        } else {
+            const emptyEvents = documentObject.createElement("p");
+            emptyEvents.className = "muted-note log-bridge-empty";
+            emptyEvents.textContent = "No plugin-bridge/1 RPC or denial events recorded.";
+            elements.eventList.replaceChildren(emptyEvents);
+        }
         return;
     }
 
@@ -233,7 +279,49 @@ export function renderBridgeInspectorView(documentObject, elements, state) {
         state.pluginFilter,
         state.filterMode
     );
-    renderEventStream(documentObject, elements.eventList, filteredEntries);
+    renderEventStream(documentObject, elements, filteredEntries);
+}
+
+function buildBridgeEventRow(documentObject, entry) {
+    const row = documentObject.createElement("div");
+    row.className = `log-bridge-event-row log-bridge-status-${entry.status}`;
+    row.setAttribute("data-plugin-id", entry.pluginId);
+    row.setAttribute("data-method", entry.method);
+    row.setAttribute("data-status", entry.status);
+
+    const timeNode = documentObject.createElement("span");
+    timeNode.className = "log-bridge-event-time";
+    timeNode.textContent = formatEventTime(entry.timestampMs);
+
+    const pluginNode = documentObject.createElement("span");
+    pluginNode.className = "log-bridge-event-plugin";
+    pluginNode.textContent = entry.pluginId;
+
+    const methodNode = documentObject.createElement("span");
+    methodNode.className = "log-bridge-event-method";
+    methodNode.textContent = entry.method;
+
+    const statusNode = documentObject.createElement("span");
+    statusNode.className = `log-bridge-status-pill log-bridge-status-pill-${entry.status}`;
+    statusNode.textContent = entry.status;
+
+    const detailText =
+        entry.reason && entry.errorCode && entry.reason !== entry.errorCode
+            ? `${entry.errorCode} (${entry.reason})`
+            : (entry.reason ?? entry.errorCode ?? "");
+    const reasonNode = documentObject.createElement("span");
+    reasonNode.className = "log-bridge-event-reason";
+    reasonNode.textContent = detailText;
+
+    const metricsNode = documentObject.createElement("span");
+    metricsNode.className = "log-bridge-event-metrics";
+    metricsNode.textContent =
+        entry.kind === "rpc"
+            ? `${entry.durationMs} ms · ${entry.payloadBytes} B`
+            : entry.surface;
+
+    row.append(timeNode, pluginNode, methodNode, statusNode, reasonNode, metricsNode);
+    return row;
 }
 
 function createPluginMetricRow(documentObject, label, value, toneClass = "") {
@@ -275,7 +363,12 @@ function formatKiB(bytes) {
     return kib < 10 ? `${kib.toFixed(1)} KiB` : `${Math.round(kib)} KiB`;
 }
 
-function renderEventStream(documentObject, container, entries) {
+function renderEventStream(documentObject, elements, entries) {
+    if (elements.eventVirtualList !== null) {
+        elements.eventVirtualList.setItems(entries);
+        return;
+    }
+    const container = elements.eventList;
     if (entries.length === 0) {
         const note = documentObject.createElement("p");
         note.className = "muted-note log-bridge-empty";
@@ -286,47 +379,39 @@ function renderEventStream(documentObject, container, entries) {
 
     const fragment = documentObject.createDocumentFragment();
     for (const entry of entries) {
-        const row = documentObject.createElement("div");
-        row.className = `log-bridge-event-row log-bridge-status-${entry.status}`;
-        row.setAttribute("data-plugin-id", entry.pluginId);
-        row.setAttribute("data-method", entry.method);
-        row.setAttribute("data-status", entry.status);
-
-        const timeNode = documentObject.createElement("span");
-        timeNode.className = "log-bridge-event-time";
-        timeNode.textContent = formatEventTime(entry.timestampMs);
-
-        const pluginNode = documentObject.createElement("span");
-        pluginNode.className = "log-bridge-event-plugin";
-        pluginNode.textContent = entry.pluginId;
-
-        const methodNode = documentObject.createElement("span");
-        methodNode.className = "log-bridge-event-method";
-        methodNode.textContent = entry.method;
-
-        const statusNode = documentObject.createElement("span");
-        statusNode.className = `log-bridge-status-pill log-bridge-status-pill-${entry.status}`;
-        statusNode.textContent = entry.status;
-
-        const detailText =
-            entry.reason && entry.errorCode && entry.reason !== entry.errorCode
-                ? `${entry.errorCode} (${entry.reason})`
-                : (entry.reason ?? entry.errorCode ?? "");
-        const reasonNode = documentObject.createElement("span");
-        reasonNode.className = "log-bridge-event-reason";
-        reasonNode.textContent = detailText;
-
-        const metricsNode = documentObject.createElement("span");
-        metricsNode.className = "log-bridge-event-metrics";
-        metricsNode.textContent =
-            entry.kind === "rpc"
-                ? `${entry.durationMs} ms · ${entry.payloadBytes} B`
-                : entry.surface;
-
-        row.append(timeNode, pluginNode, methodNode, statusNode, reasonNode, metricsNode);
-        fragment.appendChild(row);
+        fragment.appendChild(buildBridgeEventRow(documentObject, entry));
     }
     container.replaceChildren(fragment);
+}
+
+function renderProbeErrorBanner(documentObject, host, probeError, ui) {
+    if (!host) {
+        return;
+    }
+    if (typeof probeError !== "string" || probeError.trim().length === 0) {
+        host.hidden = true;
+        host.replaceChildren();
+        return;
+    }
+    const message = `Bridge diagnostics refresh failed: ${probeError.trim()}`;
+    const banner =
+        typeof ui?.components?.createBanner === "function"
+            ? ui.components.createBanner(documentObject, {
+                  className: "log-bridge-probe-banner",
+                  message,
+                  tone: "warn",
+              })
+            : createFallbackProbeBanner(documentObject, message);
+    host.replaceChildren(banner);
+    host.hidden = false;
+}
+
+function createFallbackProbeBanner(documentObject, message) {
+    const note = documentObject.createElement("div");
+    note.className = "log-bridge-probe-banner log-diag-inline-error";
+    note.setAttribute("role", "status");
+    note.textContent = message;
+    return note;
 }
 
 function renderPluginCards(documentObject, container, plugins) {

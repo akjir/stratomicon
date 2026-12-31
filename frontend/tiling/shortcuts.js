@@ -4,11 +4,11 @@
 /**
  * Conflict-safe keyboard shortcut dispatcher using dedicated `Alt+` bindings (`Alt+1..9`,
  * `Alt+Shift+1..9`, `Alt+P`, `Alt+Shift+P`, `Alt+M`, `Alt+Arrow`, `Alt+Shift+Arrow`,
- * `Alt+Ctrl+Arrow`, `Alt+\`, `Alt+D`, `Alt+R`, `Alt+B`, `Alt+[`, `Alt+]`, `Alt+/`, `Alt+H`,
- * `Alt+Q`, `Alt+Z`, `Alt+Shift+Z`) plus `?` cheat-sheet modal rendering.
+ * `Alt+Ctrl+Arrow`, `Alt+\`, `Alt+Shift+\`, `Alt+D`, `Alt+R`, `Alt+B`, `Alt+[`, `Alt+]`,
+ * `Alt+/`, `Alt+H`, `Alt+Q`, `Alt+Z`, `Alt+Shift+Z`) plus `?` cheat-sheet modal rendering.
  */
 
-import { collectFocusableElements, isEditableTarget, restoreFocusSafely } from "../shared/dom.js";
+import { attachModalFocusTrap, isEditableTarget } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 
 export const SHORTCUT_CHEAT_SHEET = Object.freeze([
@@ -31,6 +31,7 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
             { description: "Swap focused tile with neighbor", keys: ["Alt+Shift+Arrow"] },
             { description: "Resize focused tile split", keys: ["Alt+Ctrl+Arrow"] },
             { description: "Split focused tile horizontally", keys: ["Alt+\\"] },
+            { description: "Split below", keys: ["Alt+Shift+\\"] },
             { description: "Duplicate focused window", keys: ["Alt+D"] },
             { description: "Flip split direction (row / column)", keys: ["Alt+R"] },
             { description: "Balance all split ratios to 50/50", keys: ["Alt+B"] },
@@ -287,7 +288,7 @@ export function createShortcutsModal(documentObject, options = {}) {
             keysWrap.className = "tile-shortcuts-keys";
             for (const keyText of item.keys) {
                 const kbd = documentObject.createElement("kbd");
-                kbd.className = "tile-kbd";
+                kbd.className = "skit-kbd";
                 kbd.textContent = keyText;
                 keysWrap.appendChild(kbd);
             }
@@ -301,8 +302,9 @@ export function createShortcutsModal(documentObject, options = {}) {
     backdrop.appendChild(dialog);
     documentObject.body?.appendChild(backdrop);
 
-    /** @type {HTMLElement | null} */
-    let previousFocusElement = null;
+    const focusTrap = attachModalFocusTrap(documentObject, dialog, {
+        isActive: () => !backdrop.hidden,
+    });
 
     const close = () => {
         if (backdrop.hidden) {
@@ -310,9 +312,7 @@ export function createShortcutsModal(documentObject, options = {}) {
         }
         backdrop.hidden = true;
         onModalStateChange?.();
-        const restoreTarget = previousFocusElement;
-        previousFocusElement = null;
-        restoreFocusSafely(restoreTarget);
+        focusTrap.deactivate(true);
     };
 
     closeBtn.addEventListener("click", close);
@@ -324,28 +324,9 @@ export function createShortcutsModal(documentObject, options = {}) {
     dialog.addEventListener("keydown", (event) => {
         if (event.key === "Escape") {
             event.preventDefault();
+            event.stopPropagation?.();
+            event.stopImmediatePropagation?.();
             close();
-            return;
-        }
-        if (event.key !== "Tab") {
-            return;
-        }
-        const focusable = collectFocusableElements(dialog);
-        if (focusable.length === 0) {
-            event.preventDefault();
-            return;
-        }
-        const firstElement = focusable[0];
-        const lastElement = focusable[focusable.length - 1];
-        const activeElement = documentObject.activeElement;
-        if (event.shiftKey) {
-            if (activeElement === firstElement || !dialog.contains(activeElement)) {
-                event.preventDefault();
-                lastElement.focus?.();
-            }
-        } else if (activeElement === lastElement || !dialog.contains(activeElement)) {
-            event.preventDefault();
-            firstElement.focus?.();
         }
     });
 
@@ -354,7 +335,7 @@ export function createShortcutsModal(documentObject, options = {}) {
         dispose: () => {
             const wasOpen = !backdrop.hidden;
             backdrop.hidden = true;
-            previousFocusElement = null;
+            focusTrap.deactivate(false);
             backdrop.remove();
             if (wasOpen) {
                 onModalStateChange?.();
@@ -363,13 +344,12 @@ export function createShortcutsModal(documentObject, options = {}) {
         isOpen: () => !backdrop.hidden,
         open: () => {
             if (backdrop.hidden) {
-                previousFocusElement = /** @type {HTMLElement | null} */ (
-                    documentObject.activeElement ?? null
-                );
                 backdrop.hidden = false;
                 onModalStateChange?.();
+                focusTrap.activate(closeBtn);
+            } else {
+                closeBtn.focus?.();
             }
-            closeBtn.focus?.();
         },
     };
 }

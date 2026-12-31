@@ -746,12 +746,14 @@ fn inspect_png_header(bytes: &[u8]) -> Option<ImageHeaderInfo> {
     let mut chunks_scanned: usize = 1;
     while offset.saturating_add(12) <= bytes.len() && chunks_scanned < 64 {
         chunks_scanned += 1;
-        let chunk_len = u32::from_be_bytes([
+        let Ok(chunk_len) = usize::try_from(u32::from_be_bytes([
             bytes[offset],
             bytes[offset + 1],
             bytes[offset + 2],
             bytes[offset + 3],
-        ]) as usize;
+        ])) else {
+            break;
+        };
         let chunk_type = &bytes[offset + 4..offset + 8];
         if chunk_type == b"acTL" && chunk_len == 8 {
             if let Some(frames_slice) = bytes.get(offset + 8..offset + 12) {
@@ -770,7 +772,13 @@ fn inspect_png_header(bytes: &[u8]) -> Option<ImageHeaderInfo> {
         if chunk_type == b"IDAT" || chunk_type == b"IEND" {
             break;
         }
-        offset = offset.checked_add(12)?.checked_add(chunk_len)?;
+        let Some(next) = offset
+            .checked_add(12)
+            .and_then(|after_header| after_header.checked_add(chunk_len))
+        else {
+            break;
+        };
+        offset = next;
     }
 
     Some(ImageHeaderInfo {
@@ -1219,5 +1227,33 @@ mod tests {
         concat.extend_from_slice(&chunk_type);
         concat.extend_from_slice(payload);
         assert_eq!(crc32_png_chunk(chunk_type, payload), crc32_ieee(&concat));
+    }
+
+    #[test]
+    fn inspect_png_header_preserves_ihdr_dimensions_when_ancillary_chunk_length_is_max_u32() {
+        let mut png = Vec::from(PNG_SIGNATURE);
+        let mut ihdr = [0_u8; 13];
+        ihdr[0..4].copy_from_slice(&320_u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&180_u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        png.extend_from_slice(&build_png_chunk(*b"IHDR", &ihdr));
+        // Ancillary chunk declaring 0xFFFF_FFFF bytes must stop scanning without discarding IHDR.
+        png.extend_from_slice(&0xFFFF_FFFF_u32.to_be_bytes());
+        png.extend_from_slice(b"tEXt");
+        png.extend_from_slice(&[0_u8; 4]);
+
+        let info = inspect_image_header(&png).expect(
+            "valid PNG IHDR must still return dimensions despite oversized ancillary chunk",
+        );
+        assert_eq!(
+            info,
+            ImageHeaderInfo {
+                animated: false,
+                format: "png",
+                height: 180,
+                width: 320,
+            }
+        );
     }
 }

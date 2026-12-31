@@ -11,6 +11,8 @@ import {
     HOVER_PREVIEW_DEFAULT_CARD_WIDTH_PX,
     buildBrokenLinkPreviewModel,
     buildHoverPreviewModel,
+    buildMediaFileHoverPreviewModel,
+    classifyVaultMediaPath,
     computeHoverPreviewPosition,
     createPreviewEntityCache,
 } from "./hover_preview_model.js";
@@ -49,10 +51,20 @@ export function createHoverPreviewController(runtime, controllers, options = {})
     const openDelayMs = resolveDelayMs(options.openDelayMs, HOVER_OPEN_DELAY_MS);
     const switchDelayMs = resolveDelayMs(options.switchDelayMs, HOVER_SWITCH_DELAY_MS);
     const closeDelayMs = resolveDelayMs(options.closeDelayMs, HOVER_CLOSE_DELAY_MS);
-    const setTimer = options.timers?.setTimeout ?? globalThis.setTimeout.bind(globalThis);
-    const clearTimer = options.timers?.clearTimeout ?? globalThis.clearTimeout.bind(globalThis);
+    const setTimer =
+        options.timers?.setTimeout ??
+        (typeof runtime.globalObject?.setTimeout === "function"
+            ? runtime.globalObject.setTimeout.bind(runtime.globalObject)
+            : globalThis.setTimeout.bind(globalThis));
+    const clearTimer =
+        options.timers?.clearTimeout ??
+        (typeof runtime.globalObject?.clearTimeout === "function"
+            ? runtime.globalObject.clearTimeout.bind(runtime.globalObject)
+            : globalThis.clearTimeout.bind(globalThis));
 
     const cache = createPreviewEntityCache();
+    /** @type {Array<() => void>} */
+    const cardDisposers = [];
     /** @type {Map<HTMLElement, string>} */
     const stashedTitles = new Map();
     /** @type {AbortController | null} */
@@ -65,6 +77,8 @@ export function createHoverPreviewController(runtime, controllers, options = {})
     let activeAnchor = null;
     /** @type {string | null} */
     let activeEntityId = null;
+    /** @type {string | null} */
+    let activeMediaFilePath = null;
     /** @type {string | null} */
     let activeSourcePaneId = null;
     /** @type {HTMLElement | null} */
@@ -124,10 +138,21 @@ export function createHoverPreviewController(runtime, controllers, options = {})
     const isSuppressed = () => isHoverPreviewSuppressed(runtime, disposed);
     const isOpen = () => !disposed && cardElement !== null && cardElement.isConnected !== false;
 
+    const disposeCardResources = () => {
+        for (const disposeFn of cardDisposers.splice(0, cardDisposers.length)) {
+            try {
+                disposeFn();
+            } catch {
+                // Isolate thumbnail or view cleanup errors.
+            }
+        }
+    };
+
     const close = () => {
         cancelOpenTimer();
         cancelCloseTimer();
         activeRequestSeq += 1;
+        disposeCardResources();
         restoreAllStashedTitles();
         if (cardAbort !== null) {
             cardAbort.abort();
@@ -139,6 +164,7 @@ export function createHoverPreviewController(runtime, controllers, options = {})
         }
         activeAnchor = null;
         activeEntityId = null;
+        activeMediaFilePath = null;
         activeSourcePaneId = null;
     };
 
@@ -196,6 +222,7 @@ export function createHoverPreviewController(runtime, controllers, options = {})
 
     const renderModelIntoCard = (model, anchor) => {
         const card = ensureCardElement();
+        disposeCardResources();
         const sourcePaneId = activeSourcePaneId;
         const content = renderHoverPreviewCard(runtime.documentObject, model, {
             createIcon: runtime.shell?.createIcon ?? null,
@@ -217,13 +244,34 @@ export function createHoverPreviewController(runtime, controllers, options = {})
                           return runtime.shell.openExternalLink(kind, target, openOptions);
                       }
                     : null,
+            onOpenVaultFile: (relativePath, inNewWindow = false) => {
+                close();
+                void controllers.navigation?.openVaultFileByPath(relativePath, {
+                    inNewWindow: Boolean(inNewWindow),
+                    paneId: sourcePaneId ?? undefined,
+                });
+            },
+            onRegisterDisposer: (disposer) => {
+                if (typeof disposer === "function") {
+                    cardDisposers.push(disposer);
+                }
+            },
+            signal: cardAbort?.signal ?? null,
+            thumbnails: runtime.thumbnails ?? null,
         });
         card.setAttribute("aria-label", `Preview: ${model.title}`);
-        card.dataset.entityId = model.entityId;
-        if (model.blockPath !== null) {
-            card.dataset.blockId = model.blockPath;
-        } else {
+        if (model.status === "media_file") {
+            delete card.dataset.entityId;
             delete card.dataset.blockId;
+            card.dataset.mediaFilePath = model.relativePath;
+        } else {
+            delete card.dataset.mediaFilePath;
+            card.dataset.entityId = model.entityId;
+            if (model.blockPath !== null) {
+                card.dataset.blockId = model.blockPath;
+            } else {
+                delete card.dataset.blockId;
+            }
         }
         card.replaceChildren(content);
         positionPreviewCard(card, anchor, runtime.globalObject);
@@ -232,6 +280,31 @@ export function createHoverPreviewController(runtime, controllers, options = {})
     const openPreviewForAnchor = (anchor) => {
         if (isSuppressed() || !anchor || anchor.isConnected === false) {
             close();
+            return;
+        }
+        const vaultFilePath = anchor.getAttribute?.("data-vault-file-path") ?? "";
+        if (vaultFilePath.length > 0 && anchor.getAttribute?.("data-invalid-nom") !== "true") {
+            const mediaModel = buildMediaFileHoverPreviewModel(
+                vaultFilePath,
+                anchor.getAttribute?.("data-display-name") ?? null
+            );
+            if (mediaModel === null) {
+                close();
+                return;
+            }
+            const sourcePane = runtime.resolvePaneForNode?.(anchor) ?? null;
+            cancelCloseTimer();
+            const previousActiveAnchor = activeAnchor;
+            if (previousActiveAnchor !== null && previousActiveAnchor !== anchor) {
+                restoreAnchorTitle(previousActiveAnchor);
+            }
+            stashAnchorTitle(anchor);
+            activeAnchor = anchor;
+            activeEntityId = null;
+            activeMediaFilePath = mediaModel.relativePath;
+            activeSourcePaneId = sourcePane?.paneId ?? null;
+            activeRequestSeq += 1;
+            renderModelIntoCard(mediaModel, anchor);
             return;
         }
         const targetId = anchor.dataset?.linkTargetId ?? "";
@@ -250,6 +323,7 @@ export function createHoverPreviewController(runtime, controllers, options = {})
         stashAnchorTitle(anchor);
         activeAnchor = anchor;
         activeEntityId = targetId;
+        activeMediaFilePath = null;
         activeSourcePaneId = sourcePane?.paneId ?? null;
         activeRequestSeq += 1;
         const requestSeq = activeRequestSeq;
@@ -377,7 +451,7 @@ export function createHoverPreviewController(runtime, controllers, options = {})
             cancelCloseTimer();
             return;
         }
-        const chip = resolveOwnedLinkChip(target, runtime.ownedContainers);
+        const chip = resolveOwnedPreviewAnchor(target, runtime.ownedContainers);
         if (chip === null) {
             return;
         }
@@ -414,7 +488,7 @@ export function createHoverPreviewController(runtime, controllers, options = {})
         if (target === null) {
             return;
         }
-        const chip = resolveOwnedLinkChip(target, runtime.ownedContainers);
+        const chip = resolveOwnedPreviewAnchor(target, runtime.ownedContainers);
         if (chip === null) {
             return;
         }
@@ -522,6 +596,20 @@ export function createHoverPreviewController(runtime, controllers, options = {})
         }
     };
 
+    const invalidateMediaFile = (relativePath, invalidateOptions = {}) => {
+        if (typeof relativePath !== "string" || relativePath.length === 0) {
+            return;
+        }
+        if (invalidateOptions?.closeIfShowing && activeMediaFilePath === relativePath) {
+            close();
+        }
+    };
+
+    const trimMemory = () => {
+        close();
+        cache.clear();
+    };
+
     const dispose = () => {
         if (disposed) {
             return;
@@ -541,7 +629,9 @@ export function createHoverPreviewController(runtime, controllers, options = {})
         close,
         dispose,
         invalidateEntity,
+        invalidateMediaFile,
         isOpen,
+        trimMemory,
     };
 }
 
@@ -644,12 +734,13 @@ function resolveOpenPaneDetail(runtime, entityId) {
 }
 
 /**
- * Resolves the nearest `.nom-link[data-link-target-id]` ancestor residing inside `ownedContainers`.
+ * Resolves the nearest hover-previewable `.nom-link[data-link-target-id]` chip or vault media
+ * `[data-vault-file-path]` tree row residing inside `ownedContainers`.
  * @param {Node | null} targetNode Event target node.
  * @param {Set<HTMLElement> | null | undefined} ownedContainers Plugin-owned DOM container set.
  * @returns {HTMLElement | null}
  */
-function resolveOwnedLinkChip(targetNode, ownedContainers) {
+function resolveOwnedPreviewAnchor(targetNode, ownedContainers) {
     if (!targetNode || !ownedContainers || ownedContainers.size === 0) {
         return null;
     }
@@ -660,16 +751,32 @@ function resolveOwnedLinkChip(targetNode, ownedContainers) {
     if (!element || typeof element.closest !== "function") {
         return null;
     }
-    const chip = /** @type {HTMLElement | null} */ (element.closest(".nom-link"));
-    if (chip === null || !chip.dataset?.linkTargetId) {
+    /** @type {HTMLElement | null} */
+    let candidate = /** @type {HTMLElement | null} */ (element.closest(".nom-link"));
+    if (candidate !== null && !candidate.dataset?.linkTargetId) {
+        candidate = null;
+    }
+    if (candidate === null) {
+        const mediaRow = /** @type {HTMLElement | null} */ (
+            element.closest("[data-vault-file-path]")
+        );
+        if (
+            mediaRow !== null &&
+            mediaRow.getAttribute?.("data-invalid-nom") !== "true" &&
+            classifyVaultMediaPath(mediaRow.getAttribute?.("data-vault-file-path") ?? "") !== null
+        ) {
+            candidate = mediaRow;
+        }
+    }
+    if (candidate === null) {
         return null;
     }
     for (const container of ownedContainers) {
         if (
-            container === chip ||
-            (typeof container?.contains === "function" && container.contains(chip))
+            container === candidate ||
+            (typeof container?.contains === "function" && container.contains(candidate))
         ) {
-            return chip;
+            return candidate;
         }
     }
     return null;

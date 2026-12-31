@@ -2,33 +2,39 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * `<stratomicon-image-block>` `.nom` `block_handler` Web Component for optional Core `app-images`
- * (`app-images::image`).
- * Renders a Canonical Framed Block Card in Display/Edit resting mode and an inline editor
+ * `<stratomicon-image-block>` `.nom` `block_handler` Web Component for optional Core `app-media`
+ * (`app-media::image`).
+ * Renders a Canonical Framed Block Card in Display/Edit resting mode (with double-click to open in
+ * Display mode, `Ctrl/Meta+Click` new-window `Open`, and public `trimMemory()`) and an inline editor
  * with searchable existing-vault image picker, default-omitting canonical AST updates, and
- * lossless `NOM-EXT-001` unknown-field preservation. Image file import lives in `app-gallery`.
+ * lossless `NOM-EXT-001` unknown-field preservation.
  */
 
+import { createManagedImageLoader } from "./image_source_loader.js";
+import {
+    MAX_FIELD_SCALARS,
+    PREVIEW_SYNC_DEBOUNCE_MS,
+    bindBlockAbortCleanup,
+    buildBlockEnumSelect,
+    buildBlockRestingHeader,
+    buildBlockTextFieldControl,
+    buildVaultMediaPickerSection,
+    getBlockFieldValue,
+    isSameInlineEditSession,
+    normalizeBlockEnum,
+    setBlockFieldValue,
+} from "./media_block_shared.js";
 import {
     BLOCK_ALIGN_VALUES,
     BLOCK_BACKDROP_VALUES,
     BLOCK_WIDTH_VALUES,
     collectVaultImageFiles,
     extractFileName,
-    formatByteSize,
-    getImageFormatBadge,
     isSafeVaultImagePath,
     isValidNomStringScalar,
-} from "./image_model.js";
-import { createManagedImageLoader } from "./image_source_loader.js";
+} from "./media_model.js";
 
 export const IMAGE_BLOCK_TAG_NAME = "stratomicon-image-block";
-
-const COPY_FEEDBACK_MS = 1500;
-const MAX_FIELD_SCALARS = 512;
-const MAX_PICKER_VISIBLE_ITEMS = 60;
-const PICKER_FILTER_DEBOUNCE_MS = 100;
-const PREVIEW_SYNC_DEBOUNCE_MS = 160;
 
 /** @type {WeakMap<HTMLElement, ImageBlockHostState>} */
 const BLOCK_STATES = new WeakMap();
@@ -43,7 +49,7 @@ let activeShellHandle = null;
  *   disposed: boolean,
  *   editorBlock: NomBlock | null,
  *   generation: number,
- *   loader: { dispose: () => void, load?: (source: string) => void } | null,
+ *   loader: { dispose: () => void, load?: (source: string) => void, trimMemory?: () => void } | null,
  *   pickerDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   pluginContext: NomPluginContext | null,
  *   previewDebounceTimerId: ReturnType<typeof setTimeout> | null,
@@ -51,7 +57,7 @@ let activeShellHandle = null;
  */
 
 /**
- * Registers the active Shell API so resting `app-images::image` blocks route `Open` via Shell file handling.
+ * Registers the active Shell API so resting `app-media::image` blocks route `Open` via Shell file handling.
  * @param {Readonly<ShellPluginApi> | null} shellApi Active Shell API or `null` on teardown.
  */
 export function setBlockActiveShellHandle(shellApi) {
@@ -90,8 +96,15 @@ export function registerImageBlockElement(globalObject = globalThis) {
             const state = getOrCreateBlockState(this);
             state.disposed = false;
             state.pluginContext = pluginContext;
-            bindAbortCleanup(this, state, pluginContext.signal ?? null);
+            bindBlockAbortCleanup(this, state, pluginContext.signal ?? null, disposeBlockHost);
             renderBlockHost(this, state);
+        }
+
+        /**
+         * Reclaims active image/thumbnail buffers while preserving block markup.
+         */
+        trimMemory() {
+            BLOCK_STATES.get(this)?.loader?.trimMemory?.();
         }
 
         /**
@@ -123,29 +136,6 @@ export function registerImageBlockElement(globalObject = globalThis) {
 }
 
 /**
- * Binds `AbortSignal` cleanup for a mounted `<stratomicon-image-block>` host.
- * @param {HTMLElement} host Custom element host.
- * @param {ImageBlockHostState} state Per-host state.
- * @param {AbortSignal | null} signal Per-mount abort signal.
- */
-function bindAbortCleanup(host, state, signal) {
-    if (typeof state.abortCleanup === "function") {
-        state.abortCleanup();
-        state.abortCleanup = null;
-    }
-    if (!signal || typeof signal.addEventListener !== "function") {
-        return;
-    }
-    if (signal.aborted) {
-        disposeBlockHost(host);
-        return;
-    }
-    const onAbort = () => disposeBlockHost(host);
-    signal.addEventListener("abort", onAbort, { once: true });
-    state.abortCleanup = () => signal.removeEventListener("abort", onAbort);
-}
-
-/**
  * Builds the inline Edit view with existing vault image picker, field controls, and live safe
  * `<img>` preview while omitting ruleset defaults and preserving `NOM-EXT-001` unknown fields.
  * @param {Document} documentObject DOM factory.
@@ -158,16 +148,17 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
     const getNom = () => state.pluginContext?.nom;
     const getContext = () => state.pluginContext;
     const initialNom = getNom();
+    const ui = getContext()?.ui ?? null;
     initialNom?.onRegisterCardChrome?.("default");
     initialNom?.onRegisterCommitMode?.("ctrl-enter");
 
     const fields = readImageBlockFields(block);
 
     const wrapper = documentObject.createElement("div");
-    wrapper.className = "image-block-editor field-stack";
+    wrapper.className = "media-block-editor field-stack";
 
     const errorBanner = documentObject.createElement("div");
-    errorBanner.className = "image-block-error-inline";
+    errorBanner.className = "media-block-error-inline";
     errorBanner.setAttribute("role", "alert");
     errorBanner.hidden = true;
 
@@ -177,14 +168,14 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
     };
 
     const previewBox = documentObject.createElement("div");
-    previewBox.className = "image-block-live-preview";
+    previewBox.className = "media-block-live-preview";
     const previewStage = documentObject.createElement("div");
-    previewStage.className = "image-block-stage";
+    previewStage.className = "media-block-stage";
     previewStage.setAttribute("data-align", fields.align);
     previewStage.setAttribute("data-width", fields.width);
     previewStage.setAttribute("data-backdrop", fields.backdrop);
     const previewImg = documentObject.createElement("img");
-    previewImg.className = "image-block-img";
+    previewImg.className = "media-block-img";
     previewImg.alt = fields.alt || extractFileName(fields.src);
     previewImg.hidden = fields.src.trim().length === 0;
     const previewPlaceholder = documentObject.createElement("span");
@@ -195,8 +186,12 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
     previewBox.appendChild(previewStage);
 
     const previewLoader = createManagedImageLoader({
+        files:
+            /** @type {{ files?: Readonly<PluginFilesApi> | null } | null} */ (getContext())
+                ?.files ?? null,
         globalObject: initialNom?.globalObject ?? globalThis,
         imageElement: previewImg,
+        log: getContext()?.log ?? null,
         onError: () => {
             previewImg.hidden = true;
             previewPlaceholder.textContent = "Could not load image at this vault path.";
@@ -207,6 +202,7 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
             previewPlaceholder.hidden = true;
         },
         scope: "lazy",
+        signal: getContext()?.signal ?? null,
         transport: getContext()?.transport,
     });
     state.loader = previewLoader;
@@ -243,35 +239,50 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
         }, PREVIEW_SYNC_DEBOUNCE_MS);
     };
 
-    const sourceRow = buildTextFieldControl(documentObject, {
+    const sourceRow = buildBlockTextFieldControl(documentObject, {
         label: "Vault image path",
         placeholder: "assets/images/diagram.png",
+        ui,
         value: fields.src,
     });
-    const altRow = buildTextFieldControl(documentObject, {
+    const altRow = buildBlockTextFieldControl(documentObject, {
         label: "Alt text",
         placeholder: "Concise image description",
+        ui,
         value: fields.alt,
     });
-    const captionRow = buildTextFieldControl(documentObject, {
+    const captionRow = buildBlockTextFieldControl(documentObject, {
         label: "Caption",
         placeholder: "Optional caption shown below the image",
+        ui,
         value: fields.caption,
     });
 
     const layoutRow = documentObject.createElement("div");
-    layoutRow.className = "image-block-controls-grid";
-    const alignSelect = buildEnumSelect(documentObject, "Alignment", BLOCK_ALIGN_VALUES, fields.align);
-    const widthSelect = buildEnumSelect(documentObject, "Width", BLOCK_WIDTH_VALUES, fields.width);
-    const backdropSelect = buildEnumSelect(
+    layoutRow.className = "media-block-controls-grid";
+    const alignSelect = buildBlockEnumSelect(
+        documentObject,
+        "Alignment",
+        BLOCK_ALIGN_VALUES,
+        fields.align,
+        ui
+    );
+    const widthSelect = buildBlockEnumSelect(
+        documentObject,
+        "Width",
+        BLOCK_WIDTH_VALUES,
+        fields.width,
+        ui
+    );
+    const backdropSelect = buildBlockEnumSelect(
         documentObject,
         "Backdrop",
         BLOCK_BACKDROP_VALUES,
-        fields.backdrop
+        fields.backdrop,
+        ui
     );
     layoutRow.append(alignSelect.group, widthSelect.group, backdropSelect.group);
 
-    // Inline edits mark the draft dirty without triggering immediate exit-and-save (`onMutateBlock`).
     const notifyDraftChanged = () => {
         const nom = getNom();
         if (typeof nom?.onInputBlock === "function") {
@@ -324,29 +335,40 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
         notifyDraftChanged();
     });
     alignSelect.select.addEventListener("change", () => {
-        const value = normalizeEnum(alignSelect.select.value, BLOCK_ALIGN_VALUES, "center");
+        const value = normalizeBlockEnum(alignSelect.select.value, BLOCK_ALIGN_VALUES, "center");
         setBlockFieldValue(block, "align", value, "bare", { defaultValue: "center" });
         previewStage.setAttribute("data-align", value);
         notifyDraftChanged();
     });
     widthSelect.select.addEventListener("change", () => {
-        const value = normalizeEnum(widthSelect.select.value, BLOCK_WIDTH_VALUES, "auto");
+        const value = normalizeBlockEnum(widthSelect.select.value, BLOCK_WIDTH_VALUES, "auto");
         setBlockFieldValue(block, "width", value, "bare", { defaultValue: "auto" });
         previewStage.setAttribute("data-width", value);
         notifyDraftChanged();
     });
     backdropSelect.select.addEventListener("change", () => {
-        const value = normalizeEnum(backdropSelect.select.value, BLOCK_BACKDROP_VALUES, "auto");
+        const value = normalizeBlockEnum(backdropSelect.select.value, BLOCK_BACKDROP_VALUES, "auto");
         setBlockFieldValue(block, "backdrop", value, "bare", { defaultValue: "auto" });
         previewStage.setAttribute("data-backdrop", value);
         notifyDraftChanged();
     });
 
-    const picker = buildVaultImagePickerSection({
+    const picker = buildVaultMediaPickerSection({
+        clearPickerTimer: () => clearPickerTimer(state),
+        collectEntries: collectVaultImageFiles,
         documentObject,
+        emptyMatchesText: "No vault images match this filter.",
+        emptyVaultText: "No images in this vault yet. Import images in Gallery.",
+        filterAriaLabel: "Filter vault images",
+        filterPlaceholder: "Filter vault images...",
         getPluginContext: getContext,
+        listAriaLabel: "Vault images",
+        nounPlural: "images",
         onSelectPath: (relativePath) => applySourceChange(relativePath, true),
         renderGeneration,
+        setPickerTimer: (timerId) => {
+            state.pickerDebounceTimerId = timerId;
+        },
         state,
     });
 
@@ -398,13 +420,27 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
     const captionText = fields.caption.trim();
 
     const wrapper = documentObject.createElement("div");
-    wrapper.className = "image-block-resting";
+    wrapper.className = "media-block-resting";
 
-    const header = buildRestingHeader(documentObject, sourcePath, nom, state, renderGeneration);
+    const header = buildBlockRestingHeader(documentObject, {
+        activeShellHandle,
+        clearCopyTimer: () => clearCopyTimer(state),
+        copyLabel: "image path",
+        emptyBadgeLabel: "Image",
+        isSafePath: isSafeVaultImagePath,
+        nom,
+        openTitle: "Open image",
+        renderGeneration,
+        setCopyTimer: (timerId) => {
+            state.copyFeedbackTimerId = timerId;
+        },
+        sourcePath,
+        state,
+    });
     wrapper.appendChild(header);
 
     const stage = documentObject.createElement("div");
-    stage.className = "image-block-stage";
+    stage.className = "media-block-stage";
     stage.setAttribute("data-align", fields.align);
     stage.setAttribute("data-width", fields.width);
     stage.setAttribute("data-backdrop", fields.backdrop);
@@ -419,22 +455,33 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
         stage.appendChild(placeholder);
     } else if (!isSafeVaultImagePath(sourcePath)) {
         const notice = documentObject.createElement("div");
-        notice.className = "image-block-missing";
+        notice.className = "media-block-missing";
         notice.setAttribute("role", "alert");
         notice.textContent = `Invalid vault image path: ${sourcePath}`;
         stage.appendChild(notice);
     } else {
         const image = documentObject.createElement("img");
-        image.className = "image-block-img";
+        image.className = "media-block-img";
         image.alt = altText || extractFileName(sourcePath);
         image.loading = "lazy";
         image.decoding = "async";
         image.draggable = false;
+        image.addEventListener("dblclick", (event) => {
+            const currentNom = state.pluginContext?.nom;
+            if (!currentNom?.readOnly || activeShellHandle === null) {
+                return;
+            }
+            const mouseEvent = /** @type {MouseEvent} */ (event);
+            mouseEvent.stopPropagation();
+            const openOptions =
+                mouseEvent.ctrlKey || mouseEvent.metaKey ? { newWindow: true } : undefined;
+            void activeShellHandle.openVaultFile?.(sourcePath, openOptions);
+        });
         stage.appendChild(image);
 
         const renderLoadError = (error) => {
             const notice = documentObject.createElement("div");
-            notice.className = "image-block-missing";
+            notice.className = "media-block-missing";
             notice.setAttribute("role", "alert");
             const detail =
                 typeof (/** @type {{ message?: unknown }} */ (error)?.message) === "string" &&
@@ -453,15 +500,21 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
                     renderLoadError({ message: `Thumbnail unsupported for ${sourcePath}.` });
                 },
                 preserveAnimation: true,
+                signal: pluginContext.signal ?? null,
                 size: "xl",
                 target: { kind: "vault", relativePath: sourcePath },
             });
         } else {
             const loader = createManagedImageLoader({
+                files:
+                    /** @type {{ files?: Readonly<PluginFilesApi> | null }} */ (pluginContext)
+                        .files ?? null,
                 globalObject: nom.globalObject ?? globalThis,
                 imageElement: image,
+                log: pluginContext.log ?? null,
                 onError: () => renderLoadError(null),
                 scope: "lazy",
+                signal: pluginContext.signal ?? null,
                 transport: pluginContext.transport,
             });
             state.loader = loader;
@@ -471,254 +524,11 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
 
     if (captionText.length > 0) {
         const caption = documentObject.createElement("div");
-        caption.className = "image-block-caption";
+        caption.className = "media-block-caption";
         caption.textContent = captionText;
         wrapper.appendChild(caption);
     }
     return wrapper;
-}
-
-/**
- * Builds one select dropdown group for an enum field (`align`, `width`, `backdrop`).
- * @param {Document} documentObject DOM factory.
- * @param {string} label Field label.
- * @param {ReadonlyArray<string>} values Allowed enum values.
- * @param {string} currentValue Initial value.
- * @returns {{ group: HTMLDivElement, select: HTMLSelectElement }}
- */
-function buildEnumSelect(documentObject, label, values, currentValue) {
-    const group = documentObject.createElement("div");
-    group.className = "image-block-field-group";
-    const labelElement = documentObject.createElement("label");
-    labelElement.className = "image-block-field-label";
-    labelElement.textContent = label;
-    const select = documentObject.createElement("select");
-    select.className = "select-input";
-    select.setAttribute("aria-label", label);
-    for (const value of values) {
-        const optionElement = documentObject.createElement("option");
-        optionElement.value = value;
-        optionElement.textContent = value.charAt(0).toUpperCase() + value.slice(1);
-        select.appendChild(optionElement);
-    }
-    select.value = currentValue;
-    group.append(labelElement, select);
-    return { group, select };
-}
-
-/**
- * Builds the framed header bar with format label, `Open` button, and optional `Copy path` button.
- * @param {Document} documentObject DOM factory.
- * @param {string} sourcePath Vault-relative image path.
- * @param {NomHandlerViewContext} nom Block view context.
- * @param {ImageBlockHostState} state Per-host state.
- * @param {number} renderGeneration Monotonic render token.
- * @returns {HTMLDivElement}
- */
-function buildRestingHeader(documentObject, sourcePath, nom, state, renderGeneration) {
-    const header = documentObject.createElement("div");
-    header.className = "image-block-header";
-
-    const badge = documentObject.createElement("span");
-    badge.className = "image-block-label";
-    badge.textContent =
-        sourcePath.length > 0
-            ? `${getImageFormatBadge(sourcePath)} · ${extractFileName(sourcePath)}`
-            : "Image";
-    header.appendChild(badge);
-
-    const actions = documentObject.createElement("div");
-    actions.className = "image-block-header-actions";
-
-    if (sourcePath.length > 0 && activeShellHandle !== null && isSafeVaultImagePath(sourcePath)) {
-        const openButton = documentObject.createElement("button");
-        openButton.type = "button";
-        openButton.className = "btn btn-xs btn-ghost image-block-action-btn";
-        openButton.textContent = "Open";
-        openButton.title = "Open image";
-        openButton.addEventListener("mousedown", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-        });
-        openButton.addEventListener("click", (event) => {
-            event.stopPropagation();
-            void activeShellHandle?.openVaultFile?.(sourcePath);
-        });
-        actions.appendChild(openButton);
-    }
-
-    if (typeof nom.onCopyText === "function" && sourcePath.length > 0) {
-        const copyButton = documentObject.createElement("button");
-        copyButton.type = "button";
-        copyButton.className = "btn btn-xs btn-ghost image-block-action-btn";
-        copyButton.textContent = "Copy path";
-        copyButton.addEventListener("mousedown", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-        });
-        copyButton.addEventListener("click", (event) => {
-            event.stopPropagation();
-            void Promise.resolve(nom.onCopyText?.(sourcePath, "image path")).then((copied) => {
-                if (!copied || state.disposed || state.generation !== renderGeneration) {
-                    return;
-                }
-                copyButton.textContent = "Copied";
-                clearCopyTimer(state);
-                state.copyFeedbackTimerId = setTimeout(() => {
-                    state.copyFeedbackTimerId = null;
-                    if (!state.disposed && state.generation === renderGeneration) {
-                        copyButton.textContent = "Copy path";
-                    }
-                }, COPY_FEEDBACK_MS);
-            });
-        });
-        actions.appendChild(copyButton);
-    }
-
-    header.appendChild(actions);
-    return header;
-}
-
-/**
- * Builds one labeled text input field group.
- * @param {Document} documentObject DOM factory.
- * @param {{ label: string, placeholder: string, value: string }} descriptor Field metadata.
- * @returns {{ group: HTMLDivElement, input: HTMLInputElement }}
- */
-function buildTextFieldControl(documentObject, descriptor) {
-    const group = documentObject.createElement("div");
-    group.className = "image-block-field-group";
-    const labelElement = documentObject.createElement("label");
-    labelElement.className = "image-block-field-label";
-    labelElement.textContent = descriptor.label;
-    const input = documentObject.createElement("input");
-    input.type = "text";
-    input.className = "text-input";
-    input.value = descriptor.value;
-    input.placeholder = descriptor.placeholder;
-    input.setAttribute("aria-label", descriptor.label);
-    group.append(labelElement, input);
-    return { group, input };
-}
-
-/**
- * Builds the searchable existing-vault image picker with delegated clicks.
- * @param {{
- *   documentObject: Document,
- *   getPluginContext: () => NomPluginContext | null,
- *   onSelectPath: (relativePath: string) => void,
- *   renderGeneration: number,
- *   state: ImageBlockHostState,
- * }} options Picker configuration.
- * @returns {{ container: HTMLDivElement, refreshList: () => Promise<void> }}
- */
-function buildVaultImagePickerSection(options) {
-    const { documentObject, getPluginContext, onSelectPath, renderGeneration, state } = options;
-    const container = documentObject.createElement("div");
-    container.className = "image-block-picker";
-
-    const controls = documentObject.createElement("div");
-    controls.className = "image-block-picker-bar";
-
-    const filterInput = documentObject.createElement("input");
-    filterInput.type = "search";
-    filterInput.className = "text-input image-block-picker-search";
-    filterInput.placeholder = "Filter vault images...";
-    filterInput.setAttribute("aria-label", "Filter vault images");
-    controls.appendChild(filterInput);
-
-    const list = documentObject.createElement("div");
-    list.className = "image-block-picker-list";
-    list.setAttribute("role", "listbox");
-    list.setAttribute("aria-label", "Vault images");
-
-    /** @type {Array<VaultFileEntry>} */
-    let vaultImages = [];
-
-    const renderList = () => {
-        const query = filterInput.value.trim().toLowerCase();
-        const matches = vaultImages.filter((entry) =>
-            query.length === 0
-                ? true
-                : `${entry.fileName} ${entry.relativePath}`.toLowerCase().includes(query)
-        );
-        if (matches.length === 0) {
-            const empty = documentObject.createElement("div");
-            empty.className = "image-block-picker-empty";
-            empty.textContent =
-                vaultImages.length === 0
-                    ? "No images in this vault yet. Import images in Gallery."
-                    : "No vault images match this filter.";
-            list.replaceChildren(empty);
-            return;
-        }
-        const fragment = documentObject.createDocumentFragment();
-        const visibleMatches = matches.slice(0, MAX_PICKER_VISIBLE_ITEMS);
-        for (const entry of visibleMatches) {
-            const item = documentObject.createElement("button");
-            item.type = "button";
-            item.className = "image-block-picker-item";
-            item.setAttribute("data-relative-path", entry.relativePath);
-            const pathSpan = documentObject.createElement("span");
-            pathSpan.className = "image-block-picker-path";
-            pathSpan.textContent = entry.relativePath;
-            const metaSpan = documentObject.createElement("span");
-            metaSpan.className = "image-block-picker-meta";
-            metaSpan.textContent = `${getImageFormatBadge(entry.relativePath)} · ${formatByteSize(entry.sizeBytes)}`;
-            item.append(pathSpan, metaSpan);
-            fragment.appendChild(item);
-        }
-        if (matches.length > MAX_PICKER_VISIBLE_ITEMS) {
-            const overflow = documentObject.createElement("div");
-            overflow.className = "image-block-picker-empty";
-            overflow.textContent = `Showing ${MAX_PICKER_VISIBLE_ITEMS} of ${matches.length} images. Narrow the filter to see more.`;
-            fragment.appendChild(overflow);
-        }
-        list.replaceChildren(fragment);
-    };
-
-    list.addEventListener("click", (event) => {
-        let current = /** @type {HTMLElement | null} */ (event.target);
-        while (current && current !== list) {
-            const relativePath = current.getAttribute?.("data-relative-path");
-            if (relativePath) {
-                onSelectPath(relativePath);
-                return;
-            }
-            current = /** @type {HTMLElement | null} */ (current.parentNode ?? null);
-        }
-    });
-
-    const refreshList = async () => {
-        const transport = getPluginContext()?.transport;
-        if (typeof transport?.listVaultFiles !== "function") {
-            return;
-        }
-        try {
-            const files = await transport.listVaultFiles();
-            if (state.disposed || state.generation !== renderGeneration) {
-                return;
-            }
-            vaultImages = collectVaultImageFiles(files);
-            renderList();
-        } catch {
-            // Keep picker gracefully empty if listing fails.
-        }
-    };
-
-    filterInput.addEventListener("input", () => {
-        clearPickerTimer(state);
-        state.pickerDebounceTimerId = setTimeout(() => {
-            state.pickerDebounceTimerId = null;
-            if (!state.disposed && state.generation === renderGeneration) {
-                renderList();
-            }
-        }, PICKER_FILTER_DEBOUNCE_MS);
-    });
-
-    container.append(controls, list);
-    void refreshList();
-    return { container, refreshList };
 }
 
 /**
@@ -780,22 +590,6 @@ function disposeBlockHost(host) {
 }
 
 /**
- * Reads the first argument string of direct field `fieldName` on `block`.
- * @param {NomBlock} block Block AST node.
- * @param {string} fieldName Direct field name.
- * @param {string} fallback Default value when absent.
- * @returns {string}
- */
-function getBlockFieldValue(block, fieldName, fallback) {
-    for (const member of block?.children ?? []) {
-        if (member.kind === "field" && member.name === fieldName) {
-            return String(member.arguments?.[0]?.value ?? fallback);
-        }
-    }
-    return fallback;
-}
-
-/**
  * Returns or initializes the per-host state record in `BLOCK_STATES`.
  * @param {HTMLElement} host Custom element host.
  * @returns {ImageBlockHostState}
@@ -817,24 +611,6 @@ function getOrCreateBlockState(host) {
         BLOCK_STATES.set(host, state);
     }
     return state;
-}
-
-/**
- * Returns true when an incoming `.nom` context update remains in inline Edit mode on the same block.
- * @param {ImageBlockHostState} state Per-host state.
- * @param {Readonly<NomHandlerViewContext>} previousNom Previous context.
- * @param {Readonly<NomHandlerViewContext>} nextNom Incoming context.
- * @returns {boolean}
- */
-function isSameInlineEditSession(state, previousNom, nextNom) {
-    return Boolean(
-        state.editorBlock !== null &&
-            previousNom?.isEditing &&
-            !previousNom?.readOnly &&
-            nextNom?.isEditing &&
-            !nextNom?.readOnly &&
-            state.editorBlock === nextNom.block
-    );
 }
 
 /**
@@ -861,36 +637,29 @@ function isSameRestingImageSession(previousNom, nextNom) {
 }
 
 /**
- * Normalizes a candidate enum value against an allowlist.
- * @param {string} rawValue Candidate enum string.
- * @param {ReadonlyArray<string>} allowedValues Allowed values.
- * @param {string} fallback Default value.
- * @returns {string}
- */
-function normalizeEnum(rawValue, allowedValues, fallback) {
-    return allowedValues.includes(rawValue) ? rawValue : fallback;
-}
-
-/**
- * Extracts and normalizes all six typed `app-images::image` block fields once for editor or resting views.
+ * Extracts and normalizes all typed `app-media::image` block fields once for editor or resting views.
  * @param {NomBlock} block Block AST node.
  */
 function readImageBlockFields(block) {
     return {
-        align: normalizeEnum(
+        align: normalizeBlockEnum(
             getBlockFieldValue(block, "align", "center"),
             BLOCK_ALIGN_VALUES,
             "center"
         ),
         alt: getBlockFieldValue(block, "alt", ""),
-        backdrop: normalizeEnum(
+        backdrop: normalizeBlockEnum(
             getBlockFieldValue(block, "backdrop", "auto"),
             BLOCK_BACKDROP_VALUES,
             "auto"
         ),
         caption: getBlockFieldValue(block, "caption", ""),
         src: getBlockFieldValue(block, "src", ""),
-        width: normalizeEnum(getBlockFieldValue(block, "width", "auto"), BLOCK_WIDTH_VALUES, "auto"),
+        width: normalizeBlockEnum(
+            getBlockFieldValue(block, "width", "auto"),
+            BLOCK_WIDTH_VALUES,
+            "auto"
+        ),
     };
 }
 
@@ -921,42 +690,4 @@ function renderBlockHost(host, state) {
         return;
     }
     host.replaceChildren(buildBlockRestingView(documentObject, block, state, renderGeneration));
-}
-
-/**
- * Updates or removes a direct field on `block.children`, omitting optional empty or default values
- * for minimal canonical `.nom` files while preserving all unrecognized `NOM-EXT-001` fields.
- * @param {NomBlock} block Target block AST node.
- * @param {string} fieldName Direct field identifier.
- * @param {string} value Next field value.
- * @param {"bare" | "quoted"} tokenKind Canonical `NOM Base 1.0.0` argument token kind.
- * @param {{ defaultValue?: string, keepWhenEmpty?: boolean }} [options] Serialization options.
- */
-function setBlockFieldValue(block, fieldName, value, tokenKind, options = {}) {
-    if (!Array.isArray(block.children)) {
-        block.children = [];
-    }
-    const existingIndex = block.children.findIndex(
-        (member) => member.kind === "field" && member.name === fieldName
-    );
-    const shouldOmit =
-        (!options.keepWhenEmpty && value.length === 0) ||
-        (typeof options.defaultValue === "string" && value === options.defaultValue);
-    if (shouldOmit) {
-        if (existingIndex >= 0) {
-            block.children.splice(existingIndex, 1);
-        }
-        return;
-    }
-    /** @type {NomBlockMember} */
-    const nextField = {
-        arguments: [{ kind: tokenKind, value }],
-        kind: "field",
-        name: fieldName,
-    };
-    if (existingIndex >= 0) {
-        block.children[existingIndex] = nextField;
-    } else {
-        block.children.push(nextField);
-    }
 }

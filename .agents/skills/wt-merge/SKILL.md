@@ -7,76 +7,64 @@ description: Lists, automatically rebases on conflict, squash-merges (single or 
 
 Trigger: `/wt-merge [list | all [push] | <slug> [push] | discard <slug>]`.
 
-Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local branch `wt/<slug>` into `main` (automatically rebasing `wt/<slug>` onto `main` inside its worktree if conflicts occur), apply commit-time architectural minor version bumps, run automated impact-scoped verification (`scripts/verify.sh --changed --mode merge`) for local merges or full workspace verification (`scripts/verify.sh --push`) when `push` is specified, commit cleanly on `main`, delete the temporary worktree and local `wt/<slug>` branch, and automatically prune stale Cargo target-dir artifacts. Invoking `/wt-merge all [push]` autonomously discovers strictly `WT: MERGE: <Title>` merge-ready `wt/*` worktrees via `scripts/wt.sh ready-list` (excluding `WTC: MERGE:` campaigns, active `WT:`/`WTC:` tasks, `WT(C): MERGE: RUN:` merges, running, dirty, or unbound worktrees) and executes that full flow sequentially 1-by-1 without follow-up questions while keeping both the batch runner and each originating conversation title synchronized.
-- Never push any `wt/<slug>` branch to any remote.
-- Never touch or delete branches outside the `wt/` prefix (enforced by `scripts/wt.sh`).
-- Keep the primary `main` checkout clean between merges; never leave ad-hoc uncommitted edits (such as `/learn` skill or doc tweaks) on `main` while `wt/*` worktrees are active (when applying `/learn` updates while `wt/*` worktrees exist, check `scripts/wt.sh list` and confirm whether to commit them directly on `main` or place them inside the active `wt/<slug>` worktree).
-- On verification failure or staging-guard failure, immediately restore `main` cleanly back to HEAD via `scripts/wt.sh rollback-main` (never edit production code directly on `main`). For non-fundamental verification failures, repair and commit inside `<worktree>` (`wt/<slug>`) and continue the merge automatically (max `2` passes); stop and ask the user (or record the blocker and continue in Mode 4 `all`) only for fundamental architectural, contract, security, dependency, or UX changes (running `scripts/wt.sh title ready --slug <slug>`, adding `--origin-only` in Mode 4, to restore `WT: MERGE: <Title>` from `WT: MERGE: RUN: <Title>`, or `WTC: MERGE: <Title>` on `/wt-campaign` conversations; never clear to base `<Title>` while the worktree remains open).
-- **Conversation title lifecycle:** At the start of Mode 3 (`<slug> [push]`), run `scripts/wt.sh title merging --slug <slug>` to set `WT: MERGE: RUN: <Title>` (preserving `WTC: MERGE: RUN: <Title>` on `/wt-campaign` conversations, on both the current conversation and any recorded originating conversation; silent no-op outside Antigravity). On any Mode 3 early abort or `rollback-main` where `wt/<slug>` stays open, restore `WT: MERGE: <Title>` (or `WTC: MERGE: <Title>` on `/wt-campaign` conversations) via `scripts/wt.sh title ready --slug <slug>`. When `scripts/wt.sh cleanup <slug>` (Mode 3 Step 6) or `scripts/wt.sh discard <slug>` (Mode 2) succeeds, it automatically strips any leading `WT:`, `WT: MERGE:`, `WT: MERGE: RUN:`, `WTC:`, `WTC: MERGE:`, or `WTC: MERGE: RUN:` prefix back to `<Title>` (leaving unrelated titles unchanged). In Mode 4 (`all [push]`), the batch runner manages its own `WT: MERGE: RUN:` title across the entire run and passes `--origin-only` on per-item `title` and `cleanup` calls so each originating conversation transitions `WT(C): MERGE:` -> `WT(C): MERGE: RUN:` -> `<Title>` (or back to `WT(C): MERGE:` on blocker) independently without prematurely clearing the runner or binding the runner ID to branch config. If a merge or discard concludes without invoking `cleanup` or `discard` (for example, the branch was already removed), run `scripts/wt.sh title clear`.
+Invoking `/wt-merge <slug>` authorizes squash-merging local `wt/<slug>` into `main` (auto-rebasing inside `<worktree>` on conflict), applying commit-time minor version bumps, verifying (`--changed --mode merge` locally, `--push` when `push` is set), committing on `main`, deleting the worktree and local `wt/<slug>` branch, and running automatic Cargo GC. Invoking `/wt-merge all [push]` runs Mode 4 ([references/batch-merge.md](references/batch-merge.md)) across strictly `WT: MERGE: <Title>` ready worktrees.
+
+## Guardrails & Title Lifecycle
+- Never push any `wt/<slug>` branch; never touch or delete branches outside `wt/` (enforced by `scripts/wt.sh`).
+- Keep primary `main` clean between merges; never leave ad-hoc uncommitted edits on `main` while `wt/*` worktrees are active (check `scripts/wt.sh list` before landing `/learn` tweaks).
+- On verification or staging-guard failure, immediately restore `main` via `scripts/wt.sh rollback-main` (never edit production code directly on `main`). Auto-repair unambiguous mechanical failures inside `<worktree>` (max `2` passes); escalate to the user (or record blocker and continue in Mode 4) on fundamental architectural, contract, security, dependency, or UX choices while restoring `ready` title.
+- **Conversation title lifecycle (`scripts/wt.sh title`, silent no-op outside Antigravity):**
+  - Mode 3 start: `scripts/wt.sh title merging --slug <slug>` -> `WT: MERGE: RUN: <Title>` (preserves `WTC:` on campaign conversations across current + originating IDs).
+  - Early abort / rollback with open worktree: `scripts/wt.sh title ready --slug <slug>` -> restores `WT(C): MERGE: <Title>` (never strip to `<Title>` while open).
+  - Successful `scripts/wt.sh cleanup <slug>` or `discard <slug>`: automatically strips `WT(C): [MERGE: [RUN: ]]` back to `<Title>` (run `scripts/wt.sh title clear` if the branch was already removed).
+  - Mode 4 (`all`): runner holds `WT: MERGE: RUN:` and passes `--origin-only` to per-item `title`/`cleanup`.
 
 ## Mode 1: `list` (or No Arguments)
 1. Run `scripts/wt.sh list`.
-2. If `list` was requested, or 0 or more than 1 `wt/*` worktree exists, print the output and stop without mutating anything.
-3. If no arguments were passed and exactly 1 `wt/*` worktree exists, run `scripts/wt.sh status <slug>`, present the summary, and ask the user to confirm merging `<slug>` before mutating `main`.
+2. If `list` was requested, or `0` or `> 1` `wt/*` worktrees exist, print output and stop.
+3. If no arguments were passed and exactly `1` `wt/*` worktree exists, run `scripts/wt.sh status <slug>`, present the summary, and ask confirmation before mutating `main`.
 
 ## Mode 2: `discard <slug>`
-1. Inspect `scripts/wt.sh status <slug>` (when the branch exists) so the removed work is visible in the report.
-2. Run `scripts/wt.sh discard <slug>` (this also strips any leading `WT:`/`WTC:` lifecycle prefix from the current and originating conversation titles once the branch is removed).
-3. If the worktree has uncommitted files, `scripts/wt.sh` exits non-zero and lists them; ask the user for explicit confirmation before running `scripts/wt.sh discard <slug> --force`. Never touch `main`.
+1. Inspect `scripts/wt.sh status <slug>` (when the branch exists).
+2. Run `scripts/wt.sh discard <slug>` (also strips lifecycle prefix).
+3. If uncommitted files cause non-zero exit, ask explicit user confirmation before `scripts/wt.sh discard <slug> --force`. Never touch `main`.
 
 ## Mode 3: `<slug> [push]` (Squash-Merge into `main`, Verify, Commit, Cleanup)
-1. **Mark Merge Running and Remote Check:**
-   - Run `scripts/wt.sh title merging --slug <slug>` immediately when starting Mode 3 so the conversation title updates to `WT: MERGE: RUN: <Title>`.
-   - **Only if `push`:** Verify `git remote get-url origin` succeeds; if `origin` is missing, restore `WT: MERGE: <Title>` via `scripts/wt.sh title ready --slug <slug>` and abort before mutating anything.
+1. **Mark Running & Remote Check:**
+   - Run `scripts/wt.sh title merging --slug <slug>`.
+   - **If `push`:** Verify `git remote get-url origin`; if missing, run `scripts/wt.sh title ready --slug <slug>` and abort cleanly.
 2. **Pre-Flight and Squash-Merge:**
-   - Run `scripts/wt.sh merge-squash <slug>`. This enforces: primary repo is on `main` and completely clean, `wt/<slug>` exists with no upstream tracking branch, the worktree is clean, and at least 1 commit is ahead of `main`; then executes `git merge --squash wt/<slug>`.
-   - **If conflicts occur (automatic worktree rebase and resolution):** `scripts/wt.sh merge-squash` restores `main` cleanly (`git reset --merge` and `git clean -fd`) and lists the conflicting files while keeping `wt/<slug>` intact in `<worktree>`. Automatically resolve conflicts inside `<worktree>` before retrying the squash-merge:
+   - Run `scripts/wt.sh merge-squash <slug>` (verifies clean `main`, untracked local `wt/<slug>`, clean worktree, `>= 1` commit ahead, then runs `git merge --squash wt/<slug>`).
+   - **On conflict (automatic worktree rebase):** `merge-squash` cleans `main` and leaves `wt/<slug>` intact. Resolve inside `<worktree>`:
      1. Record `orig_base="$(git merge-base main "wt/<slug>")"`, then run `timeout 60 env GIT_EDITOR=true git -C "<worktree>" rebase main`.
-     2. On each rebase conflict stop, inspect unmerged paths via `git -C "<worktree>" diff --name-only --diff-filter=U` and review both `main` and `wt/<slug>` changes.
-     3. Edit each conflicted file in `<worktree>` to preserve both `main` and `wt/<slug>` behavior, documentation, and tests cleanly, verify zero conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) remain, stage resolved files with `git -C "<worktree>" add <paths>`, and continue via `timeout 60 env GIT_EDITOR=true git -C "<worktree>" rebase --continue` (or `git -C "<worktree>" rebase --skip` if a rebased commit becomes empty). Repeat until the rebase completes.
-     4. **Ambiguity safety guard:** If a conflict involves genuinely incompatible architectural, contract, or behavioral choices that cannot be resolved unambiguously without user input (or if rebase fails unexpectedly), run `git -C "<worktree>" rebase --abort`, run `scripts/wt.sh title ready --slug <slug>`, leave `main` clean and `wt/<slug>` intact, and stop to report the conflicting options to the user.
-     5. **Post-rebase semantic drift check and automated verification inside `<worktree>` (before touching `main`):**
-        - Check non-conflicting semantic drift in both directions before verification using three-dot `git -C "<worktree>" diff main...HEAD` (never two-dot `main..HEAD`, which leaks reverse diffs if `main` advances concurrently):
-          - **`wt/<slug>` -> `main`:** When `wt/<slug>` removes or renames directives, fields, handlers, or APIs, grep newly landed `orig_base..main` files inside `<worktree>` for those identifiers.
-          - **`main` -> `wt/<slug>`:** When `orig_base..main` migrates or removes APIs, events, manifest keys, or UI conventions (such as settings storage scopes/badges), grep rebased and auto-merged files in `main...HEAD` (including docs, READMEs, and follow-up commits in multi-commit rebases) for stale identifiers or omitted conventions and fix them in `<worktree>`.
-        - Once `<worktree>` is clean after rebase (`git -C "<worktree>" status --short` is empty), run automated scoped verification inside `<worktree>` (if shared `../stratomicon-wt/.target` reuses stale binaries or collides with concurrent Rust worktrees, `touch` the affected crate's `src/lib.rs` / `tests/integration.rs` or run with `unset CARGO_TARGET_DIR` to use the worktree-local gitignored `build/cargo`):
+     2. On each stop, inspect `git -C "<worktree>" diff --name-only --diff-filter=U`, preserve both `main` and `wt/<slug>` behavior/docs/tests with zero conflict markers, stage with `git -C "<worktree>" add <paths>`, and continue (`timeout 60 env GIT_EDITOR=true git -C "<worktree>" rebase --continue`, or `--skip` on empty commit).
+     3. **Ambiguity guard:** For genuinely incompatible architectural/contract/behavioral choices (or unexpected rebase failure), run `git -C "<worktree>" rebase --abort`, restore `scripts/wt.sh title ready --slug <slug>`, leave `main` clean, and report options to the user.
+     4. **Bidirectional post-rebase semantic drift check & `<worktree>` verification:** Inspect three-dot `git -C "<worktree>" diff main...HEAD` (never two-dot `main..HEAD`): grep `orig_base..main` files for directives/fields/handlers/APIs removed or renamed by `wt/<slug>`, and grep rebased/auto-merged `main...HEAD` files (including docs/READMEs) for APIs/events/manifest keys/UI conventions migrated by `orig_base..main`. Fix drift in `<worktree>`, ensure clean status, and verify inside `<worktree>` (on stale shared target-dir artifacts or concurrent Rust worktrees, `touch` affected `src/lib.rs`/`tests/integration.rs` or `unset CARGO_TARGET_DIR`):
         ```bash
         cd "<worktree>" && CARGO_TARGET_DIR="../stratomicon-wt/.target" timeout 300 scripts/verify.sh --changed --since main
         ```
-     6. **Bounded rebase-fallout repair (max 2 passes, strictly inside `<worktree>`):** If Step 2.5 fails due to unambiguous rebase-integration fallout (missing import, merged union type mismatch, missing callback forwarding in a newly landed file), fix it minimally inside `<worktree>`, commit the fix on `wt/<slug>` (preserving the Step 5 staging guard), and re-run Step 2.5. If it still fails after 2 passes or requires design choices, run `scripts/wt.sh title ready --slug <slug>`, stop without mutating `main`, and report the failure with `wt/<slug>` intact.
-     7. Once Step 2.5 passes with clean `<worktree>`, re-run `scripts/wt.sh merge-squash <slug>` on `main` and proceed directly to Step 3 (if `wt/<slug>` is now 0 commits ahead of `main` because `main` already includes all changes, run `scripts/wt.sh title ready --slug <slug>`, stop without mutating `main`, and ask whether to run `/wt-merge discard <slug>`).
-   - **If the squashed diff is empty (`git diff --cached --quiet`):** Run `scripts/wt.sh title ready --slug <slug>`, stop without creating an empty commit on `main`, inform the user, and ask whether to run `/wt-merge discard <slug>`.
+     5. **Bounded rebase-fallout repair (max `2` passes in `<worktree>`):** Fix unambiguous integration fallout minimally in `<worktree>`, commit on `wt/<slug>` (enforcing [commit/SKILL.md](../commit/SKILL.md) Step 4 staging guard), and re-run Step 2.4. Stop with `title ready` if unresolved after `2` passes or design input is needed.
+     6. Re-run `scripts/wt.sh merge-squash <slug>` on `main` (if `0` commits ahead, restore `title ready` and ask whether to run `/wt-merge discard <slug>`).
+   - **If squashed diff is empty (`git diff --cached --quiet`):** Restore `title ready`, do not create an empty commit, and ask whether to `/wt-merge discard <slug>`.
 3. **Architectural Minor Version Bump (Commit Time Only):**
-   - Inspect the squashed diff on `main` (`git status --porcelain` and `git diff --cached --stat`).
-   - Preview `python3 scripts/bump-versions.py --staged` first (dry-run) and verify every detected crate, plugin, or spec has behavioral or contract changes (not comment/formatting-only edits), then run with `--apply` (passing `--exclude`/`--crates`/`--plugins`/`--specs`/`--all-workspace` as needed). This deterministically applies `.agents/skills/commit/SKILL.md` Step 2 (`X.Y.0` -> `X.(Y+1).0` for modified existing crates, plugins, and `docs/specs/*.md` specifications, syncing manifests, spec headers, `docs/codebase-map.md` Section 1.2, and version-mirror assertions, and emitting the `Versions: ...` trailer). Rebuild PDF WASM via `scripts/build-plugin-wasm.sh` when `stratomicon-pdf-toolkit` bumped. Skip bumps for non-spec documentation, comment, formatting, or test-only changes.
-   - Complete all version-bump edits before running verification (never invoke `scripts/verify.sh` in the same parallel tool turn as `edit_file` or `bump-versions.py`).
-4. **Automated Verification on `main` (Impact-Scoped for Local Merge, Full Gate Before Push):**
-   - **Without `push` (fast, deterministic local merge gate):** Run automated impact-scoped verification covering the squashed diff plus Step 3 version-bump edits (Cargo reverse-DAG `fmt`/`clippy`/`--no-default-features`/`doc`/`test`, platform-triggered cross-target Clippy on impacted crates, `tsc`, JS ES-module reverse-import tests, version-matrix/contract/SVG rules, and affected script tests; quiet failure-only output by default):
-     ```bash
-     timeout 300 scripts/verify.sh --changed --mode merge
-     ```
-   - **With `push` (complete pre-push workspace gate):** Run the full workspace suite once before pushing to `origin` (reusing `build/.verify-stamp` if the exact tree already passed, and checking unpushed commits for cross-target Clippy):
-     ```bash
-     timeout 900 scripts/verify.sh --push
-     ```
-   - **On non-zero exit (mandatory clean rollback, then bounded auto-repair vs escalation):**
-     1. Do **not** commit on `main` and do **not** remove the worktree or `wt/<slug>`. Immediately run `scripts/wt.sh rollback-main` to restore `main` cleanly to HEAD (preserving gitignored `build/` and `target/`).
-     2. **Fundamental-change escalation guard:** If resolving the failure requires a fundamental architectural, contract, security-boundary, dependency, or UX decision (or if `2` bounded auto-repair passes have already failed), run `scripts/wt.sh title ready --slug <slug>` to downgrade `WT: MERGE: RUN:` back to `WT: MERGE:`, stop without mutating `main`, report the exact verification failure and conflicting choices, and leave `wt/<slug>` intact in `../stratomicon-wt/<slug>`.
-     3. **Non-fundamental auto-repair (max `2` passes, strictly inside `<worktree>`):** If the failure is an unambiguous mechanical or verification issue (for example cross-target Clippy warnings, unused imports, rustdoc warnings, formatting diffs, rule-check wiring, stale version-mirror assertions, or minor merge/test fallout):
-        - For stale version-bump assertions caused by Step 3 (outside `<worktree>`), grep the unquoted SemVer string (`X\.Y\.Z`, not `"X\.Y\.Z"`, which misses JSON-escaped literals like `\"version\":\"X.Y.Z\"`) across `crates/` and `plugins/` so every stale mirror is identified in one pass.
-        - Apply the minimal fix strictly inside `<worktree>` (`../stratomicon-wt/<slug>`), verify the failed gate directly inside `<worktree>`, and commit the fix on `wt/<slug>` (preserving the Step 5 staging guard and never applying premature minor version bumps inside `<worktree>`).
-        - Once `<worktree>` is clean, automatically repeat Steps 2 to 4 on `main` and proceed directly to Steps 5 to 8 without requiring the user to invoke `/wt-task continue` or re-run `/wt-merge`.
+   - Inspect `git status --porcelain` and `git diff --cached --stat`.
+   - Preview `python3 -B scripts/bump-versions.py --staged`, verify behavioral/contract changes (skip comment/doc/formatting/test-only edits), then run `--apply` (with `--exclude`/`--crates`/`--plugins`/`--specs`/`--all-workspace` as needed) per [commit/SKILL.md](../commit/SKILL.md) Step 2. Rebuild PDF WASM via `scripts/build-plugin-wasm.sh` when `stratomicon-pdf-toolkit` bumped. Finish all edits in a separate turn before verification.
+4. **Automated Verification on `main`:**
+   - **Local merge (without `push`):** `timeout 300 scripts/verify.sh --changed --mode merge`
+   - **Pre-push (`push`):** `timeout 900 scripts/verify.sh --push`
+   - **On non-zero exit (mandatory rollback + bounded auto-repair):**
+     1. Immediately run `scripts/wt.sh rollback-main` (never commit on `main` or remove `<worktree>`).
+     2. Escalate with `scripts/wt.sh title ready --slug <slug>` if resolution requires fundamental architectural/contract/security/dependency/UX choices or after `2` failed repair passes.
+     3. For unambiguous mechanical failures (Clippy/rustdoc/fmt/rule checks, stale version-mirror assertions, minor fallout; max `2` passes): grep unquoted `X\.Y\.Z` (catches JSON-escaped `\"version\":\"X.Y.Z\"`) across `crates/` and `plugins/` for version-mirror mismatches, fix and verify strictly inside `<worktree>`, commit on `wt/<slug>` (no premature minor bumps; enforce staging guard), then automatically repeat Steps 2 to 4 on `main`.
 5. **Stage and Commit on `main`:**
-   - Run `git add -A`, then inspect `git status --short` and `git diff --cached --stat`.
-   - Enforce the exact artifact/secret staging guard from `.agents/skills/commit/SKILL.md` Step 4 (`build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`, `.stratomicon/`, `*.sqlite3`, `settings.json`, vault or global `config.nom` outside `plugins/**/rulesets/`, `.env`, private keys, credentials). If violated, immediately run `scripts/wt.sh rollback-main` and `scripts/wt.sh title ready --slug <slug>`, keep `wt/<slug>` intact, and report the offending paths.
-   - Choose a concise factual imperative English subject (`P-LANG-RULES`). When Step 3 bumped versions, include all bumped crate, plugin, and specification versions in the commit body (`Versions: ...`).
-   - Run `git commit -m "<subject>"` (with `-m "<body-line>"` when versions changed).
-6. **Cleanup Temp Worktree, Local Branch, and Stale Cargo Cache (Only After Commit Succeeds):**
-   - Run `scripts/wt.sh cleanup <slug>`. This verifies `main` is clean, removes `../stratomicon-wt/<slug>`, prunes worktrees, deletes local branch `wt/<slug>`, strips any leading `WT:`/`WTC:` lifecycle prefix from the current and originating conversation titles, and automatically runs safe stale Cargo target-dir GC (`scripts/cargo-gc.py`) preserving third-party dependency caches and active builds.
+   - Run `git add -A`, inspect `git status --short` and `git diff --cached --stat`, and enforce the artifact/secret staging guard in [commit/SKILL.md](../commit/SKILL.md) Step 4 (on violation, run `scripts/wt.sh rollback-main` + `scripts/wt.sh title ready --slug <slug>` and report offending paths).
+   - Commit with a concise factual imperative English subject (`P-LANG-RULES`) plus `-m "Versions: ..."` body when Step 3 bumped versions.
+6. **Cleanup & Cargo GC (Only After Commit Succeeds):**
+   - Run `scripts/wt.sh cleanup <slug>` (verifies clean `main`, removes `../stratomicon-wt/<slug>`, deletes `wt/<slug>`, strips lifecycle title prefix, runs `scripts/cargo-gc.py`).
 7. **Push (Only if `push`):**
-   - Run `git push origin main` (never push `wt/<slug>`). If the managed local `pre-push` hook (`scripts/wt.sh install-hooks`) is installed, re-running `scripts/verify.sh --push` inside the hook reuses `build/.verify-stamp` if Step 4 already verified the exact committed tree (or runs the full gate once if commits landed locally before push).
+   - Run `git push origin main` (managed `pre-push` hook reuses `build/.verify-stamp`).
 8. **Report:**
-   - Report `git log -n 1 --oneline`, resolved rebase conflicts or Step 4 worktree auto-repairs (if any), bumped versions (if any), verification mode executed, cleanup/GC confirmation, `git status -sb`, and `scripts/wt.sh list`.
+   - Report `git log -n 1 --oneline`, rebase/auto-repair notes, bumped versions, verification mode, cleanup/GC confirmation, `git status -sb`, and `scripts/wt.sh list`.
 
 ## Mode 4: `all [push]` (Autonomous Sequential Batch Merge)
-Read [references/batch-merge.md](references/batch-merge.md) before executing `/wt-merge all` or `/wt-merge all push`. It defines the fail-closed `scripts/wt.sh ready-list --porcelain` queue snapshot, OOM-isolated sequential per-worktree loop (using Mode 3 Steps 2 to 5 with `--origin-only` title sync and cleanup), single post-batch `--push` gate, and runner title finalization.
+Read [references/batch-merge.md](references/batch-merge.md) before executing `/wt-merge all` or `/wt-merge all push`.

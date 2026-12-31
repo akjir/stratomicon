@@ -4,12 +4,15 @@
 //! Linux freedesktop.org `.thumbnailer` descriptor discovery, shell-free `Exec=` command
 //! execution with strict timeouts, and verified read-only `$XDG_CACHE_HOME/thumbnails/` lookups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -25,7 +28,10 @@ use crate::error::CoreError;
 use crate::fs_util::{is_symlink_or_reparse_point, read_regular_file_bounded_bytes};
 
 use super::os_backend::OsThumbnailBackend;
-use super::types::{OsThumbnailOutcome, OsThumbnailRequest, THUMBNAIL_JOB_TIMEOUT_SECS};
+use super::types::{
+    OsThumbnailOutcome, OsThumbnailRequest, THUMBNAIL_JOB_TIMEOUT_SECS,
+    VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS,
+};
 
 /// Maximum bytes read from a single freedesktop `.thumbnailer` descriptor (`256 KiB`).
 const MAX_THUMBNAILER_FILE_BYTES: usize = 256 * 1024;
@@ -33,8 +39,11 @@ const MAX_THUMBNAILER_FILE_BYTES: usize = 256 * 1024;
 /// Maximum `.thumbnailer` descriptors loaded across XDG data directories.
 const MAX_THUMBNAILER_ENTRIES: usize = 256;
 
-/// Maximum sanitized detail characters surfaced from a failed OS thumbnailer subprocess.
-const MAX_SUBPROCESS_ERROR_BYTES: usize = 160;
+/// Maximum sanitized detail characters surfaced from a failed OS thumbnailer subprocess (`512 B`).
+const MAX_SUBPROCESS_ERROR_BYTES: usize = 512;
+
+/// Maximum raw stderr bytes retained from a failing OS thumbnailer subprocess (`512 B`).
+const MAX_SUBPROCESS_STDERR_CAPTURE_BYTES: usize = 512;
 
 /// Duration for which the parsed `.thumbnailer` catalog stays cached before rescanning XDG dirs.
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -210,34 +219,60 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
 
         let normalized_mime = request.mime_type.trim().to_ascii_lowercase();
         let path_env = env::var_os("PATH");
-        let Some(selected) =
-            select_thumbnailer_entry(&catalog.by_mime, &normalized_mime, path_env.as_deref())?
-        else {
+        let candidates =
+            select_thumbnailer_candidates(&catalog.by_mime, &normalized_mime, path_env.as_deref())?;
+        if candidates.is_empty() {
             return Ok(OsThumbnailOutcome::Unsupported);
-        };
+        }
 
         let file_uri = match cached_file_uri {
             Some(uri) => uri,
             None => encode_path_to_file_uri(&request.canonical_path)?,
         };
 
-        let (program, arguments) = expand_thumbnailer_command(
-            &selected.exec_template,
-            &request.canonical_path,
-            &file_uri,
-            &request.output_path,
-            request.bucket.max_edge_px(),
-        )?;
-        run_thumbnailer_command(&program, &arguments, self.timeout, &selected.id)?;
+        let effective_timeout =
+            if self.explicit_thumbnailer_dirs.is_none() && normalized_mime.starts_with("video/") {
+                Duration::from_secs(VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS)
+            } else {
+                self.timeout
+            };
 
-        if !request.output_path.is_file() {
-            return Err(CoreError::ThumbnailInvalidOutput);
+        let mut last_error: Option<CoreError> = None;
+        for candidate in candidates {
+            let _ = fs::remove_file(&request.output_path);
+            let (program, arguments) = match expand_thumbnailer_command(
+                &candidate.exec_template,
+                &request.canonical_path,
+                &file_uri,
+                &request.output_path,
+                request.bucket.max_edge_px(),
+            ) {
+                Ok(command) => command,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            match run_thumbnailer_command(&program, &arguments, effective_timeout, &candidate.id) {
+                Ok(()) if request.output_path.is_file() => {
+                    return Ok(OsThumbnailOutcome::Generated {
+                        provider_id: format!("os:linux:{}", candidate.id),
+                        source_height: None,
+                        source_width: None,
+                    });
+                }
+                Ok(()) => {
+                    let _ = fs::remove_file(&request.output_path);
+                    last_error = Some(CoreError::ThumbnailInvalidOutput);
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&request.output_path);
+                    last_error = Some(error);
+                }
+            }
         }
-        Ok(OsThumbnailOutcome::Generated {
-            provider_id: format!("os:linux:{}", selected.id),
-            source_height: None,
-            source_width: None,
-        })
+
+        Err(last_error.unwrap_or(CoreError::ThumbnailInvalidOutput))
     }
 
     fn shutdown(&self) {
@@ -515,19 +550,34 @@ fn encode_path_to_file_uri(canonical_path: &Path) -> Result<String, CoreError> {
     })
 }
 
-/// Returns true when `program` resolves to an existing file either directly or via `PATH`.
+/// Returns true when `program` resolves to an existing executable regular file directly or via `PATH`.
 fn executable_exists(program: &str, path_env: Option<&OsStr>) -> bool {
     if program.is_empty() || program.chars().any(is_forbidden_control_or_bidi) {
         return false;
     }
     let direct = Path::new(program);
     if direct.components().count() > 1 || direct.is_absolute() {
-        return direct.is_file();
+        return is_executable_regular_file(direct);
     }
     let Some(paths) = path_env else {
         return false;
     };
-    env::split_paths(paths).any(|directory| directory.join(program).is_file())
+    env::split_paths(paths).any(|directory| is_executable_regular_file(&directory.join(program)))
+}
+
+/// Returns true when `path` is a regular file with execute permissions (`mode & 0o111 != 0` on Unix).
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
 }
 
 /// Returns true when `path` is an absolute POSIX path (`/`-rooted per freedesktop XDG rules),
@@ -562,7 +612,8 @@ const fn mime_type_freedesktop_aliases(normalized_mime: &str) -> &'static [&'sta
     }
 }
 
-/// Spawns `program` with `arguments` directly (zero shell), enforcing `timeout` with kill + reap.
+/// Spawns `program` with `arguments` directly (zero shell), draining bounded stderr and enforcing
+/// `timeout` with kill + reap.
 fn run_thumbnailer_command(
     program: &str,
     arguments: &[String],
@@ -573,7 +624,7 @@ fn run_thumbnailer_command(
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| CoreError::ThumbnailOsBackendFailed {
             detail: sanitize_single_line_label(
@@ -582,27 +633,59 @@ fn run_thumbnailer_command(
             ),
         })?;
 
+    let stderr_handle = child.stderr.take().map(|mut stderr_pipe| {
+        thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut chunk = [0_u8; 512];
+            loop {
+                match stderr_pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(bytes_read) => {
+                        let remaining =
+                            MAX_SUBPROCESS_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&chunk[..bytes_read.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            captured
+        })
+    });
+
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let stderr_bytes = stderr_handle
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
                 if status.success() {
                     return Ok(());
                 }
                 let code_label = status
                     .code()
                     .map_or_else(|| "signal".to_owned(), |code| code.to_string());
+                let stderr_text = sanitize_single_line_label(
+                    &String::from_utf8_lossy(&stderr_bytes),
+                    MAX_SUBPROCESS_STDERR_CAPTURE_BYTES,
+                );
+                let raw_detail = if stderr_text.is_empty() {
+                    format!("{entry_id} exited with status {code_label}")
+                } else {
+                    format!("{entry_id} exited with status {code_label}: {stderr_text}")
+                };
                 return Err(CoreError::ThumbnailOsBackendFailed {
-                    detail: sanitize_single_line_label(
-                        &format!("{entry_id} exited with status {code_label}"),
-                        MAX_SUBPROCESS_ERROR_BYTES,
-                    ),
+                    detail: sanitize_single_line_label(&raw_detail, MAX_SUBPROCESS_ERROR_BYTES),
                 });
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
                     return Err(CoreError::ThumbnailTimeout);
                 }
                 thread::sleep(CHILD_WAIT_POLL_INTERVAL);
@@ -610,6 +693,9 @@ fn run_thumbnailer_command(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
                 return Err(CoreError::ThumbnailOsBackendFailed {
                     detail: sanitize_single_line_label(
                         &format!("failed waiting on {entry_id}: {error}"),
@@ -684,14 +770,17 @@ fn scan_thumbnailer_directories(directories: &[PathBuf]) -> CachedThumbnailerCat
     }
 }
 
-/// Selects the highest-precedence installed `.thumbnailer` matching `normalized_mime`, preferring
-/// exact primary MIME matches before checking freedesktop alias fallbacks.
-fn select_thumbnailer_entry<'a>(
+/// Collects ordered installed `.thumbnailer` candidates matching `normalized_mime`, preferring
+/// exact primary MIME matches before freedesktop alias fallbacks so callers can fall back to
+/// secondary thumbnailers on non-zero exit.
+fn select_thumbnailer_candidates<'a>(
     by_mime: &'a BTreeMap<String, Vec<LinuxThumbnailerEntry>>,
     normalized_mime: &str,
     path_env: Option<&OsStr>,
-) -> Result<Option<&'a LinuxThumbnailerEntry>, CoreError> {
+) -> Result<Vec<&'a LinuxThumbnailerEntry>, CoreError> {
     let mut matched_any = false;
+    let mut seen_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut candidates = Vec::new();
     let alias_mimes = mime_type_freedesktop_aliases(normalized_mime);
 
     for candidate_mime in std::iter::once(normalized_mime).chain(alias_mimes.iter().copied()) {
@@ -702,28 +791,34 @@ fn select_thumbnailer_entry<'a>(
             continue;
         }
         matched_any = true;
-        if let Some(selected) = entries.iter().find(|entry| {
-            if let Some(try_program) = entry.try_exec.as_deref().filter(|value| !value.is_empty()) {
-                return executable_exists(try_program, path_env);
+        for entry in entries {
+            let has_exec = if let Some(try_program) =
+                entry.try_exec.as_deref().filter(|value| !value.is_empty())
+            {
+                executable_exists(try_program, path_env)
+            } else {
+                tokenize_thumbnailer_exec(&entry.exec_template)
+                    .first()
+                    .is_some_and(|name| executable_exists(name, path_env))
+            };
+            if has_exec && seen_keys.insert((entry.id.as_str(), entry.exec_template.as_str())) {
+                candidates.push(entry);
             }
-            tokenize_thumbnailer_exec(&entry.exec_template)
-                .first()
-                .is_some_and(|name| executable_exists(name, path_env))
-        }) {
-            return Ok(Some(selected));
         }
     }
 
     if !matched_any {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-
-    Err(CoreError::ThumbnailOsBackendUnavailable {
-        detail: sanitize_single_line_label(
-            &format!("configured thumbnailer executable for {normalized_mime} is missing"),
-            MAX_SUBPROCESS_ERROR_BYTES,
-        ),
-    })
+    if candidates.is_empty() {
+        return Err(CoreError::ThumbnailOsBackendUnavailable {
+            detail: sanitize_single_line_label(
+                &format!("configured thumbnailer executable for {normalized_mime} is missing"),
+                MAX_SUBPROCESS_ERROR_BYTES,
+            ),
+        });
+    }
+    Ok(candidates)
 }
 
 /// Splits a colon-delimited XDG `XDG_DATA_DIRS` environment value into candidate paths across all OSes.
@@ -1067,6 +1162,135 @@ MimeType=image/png;image/jpeg;image/webp;
                     if provider_id == "os:linux:exact-heic"
             ),
             "exact primary MIME descriptor must take precedence over alias fallback"
+        );
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_exists_requires_unix_execute_bits_and_falls_back_with_bounded_stderr() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-linux-fallback-{}-{nanos}",
+            std::process::id()
+        ));
+        let descriptor_dir = workspace.join("thumbnailers");
+        fs::create_dir_all(&descriptor_dir).expect("create descriptor dir");
+        let input_path = workspace.join("sample.png");
+        let output_path = workspace.join("out.png");
+        let png = stratomicon_plugin::encode_rgba_to_png(2, 2, &[64_u8; 16]).expect("encode png");
+        fs::write(&input_path, &png).expect("write input");
+
+        // 1. Non-executable regular file (`0o644`) must NOT satisfy `executable_exists`.
+        let non_exec = workspace.join("non-exec.sh");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("write non-exec script");
+        {
+            let mut perms = fs::metadata(&non_exec).expect("stat").permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&non_exec, perms).expect("chmod 0644");
+        }
+        assert!(
+            !executable_exists(&non_exec.to_string_lossy(), None),
+            "regular file without Unix execute bits must be rejected"
+        );
+
+        // 2. Failing primary thumbnailer writing noisy stderr must fall back to secondary thumbnailer.
+        let fail_script = workspace.join("01-fail.sh");
+        fs::write(
+            &fail_script,
+            "#!/bin/sh\nprintf 'primary-codec-failure\\nline2\\tboom' >&2\nexit 7\n",
+        )
+        .expect("write fail script");
+        {
+            let mut perms = fs::metadata(&fail_script).expect("stat").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fail_script, perms).expect("chmod 0755");
+        }
+        fs::write(
+            descriptor_dir.join("01-primary-fail.thumbnailer"),
+            format!(
+                "[Thumbnailer Entry]\nTryExec={}\nExec={} %i %o\nMimeType=image/png;\n",
+                fail_script.to_string_lossy(),
+                fail_script.to_string_lossy()
+            ),
+        )
+        .expect("write failing primary descriptor");
+        fs::write(
+            descriptor_dir.join("02-secondary-copy.thumbnailer"),
+            "[Thumbnailer Entry]\nTryExec=/bin/cp\nExec=/bin/cp -- %i %o\nMimeType=image/png;\n",
+        )
+        .expect("write secondary descriptor");
+
+        let fallback_backend = LinuxOsThumbnailBackend::with_directories_for_test(
+            vec![descriptor_dir.clone()],
+            None,
+            Duration::from_secs(3),
+        );
+        let request = OsThumbnailRequest {
+            bucket: ThumbnailBucket::Sm,
+            canonical_path: input_path.clone(),
+            file_name: "sample.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            mtime_secs: 1,
+            output_path: output_path.clone(),
+            size_bytes: png.len() as u64,
+        };
+        let outcome = fallback_backend
+            .generate_thumbnail(&request)
+            .expect("secondary thumbnailer must recover after primary exits non-zero");
+        assert!(
+            matches!(
+                outcome,
+                OsThumbnailOutcome::Generated { ref provider_id, .. }
+                    if provider_id == "os:linux:02-secondary-copy"
+            ),
+            "expected fallback to 02-secondary-copy, got {outcome:?}"
+        );
+
+        // 3. Single failing thumbnailer must surface bounded sanitized stderr (`<= 512 B`).
+        let fail_only_dir = workspace.join("fail-only");
+        fs::create_dir_all(&fail_only_dir).expect("create fail-only dir");
+        let loud_fail_script = workspace.join("loud-fail.sh");
+        let loud_payload = "E".repeat(1024);
+        fs::write(
+            &loud_fail_script,
+            format!("#!/bin/sh\nprintf 'bad-codec\\n{loud_payload}' >&2\nexit 9\n"),
+        )
+        .expect("write loud fail script");
+        {
+            let mut perms = fs::metadata(&loud_fail_script).expect("stat").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&loud_fail_script, perms).expect("chmod 0755");
+        }
+        fs::write(
+            fail_only_dir.join("loud.thumbnailer"),
+            format!(
+                "[Thumbnailer Entry]\nTryExec={}\nExec={} %i %o\nMimeType=image/png;\n",
+                loud_fail_script.to_string_lossy(),
+                loud_fail_script.to_string_lossy()
+            ),
+        )
+        .expect("write loud descriptor");
+        let fail_backend = LinuxOsThumbnailBackend::with_directories_for_test(
+            vec![fail_only_dir],
+            None,
+            Duration::from_secs(3),
+        );
+        let failure = fail_backend
+            .generate_thumbnail(&request)
+            .expect_err("failing thumbnailer must return error");
+        assert!(
+            matches!(
+                &failure,
+                CoreError::ThumbnailOsBackendFailed { detail }
+                    if detail.contains("bad-codec")
+                        && !detail.contains('\n')
+                        && detail.len() <= MAX_SUBPROCESS_ERROR_BYTES
+            ),
+            "expected bounded single-line ThumbnailOsBackendFailed containing stderr, got {failure:?}"
         );
 
         let _ = fs::remove_dir_all(workspace);

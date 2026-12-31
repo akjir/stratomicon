@@ -1800,3 +1800,268 @@ test("app-pdf dogfoods observeTileVisibility, createDisposableScope, shell.watch
         "observeTileVisibility must restore visible PDF frame"
     );
 });
+
+test("app-pdf adopts stratomicon-ui components, demotes Open externally, removes redundant toolbar drawer buttons, enables Tools keyboard tab arrows, and emits source_load_failed + transform_completed logs", async (t) => {
+    t.after(() => disposeAllPdfLoaders(null));
+    const doc = createMockDocument();
+    const globalStub = /** @type {any} */ ({
+        Blob: globalThis.Blob,
+        URL: {
+            createObjectURL: () => "blob:pdf-ui-test",
+            revokeObjectURL() {},
+        },
+        atob: globalThis.atob,
+        btoa: globalThis.btoa,
+        document: doc,
+        navigator: { pdfViewerEnabled: true },
+    });
+
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const logEntries = [];
+    const logSpy = {
+        error: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "error" });
+            return { recorded: true };
+        },
+        info: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "info" });
+            return { recorded: true };
+        },
+        warn: async (event, fields) => {
+            logEntries.push({ event, fields: fields ?? {}, level: "warn" });
+            return { recorded: true };
+        },
+    };
+
+    const sampleReport = createSampleInspection();
+    const writtenFiles = [];
+
+    const transport = /** @type {any} */ ({
+        async invokePluginCommand(_pluginId, command, payload) {
+            if (command === "inspect_pdf") {
+                return sampleReport;
+            }
+            if (command === "plan_pdf_transform") {
+                return {
+                    objectCount: 4,
+                    outputByteLength: SAMPLE_PDF_BYTES.byteLength,
+                    pageCount: payload.pages.length,
+                    parts: [{ l: SAMPLE_PDF_BYTES.byteLength, o: 0, t: "slice" }],
+                };
+            }
+            throw new Error(`Unexpected command ${command}`);
+        },
+        async listPlugins() {
+            return [{ id: APP_PDF_PLUGIN_ID, wasmEnabled: true }];
+        },
+        async listVaultFiles() {
+            return [
+                {
+                    entityDirective: null,
+                    entityId: null,
+                    fileName: "guide.pdf",
+                    isNom: false,
+                    relativePath: "docs/guide.pdf",
+                    sizeBytes: SAMPLE_PDF_BYTES.byteLength,
+                },
+            ];
+        },
+        async openFileExternally() {},
+        async readVaultFileBase64() {
+            return { bytesBase64: SAMPLE_PDF_BASE64, mimeType: "application/pdf" };
+        },
+        resolveVaultFileUrl(relativePath) {
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+        async revealFileInExplorer() {},
+    });
+
+    const registeredDrawers = [];
+    const workspace = createPdfViewerWorkspaceController({
+        context: /** @type {any} */ ({
+            documentObject: doc,
+            files: {
+                async createBinaryVaultFile(relativePath, bytesBase64) {
+                    writtenFiles.push({ bytesBase64, relativePath });
+                },
+            },
+            globalObject: globalStub,
+            log: logSpy,
+            shell: {
+                copyText: async () => true,
+                getPlatformCapabilities: () => ({
+                    externalOpenSupported: true,
+                    revealInExplorerSupported: true,
+                }),
+                getVaultEpoch: () => 1,
+                notify() {},
+                openVaultFile() {},
+            },
+            signal: new AbortController().signal,
+            transport,
+            ui: STRATOMICON_UI,
+        }),
+        documentObject: doc,
+        globalObject: globalStub,
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+
+    const windowContainer = doc.createElement("div");
+    const unmountWindow = workspace.mount({
+        container: windowContainer,
+        launchParams: {
+            opened: { fileName: "guide.pdf", sizeBytes: SAMPLE_PDF_BYTES.byteLength, wasmEnabled: true },
+            relativePath: "docs/guide.pdf",
+        },
+        restoredState: null,
+        signal: new AbortController().signal,
+        windowId: "win-pdf-ui",
+        windowShell: /** @type {any} */ ({
+            activateDrawerView() {},
+            onCaptureCloseState: () => () => {},
+            registerClipboardTarget: () => () => {},
+            registerDrawerView(side, spec) {
+                registeredDrawers.push({ side, spec });
+                return () => {};
+            },
+            setDrawerOpen() {},
+            setHeaderBadge() {},
+            setSubtitle() {},
+            setTitle() {},
+        }),
+    });
+    t.after(() => unmountWindow());
+    await flushMicrotasks();
+
+    // 1. Viewport adopts createToolbar({ compact: true }) and createBadge, demotes Open externally,
+    //    and omits redundant inline Inspector/Tools buttons when WindowShell drawers are mounted.
+    assert.equal(
+        windowContainer.querySelector(".app-pdf-toolbar.skit-toolbar.skit-toolbar-compact") !== null,
+        true,
+        "PDF viewport toolbar must adopt createToolbar({ compact: true })"
+    );
+    assert.equal(
+        windowContainer.querySelector('[data-action="toggle-inspector"]') === null,
+        true,
+        "PDF toolbar must omit redundant inline Inspector button when WindowShell drawers are mounted"
+    );
+    assert.equal(
+        windowContainer.querySelector('[data-action="toggle-tools"]') === null,
+        true,
+        "PDF toolbar must omit redundant inline Tools button when WindowShell drawers are mounted"
+    );
+    const openExternalBtn = windowContainer.querySelector('[data-action="open-externally"]');
+    assert.ok(openExternalBtn !== null);
+    assert.equal(
+        openExternalBtn.classList.contains("btn-primary") ||
+            openExternalBtn.classList.contains("skit-btn-primary") ||
+            openExternalBtn.classList.contains("skit-btn-solid"),
+        false,
+        "Open externally button must be demoted to neutral secondary styling"
+    );
+    assert.equal(
+        windowContainer.querySelectorAll(".skit-badge.app-pdf-chip").length >= 2,
+        true,
+        "PDF summary chips must render via createBadge"
+    );
+
+    // 2. Inspector drawer adopts createToolbar(compact), createBadge, and createKeyValueList.
+    const inspectorContainer = doc.createElement("div");
+    const unmountInspector = registeredDrawers[0].spec.mount(inspectorContainer);
+    t.after(() => unmountInspector());
+    assert.equal(
+        inspectorContainer.querySelector(".skit-toolbar.skit-toolbar-compact") !== null,
+        true,
+        "Inspector actions bar must adopt createToolbar({ compact: true })"
+    );
+    assert.equal(
+        inspectorContainer.querySelectorAll(".skit-kv-list.skit-kv-list-compact").length >= 2,
+        true,
+        "Inspector sections must render metadata via createKeyValueList"
+    );
+    assert.equal(
+        inspectorContainer.querySelectorAll(".skit-badge.app-pdf-chip").length >= 2,
+        true,
+        "Inspector badges must render via createBadge"
+    );
+
+    // 3. Tools drawer adopts createTabs with keyboard ArrowRight/ArrowLeft navigation and emits
+    //    metadata-only pdf.transform_completed (info: operation + pageCount).
+    const toolsContainer = doc.createElement("div");
+    const unmountTools = registeredDrawers[1].spec.mount(toolsContainer);
+    t.after(() => unmountTools());
+    const tabList = toolsContainer.querySelector('[role="tablist"].skit-tabs');
+    assert.ok(tabList !== null, "PDF Tools must adopt createTabs");
+    const extractTab = toolsContainer.querySelector('[role="tab"][data-tab="extract"]');
+    const splitTab = toolsContainer.querySelector('[role="tab"][data-tab="split"]');
+    assert.ok(extractTab !== null && splitTab !== null);
+    assert.equal(extractTab.getAttribute("aria-selected"), "true");
+
+    extractTab.dispatchEvent({ bubbles: true, key: "ArrowRight", preventDefault() {}, type: "keydown" });
+    assert.equal(
+        splitTab.getAttribute("aria-selected"),
+        "true",
+        "ArrowRight on createTabs must switch PDF Tools tab to Split"
+    );
+    splitTab.dispatchEvent({ bubbles: true, key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+    assert.equal(
+        extractTab.getAttribute("aria-selected"),
+        "true",
+        "ArrowLeft on createTabs must switch PDF Tools tab back to Extract & remove"
+    );
+
+    toolsContainer.querySelector('[data-action="extract-pages"]')?.click();
+    await flushMicrotasks();
+    assert.equal(writtenFiles.length, 1);
+    const transformLog = logEntries.find((entry) => entry.event === "pdf.transform_completed");
+    assert.deepEqual(
+        transformLog,
+        {
+            event: "pdf.transform_completed",
+            fields: { operation: "extract", pageCount: 4 },
+            level: "info",
+        },
+        "PDF transform must emit metadata-only info log pdf.transform_completed"
+    );
+    assert.equal(
+        toolsContainer.querySelector(".skit-banner.app-pdf-banner-success") !== null,
+        true,
+        "PDF Tools completion notice must adopt createBanner"
+    );
+
+    // 4. Blob/system-file source load failure emits pdf.source_load_failed and renders danger createBanner.
+    workspace.openSystemFile({
+        systemFile: Object.freeze({
+            displayPath: "/tmp/broken.pdf",
+            fileName: "broken.pdf",
+            fileUrl: null,
+            grantToken: "B".repeat(44),
+            mimeType: "application/pdf",
+            async readBase64() {
+                throw new Error("Permission denied reading grant");
+            },
+            async revoke() {
+                return true;
+            },
+            sizeBytes: 64,
+        }),
+        windowId: "win-pdf-ui",
+    });
+    await flushMicrotasks();
+    assert.equal(
+        logEntries.some(
+            (entry) =>
+                entry.event === "pdf.source_load_failed" &&
+                entry.level === "warn" &&
+                entry.fields.sourceKind === "system"
+        ),
+        true,
+        "system PDF load failure must emit pdf.source_load_failed"
+    );
+    assert.equal(
+        windowContainer.querySelector(".skit-banner.app-pdf-banner-danger") !== null,
+        true,
+        "PDF viewport error status must adopt createBanner"
+    );
+});

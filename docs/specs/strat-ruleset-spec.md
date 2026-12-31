@@ -1,6 +1,6 @@
 # Stratomicon Ruleset Meta-Specification
 
-**Version:** 0.11.0
+**Version:** 0.12.0
 **Status:** Active (Layer 2 Meta-Specification on top of [NOM Base 1.0.0](nom-base-spec.md); wire header `ruleset_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Meta-Entity Directive:** `ruleset`
@@ -297,7 +297,7 @@ To eliminate cross-plugin directive collisions inside shared `.nom` files (such 
 2. **Directive Qualification Rules:**
    - **`origin == Core` (`namespace == "core"`):** `entity_rule`, `block_rule`, and `sub_block_rule` `directive` values MUST NOT equal reserved `"NOM"`, `"deleted"`, or `"ruleset"` (`ReservedDirective`), MUST be unprefixed (`[a-z][a-z0-9_-]{0,63}`, containing zero `::`), and MUST fail with `InvalidDirectiveNamespace` if declaring any `::`-qualified directive. Unprefixed directives are reserved for mandatory `Core`.
    - **`origin == External` (`namespace == <plugin_id>`, including Optional Core plugins with `required false`):**
-     - Define a **validly prefixed directive** for `verified_namespace` as `<verified_namespace>::` followed by `[a-z][a-z0-9_-]*` (`total <= 64` bytes; for example `app-images::image`, `acme-ext::item_ref`; rejecting `acme_card`, `acme::`, `acme::0`, `acme::a::b`, or `core::card`).
+     - Define a **validly prefixed directive** for `verified_namespace` as `<verified_namespace>::` followed by `[a-z][a-z0-9_-]*` (`total <= 64` bytes; for example `app-media::image`, `acme-ext::item_ref`; rejecting `acme_card`, `acme::`, `acme::0`, `acme::a::b`, or `core::card`).
      - Every `entity_rule` and `block_rule` `directive` MUST be a validly prefixed directive for `verified_namespace`. Violations MUST fail compilation with `InvalidDirectiveNamespace`.
      - An External `sub_block_rule` `directive` MAY omit the `<verified_namespace>::` prefix (a **plugin-private** `sub_block_rule`) if and only if it contains **zero** `::` (matching `[a-z][a-z0-9_-]{0,63}`) AND all three conditions hold within the same `verified_namespace`:
        1. `parent` does NOT contain `*`;
@@ -831,5 +831,5 @@ ruleset 3tTmPqR8Wz 2026-12-05T12:00:00Z {
 
 - `NOM Base 1.0.0` (`NOM-LEX-003`, `NOM-GRAM-002`) directly supports optional single-`::` qualification on `<directive_name>` so qualified directives parse and round-trip losslessly under `NOM 1.0.0`.
 - `ruleset_spec 0.5.0` wire headers remain unchanged.
-- Existing External and Optional Core rulesets using legacy `<plugin_id>_<noun>` directives (such as `app-images_image`, `task-tracker_task`, `mock-external_config`) fail compilation with `InvalidDirectiveNamespace` until updated to `<plugin_id>::<noun>` (`app-images::image`, `task-tracker::task`, `mock-external::config`).
+- Existing External and Optional Core rulesets using legacy `<plugin_id>_<noun>` directives (such as `app-media_image`, `task-tracker_task`, `mock-external_config`) fail compilation with `InvalidDirectiveNamespace` until updated to `<plugin_id>::<noun>` (`app-media::image`, `task-tracker::task`, `mock-external::config`).
 - Vault `.nom` files authored with older `<plugin_id>_<noun>` directives remain Layer-1-valid (`NOM-EXT-001`) and render as unrecognized read-only blocks in Display mode until updated in Raw `.nom` mode.

@@ -4,13 +4,15 @@
 //! Structured diagnostic logging domain types, secret sanitizer, daily file I/O, and bounded store.
 
 mod files;
+mod format;
+mod parse;
 mod sanitize;
 mod store;
 mod types;
 
 pub(crate) use self::sanitize::{sanitize_field_key, sanitize_log_text};
 pub use self::store::LogFilterGate;
-pub(crate) use self::store::LogStore;
+pub(crate) use self::store::{DeferredLogQueue, LogStore};
 pub(crate) use self::types::SessionStartContext;
 pub use self::types::{
     LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogLevel, LogLineEntry,

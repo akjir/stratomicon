@@ -7,6 +7,7 @@
  */
 
 import { TransportError } from "../transport/errors.js";
+import { isPluginActive } from "./helpers.js";
 
 const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canChmod: false,
@@ -262,7 +263,7 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
  * @returns {boolean}
  */
 export function canObserveSystemFsJobProgress(plugin) {
-    if (!plugin || typeof plugin !== "object" || plugin.active === false) {
+    if (!plugin || typeof plugin !== "object" || !isPluginActive(/** @type {PluginDescriptor} */ (plugin))) {
         return false;
     }
     const declared = new Set(Array.isArray(plugin.permissions) ? plugin.permissions : []);
@@ -299,11 +300,22 @@ export function createScopedPluginSystemFsApi(
     const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
     const transportKind = typeof rawRecord?.kind === "string" ? rawRecord.kind : "plugin";
 
+    const resolveLiveActivePlugin = () => {
+        if (typeof getLivePluginDescriptor !== "function") {
+            return plugin;
+        }
+        const livePlugin = getLivePluginDescriptor();
+        if (!livePlugin || !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin))) {
+            return null;
+        }
+        return livePlugin;
+    };
+
     const isLivePermissionAuthorized = (requiredPermission) => {
         if (typeof getLivePluginDescriptor !== "function") {
             return true;
         }
-        const livePlugin = getLivePluginDescriptor();
+        const livePlugin = resolveLiveActivePlugin();
         if (!livePlugin) {
             return false;
         }
@@ -321,6 +333,15 @@ export function createScopedPluginSystemFsApi(
     /** @type {Record<string, any>} */
     const api = {
         getCapabilities() {
+            if (typeof getLivePluginDescriptor === "function" && resolveLiveActivePlugin() === null) {
+                return Promise.reject(
+                    new TransportError(
+                        "plugin_disabled",
+                        `Plugin ${pluginId} is not active and cannot call systemFs.getCapabilities.`,
+                        transportKind
+                    )
+                );
+            }
             if (typeof rawRecord?.pluginSystemFsGetCapabilities === "function") {
                 return rawRecord.pluginSystemFsGetCapabilities(pluginId);
             }
@@ -332,6 +353,18 @@ export function createScopedPluginSystemFsApi(
         const isApproved = hasApprovedSystemFsPermission(requiredPermission, declared, approved);
         if (isApproved && typeof rawRecord?.[transportMethod] === "function") {
             api[publicName] = (...args) => {
+                if (
+                    typeof getLivePluginDescriptor === "function" &&
+                    resolveLiveActivePlugin() === null
+                ) {
+                    return Promise.reject(
+                        new TransportError(
+                            "plugin_disabled",
+                            `Plugin ${pluginId} is not active and cannot call systemFs.${publicName}.`,
+                            transportKind
+                        )
+                    );
+                }
                 if (!isLivePermissionAuthorized(requiredPermission)) {
                     return Promise.reject(
                         new TransportError(

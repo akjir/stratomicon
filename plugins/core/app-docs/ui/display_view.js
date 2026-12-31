@@ -33,7 +33,7 @@ import { syncAutoSizeTextareas } from "./views.js";
  * @param {{ activeSchema?: ActiveSchema | null, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, onOpenPluginSettings?: (() => void) | null, readOnly?: boolean, theme?: string, vaultEpoch?: number | null }} viewState Active display UI state.
  * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Interactive inline-edit and persistence callbacks.
- * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null>, rerenderEditingBlock: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateReadOnly: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme: (nextTheme: string) => void }}
+ * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null>, rerenderEditingBlock: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, trimMemory: () => void, updateReadOnly: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme: (nextTheme: string) => void }}
  */
 export function renderDisplayWorkspace(
     containers,
@@ -201,6 +201,42 @@ export function renderDisplayWorkspace(
         return true;
     };
 
+    const trimMemory = () => {
+        if (disposed) {
+            return;
+        }
+        /** @type {Set<unknown>} */
+        const trimmedTargets = new Set();
+        for (const entry of [...mountedHandles]) {
+            const handle = /** @type {MountedNomPluginViewHandle & { trimMemory?: () => void }} */ (
+                entry.handle
+            );
+            if (typeof handle?.trimMemory === "function" && !trimmedTargets.has(handle)) {
+                trimmedTargets.add(handle);
+                try {
+                    handle.trimMemory();
+                } catch {
+                    // Isolate mounted custom handler trim failures.
+                }
+            }
+            const element = /** @type {(HTMLElement & { trimMemory?: () => void }) | null} */ (
+                handle?.element ?? null
+            );
+            if (
+                element !== null &&
+                typeof element.trimMemory === "function" &&
+                !trimmedTargets.has(element)
+            ) {
+                trimmedTargets.add(element);
+                try {
+                    element.trimMemory();
+                } catch {
+                    // Isolate mounted custom element trim failures.
+                }
+            }
+        }
+    };
+
     const updateTheme = (nextTheme) => {
         if (
             disposed ||
@@ -357,6 +393,7 @@ export function renderDisplayWorkspace(
         focusTarget,
         ready,
         rerenderEditingBlock,
+        trimMemory,
         updateReadOnly,
         updateTheme,
     };

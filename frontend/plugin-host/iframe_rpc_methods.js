@@ -12,6 +12,7 @@ import {
     normalizeTransferTypes,
 } from "../shared/data_transfer.js";
 import { TransportError } from "../transport/errors.js";
+import { isPluginActive } from "./helpers.js";
 import { attachSystemFsRpcMethods } from "./iframe_rpc_system_fs.js";
 import { isReservedShellEventTopic } from "./sandbox.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
@@ -150,7 +151,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
             ? frameId
             : `${pluginId || "plugin"}:frame-local-${++nextFallbackFrameSeq}`;
     const resolveLivePlugin = () =>
-        typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? plugin) : plugin;
+        typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? null) : plugin;
     const clipboardActionState =
         sharedClipboardActionState && typeof sharedClipboardActionState === "object"
             ? sharedClipboardActionState
@@ -569,6 +570,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         fileCallbacks,
         surfaceCallbacks,
         plugin,
+        resolveLivePlugin,
         requireExternalLaunchActivation
     );
     return table;
@@ -718,7 +720,11 @@ function attachShellRpcMethods(
     activeModalReleasers.add(releaseFrameCommands);
     const shellRecord = /** @type {Record<string, any>} */ (shellApi);
     const hasClipboardPermission = (permission) => {
-        const pluginPermissions = getLivePluginPermissions();
+        const livePlugin = resolveLivePlugin();
+        if (!livePlugin || !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin))) {
+            return false;
+        }
+        const pluginPermissions = resolvePluginEventPermissions(livePlugin);
         if (!pluginPermissions.permissions.has(permission)) {
             return false;
         }
@@ -783,13 +789,10 @@ function attachShellRpcMethods(
             : { accepted: false, consumeCut: false, effect: "none", message: null };
     });
     table.set("shell.clipboard.getCutState", () => {
-        const pluginPermissions = getLivePluginPermissions();
-        const canObserveCut =
-            (pluginPermissions.permissions.has("clipboard:write") &&
-                (isCore || pluginPermissions.approvedHost.has("clipboard:write"))) ||
-            (pluginPermissions.permissions.has("clipboard:read") &&
-                (isCore || pluginPermissions.approvedHost.has("clipboard:read")));
-        if (!canObserveCut) {
+        if (
+            !hasClipboardPermission("clipboard:write") &&
+            !hasClipboardPermission("clipboard:read")
+        ) {
             throw bridgeError(
                 "permission_denied",
                 `Plugin ${pluginId} lacks declared and approved host permission clipboard:read or clipboard:write for shell.clipboard.getCutState.`
@@ -852,8 +855,17 @@ function attachShellRpcMethods(
         existingOwner?.();
         const disposeHostAction = shellRecord.clipboard.registerAction({
             ...normalized.value,
-            run: (payload, surfaceContext) =>
-                requestClipboardAction(actionId, payload, surfaceContext),
+            run: (payload, surfaceContext) => {
+                if (!hasClipboardPermission("clipboard:read")) {
+                    return Promise.resolve({
+                        accepted: false,
+                        consumeCut: false,
+                        effect: "none",
+                        message: null,
+                    });
+                }
+                return requestClipboardAction(actionId, payload, surfaceContext);
+            },
         });
         clipboardActionState.activeCount += 1;
         let released = false;
@@ -1240,9 +1252,11 @@ function attachSurfaceRpcMethods(
     fileCallbacks,
     surfaceCallbacks,
     plugin,
+    resolveLivePlugin,
     requireExternalLaunchActivation
 ) {
     const isCore = plugin?.origin === "core";
+    const pluginId = String(plugin?.id ?? "");
     if (nomCallbacks !== null) {
         const setNom = (method, handler) =>
             table.set(method, (params) => {
@@ -1321,19 +1335,27 @@ function attachSurfaceRpcMethods(
     }
 
     if (fileCallbacks !== null && typeof fileCallbacks.onOpenExternally === "function") {
-        const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
-        const approvedHost = new Set(
-            Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
-        );
         table.set("file.openExternally", () => {
-            if (!permissions.has("file:read")) {
-                throw bridgeError("permission_denied", `Plugin ${String(plugin?.id ?? "")} lacks required permission file:read.`);
+            const livePlugin = resolveLivePlugin();
+            if (!livePlugin || !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin))) {
+                throw bridgeError("plugin_disabled", `Plugin ${pluginId} is not active.`);
             }
-            if (!isCore) {
-                if (!permissions.has("os:launch") || !approvedHost.has("os:launch")) {
+            const livePermissions = resolvePluginEventPermissions(livePlugin);
+            const liveIsCore = livePlugin.origin === "core";
+            if (!livePermissions.permissions.has("file:read")) {
+                throw bridgeError(
+                    "permission_denied",
+                    `Plugin ${pluginId} lacks required permission file:read.`
+                );
+            }
+            if (!liveIsCore) {
+                if (
+                    !livePermissions.permissions.has("os:launch") ||
+                    !livePermissions.approvedHost.has("os:launch")
+                ) {
                     throw bridgeError(
                         "permission_denied",
-                        `Plugin ${String(plugin?.id ?? "")} lacks declared and approved host permission os:launch.`
+                        `Plugin ${pluginId} lacks declared and approved host permission os:launch.`
                     );
                 }
                 requireExternalLaunchActivation("file.openExternally");

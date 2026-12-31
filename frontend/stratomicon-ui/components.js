@@ -13,10 +13,16 @@ export {
     createField,
     createIconButton,
     createInput,
+    createSearchInput,
     createSelect,
     createTextarea,
     createToggle,
 } from "./components_controls.js";
+export {
+    createChipList,
+    createKeyValueList,
+    createStatusPill,
+} from "./components_data_display.js";
 export {
     createBadge,
     createBanner,

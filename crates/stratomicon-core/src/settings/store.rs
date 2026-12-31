@@ -116,11 +116,11 @@ impl SettingsStore {
         &mut self,
         path: &Path,
         now: NomUtcTimestamp,
-    ) -> Result<SettingsSnapshot, CoreError> {
+    ) -> Result<(SettingsSnapshot, Option<&'static str>), CoreError> {
         validate_settings_file_path(path)?;
         ensure_parent_dirs_safe(path)?;
 
-        let loaded = match read_regular_file_bounded_bytes(
+        let (loaded, reset_reason) = match read_regular_file_bounded_bytes(
             path,
             MAX_LOCAL_SETTINGS_FILE_BYTES,
             |length, max_length| CoreError::ConfigFileTooLarge { length, max_length },
@@ -129,13 +129,13 @@ impl SettingsStore {
                 if let Ok(parsed) =
                     StoredJsonSettings::parse_bytes(&bytes, SettingsBucket::Device, None)
                 {
-                    parsed
+                    (parsed, None)
                 } else {
                     delete_regular_file_checked(path)?;
                     let fresh = StoredJsonSettings::new_device(now);
                     let canonical = fresh.to_bounded_json()?;
                     write_regular_file_checked(path, &canonical)?;
-                    fresh
+                    (fresh, Some("corrupt_device_settings"))
                 }
             }
             Err(CoreError::ConfigFileTooLarge { .. }) => {
@@ -143,13 +143,13 @@ impl SettingsStore {
                 let fresh = StoredJsonSettings::new_device(now);
                 let canonical = fresh.to_bounded_json()?;
                 write_regular_file_checked(path, &canonical)?;
-                fresh
+                (fresh, Some("oversized_device_settings"))
             }
             Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
                 let fresh = StoredJsonSettings::new_device(now);
                 let canonical = fresh.to_bounded_json()?;
                 write_regular_file_checked(path, &canonical)?;
-                fresh
+                (fresh, None)
             }
             Err(error) => return Err(error),
         };
@@ -157,7 +157,7 @@ impl SettingsStore {
         self.device = loaded;
         self.device_path = Some(path.to_path_buf());
         self.recompute_effective();
-        Ok(self.snapshot())
+        Ok((self.snapshot(), reset_reason))
     }
 
     /// Detaches both `vault_local` and `vault_shared` overlays without modifying files on disk.
@@ -789,9 +789,13 @@ impl SettingsStore {
         Ok(())
     }
 
-    /// Atomically commits `candidate` into `<vault>/.stratomicon/config.nom` and refreshes cache.
+    /// Atomically commits `candidate` into `<vault>/.stratomicon/config.nom` (deleting when empty)
+    /// and refreshes cache.
     fn commit_vault_shared(&mut self, candidate: StoredNomSettings) -> Result<(), CoreError> {
         if candidate.is_empty() {
+            if let Some(path) = self.vault_shared_path.as_deref() {
+                delete_regular_file_checked(path)?;
+            }
             self.vault_shared = None;
             self.vault_shared_warning = None;
             self.recompute_effective();

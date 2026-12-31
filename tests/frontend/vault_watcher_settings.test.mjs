@@ -86,11 +86,17 @@ test("renderFileHandlingOverview hides Live vault watcher on unsupported platfor
         vaultWatchSupported: true,
     });
 
-    const checkbox = container.querySelector('[data-action="toggle-vault-watch-enabled"]');
+    const toggleButton = container.querySelector('[data-action="toggle-vault-watch-enabled"]');
     const scopeNote = container.querySelector(".vault-watcher-settings-scope");
     assert.equal(section.hidden, false, "supported desktop platforms must show Live vault watcher");
-    assert.ok(checkbox !== null && scopeNote !== null);
-    assert.equal(checkbox.checked, false);
+    assert.equal(toggleButton !== null && scopeNote !== null, true);
+    assert.equal(toggleButton.getAttribute("role"), "switch");
+    assert.equal(toggleButton.classList.contains("skit-toggle"), true);
+    assert.equal(
+        section.querySelector(".vault-watcher-settings-panel")?.classList.contains("skit-card"),
+        true
+    );
+    assert.equal(toggleButton.getAttribute("aria-checked"), "false");
     assert.equal(scopeNote.textContent, "Sets the default for vaults on this device.");
 
     renderFileHandlingOverview(container, [], {
@@ -102,11 +108,10 @@ test("renderFileHandlingOverview hides Live vault watcher on unsupported platfor
         vaultWatchEnabled: true,
         vaultWatchSupported: true,
     });
-    assert.equal(checkbox.checked, true);
+    assert.equal(toggleButton.getAttribute("aria-checked"), "true");
     assert.equal(scopeNote.textContent, "Applies to the current vault on this device.");
 
-    checkbox.checked = false;
-    checkbox.dispatchEvent({ bubbles: true, target: checkbox, type: "change" });
+    toggleButton.click();
     assert.deepEqual(toggledValues, [false]);
 });
 
@@ -172,13 +177,12 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
     });
 
     await controller.refreshFileHandlers();
-    const checkbox = container.querySelector('[data-action="toggle-vault-watch-enabled"]');
+    const toggleButton = container.querySelector('[data-action="toggle-vault-watch-enabled"]');
     const errorNote = container.querySelector(".vault-watcher-settings-error");
-    assert.ok(checkbox !== null && errorNote !== null);
-    assert.equal(checkbox.checked, true);
+    assert.equal(toggleButton !== null && errorNote !== null, true);
+    assert.equal(toggleButton.getAttribute("aria-checked"), "true");
 
-    checkbox.checked = false;
-    checkbox.dispatchEvent({ bubbles: true, target: checkbox, type: "change" });
+    toggleButton.click();
     await Promise.resolve();
     await Promise.resolve();
 
@@ -191,18 +195,17 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
         },
     ]);
     assert.equal(state.vaultWatchEnabled, false);
-    assert.equal(checkbox.checked, false);
+    assert.equal(toggleButton.getAttribute("aria-checked"), "false");
     assert.equal(notices.at(-1)?.message, "Disabled live vault watcher.");
 
     // Backend rejection reverts the toggle and reports the error inline.
     failNext = true;
-    checkbox.checked = true;
-    checkbox.dispatchEvent({ bubbles: true, target: checkbox, type: "change" });
+    toggleButton.click();
     await Promise.resolve();
     await Promise.resolve();
 
     assert.equal(state.vaultWatchEnabled, false);
-    assert.equal(checkbox.checked, false);
+    assert.equal(toggleButton.getAttribute("aria-checked"), "false");
     assert.equal(errorNote.hidden, false);
     assert.equal(errorNote.textContent, "Disk write failed.");
     assert.equal(notices.at(-1)?.tone, "error");
@@ -210,8 +213,7 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
     // Stale post-await completion after switching vaults must not overwrite the new vault state.
     failNext = false;
     deferNextWrite = true;
-    checkbox.checked = true;
-    checkbox.dispatchEvent({ bubbles: true, target: checkbox, type: "change" });
+    toggleButton.click();
     assert.equal(state.vaultWatchSaving, true);
 
     state.vaultContextKey = "/vault/b";

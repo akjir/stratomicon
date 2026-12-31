@@ -5,10 +5,12 @@
 //! manifest verification linters for `strat-plugin check`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -84,6 +86,43 @@ const UNSAFE_ASSERT_SAFE_PROPS: &[&[u8]] = &[
 /// Required manifest filename inside every plugin `vendor/` directory.
 const VENDOR_MANIFEST_FILENAME: &str = "THIRD_PARTY_NOTICES.json";
 
+/// Linux/Android `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_ERRNO_ELOOP: i32 = 40;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
+
+/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symlinks and directory junctions.
 #[cfg(windows)]
 const WINDOWS_REPARSE_POINT_ATTR: u32 = 0x0400;
@@ -113,10 +152,13 @@ pub struct LintOutcome {
 /// Stateful single-pass scanner state for plugin CSS linting.
 struct CssScanState<'a> {
     brace_depth: usize,
+    bracket_depth: usize,
     current_property: String,
     errors: Vec<LintDiagnostic>,
     in_property_value: bool,
     line: usize,
+    next_delim_cache: Option<(usize, bool)>,
+    paren_depth: usize,
     relative_path: &'a str,
 }
 
@@ -125,10 +167,13 @@ impl<'a> CssScanState<'a> {
     const fn new(relative_path: &'a str) -> Self {
         Self {
             brace_depth: 0,
+            bracket_depth: 0,
             current_property: String::new(),
             errors: Vec::new(),
             in_property_value: false,
             line: 1,
+            next_delim_cache: None,
+            paren_depth: 0,
             relative_path,
         }
     }
@@ -141,6 +186,49 @@ impl<'a> CssScanState<'a> {
             message: message.into(),
             path: self.relative_path.to_owned(),
         });
+    }
+}
+
+/// Platform file identity pinning `(dev, ino)` on Unix and `(creation_time, file_size,
+/// last_write_time)` on Windows across `symlink_metadata` and `open`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegularFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    file_size: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl RegularFileIdentity {
+    /// Captures a file identity snapshot from verified [`Metadata`].
+    #[must_use]
+    fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                creation_time: metadata.creation_time(),
+                file_size: metadata.file_size(),
+                last_write_time: metadata.last_write_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Self {}
+        }
     }
 }
 
@@ -176,6 +264,26 @@ pub fn lint_css_source(relative_path: &str, source: &str) -> Vec<LintDiagnostic>
             index = skip_quoted_string(bytes, index, byte, &mut state.line);
             continue;
         }
+        if byte == b'(' {
+            state.paren_depth += 1;
+            index += 1;
+            continue;
+        }
+        if byte == b')' {
+            state.paren_depth = state.paren_depth.saturating_sub(1);
+            index += 1;
+            continue;
+        }
+        if byte == b'[' {
+            state.bracket_depth += 1;
+            index += 1;
+            continue;
+        }
+        if byte == b']' {
+            state.bracket_depth = state.bracket_depth.saturating_sub(1);
+            index += 1;
+            continue;
+        }
         if byte == b'{' {
             state.brace_depth += 1;
             state.in_property_value = false;
@@ -207,14 +315,30 @@ pub fn lint_css_source(relative_path: &str, source: &str) -> Vec<LintDiagnostic>
                 continue;
             }
         }
-        if byte == b':' && state.brace_depth > 0 && !state.in_property_value {
-            state.in_property_value = true;
+        if byte == b':'
+            && state.brace_depth > 0
+            && !state.in_property_value
+            && state.paren_depth == 0
+            && state.bracket_depth == 0
+        {
+            if !state.current_property.is_empty()
+                && bytes.get(index + 1) != Some(&b':')
+                && !is_next_css_delimiter_open_brace(bytes, index + 1, &mut state)
+            {
+                state.in_property_value = true;
+                index += 1;
+                check_z_index_declaration(bytes, index, &mut state);
+                continue;
+            }
+            state.current_property.clear();
             index += 1;
-            check_z_index_declaration(bytes, index, &mut state);
             continue;
         }
         if state.brace_depth > 0 && !state.in_property_value {
-            if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            if state.paren_depth == 0
+                && state.bracket_depth == 0
+                && (byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            {
                 state
                     .current_property
                     .push(char::from(byte.to_ascii_lowercase()));
@@ -277,7 +401,7 @@ pub fn lint_js_files(plugin_root: &Path, js_relative_paths: &[String]) -> LintOu
         };
 
         let masked = mask_js_source(&source);
-        scan_js_forbidden_sinks(relative_path, &masked.code_only, &mut outcome.errors);
+        scan_js_forbidden_sinks(relative_path, &masked, &mut outcome.errors);
         let imports = extract_js_import_specifiers(&masked.comments_stripped);
         let mut edges = BTreeSet::new();
         for (line_no, specifier) in imports {
@@ -471,44 +595,160 @@ pub fn verify_vendor_directory(
     errors
 }
 
-/// Checks whether a `z-index` property value parses to an integer exceeding `MAX_PLUGIN_CSS_Z_INDEX`.
+/// Checks whether a `z-index` property value uses `calc(...)` or parses to an integer exceeding
+/// `MAX_PLUGIN_CSS_Z_INDEX`, skipping leading whitespace and block comments.
 fn check_z_index_declaration(bytes: &[u8], value_start: usize, state: &mut CssScanState<'_>) {
     if state.current_property != "z-index" {
         return;
     }
-    let mut cursor = value_start;
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-    let num_start = cursor;
-    if cursor < bytes.len() && matches!(bytes[cursor], b'+' | b'-') {
-        cursor += 1;
-    }
-    let digits_start = cursor;
-    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-        cursor += 1;
-    }
-    if cursor == digits_start {
+    let cursor = skip_css_ws_and_comments(bytes, value_start);
+    if declaration_value_contains_calc(bytes, cursor) {
+        state.push_error(
+            "css_z_index_exceeded",
+            format!(
+                "Plugin CSS `z-index` must not use `calc(...)`; use a static integer <= {MAX_PLUGIN_CSS_Z_INDEX}."
+            ),
+        );
         return;
     }
-    if bytes.get(cursor).is_some_and(|&next| {
+
+    let mut pos = cursor;
+    let num_start = pos;
+    let is_negative = bytes.get(pos) == Some(&b'-');
+    if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+        pos += 1;
+    }
+    let digits_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == digits_start {
+        return;
+    }
+    if bytes.get(pos).is_some_and(|&next| {
         !(next.is_ascii_whitespace() || matches!(next, b';' | b'}' | b'!' | b'/'))
     }) {
         return;
     }
-    let Ok(token) = std::str::from_utf8(&bytes[num_start..cursor]) else {
+    let Ok(token) = std::str::from_utf8(&bytes[num_start..pos]) else {
         return;
     };
-    let Ok(value) = token.parse::<i64>() else {
-        return;
-    };
-    if value > MAX_PLUGIN_CSS_Z_INDEX {
-        state.push_error(
-            "css_z_index_exceeded",
-            format!(
-                "Plugin CSS `z-index: {value}` exceeds maximum allowed value ({MAX_PLUGIN_CSS_Z_INDEX})."
-            ),
-        );
+    match token.parse::<i64>() {
+        Ok(value) if value > MAX_PLUGIN_CSS_Z_INDEX => {
+            state.push_error(
+                "css_z_index_exceeded",
+                format!(
+                    "Plugin CSS `z-index: {value}` exceeds maximum allowed value ({MAX_PLUGIN_CSS_Z_INDEX})."
+                ),
+            );
+        }
+        Err(_) if !is_negative => {
+            state.push_error(
+                "css_z_index_exceeded",
+                format!(
+                    "Plugin CSS `z-index` integer exceeds maximum allowed value ({MAX_PLUGIN_CSS_Z_INDEX})."
+                ),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Returns true when the CSS declaration value starting at `start` (up to `;` or `}`) calls `calc(`.
+fn declaration_value_contains_calc(bytes: &[u8], start: usize) -> bool {
+    let mut cursor = start;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if byte == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+            let mut ignored_line = 0;
+            cursor = skip_block_comment(bytes, cursor + 2, &mut ignored_line);
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            let mut ignored_line = 0;
+            cursor = skip_quoted_string(bytes, cursor, byte, &mut ignored_line);
+            continue;
+        }
+        if matches!(byte, b';' | b'}' | b'{') {
+            return false;
+        }
+        let boundary_before = cursor == start
+            || !bytes[cursor - 1].is_ascii_alphanumeric()
+                && bytes[cursor - 1] != b'-'
+                && bytes[cursor - 1] != b'_';
+        if boundary_before
+            && bytes
+                .get(cursor..cursor + 5)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(b"calc("))
+        {
+            return true;
+        }
+        cursor += 1;
+    }
+    false
+}
+
+/// Returns true when the next top-level CSS delimiter after `start` (skipping comments, quoted
+/// strings, and `(...)`/`[...]` groups) is `{`, distinguishing nested/media selectors such as
+/// `@media { #abc:hover {} }` from property declarations in amortized `O(1)` time.
+fn is_next_css_delimiter_open_brace(
+    bytes: &[u8],
+    start: usize,
+    state: &mut CssScanState<'_>,
+) -> bool {
+    if let Some((cached_offset, is_open_brace)) = state.next_delim_cache {
+        if start <= cached_offset {
+            return is_open_brace;
+        }
+    }
+    let mut cursor = start;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut ignored_line: usize = 0;
+
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if byte == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+            cursor = skip_block_comment(bytes, cursor + 2, &mut ignored_line);
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            cursor = skip_quoted_string(bytes, cursor, byte, &mut ignored_line);
+            continue;
+        }
+        match byte {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                state.next_delim_cache = Some((cursor, true));
+                return true;
+            }
+            b';' | b'}' if paren_depth == 0 && bracket_depth == 0 => {
+                state.next_delim_cache = Some((cursor, false));
+                return false;
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    state.next_delim_cache = Some((bytes.len(), false));
+    false
+}
+
+/// Skips ASCII whitespace and `/* ... */` block comments starting at `start`.
+fn skip_css_ws_and_comments(bytes: &[u8], mut cursor: usize) -> usize {
+    let mut ignored_line: usize = 0;
+    loop {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'/') && bytes.get(cursor + 1) == Some(&b'*') {
+            cursor = skip_block_comment(bytes, cursor + 2, &mut ignored_line);
+            continue;
+        }
+        return cursor;
     }
 }
 
@@ -864,12 +1104,15 @@ fn is_word_at(bytes: &[u8], offset: usize, word: &[u8]) -> bool {
         .is_some_and(|&next| is_js_ident_byte(next))
 }
 
-/// Masks JavaScript comments and literals in one pass while preserving exact line counts.
+/// Masks JavaScript comments, string/regex literals, and template text chunks in one pass while
+/// preserving exact byte indices, newline positions, and code inside template `${...}` expressions.
 fn mask_js_source(source: &str) -> MaskedJsSource {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut code_only = Vec::with_capacity(len);
     let mut comments_stripped = Vec::with_capacity(len);
+    let mut template_brace_depths: Vec<usize> = Vec::new();
+    let mut prev_token_allows_regex = true;
     let mut index: usize = 0;
 
     while index < len {
@@ -903,33 +1146,87 @@ fn mask_js_source(source: &str) -> MaskedJsSource {
             }
             continue;
         }
-        if matches!(byte, b'"' | b'\'' | b'`') {
-            let quote = byte;
+        if byte == b'/' && prev_token_allows_regex {
+            index = scan_js_regex_literal(bytes, index, &mut code_only, &mut comments_stripped);
+            prev_token_allows_regex = false;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            index =
+                scan_js_quoted_literal(bytes, index, byte, &mut code_only, &mut comments_stripped);
+            prev_token_allows_regex = false;
+            continue;
+        }
+        if byte == b'`' {
             code_only.push(b' ');
-            comments_stripped.push(quote);
+            comments_stripped.push(b'`');
             index += 1;
-            let mut escaped = false;
-            while index < len {
-                let ch = bytes[index];
-                comments_stripped.push(ch);
-                code_only.push(if ch == b'\n' { b'\n' } else { b' ' });
-                index += 1;
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if ch == b'\\' {
-                    escaped = true;
-                    continue;
-                }
-                if ch == quote {
-                    break;
-                }
+            let (next_idx, entered_expr) =
+                scan_js_template_segment(bytes, index, &mut code_only, &mut comments_stripped);
+            index = next_idx;
+            if entered_expr {
+                template_brace_depths.push(0);
+                prev_token_allows_regex = true;
+            } else {
+                prev_token_allows_regex = false;
             }
+            continue;
+        }
+        if byte == b'{' {
+            if let Some(depth) = template_brace_depths.last_mut() {
+                *depth += 1;
+            }
+            code_only.push(b'{');
+            comments_stripped.push(b'{');
+            prev_token_allows_regex = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'}' {
+            if let Some(depth) = template_brace_depths.last_mut() {
+                if *depth == 0 {
+                    template_brace_depths.pop();
+                    code_only.push(b' ');
+                    comments_stripped.push(b'}');
+                    index += 1;
+                    let (next_idx, entered_expr) = scan_js_template_segment(
+                        bytes,
+                        index,
+                        &mut code_only,
+                        &mut comments_stripped,
+                    );
+                    index = next_idx;
+                    if entered_expr {
+                        template_brace_depths.push(0);
+                        prev_token_allows_regex = true;
+                    } else {
+                        prev_token_allows_regex = false;
+                    }
+                    continue;
+                }
+                *depth -= 1;
+            }
+            code_only.push(b'}');
+            comments_stripped.push(b'}');
+            prev_token_allows_regex = true;
+            index += 1;
+            continue;
+        }
+        if is_js_ident_byte(byte) {
+            let word_start = index;
+            while index < len && is_js_ident_byte(bytes[index]) {
+                code_only.push(bytes[index]);
+                comments_stripped.push(bytes[index]);
+                index += 1;
+            }
+            prev_token_allows_regex = is_regex_preceding_keyword(&bytes[word_start..index]);
             continue;
         }
         code_only.push(byte);
         comments_stripped.push(byte);
+        if !byte.is_ascii_whitespace() {
+            prev_token_allows_regex = !matches!(byte, b')' | b']');
+        }
         index += 1;
     }
 
@@ -937,6 +1234,157 @@ fn mask_js_source(source: &str) -> MaskedJsSource {
         code_only: String::from_utf8(code_only).unwrap_or_default(),
         comments_stripped: String::from_utf8(comments_stripped).unwrap_or_default(),
     }
+}
+
+/// Returns true when a JS keyword may immediately precede a regex literal (`/re/`).
+fn is_regex_preceding_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"await"
+            | b"case"
+            | b"delete"
+            | b"do"
+            | b"else"
+            | b"in"
+            | b"instanceof"
+            | b"new"
+            | b"of"
+            | b"return"
+            | b"throw"
+            | b"typeof"
+            | b"void"
+            | b"yield"
+    )
+}
+
+/// Masks a single- or double-quoted JS string literal starting at `start`.
+fn scan_js_quoted_literal(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    code_only: &mut Vec<u8>,
+    comments_stripped: &mut Vec<u8>,
+) -> usize {
+    code_only.push(b' ');
+    comments_stripped.push(quote);
+    let mut index = start + 1;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let ch = bytes[index];
+        comments_stripped.push(ch);
+        code_only.push(if ch == b'\n' { b'\n' } else { b' ' });
+        index += 1;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            break;
+        }
+    }
+    index
+}
+
+/// Masks a JS regex literal `/pattern/flags` starting at `start`, handling `[...]` character
+/// classes and `\/` escapes so quotes or `/*` inside regexes never desync masking.
+fn scan_js_regex_literal(
+    bytes: &[u8],
+    start: usize,
+    code_only: &mut Vec<u8>,
+    comments_stripped: &mut Vec<u8>,
+) -> usize {
+    code_only.push(b' ');
+    comments_stripped.push(b'/');
+    let mut index = start + 1;
+    let mut escaped = false;
+    let mut in_char_class = false;
+
+    while index < bytes.len() {
+        let ch = bytes[index];
+        if ch == b'\n' || ch == b'\r' {
+            break;
+        }
+        code_only.push(b' ');
+        index += 1;
+        if escaped {
+            comments_stripped.push(b' ');
+            escaped = false;
+            continue;
+        }
+        if ch == b'\\' {
+            comments_stripped.push(b' ');
+            escaped = true;
+            continue;
+        }
+        if ch == b'[' {
+            comments_stripped.push(b' ');
+            in_char_class = true;
+            continue;
+        }
+        if ch == b']' {
+            comments_stripped.push(b' ');
+            in_char_class = false;
+            continue;
+        }
+        if ch == b'/' && !in_char_class {
+            comments_stripped.push(b'/');
+            while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                comments_stripped.push(bytes[index]);
+                code_only.push(b' ');
+                index += 1;
+            }
+            break;
+        }
+        comments_stripped.push(b' ');
+    }
+    index
+}
+
+/// Scans template literal raw text starting at `start`, returning `(next_index, entered_interpolation)`
+/// where `entered_interpolation == true` means `${` was consumed and expression code follows.
+fn scan_js_template_segment(
+    bytes: &[u8],
+    start: usize,
+    code_only: &mut Vec<u8>,
+    comments_stripped: &mut Vec<u8>,
+) -> (usize, bool) {
+    let mut index = start;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let ch = bytes[index];
+        if escaped {
+            escaped = false;
+            comments_stripped.push(ch);
+            code_only.push(if ch == b'\n' { b'\n' } else { b' ' });
+            index += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            escaped = true;
+            comments_stripped.push(ch);
+            code_only.push(b' ');
+            index += 1;
+            continue;
+        }
+        if ch == b'`' {
+            comments_stripped.push(b'`');
+            code_only.push(b' ');
+            return (index + 1, false);
+        }
+        if ch == b'$' && bytes.get(index + 1) == Some(&b'{') {
+            comments_stripped.extend_from_slice(b"${");
+            code_only.extend_from_slice(b"  ");
+            return (index + 2, true);
+        }
+        comments_stripped.push(ch);
+        code_only.push(if ch == b'\n' { b'\n' } else { b' ' });
+        index += 1;
+    }
+    (index, false)
 }
 
 /// Returns the matched prefix length (`4` for `html`, `5` for `:root`) when `bytes[offset..]`
@@ -967,7 +1415,8 @@ fn match_root_selector_prefix(bytes: &[u8], offset: usize) -> Option<usize> {
     None
 }
 
-/// Returns `Some(name)` when `bytes[offset..]` begins a hardcoded `rgb(`, `rgba(`, `hsl(`, or `hsla(`.
+/// Returns `Some(name)` when `bytes[offset..]` begins a hardcoded CSS color function
+/// (`rgb(`, `rgba(`, `hsl(`, `hsla(`, `oklch(`, `oklab(`, `hwb(`, `lab(`, `lch(`, or `color(`).
 fn matches_css_color_function(bytes: &[u8], offset: usize) -> Option<&'static str> {
     if offset > 0 {
         let prev = bytes[offset - 1];
@@ -975,7 +1424,9 @@ fn matches_css_color_function(bytes: &[u8], offset: usize) -> Option<&'static st
             return None;
         }
     }
-    for name in ["rgba", "rgb", "hsla", "hsl"] {
+    for name in [
+        "rgba", "rgb", "hsla", "hsl", "oklch", "oklab", "hwb", "lab", "lch", "color",
+    ] {
         let prefix_matches = bytes
             .get(offset..offset + name.len())
             .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()));
@@ -1118,27 +1569,56 @@ fn neighbors_for<'a>(graph: &'a BTreeMap<String, BTreeSet<String>>, node: &str) 
         .map_or_else(Vec::new, |set| set.iter().map(String::as_str).collect())
 }
 
-/// Reads at most `max_bytes` from a verified non-symlink regular file into a byte vector.
-fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
+/// Reads at most `max_bytes` from a verified non-symlink regular file into a byte vector using
+/// platform no-follow/non-blocking open flags (`O_NOFOLLOW | O_NONBLOCK` on Linux/Android,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) plus post-open `is_file()` and identity checks.
+pub(crate) fn read_bounded_regular_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let link_meta = fs::symlink_metadata(path)
         .map_err(|error| format!("Cannot read file metadata: {error}"))?;
-    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+    if is_symlink_or_reparse(&link_meta) || !link_meta.is_file() {
         return Err("File must be a regular non-symlink file.".to_owned());
     }
-    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    if file_len > max_bytes {
+    let link_identity = RegularFileIdentity::from_metadata(&link_meta);
+    let declared_len = usize::try_from(link_meta.len()).unwrap_or(usize::MAX);
+    if declared_len > max_bytes {
         return Err(format!(
             "File exceeds maximum allowed size ({max_bytes} bytes)."
         ));
     }
-    let file = File::open(path).map_err(|error| format!("Cannot open file: {error}"))?;
-    let metadata = file
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+        options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(windows)]
+    options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+
+    let file = options.open(path).map_err(|error| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if error.raw_os_error() == Some(UNIX_ERRNO_ELOOP) {
+            return "File must be a regular non-symlink file.".to_owned();
+        }
+        format!("Cannot open file: {error}")
+    })?;
+    let open_meta = file
         .metadata()
         .map_err(|error| format!("Cannot inspect opened file metadata: {error}"))?;
-    if !metadata.is_file() {
+    if is_symlink_or_reparse(&open_meta) || !open_meta.is_file() {
         return Err("File must be a regular non-symlink file.".to_owned());
     }
-    let mut bytes = Vec::with_capacity(file_len.min(64 * 1024));
+    if RegularFileIdentity::from_metadata(&open_meta) != link_identity {
+        return Err("File identity changed during open; refusing to read.".to_owned());
+    }
+    let open_len = usize::try_from(open_meta.len()).unwrap_or(usize::MAX);
+    if open_len > max_bytes {
+        return Err(format!(
+            "File exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+
+    let mut bytes = Vec::with_capacity(open_len.min(64 * 1024));
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -1151,6 +1631,11 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> 
         ));
     }
     Ok(bytes)
+}
+
+/// Reads at most `max_bytes` from a verified non-symlink regular file into a byte vector.
+fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    read_bounded_regular_bytes(path, max_bytes)
 }
 
 /// Reads at most `max_bytes` from a verified non-symlink regular file as UTF-8.
@@ -1247,95 +1732,673 @@ fn scan_from_clause(bytes: &[u8], start: usize, line: &mut usize) -> Option<(Str
     None
 }
 
-/// Scans comment-and-string-masked JavaScript for forbidden DOM sinks, dynamic code, barrel
-/// re-exports, and direct Tauri runtime access.
-fn scan_js_forbidden_sinks(relative_path: &str, code_only: &str, errors: &mut Vec<LintDiagnostic>) {
-    for (line_idx, raw_line) in code_only.lines().enumerate() {
-        let line_no = line_idx + 1;
-        let bytes = raw_line.as_bytes();
-        let trimmed = raw_line.trim_start();
+/// Scans masked JavaScript (`code_only` + aligned `comments_stripped`) for forbidden DOM sinks,
+/// computed bracket sinks, dynamic code execution, string-arg timers, `javascript:` URLs,
+/// forbidden browser storage/network APIs, raw `console.*`, barrel re-exports, and Tauri globals.
+fn scan_js_forbidden_sinks(
+    relative_path: &str,
+    masked: &MaskedJsSource,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    let code = masked.code_only.as_bytes();
+    let raw = masked.comments_stripped.as_bytes();
+    let len = code.len();
+    let mut line: usize = 1;
+    let mut index: usize = 0;
 
-        if trimmed.starts_with("export") && matches_barrel_export(trimmed) {
-            errors.push(LintDiagnostic {
-                code: "js_forbidden_wildcard_export",
-                line: Some(line_no),
-                message: "Forbidden wildcard re-export `export * from`.".to_owned(),
-                path: relative_path.to_owned(),
-            });
-        }
-
-        let mut index: usize = 0;
-        while index < bytes.len() {
-            if bytes[index] == b'.' {
-                if is_member_at(bytes, index + 1, b"innerHTML") {
-                    errors.push(LintDiagnostic {
-                        code: "js_forbidden_dom_sink",
-                        line: Some(line_no),
-                        message: "Forbidden DOM sink `.innerHTML`.".to_owned(),
-                        path: relative_path.to_owned(),
-                    });
-                } else if is_member_at(bytes, index + 1, b"outerHTML") {
-                    errors.push(LintDiagnostic {
-                        code: "js_forbidden_dom_sink",
-                        line: Some(line_no),
-                        message: "Forbidden DOM sink `.outerHTML`.".to_owned(),
-                        path: relative_path.to_owned(),
-                    });
-                } else if is_member_at(bytes, index + 1, b"insertAdjacentHTML") {
-                    errors.push(LintDiagnostic {
-                        code: "js_forbidden_dom_sink",
-                        line: Some(line_no),
-                        message: "Forbidden DOM sink `.insertAdjacentHTML`.".to_owned(),
-                        path: relative_path.to_owned(),
-                    });
-                } else if is_member_at(bytes, index + 1, b"srcdoc")
-                    && matches_assignment_equals(bytes, index + 7)
-                {
-                    errors.push(LintDiagnostic {
-                        code: "js_forbidden_dom_sink",
-                        line: Some(line_no),
-                        message: "Forbidden iframe `.srcdoc` assignment.".to_owned(),
-                        path: relative_path.to_owned(),
-                    });
-                }
-            } else if is_word_at(bytes, index, b"document")
-                && matches_document_write(bytes, index + 8)
-            {
-                errors.push(LintDiagnostic {
-                    code: "js_forbidden_dom_sink",
-                    line: Some(line_no),
-                    message: "Forbidden DOM sink `document.write`.".to_owned(),
-                    path: relative_path.to_owned(),
-                });
-            } else if is_word_at(bytes, index, b"eval")
-                && (index == 0 || bytes[index - 1] != b'.')
-                && follows_with_open_paren(bytes, index + 4)
-            {
-                errors.push(LintDiagnostic {
-                    code: "js_forbidden_eval",
-                    line: Some(line_no),
-                    message: "Forbidden dynamic code execution `eval()`.".to_owned(),
-                    path: relative_path.to_owned(),
-                });
-            } else if is_word_at(bytes, index, b"new") && matches_new_function(bytes, index + 3) {
-                errors.push(LintDiagnostic {
-                    code: "js_forbidden_new_function",
-                    line: Some(line_no),
-                    message: "Forbidden dynamic code execution `new Function`.".to_owned(),
-                    path: relative_path.to_owned(),
-                });
-            } else if is_word_at(bytes, index, b"__TAURI__")
-                || is_word_at(bytes, index, b"__TAURI_INTERNALS__")
-            {
-                errors.push(LintDiagnostic {
-                    code: "js_forbidden_tauri_global",
-                    line: Some(line_no),
-                    message: "Direct Tauri global access is forbidden in plugins.".to_owned(),
-                    path: relative_path.to_owned(),
-                });
-            }
+    while index < len {
+        let byte = code[index];
+        if byte == b'\n' {
+            line += 1;
             index += 1;
+            continue;
         }
+        if matches!(raw.get(index), Some(b'"' | b'\'' | b'`')) && byte == b' ' {
+            if let Some(next_pos) =
+                scan_string_for_javascript_url(raw, index, relative_path, &mut line, errors)
+            {
+                index = next_pos;
+                continue;
+            }
+        }
+
+        if byte == b'.' {
+            let member_start = skip_ascii_ws(code, index + 1);
+            check_dot_member_sink(code, raw, member_start, line, relative_path, errors);
+            index += 1;
+            continue;
+        }
+        if byte == b'[' {
+            check_bracket_member_sink(code, raw, index, line, relative_path, errors);
+            index += 1;
+            continue;
+        }
+        if is_word_at(code, index, b"export") && matches_barrel_export_at(code, index) {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_wildcard_export",
+                line,
+                "Forbidden wildcard re-export `export * from`.",
+                relative_path,
+            );
+            index += 6;
+            continue;
+        }
+        if is_word_at(code, index, b"document") && is_bare_or_global_access(code, index) {
+            check_document_member_sink(code, raw, index + 8, line, relative_path, errors);
+            index += 8;
+            continue;
+        }
+        if is_word_at(code, index, b"console") && is_bare_or_global_access(code, index) {
+            check_console_member_sink(code, raw, index + 7, line, relative_path, errors);
+            index += 7;
+            continue;
+        }
+        if is_word_at(code, index, b"eval")
+            && is_bare_or_global_access(code, index)
+            && follows_with_open_paren(code, index + 4)
+        {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_eval",
+                line,
+                "Forbidden dynamic code execution `eval()`.",
+                relative_path,
+            );
+            index += 4;
+            continue;
+        }
+        if is_word_at(code, index, b"new") {
+            if let Some(after_fn) = match_new_function_end(code, index + 3) {
+                push_js_lint_error(
+                    errors,
+                    "js_forbidden_new_function",
+                    line,
+                    "Forbidden dynamic code execution `new Function`.",
+                    relative_path,
+                );
+                line += count_newlines(&code[index..after_fn]);
+                index = after_fn;
+                continue;
+            }
+        }
+        if is_word_at(code, index, b"Function")
+            && is_bare_or_global_access(code, index)
+            && follows_with_open_paren(code, index + 8)
+        {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_new_function",
+                line,
+                "Forbidden dynamic code execution `Function()`.",
+                relative_path,
+            );
+            index += 8;
+            continue;
+        }
+        if (is_word_at(code, index, b"setTimeout") || is_word_at(code, index, b"setInterval"))
+            && is_bare_or_global_access(code, index)
+        {
+            let kw_len = if is_word_at(code, index, b"setTimeout") {
+                10
+            } else {
+                11
+            };
+            if matches_string_first_call_arg(code, raw, index + kw_len) {
+                push_js_lint_error(
+                    errors,
+                    "js_forbidden_timer_string",
+                    line,
+                    "Forbidden dynamic code execution via string argument to `setTimeout`/`setInterval`.",
+                    relative_path,
+                );
+            }
+            index += kw_len;
+            continue;
+        }
+        if (is_word_at(code, index, b"localStorage")
+            || is_word_at(code, index, b"sessionStorage")
+            || is_word_at(code, index, b"XMLHttpRequest")
+            || is_word_at(code, index, b"WebSocket"))
+            && is_bare_or_global_access(code, index)
+        {
+            let api_name = read_ident_token_at(code, index);
+            push_js_lint_error(
+                errors,
+                "js_forbidden_browser_api",
+                line,
+                &format!("Forbidden browser storage or network API `{api_name}`."),
+                relative_path,
+            );
+            index += api_name.len();
+            continue;
+        }
+        if is_word_at(code, index, b"fetch")
+            && is_bare_or_global_access(code, index)
+            && follows_with_open_paren(code, index + 5)
+        {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_browser_api",
+                line,
+                "Forbidden browser network API `fetch()`.",
+                relative_path,
+            );
+            index += 5;
+            continue;
+        }
+        if is_word_at(code, index, b"__TAURI__") || is_word_at(code, index, b"__TAURI_INTERNALS__")
+        {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_tauri_global",
+                line,
+                "Direct Tauri global access is forbidden in plugins.",
+                relative_path,
+            );
+            index += 9;
+            continue;
+        }
+        index += 1;
+    }
+}
+
+/// Emits one JS lint diagnostic at `line`.
+fn push_js_lint_error(
+    errors: &mut Vec<LintDiagnostic>,
+    code: &'static str,
+    line: usize,
+    message: &str,
+    relative_path: &str,
+) {
+    errors.push(LintDiagnostic {
+        code,
+        line: Some(line),
+        message: message.to_owned(),
+        path: relative_path.to_owned(),
+    });
+}
+
+/// Counts LF bytes in `slice`.
+fn count_newlines(slice: &[u8]) -> usize {
+    let mut newlines = 0usize;
+    for &byte in slice {
+        if byte == b'\n' {
+            newlines += 1;
+        }
+    }
+    newlines
+}
+
+/// Skips ASCII whitespace starting at `offset`.
+fn skip_ascii_ws(bytes: &[u8], mut offset: usize) -> usize {
+    while offset < bytes.len() && bytes[offset].is_ascii_whitespace() {
+        offset += 1;
+    }
+    offset
+}
+
+/// Reads the ASCII identifier token starting at `offset`.
+fn read_ident_token_at(bytes: &[u8], offset: usize) -> &str {
+    let mut end = offset;
+    while end < bytes.len() && is_js_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    std::str::from_utf8(&bytes[offset..end]).unwrap_or_default()
+}
+
+/// Returns true when `code[offset..]` is a bare global identifier or accessed directly off
+/// `window`, `globalThis`, or `self` (not a method declaration `function foo` or arbitrary `.foo`).
+fn is_bare_or_global_access(code: &[u8], offset: usize) -> bool {
+    let mut cursor = offset;
+    while cursor > 0 && code[cursor - 1].is_ascii_whitespace() {
+        cursor -= 1;
+    }
+    if cursor == 0 {
+        return true;
+    }
+    let prev = code[cursor - 1];
+    if prev == b'.' {
+        let mut before_dot = cursor - 1;
+        if before_dot > 0 && code[before_dot - 1] == b'?' {
+            before_dot -= 1;
+        }
+        while before_dot > 0 && code[before_dot - 1].is_ascii_whitespace() {
+            before_dot -= 1;
+        }
+        let ident_end = before_dot;
+        while before_dot > 0 && is_js_ident_byte(code[before_dot - 1]) {
+            before_dot -= 1;
+        }
+        let receiver = &code[before_dot..ident_end];
+        if !matches!(receiver, b"window" | b"globalThis" | b"self") {
+            return false;
+        }
+        let mut before_receiver = before_dot;
+        while before_receiver > 0 && code[before_receiver - 1].is_ascii_whitespace() {
+            before_receiver -= 1;
+        }
+        return before_receiver == 0 || code[before_receiver - 1] != b'.';
+    }
+    if is_js_ident_byte(prev) {
+        let ident_end = cursor;
+        while cursor > 0 && is_js_ident_byte(code[cursor - 1]) {
+            cursor -= 1;
+        }
+        if &code[cursor..ident_end] == b"function" {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks `.member` sinks starting at `member_start` (after skipping optional whitespace/newlines).
+fn check_dot_member_sink(
+    code: &[u8],
+    raw: &[u8],
+    member_start: usize,
+    line: usize,
+    relative_path: &str,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    if is_member_at(code, member_start, b"innerHTML") {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_dom_sink",
+            line,
+            "Forbidden DOM sink `.innerHTML`.",
+            relative_path,
+        );
+    } else if is_member_at(code, member_start, b"outerHTML") {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_dom_sink",
+            line,
+            "Forbidden DOM sink `.outerHTML`.",
+            relative_path,
+        );
+    } else if is_member_at(code, member_start, b"insertAdjacentHTML") {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_dom_sink",
+            line,
+            "Forbidden DOM sink `.insertAdjacentHTML`.",
+            relative_path,
+        );
+    } else if is_member_at(code, member_start, b"srcdoc")
+        && matches_assignment_equals(code, member_start + 6)
+    {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_dom_sink",
+            line,
+            "Forbidden iframe `.srcdoc` assignment.",
+            relative_path,
+        );
+    } else if is_member_at(code, member_start, b"createContextualFragment")
+        && follows_with_open_paren(code, member_start + 24)
+    {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_dom_sink",
+            line,
+            "Forbidden DOM sink `.createContextualFragment()`.",
+            relative_path,
+        );
+    } else if is_member_at(code, member_start, b"parseFromString")
+        && matches_dom_parser_html_call(code, raw, member_start + 15)
+    {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_dom_sink",
+            line,
+            "Forbidden HTML parsing via `DOMParser.parseFromString(..., \"text/html\")`.",
+            relative_path,
+        );
+    }
+}
+
+/// Checks computed bracket property sinks (`el["innerHTML"]`, `document["write"]`, etc.).
+fn check_bracket_member_sink(
+    code: &[u8],
+    raw: &[u8],
+    bracket_offset: usize,
+    line: usize,
+    relative_path: &str,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    let Some((prop_name, after_bracket)) = read_bracket_string_key(code, raw, bracket_offset)
+    else {
+        return;
+    };
+    match prop_name.as_str() {
+        "innerHTML" | "outerHTML" | "insertAdjacentHTML" => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_dom_sink",
+                line,
+                &format!("Forbidden computed DOM sink `[\"{prop_name}\"]`."),
+                relative_path,
+            );
+        }
+        "createContextualFragment" if follows_with_open_paren(code, after_bracket) => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_dom_sink",
+                line,
+                "Forbidden computed DOM sink `[\"createContextualFragment\"]`.",
+                relative_path,
+            );
+        }
+        "srcdoc" if matches_assignment_equals(code, after_bracket) => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_dom_sink",
+                line,
+                "Forbidden computed iframe `[\"srcdoc\"]` assignment.",
+                relative_path,
+            );
+        }
+        "parseFromString" if matches_dom_parser_html_call(code, raw, after_bracket) => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_dom_sink",
+                line,
+                "Forbidden HTML parsing via `parseFromString(..., \"text/html\")`.",
+                relative_path,
+            );
+        }
+        "__TAURI__" | "__TAURI_INTERNALS__" => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_tauri_global",
+                line,
+                "Direct Tauri global access is forbidden in plugins.",
+                relative_path,
+            );
+        }
+        "localStorage" | "sessionStorage" | "XMLHttpRequest" | "WebSocket" => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_browser_api",
+                line,
+                &format!("Forbidden browser storage or network API `[\"{prop_name}\"]`."),
+                relative_path,
+            );
+        }
+        "eval" if follows_with_open_paren(code, after_bracket) => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_eval",
+                line,
+                "Forbidden dynamic code execution `[\"eval\"]()`.",
+                relative_path,
+            );
+        }
+        "Function" if follows_with_open_paren(code, after_bracket) => {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_new_function",
+                line,
+                "Forbidden dynamic code execution `[\"Function\"]()`.",
+                relative_path,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Checks `document.write`, `document.writeln`, `document.cookie`, and their bracket forms.
+fn check_document_member_sink(
+    code: &[u8],
+    raw: &[u8],
+    after_document: usize,
+    line: usize,
+    relative_path: &str,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    let mut pos = skip_ascii_ws(code, after_document);
+    if code.get(pos) == Some(&b'?') && code.get(pos + 1) == Some(&b'.') {
+        pos += 1;
+    }
+    if code.get(pos) == Some(&b'.') {
+        let member = skip_ascii_ws(code, pos + 1);
+        if (is_member_at(code, member, b"writeln") && follows_with_open_paren(code, member + 7))
+            || (is_member_at(code, member, b"write") && follows_with_open_paren(code, member + 5))
+        {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_dom_sink",
+                line,
+                "Forbidden DOM sink `document.write`.",
+                relative_path,
+            );
+        } else if is_member_at(code, member, b"cookie") {
+            push_js_lint_error(
+                errors,
+                "js_forbidden_browser_api",
+                line,
+                "Forbidden browser storage API `document.cookie`.",
+                relative_path,
+            );
+        }
+        return;
+    }
+    if code.get(pos) == Some(&b'[') {
+        if let Some((prop_name, _)) = read_bracket_string_key(code, raw, pos) {
+            if matches!(prop_name.as_str(), "write" | "writeln") {
+                push_js_lint_error(
+                    errors,
+                    "js_forbidden_dom_sink",
+                    line,
+                    "Forbidden computed DOM sink `document[\"write\"]`.",
+                    relative_path,
+                );
+            } else if prop_name == "cookie" {
+                push_js_lint_error(
+                    errors,
+                    "js_forbidden_browser_api",
+                    line,
+                    "Forbidden browser storage API `document[\"cookie\"]`.",
+                    relative_path,
+                );
+            }
+        }
+    }
+}
+
+/// Checks raw `console.log`, `console.warn`, `console.error` (dot or bracket access).
+fn check_console_member_sink(
+    code: &[u8],
+    raw: &[u8],
+    after_console: usize,
+    line: usize,
+    relative_path: &str,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    let mut pos = skip_ascii_ws(code, after_console);
+    if code.get(pos) == Some(&b'?') && code.get(pos + 1) == Some(&b'.') {
+        pos += 1;
+    }
+    let is_forbidden = if code.get(pos) == Some(&b'.') {
+        let member = skip_ascii_ws(code, pos + 1);
+        is_member_at(code, member, b"log")
+            || is_member_at(code, member, b"warn")
+            || is_member_at(code, member, b"error")
+    } else {
+        code.get(pos) == Some(&b'[')
+            && read_bracket_string_key(code, raw, pos)
+                .is_some_and(|(prop, _)| matches!(prop.as_str(), "log" | "warn" | "error"))
+    };
+    if is_forbidden {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_console",
+            line,
+            "Use `context.log` instead of raw `console.log`/`console.warn`/`console.error`.",
+            relative_path,
+        );
+    }
+}
+
+/// Reads a static string or simple template literal key inside `[ ... ]` starting at `[`.
+fn read_bracket_string_key(
+    code: &[u8],
+    raw: &[u8],
+    bracket_offset: usize,
+) -> Option<(String, usize)> {
+    let inner = skip_ascii_ws(raw, bracket_offset + 1);
+    let (decoded, after_lit) = read_static_js_string_or_template(raw, inner)?;
+    let close_pos = skip_ascii_ws(code, after_lit);
+    if code.get(close_pos) != Some(&b']') {
+        return None;
+    }
+    Some((decoded, close_pos + 1))
+}
+
+/// Reads a static `'...'`, `"..."`, or interpolation-free `` `...` `` string from `raw` at `offset`.
+fn read_static_js_string_or_template(raw: &[u8], offset: usize) -> Option<(String, usize)> {
+    let quote = *raw.get(offset)?;
+    if !matches!(quote, b'"' | b'\'' | b'`') {
+        return None;
+    }
+    let mut cursor = offset + 1;
+    let mut value = Vec::new();
+    while cursor < raw.len() {
+        let ch = raw[cursor];
+        if quote != b'`' && (ch == b'\n' || ch == b'\r') {
+            return None;
+        }
+        if ch == b'\\' {
+            let escaped = *raw.get(cursor + 1)?;
+            value.push(escaped);
+            cursor += 2;
+            continue;
+        }
+        if quote == b'`' && ch == b'$' && raw.get(cursor + 1) == Some(&b'{') {
+            return None;
+        }
+        if ch == quote {
+            let decoded = String::from_utf8(value).ok()?;
+            return Some((decoded, cursor + 1));
+        }
+        value.push(ch);
+        cursor += 1;
+    }
+    None
+}
+
+/// Returns true when a call following `after_callee` passes a string or template literal as its
+/// first argument (catching `setTimeout("...", 0)` and `setInterval('...', 100)`).
+fn matches_string_first_call_arg(code: &[u8], raw: &[u8], after_callee: usize) -> bool {
+    let paren = skip_ascii_ws(code, after_callee);
+    if code.get(paren) != Some(&b'(') {
+        return false;
+    }
+    let arg_start = skip_ascii_ws(raw, paren + 1);
+    matches!(raw.get(arg_start), Some(b'"' | b'\'' | b'`'))
+}
+
+/// Returns true when a `parseFromString(...)` call passes `"text/html"` as its second argument.
+fn matches_dom_parser_html_call(code: &[u8], raw: &[u8], after_method: usize) -> bool {
+    let paren = skip_ascii_ws(code, after_method);
+    if code.get(paren) != Some(&b'(') {
+        return false;
+    }
+    let mut ignored_line: usize = 1;
+    let comma_or_end = scan_first_call_argument(code, paren + 1, &mut ignored_line);
+    if code.get(comma_or_end) != Some(&b',') {
+        return false;
+    }
+    let second_arg = skip_ascii_ws(raw, comma_or_end + 1);
+    let Some((mime, _)) = read_static_js_string_or_template(raw, second_arg) else {
+        return false;
+    };
+    mime.trim().eq_ignore_ascii_case("text/html")
+}
+
+/// Inspects a string or template literal starting at `start` in `raw` for a leading `javascript:`
+/// URL scheme, returning the byte index right after the literal text segment when scanned.
+fn scan_string_for_javascript_url(
+    raw: &[u8],
+    start: usize,
+    relative_path: &str,
+    line: &mut usize,
+    errors: &mut Vec<LintDiagnostic>,
+) -> Option<usize> {
+    let quote = *raw.get(start)?;
+    if !matches!(quote, b'"' | b'\'' | b'`') {
+        return None;
+    }
+    let start_line = *line;
+    let mut cursor = start + 1;
+    let mut escaped = false;
+    let mut prefix_buf: Vec<u8> = Vec::with_capacity(16);
+
+    while cursor < raw.len() {
+        let ch = raw[cursor];
+        if ch == b'\n' {
+            *line += 1;
+        }
+        if escaped {
+            escaped = false;
+            if prefix_buf.len() < 16 {
+                prefix_buf.push(ch);
+            }
+            cursor += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            escaped = true;
+            cursor += 1;
+            continue;
+        }
+        if quote == b'`' && ch == b'$' && raw.get(cursor + 1) == Some(&b'{') {
+            cursor += 2;
+            break;
+        }
+        if ch == quote {
+            cursor += 1;
+            break;
+        }
+        if prefix_buf.len() < 16
+            && (!prefix_buf.is_empty() || !ch.is_ascii_whitespace() && !ch.is_ascii_control())
+        {
+            prefix_buf.push(ch);
+        }
+        cursor += 1;
+    }
+
+    if prefix_buf.len() >= 11 && prefix_buf[..11].eq_ignore_ascii_case(b"javascript:") {
+        push_js_lint_error(
+            errors,
+            "js_forbidden_javascript_url",
+            start_line,
+            "Forbidden `javascript:` URL literal.",
+            relative_path,
+        );
+    }
+    Some(cursor)
+}
+
+/// Returns true when `code[offset..]` matches `export * from` across optional whitespace/newlines.
+fn matches_barrel_export_at(code: &[u8], offset: usize) -> bool {
+    let after_export = skip_ascii_ws(code, offset + 6);
+    if after_export == offset + 6 || code.get(after_export) != Some(&b'*') {
+        return false;
+    }
+    let after_star = skip_ascii_ws(code, after_export + 1);
+    is_word_at(code, after_star, b"from")
+}
+
+/// Returns the byte index immediately past `Function` when `code[offset..]` matches whitespace
+/// followed by `Function`.
+fn match_new_function_end(code: &[u8], offset: usize) -> Option<usize> {
+    let after_ws = skip_ascii_ws(code, offset);
+    if after_ws > offset && is_member_at(code, after_ws, b"Function") {
+        Some(after_ws + 8)
+    } else {
+        None
     }
 }
 
@@ -1383,59 +2446,6 @@ fn is_member_at(bytes: &[u8], offset: usize, name: &[u8]) -> bool {
     !bytes
         .get(offset + name.len())
         .is_some_and(|&next| is_js_ident_byte(next))
-}
-
-/// Returns true when trimmed statement starts with `export * from`.
-fn matches_barrel_export(trimmed: &str) -> bool {
-    let Some(after_export) = trimmed.strip_prefix("export") else {
-        return false;
-    };
-    if !after_export
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_whitespace)
-    {
-        return false;
-    }
-    let Some(after_star_raw) = after_export.trim_start().strip_prefix('*') else {
-        return false;
-    };
-    let after_star = after_star_raw.trim_start();
-    after_star.strip_prefix("from").is_some_and(|rest| {
-        rest.as_bytes()
-            .first()
-            .is_none_or(|&byte| !is_js_ident_byte(byte))
-    })
-}
-
-/// Returns true when `bytes[offset..]` matches `.write(` or `.writeln(` after `document`.
-fn matches_document_write(bytes: &[u8], mut offset: usize) -> bool {
-    while offset < bytes.len() && bytes[offset].is_ascii_whitespace() {
-        offset += 1;
-    }
-    if bytes.get(offset) != Some(&b'.') {
-        return false;
-    }
-    offset += 1;
-    while offset < bytes.len() && bytes[offset].is_ascii_whitespace() {
-        offset += 1;
-    }
-    if is_member_at(bytes, offset, b"writeln") {
-        return follows_with_open_paren(bytes, offset + 7);
-    }
-    if is_member_at(bytes, offset, b"write") {
-        return follows_with_open_paren(bytes, offset + 5);
-    }
-    false
-}
-
-/// Returns true when `bytes[offset..]` matches whitespace followed by `Function`.
-fn matches_new_function(bytes: &[u8], mut offset: usize) -> bool {
-    let start = offset;
-    while offset < bytes.len() && bytes[offset].is_ascii_whitespace() {
-        offset += 1;
-    }
-    offset > start && is_member_at(bytes, offset, b"Function")
 }
 
 /// Skips past `*/` in a CSS block comment while maintaining `line`.
@@ -2083,8 +3093,8 @@ export function render(el) {
 "#;
         let masked_safe = mask_js_source(safe);
         let mut safe_errors = Vec::new();
-        scan_js_forbidden_sinks("ui/safe.js", &masked_safe.code_only, &mut safe_errors);
-        assert!(safe_errors.is_empty(), "unexpected errors: {safe_errors:?}");
+        scan_js_forbidden_sinks("ui/safe.js", &masked_safe, &mut safe_errors);
+        assert_eq!(safe_errors, Vec::new());
 
         let unsafe_code = r#"
 export * from "./other.js";
@@ -2099,11 +3109,145 @@ const api = window.__TAURI__;
 "#;
         let masked_unsafe = mask_js_source(unsafe_code);
         let mut unsafe_errors = Vec::new();
-        scan_js_forbidden_sinks("ui/bad.js", &masked_unsafe.code_only, &mut unsafe_errors);
+        scan_js_forbidden_sinks("ui/bad.js", &masked_unsafe, &mut unsafe_errors);
         assert!(unsafe_errors.len() >= 9);
         assert!(unsafe_errors
             .iter()
             .any(|diag| diag.code == "js_forbidden_wildcard_export"));
+    }
+
+    #[test]
+    fn js_masking_and_sink_scanner_cover_template_expressions_regexes_brackets_and_browser_apis() {
+        // 1. Regex literals with quotes and `/*` must not desync masking of following sinks.
+        let regex_and_template = r#"
+const quoteRegex = /['"`]/g;
+const commentRegex = /\/\*/;
+const nested = `hello ${el.innerHTML} and ${wrap({ x: `inner ${eval("1")}` })}`;
+"#;
+        let masked_rt = mask_js_source(regex_and_template);
+        let mut rt_errors = Vec::new();
+        scan_js_forbidden_sinks("ui/rt.js", &masked_rt, &mut rt_errors);
+        let rt_codes: Vec<&str> = rt_errors.iter().map(|diag| diag.code).collect();
+        assert!(
+            rt_codes.contains(&"js_forbidden_dom_sink"),
+            "template interpolation `${{el.innerHTML}}` must be flagged: {rt_errors:?}"
+        );
+        assert!(
+            rt_codes.contains(&"js_forbidden_eval"),
+            "nested template interpolation `${{eval(...)}}` must be flagged: {rt_errors:?}"
+        );
+
+        // 2. Whitespace/newlines after `.`, computed bracket access, bare Function(), timer strings,
+        //    createContextualFragment, DOMParser HTML, javascript: URLs, browser APIs, console.*.
+        let expanded_bad = r#"
+el.
+  innerHTML = "x";
+el["outerHTML"] = "y";
+document["write"]("z");
+const f = Function("return 1");
+setTimeout("alert(1)", 10);
+setInterval('tick()', 50);
+range.createContextualFragment("<b/>");
+new DOMParser().parseFromString(raw, "text/html");
+link.href = "javascript:void(0)";
+localStorage.setItem("k", "v");
+sessionStorage.getItem("k");
+const c = document.cookie;
+fetch("https://example.com");
+new XMLHttpRequest();
+new WebSocket("wss://example.com");
+console.log("debug");
+console.warn("warn");
+console.error("err");
+"#;
+        let masked_bad = mask_js_source(expanded_bad);
+        let mut bad_errors = Vec::new();
+        scan_js_forbidden_sinks("ui/expanded.js", &masked_bad, &mut bad_errors);
+        let bad_codes: Vec<&str> = bad_errors.iter().map(|diag| diag.code).collect();
+        for expected in [
+            "js_forbidden_dom_sink",
+            "js_forbidden_new_function",
+            "js_forbidden_timer_string",
+            "js_forbidden_javascript_url",
+            "js_forbidden_browser_api",
+            "js_forbidden_console",
+        ] {
+            assert!(
+                bad_codes.contains(&expected),
+                "expected `{expected}` in {bad_errors:?}"
+            );
+        }
+        assert!(
+            bad_errors.len() >= 18,
+            "expected all 18 expanded violations, got {}: {bad_errors:?}",
+            bad_errors.len()
+        );
+
+        // 3. Legitimate callbacks, regexes, XML DOMParser, and non-global `.fetch()` stay clean.
+        let safe_patterns = r#"
+const re = /['"`]\/\*/g;
+setTimeout(() => run(), 100);
+const xml = new DOMParser().parseFromString(src, "application/xml");
+const data = client.fetch("id");
+const msg = "Never use javascript: URLs";
+context.log.info("clean");
+"#;
+        let masked_clean = mask_js_source(safe_patterns);
+        let mut clean_errors = Vec::new();
+        scan_js_forbidden_sinks("ui/clean_ext.js", &masked_clean, &mut clean_errors);
+        assert_eq!(clean_errors, Vec::new());
+    }
+
+    #[test]
+    fn css_linter_handles_media_id_pseudo_selectors_z_index_comments_calc_and_color4() {
+        let valid_media = r"
+@media (min-width: 600px) {
+    #abc:hover,
+    #def:focus-visible {
+        color: var(--text);
+        background: color-mix(in srgb, var(--accent) 20%, transparent);
+        z-index: /* allowed */ 1200;
+    }
+}
+";
+        assert_eq!(
+            lint_css_source("ui/media-valid.css", valid_media),
+            Vec::new()
+        );
+
+        let invalid_css = r"
+@media (min-width: 600px) {
+    #abc:hover {
+        z-index: /* hidden */ 1201;
+        color: oklch(0.7 0.15 180);
+        background: oklab(0.6 0.1 -0.1);
+        border-color: hwb(120 10% 20%);
+        outline-color: lab(50% 40 59.5);
+        fill: lch(52.2% 72.2 50);
+        stroke: color(display-p3 1 0.5 0);
+    }
+    .calc-layer {
+        z-index: calc(1000 + 500);
+    }
+}
+";
+        let issues = lint_css_source("ui/media-invalid.css", invalid_css);
+        let z_count = issues
+            .iter()
+            .filter(|diag| diag.code == "css_z_index_exceeded")
+            .count();
+        let color_count = issues
+            .iter()
+            .filter(|diag| diag.code == "css_hardcoded_color_function")
+            .count();
+        assert_eq!(
+            z_count, 2,
+            "expected comment-prefixed z-index > 1200 and calc(...) to both fail: {issues:?}"
+        );
+        assert_eq!(
+            color_count, 6,
+            "expected all 6 CSS Color 4 functions to fail: {issues:?}"
+        );
     }
 
     #[test]

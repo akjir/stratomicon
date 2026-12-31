@@ -2,22 +2,29 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Persistent Gallery surface and virtualized card grid (`context.ui.components.createVirtualGrid`
- * with a leak-free `IntersectionObserver` fallback for minimal test harnesses), enforcing
- * `O(visible)` DOM nodes and active thumbnail loaders, DPR/width-aware thumbnail bucket selection,
- * and zero-rebuild toolbar and scroll preservation across vault updates.
+ * Persistent unified Media Gallery surface (images + videos) and virtualized card grid
+ * (`context.ui.components.createVirtualGrid` with a leak-free `IntersectionObserver` fallback),
+ * enforcing `O(visible)` DOM nodes and thumbnail loaders, DPR/width-aware thumbnail buckets,
+ * monochrome video poster fallbacks without error boxes, and zero-rebuild toolbar preservation.
  */
 
 import {
     GALLERY_GRID_SIZES,
+    GALLERY_MEDIA_TYPE_FILTERS,
     formatByteSize,
-    getImageFormatBadge,
+    getMediaFormatBadge,
+    getMediaKind,
 } from "./gallery_model.js";
 import { createManagedGalleryLoader } from "./gallery_source_loader.js";
 
 const COMPACT_SURFACE_MAX_HEIGHT_PX = 340;
 const COMPACT_SURFACE_MAX_WIDTH_PX = 440;
 const EAGER_THUMBNAIL_FALLBACK_CAP = 60;
+const MEDIA_TYPE_TAB_ITEMS = Object.freeze([
+    { id: "all", label: "All" },
+    { id: "images", label: "Images" },
+    { id: "videos", label: "Videos" },
+]);
 const MEDIUM_SURFACE_MAX_HEIGHT_PX = 460;
 const MEDIUM_SURFACE_MAX_WIDTH_PX = 640;
 const MIN_VIRTUAL_THUMB_HEIGHT_PX = 76;
@@ -27,6 +34,7 @@ const SORT_LABELS = Object.freeze([
     ["modified_desc", "Newest"],
     ["size_desc", "Largest"],
 ]);
+const SVG_NS = "http://www.w3.org/2000/svg";
 const THUMB_MD_MAX_EDGE_PX = 256;
 const VIRTUAL_OVERSCAN_ROWS = 1;
 
@@ -36,12 +44,13 @@ const VIRTUAL_OVERSCAN_ROWS = 1;
  *   entry: VaultFileEntry,
  *   image: HTMLImageElement,
  *   loader: ReturnType<typeof createManagedGalleryLoader> | null,
+ *   posterFallback: HTMLDivElement | null,
  * }} MountedGalleryCard
  */
 
 /**
- * Creates a persistent Gallery surface hosting the toolbar, batch bar, empty state, and virtualized
- * thumbnail grid for one mounted `app-gallery:gallery` Tile Window.
+ * Creates a persistent Gallery surface hosting the media-type tabs, toolbar, multi-select batch
+ * bar, empty state, and virtualized thumbnail grid for one mounted `app-gallery:gallery` window.
  * @param {{
  *   container: HTMLElement,
  *   context: ShellPluginContext,
@@ -54,11 +63,18 @@ const VIRTUAL_OVERSCAN_ROWS = 1;
  *   globalObject: StratomiconGlobalObject,
  *   gridSize: "small" | "medium" | "large",
  *   isTileHidden: () => boolean,
+ *   mediaType?: "all" | "images" | "videos",
+ *   onBatchCopy?: () => void,
+ *   onBatchCut?: () => void,
+ *   onBatchDelete?: () => void,
+ *   onBatchMove?: () => void,
  *   onCardClick: (cardElement: HTMLElement, relativePath: string, modifiers: { range: boolean, toggle: boolean }) => void,
  *   onCardOpen: (relativePath: string, newWindow: boolean) => void,
  *   onClearMultiSelect: () => void,
  *   onDimensionsLoaded: (relativePath: string, dims: { naturalHeight: number, naturalWidth: number }) => void,
  *   onGridSizeChange: (nextSize: "small" | "medium" | "large") => void,
+ *   onImportClick?: () => void,
+ *   onMediaTypeChange?: (nextType: "all" | "images" | "videos") => void,
  *   onOpenBatchTags: () => void,
  *   onRefreshClick: () => void,
  *   onSelectAllVisible: () => void,
@@ -83,11 +99,17 @@ export function createGalleryGridSurface(options) {
         getTagsForPath,
         globalObject,
         isTileHidden,
+        onBatchCopy,
+        onBatchCut,
+        onBatchDelete,
+        onBatchMove,
         onCardClick,
         onCardOpen,
         onClearMultiSelect,
         onDimensionsLoaded,
         onGridSizeChange,
+        onImportClick,
+        onMediaTypeChange,
         onOpenBatchTags,
         onRefreshClick,
         onSelectAllVisible,
@@ -97,19 +119,27 @@ export function createGalleryGridSurface(options) {
         transport,
     } = options;
 
+    const components = context.ui?.components ?? null;
+    const uiDom = context.ui?.dom ?? null;
     const surfaceController = new AbortController();
     const createVirtualGrid =
-        typeof context.ui?.components?.createVirtualGrid === "function"
-            ? context.ui.components.createVirtualGrid
+        typeof components?.createVirtualGrid === "function"
+            ? components.createVirtualGrid
             : null;
 
     let currentGridSize = options.gridSize;
+    /** @type {"all" | "images" | "videos"} */
+    let currentMediaType = GALLERY_MEDIA_TYPE_FILTERS.includes(
+        /** @type {any} */ (options.mediaType)
+    )
+        ? /** @type {"all" | "images" | "videos"} */ (options.mediaType)
+        : "all";
     let currentShowCardInfo = options.showCardInfo;
     let currentShowToolbar = options.showToolbar;
     let currentSortMode = options.sortMode;
     /** @type {Array<VaultFileEntry>} */
     let currentItems = [];
-    let currentTotalImageCount = 0;
+    let currentTotalCount = 0;
     let disposed = false;
     /** @type {number | null} */
     let lastMeasuredColumnWidth = null;
@@ -133,6 +163,7 @@ export function createGalleryGridSurface(options) {
     /** @type {IntersectionObserver | null} */
     let fallbackObserver = null;
     let syncingVirtualLayout = false;
+    let updateRevision = 0;
     /** @type {UiVirtualGridHandle<VaultFileEntry> | null} */
     let virtualGrid = null;
 
@@ -141,105 +172,117 @@ export function createGalleryGridSurface(options) {
     root.tabIndex = 0;
     root.setAttribute("data-show-info", String(currentShowCardInfo));
     root.setAttribute("data-show-toolbar", String(currentShowToolbar));
+    root.setAttribute("data-update-revision", "0");
 
     const layout = documentObject.createElement("div");
     layout.className = "app-gallery-layout";
 
-    const bar = documentObject.createElement("div");
-    bar.className = "app-gallery-bar";
-    bar.hidden = !currentShowToolbar;
+    const mediaTypeTabs = createMediaTypeSegmentedControl(documentObject, components, {
+        activeId: currentMediaType,
+        onChange: (nextType) => {
+            currentMediaType = nextType;
+            onMediaTypeChange?.(nextType);
+        },
+        signal: surfaceController.signal,
+    });
 
-    const importButton = documentObject.createElement("button");
-    importButton.type = "button";
-    importButton.className = "btn btn-xs btn-primary";
-    importButton.setAttribute("data-action", "import-images");
-    importButton.textContent = "Import";
-    importButton.addEventListener(
-        "click",
-        () => {
+    const importButton = buildToolbarButton(documentObject, components, {
+        action: "import-images",
+        label: "Import",
+        onClick: () => {
+            if (typeof onImportClick === "function") {
+                onImportClick();
+                return;
+            }
             fileInput.value = "";
             fileInput.click();
         },
-        { signal: surfaceController.signal }
-    );
+        signal: surfaceController.signal,
+        variant: "primary",
+    });
 
-    const gridSizeSelect = documentObject.createElement("select");
-    gridSizeSelect.className = "select-input app-gallery-bar-select";
-    gridSizeSelect.setAttribute("aria-label", "Thumbnail size");
-    for (const gridSize of GALLERY_GRID_SIZES) {
-        const optionElement = documentObject.createElement("option");
-        optionElement.value = gridSize;
-        optionElement.textContent = gridSize.charAt(0).toUpperCase() + gridSize.slice(1);
-        gridSizeSelect.appendChild(optionElement);
-    }
-    gridSizeSelect.value = currentGridSize;
-    gridSizeSelect.addEventListener(
-        "change",
-        () => {
-            onGridSizeChange(
-                /** @type {"small" | "medium" | "large"} */ (gridSizeSelect.value)
-            );
+    const gridSizeSelect = buildToolbarSelect(documentObject, components, {
+        ariaLabel: "Thumbnail size",
+        onChange: (nextValue) => {
+            onGridSizeChange(/** @type {"small" | "medium" | "large"} */ (nextValue));
         },
-        { signal: surfaceController.signal }
-    );
+        options: GALLERY_GRID_SIZES.map((size) => ({
+            label: size.charAt(0).toUpperCase() + size.slice(1),
+            value: size,
+        })),
+        signal: surfaceController.signal,
+        value: currentGridSize,
+    });
 
-    const sortSelect = documentObject.createElement("select");
-    sortSelect.className = "select-input app-gallery-bar-select";
-    sortSelect.setAttribute("aria-label", "Sort images");
-    for (const [value, label] of SORT_LABELS) {
-        const optionElement = documentObject.createElement("option");
-        optionElement.value = value;
-        optionElement.textContent = label;
-        sortSelect.appendChild(optionElement);
-    }
-    sortSelect.value = currentSortMode;
-    sortSelect.addEventListener(
-        "change",
-        () => {
+    const sortSelect = buildToolbarSelect(documentObject, components, {
+        ariaLabel: "Sort media",
+        onChange: (nextValue) => {
             onSortModeChange(
-                /** @type {"name_asc" | "name_desc" | "modified_desc" | "size_desc"} */ (
-                    sortSelect.value
-                )
+                /** @type {"name_asc" | "name_desc" | "modified_desc" | "size_desc"} */ (nextValue)
             );
         },
-        { signal: surfaceController.signal }
-    );
+        options: SORT_LABELS.map(([value, label]) => ({ label, value })),
+        signal: surfaceController.signal,
+        value: currentSortMode,
+    });
 
-    const cardInfoButton = documentObject.createElement("button");
-    cardInfoButton.type = "button";
-    cardInfoButton.className = "btn btn-xs app-gallery-toggle-btn";
-    cardInfoButton.setAttribute("data-action", "toggle-card-info");
-    cardInfoButton.setAttribute("aria-pressed", String(currentShowCardInfo));
-    cardInfoButton.title = currentShowCardInfo
-        ? "Hide image filename, format, and size on cards"
-        : "Show image filename, format, and size on cards";
-    cardInfoButton.textContent = "Card info";
-    cardInfoButton.addEventListener("click", () => onToggleCardInfo(), {
+    const cardInfoButton = buildToolbarButton(documentObject, components, {
+        action: "toggle-card-info",
+        className: "app-gallery-toggle-btn",
+        label: "Card info",
+        onClick: () => onToggleCardInfo(),
+        pressed: currentShowCardInfo,
+        signal: surfaceController.signal,
+        title: currentShowCardInfo
+            ? "Hide media filename, format, and size on cards"
+            : "Show media filename, format, and size on cards",
+    });
+
+    const refreshButton = buildToolbarButton(documentObject, components, {
+        action: "refresh-gallery",
+        label: "Refresh",
+        onClick: () => onRefreshClick(),
         signal: surfaceController.signal,
     });
 
-    const refreshButton = documentObject.createElement("button");
-    refreshButton.type = "button";
-    refreshButton.className = "btn btn-xs";
-    refreshButton.setAttribute("data-action", "refresh-gallery");
-    refreshButton.textContent = "Refresh";
-    refreshButton.addEventListener("click", () => onRefreshClick(), {
-        signal: surfaceController.signal,
-    });
+    const countLabel =
+        typeof components?.createBadge === "function"
+            ? components.createBadge(documentObject, {
+                  className: "app-gallery-meta app-gallery-bar-count",
+                  label: "0 of 0",
+                  mono: true,
+                  tabular: true,
+                  tone: "neutral",
+              })
+            : createFallbackSpan(documentObject, "app-gallery-meta app-gallery-bar-count", "0 of 0");
 
-    const countLabel = documentObject.createElement("span");
-    countLabel.className = "app-gallery-meta app-gallery-bar-count";
-    countLabel.textContent = "0 of 0";
-
-    bar.append(
-        importButton,
-        fileInput,
-        gridSizeSelect,
-        sortSelect,
-        cardInfoButton,
-        refreshButton,
-        countLabel
-    );
+    const bar =
+        typeof components?.createToolbar === "function"
+            ? components.createToolbar(documentObject, {
+                  className: "app-gallery-bar",
+                  compact: true,
+                  left: [
+                      importButton,
+                      fileInput,
+                      mediaTypeTabs.root,
+                      gridSizeSelect,
+                      sortSelect,
+                      cardInfoButton,
+                      refreshButton,
+                  ],
+                  right: [countLabel],
+              })
+            : buildFallbackToolbar(documentObject, [
+                  importButton,
+                  fileInput,
+                  mediaTypeTabs.root,
+                  gridSizeSelect,
+                  sortSelect,
+                  cardInfoButton,
+                  refreshButton,
+                  countLabel,
+              ]);
+    bar.hidden = !currentShowToolbar;
     layout.appendChild(bar);
 
     const batchBar = documentObject.createElement("div");
@@ -249,52 +292,115 @@ export function createGalleryGridSurface(options) {
     const batchCount = documentObject.createElement("span");
     batchCount.className = "app-gallery-batch-count";
     batchCount.setAttribute("data-batch-count", "");
-    batchCount.textContent = "0 images selected";
-    const batchTagBtn = documentObject.createElement("button");
-    batchTagBtn.type = "button";
-    batchTagBtn.className = "btn btn-xs btn-primary";
-    batchTagBtn.setAttribute("data-action", "open-batch-tags");
-    batchTagBtn.textContent = "Tag selected";
-    batchTagBtn.addEventListener("click", () => onOpenBatchTags(), {
+    batchCount.textContent = "0 items selected";
+    const batchTagBtn = buildToolbarButton(documentObject, components, {
+        action: "open-batch-tags",
+        label: "Tag selected",
+        onClick: () => onOpenBatchTags(),
+        signal: surfaceController.signal,
+        variant: "primary",
+    });
+    const batchCopyBtn = buildToolbarButton(documentObject, components, {
+        action: "batch-copy-selected",
+        label: "Copy",
+        onClick: () => onBatchCopy?.(),
         signal: surfaceController.signal,
     });
-    const selectAllBtn = documentObject.createElement("button");
-    selectAllBtn.type = "button";
-    selectAllBtn.className = "btn btn-xs";
-    selectAllBtn.setAttribute("data-action", "select-all-visible");
-    selectAllBtn.textContent = "Select all";
-    selectAllBtn.addEventListener("click", () => onSelectAllVisible(), {
+    const batchCutBtn = buildToolbarButton(documentObject, components, {
+        action: "batch-cut-selected",
+        label: "Cut",
+        onClick: () => onBatchCut?.(),
         signal: surfaceController.signal,
     });
-    const clearSelectBtn = documentObject.createElement("button");
-    clearSelectBtn.type = "button";
-    clearSelectBtn.className = "btn btn-xs";
-    clearSelectBtn.setAttribute("data-action", "clear-selection-bar");
-    clearSelectBtn.textContent = "Clear";
-    clearSelectBtn.addEventListener("click", () => onClearMultiSelect(), {
+    const batchMoveBtn = buildToolbarButton(documentObject, components, {
+        action: "batch-move-selected",
+        label: "Move",
+        onClick: () => onBatchMove?.(),
         signal: surfaceController.signal,
     });
-    batchBar.append(batchCount, batchTagBtn, selectAllBtn, clearSelectBtn);
+    const batchDeleteBtn = buildToolbarButton(documentObject, components, {
+        action: "batch-delete-selected",
+        label: "Delete",
+        onClick: () => onBatchDelete?.(),
+        signal: surfaceController.signal,
+        variant: "danger",
+    });
+    const selectAllBtn = buildToolbarButton(documentObject, components, {
+        action: "select-all-visible",
+        label: "Select all",
+        onClick: () => onSelectAllVisible(),
+        signal: surfaceController.signal,
+    });
+    const clearSelectBtn = buildToolbarButton(documentObject, components, {
+        action: "clear-selection-bar",
+        label: "Clear",
+        onClick: () => onClearMultiSelect(),
+        signal: surfaceController.signal,
+    });
+    batchBar.append(
+        batchCount,
+        batchTagBtn,
+        batchCopyBtn,
+        batchCutBtn,
+        batchMoveBtn,
+        batchDeleteBtn,
+        selectAllBtn,
+        clearSelectBtn
+    );
     layout.appendChild(batchBar);
 
-    const emptyState = documentObject.createElement("div");
-    emptyState.className = "app-gallery-empty-state";
+    const emptyStateHost = documentObject.createElement("div");
+    emptyStateHost.className = "app-gallery-empty-state";
     const emptyHeading = documentObject.createElement("div");
     emptyHeading.className = "app-gallery-empty-title";
-    emptyHeading.textContent = "No images in this vault";
     const emptyCopy = documentObject.createElement("p");
     emptyCopy.className = "app-gallery-empty-copy";
-    emptyCopy.textContent =
-        "Import images, drag image files onto this window, or paste from your clipboard (Ctrl+V).";
-    emptyState.append(emptyHeading, emptyCopy);
-    layout.appendChild(emptyState);
+    let emptyStateBuiltWithKit = false;
+    if (typeof components?.createEmptyState === "function") {
+        emptyStateBuiltWithKit = true;
+        emptyStateHost.appendChild(
+            components.createEmptyState(documentObject, {
+                compact: true,
+                description:
+                    "Import images or videos, drag files onto this window, or paste from your clipboard (Ctrl+V).",
+                title: "No media in this vault",
+            })
+        );
+    } else {
+        emptyHeading.textContent = "No media in this vault";
+        emptyCopy.textContent =
+            "Import images or videos, drag files onto this window, or paste from your clipboard (Ctrl+V).";
+        emptyStateHost.append(emptyHeading, emptyCopy);
+    }
+    layout.appendChild(emptyStateHost);
 
     /** @type {HTMLElement} */
     let scrollElement;
     /** @type {HTMLElement} */
     let gridElement;
 
-    const createCardLoader = (entry, card, image, useIntersectionRestoreGate) => {
+    const showVideoPosterFallback = (card, image, posterFallback, reasonTitle) => {
+        card.removeAttribute("data-thumbnail-error");
+        card.setAttribute("data-video-poster-fallback", "true");
+        image.hidden = true;
+        if (posterFallback !== null) {
+            posterFallback.hidden = false;
+        }
+        if (reasonTitle) {
+            card.title = `${card.getAttribute("data-relative-path") ?? ""} (${reasonTitle})`;
+        }
+    };
+
+    const hideVideoPosterFallback = (card, image, posterFallback) => {
+        card.removeAttribute("data-video-poster-fallback");
+        image.hidden = false;
+        if (posterFallback !== null) {
+            posterFallback.hidden = true;
+        }
+    };
+
+    const createCardLoader = (entry, card, image, posterFallback, useIntersectionRestoreGate) => {
+        const isVideo = getMediaKind(entry.relativePath) === "video";
         /** @type {ReturnType<typeof createManagedGalleryLoader>} */
         let loader;
         loader = createManagedGalleryLoader({
@@ -306,16 +412,30 @@ export function createGalleryGridSurface(options) {
             globalObject,
             imageElement: image,
             onError: (message, code) => {
+                if (isVideo) {
+                    showVideoPosterFallback(card, image, posterFallback, "");
+                    return;
+                }
                 card.setAttribute("data-thumbnail-error", code || "failed");
                 card.title = message;
             },
             onLoaded: ({ animated, naturalHeight, naturalWidth }) => {
                 card.removeAttribute("data-thumbnail-error");
+                if (isVideo) {
+                    hideVideoPosterFallback(card, image, posterFallback);
+                }
                 if (animated) {
                     card.setAttribute("data-thumbnail-animated", "true");
                 }
                 if (naturalWidth > 0 && naturalHeight > 0) {
                     onDimensionsLoaded(entry.relativePath, { naturalHeight, naturalWidth });
+                }
+            },
+            onUnsupported: () => {
+                if (isVideo) {
+                    showVideoPosterFallback(card, image, posterFallback, "");
+                } else {
+                    card.setAttribute("data-thumbnail-error", "unsupported");
                 }
             },
             size: activeBucket,
@@ -397,7 +517,7 @@ export function createGalleryGridSurface(options) {
         appliedLayoutGap = initialLayout.gap;
         appliedLayoutMinWidth = initialLayout.minColumnWidth;
         virtualGrid = createVirtualGrid(documentObject, {
-            ariaLabel: "Vault images",
+            ariaLabel: "Vault media",
             className: "app-gallery-scroll",
             gap: initialLayout.gap,
             itemHeight: initialLayout.itemHeight,
@@ -453,13 +573,21 @@ export function createGalleryGridSurface(options) {
                     entry,
                     isSelected,
                     tags: getTagsForPath(entry.relativePath),
+                    uiDom,
                 });
-                const loader = createCardLoader(entry, built.card, built.image, false);
+                const loader = createCardLoader(
+                    entry,
+                    built.card,
+                    built.image,
+                    built.posterFallback,
+                    false
+                );
                 mountedCardsByPath.set(entry.relativePath, {
                     card: built.card,
                     entry,
                     image: built.image,
                     loader,
+                    posterFallback: built.posterFallback,
                 });
                 mountedRecordByNode.set(built.card, {
                     loader,
@@ -605,6 +733,7 @@ export function createGalleryGridSurface(options) {
                 entry,
                 isSelected,
                 tags: getTagsForPath(entry.relativePath),
+                uiDom,
             });
             /** @type {MountedGalleryCard} */
             const mountedRecord = {
@@ -612,6 +741,7 @@ export function createGalleryGridSurface(options) {
                 entry,
                 image: built.image,
                 loader: null,
+                posterFallback: built.posterFallback,
             };
             mountedCardsByPath.set(entry.relativePath, mountedRecord);
             const cacheBustToken = getCacheBustToken(entry.relativePath);
@@ -627,6 +757,7 @@ export function createGalleryGridSurface(options) {
                                 entry,
                                 built.card,
                                 built.image,
+                                built.posterFallback,
                                 true
                             );
                         }
@@ -643,7 +774,13 @@ export function createGalleryGridSurface(options) {
                 });
                 observer.observe(built.card);
             } else if (eagerLoadedCount < EAGER_THUMBNAIL_FALLBACK_CAP) {
-                mountedRecord.loader = createCardLoader(entry, built.card, built.image, false);
+                mountedRecord.loader = createCardLoader(
+                    entry,
+                    built.card,
+                    built.image,
+                    built.posterFallback,
+                    false
+                );
                 mountedRecord.loader.load(entry.relativePath, { cacheBustToken });
                 eagerLoadedCount += 1;
             }
@@ -657,17 +794,35 @@ export function createGalleryGridSurface(options) {
     };
 
     const syncEmptyAndCountUi = () => {
-        countLabel.textContent = `${currentItems.length} of ${currentTotalImageCount}`;
+        countLabel.textContent = `${currentItems.length} of ${currentTotalCount}`;
         const isEmpty = currentItems.length === 0;
-        emptyState.hidden = !isEmpty;
+        emptyStateHost.hidden = !isEmpty;
         scrollElement.hidden = isEmpty;
         if (isEmpty) {
-            emptyHeading.textContent =
-                currentTotalImageCount === 0 ? "No images in this vault" : "No matching images";
-            emptyCopy.textContent =
-                currentTotalImageCount === 0
-                    ? "Import images, drag image files onto this window, or paste from your clipboard (Ctrl+V)."
-                    : "Clear or adjust your folder, format, or search filter.";
+            const titleText =
+                currentTotalCount === 0
+                    ? "No media in this vault"
+                    : currentMediaType === "videos"
+                      ? "No matching videos"
+                      : currentMediaType === "images"
+                        ? "No matching images"
+                        : "No matching media";
+            const copyText =
+                currentTotalCount === 0
+                    ? "Import images or videos, drag files onto this window, or paste from your clipboard (Ctrl+V)."
+                    : "Clear or adjust your media type, folder, format, tag, or search filter.";
+            if (emptyStateBuiltWithKit && typeof components?.createEmptyState === "function") {
+                emptyStateHost.replaceChildren(
+                    components.createEmptyState(documentObject, {
+                        compact: true,
+                        description: copyText,
+                        title: titleText,
+                    })
+                );
+            } else {
+                emptyHeading.textContent = titleText;
+                emptyCopy.textContent = copyText;
+            }
         }
     };
 
@@ -691,7 +846,7 @@ export function createGalleryGridSurface(options) {
             }
         }
         batchBar.hidden = multiCount < 2;
-        batchCount.textContent = `${multiCount} images selected`;
+        batchCount.textContent = `${multiCount} items selected`;
     };
 
     return {
@@ -701,12 +856,45 @@ export function createGalleryGridSurface(options) {
             }
             disposed = true;
             surfaceController.abort();
+            mediaTypeTabs.dispose();
             if (virtualGrid !== null) {
                 virtualGrid.dispose();
                 virtualGrid = null;
             }
             disposeFallbackGridResources();
             mountedCardsByPath.clear();
+        },
+        focusCard(relativePath) {
+            if (disposed || typeof relativePath !== "string" || relativePath.length === 0) {
+                return;
+            }
+            const mounted = mountedCardsByPath.get(relativePath);
+            if (mounted && typeof mounted.card.focus === "function") {
+                mounted.card.focus();
+            }
+        },
+        getColumnCount() {
+            if (virtualGrid !== null) {
+                const cols = virtualGrid.getGridMetrics().columnCount;
+                return Number.isFinite(cols) && cols > 0 ? cols : 1;
+            }
+            const viewportWidth =
+                Number.isFinite(scrollElement.clientWidth) && scrollElement.clientWidth > 0
+                    ? scrollElement.clientWidth
+                    : 0;
+            if (viewportWidth <= 0) {
+                return 1;
+            }
+            const spec = buildVirtualGridLayoutSpec(
+                currentGridSize,
+                currentShowCardInfo,
+                viewportWidth,
+                scrollElement.clientHeight || 0
+            );
+            return Math.max(
+                1,
+                Math.floor((viewportWidth + spec.gap) / (spec.minColumnWidth + spec.gap))
+            );
         },
         restoreVisibleThumbnails() {
             if (disposed) {
@@ -720,6 +908,20 @@ export function createGalleryGridSurface(options) {
                 loader.restoreIfTrimmed();
             }
         },
+        scrollToIndex(index) {
+            if (disposed || !Number.isInteger(index) || index < 0 || index >= currentItems.length) {
+                return;
+            }
+            if (virtualGrid !== null) {
+                virtualGrid.scrollToIndex(index, "auto");
+                return;
+            }
+            const item = currentItems[index];
+            const mounted = item ? mountedCardsByPath.get(item.relativePath) : null;
+            if (mounted && typeof mounted.card.scrollIntoView === "function") {
+                mounted.card.scrollIntoView({ block: "nearest" });
+            }
+        },
         syncDisplayState(nextState) {
             if (disposed) {
                 return;
@@ -727,6 +929,13 @@ export function createGalleryGridSurface(options) {
             const previousGridSize = currentGridSize;
             const previousShowCardInfo = currentShowCardInfo;
             currentGridSize = nextState.gridSize;
+            if (
+                nextState.mediaType &&
+                GALLERY_MEDIA_TYPE_FILTERS.includes(/** @type {any} */ (nextState.mediaType))
+            ) {
+                currentMediaType = nextState.mediaType;
+                mediaTypeTabs.setActiveId(currentMediaType);
+            }
             currentShowCardInfo = nextState.showCardInfo;
             currentShowToolbar = nextState.showToolbar;
             currentSortMode = nextState.sortMode;
@@ -738,8 +947,8 @@ export function createGalleryGridSurface(options) {
             bar.hidden = !currentShowToolbar;
             cardInfoButton.setAttribute("aria-pressed", String(currentShowCardInfo));
             cardInfoButton.title = currentShowCardInfo
-                ? "Hide image filename, format, and size on cards"
-                : "Show image filename, format, and size on cards";
+                ? "Hide media filename, format, and size on cards"
+                : "Show media filename, format, and size on cards";
             gridSizeSelect.value = currentGridSize;
             sortSelect.value = currentSortMode;
 
@@ -800,12 +1009,14 @@ export function createGalleryGridSurface(options) {
             }
             thumbnailPool?.trimMemory();
         },
-        updateItems(filteredImages, totalImageCount, updateOptions = {}) {
+        updateItems(filteredMedia, totalMediaCount, updateOptions = {}) {
             if (disposed) {
                 return;
             }
-            currentItems = filteredImages;
-            currentTotalImageCount = totalImageCount;
+            updateRevision += 1;
+            root.setAttribute("data-update-revision", String(updateRevision));
+            currentItems = filteredMedia;
+            currentTotalCount = totalMediaCount;
             syncEmptyAndCountUi();
             const preserveScrollTop = updateOptions.preserveScrollTop !== false;
 
@@ -823,7 +1034,7 @@ export function createGalleryGridSurface(options) {
                         ? metrics.columnWidth
                         : null;
                 refreshActiveBucketForMetrics(measuredWidth, false);
-                virtualGrid.setItems(filteredImages);
+                virtualGrid.setItems(filteredMedia);
             } else {
                 const measuredWidth = resolveMeasuredFallbackCardWidth(
                     scrollElement,
@@ -870,7 +1081,7 @@ export function resolveThumbnailBucket(gridSize, measuredColumnWidth, devicePixe
  * Updates or removes the subtle tag pill indicator inside a Gallery card metadata row.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} card Gallery card element.
- * @param {ReadonlyArray<string>} tags Current tags on the image.
+ * @param {ReadonlyArray<string>} tags Current tags on the media item.
  */
 export function updateCardTagPill(documentObject, card, tags) {
     const metaRow = card.querySelector?.(".app-gallery-card-meta");
@@ -895,17 +1106,34 @@ export function updateCardTagPill(documentObject, card, tags) {
 }
 
 /**
- * Builds one lightweight gallery card DOM node and its `<img>` element.
+ * Builds a fallback horizontal toolbar when `context.ui.components.createToolbar` is unavailable.
+ * @param {Document} documentObject DOM factory.
+ * @param {ReadonlyArray<Node>} children Toolbar child nodes.
+ * @returns {HTMLDivElement}
+ */
+function buildFallbackToolbar(documentObject, children) {
+    const bar = documentObject.createElement("div");
+    bar.className = "app-gallery-bar";
+    bar.append(...children);
+    return bar;
+}
+
+/**
+ * Builds one lightweight gallery card DOM node, its `<img>` element, and optional video play badge
+ * and monochrome poster fallback.
  * @param {{
  *   documentObject: Document,
  *   entry: VaultFileEntry,
  *   isSelected: boolean,
  *   tags?: ReadonlyArray<string>,
+ *   uiDom?: Readonly<StratomiconUiDomApi> | null,
  * }} options Card options.
- * @returns {{ card: HTMLDivElement, image: HTMLImageElement }}
+ * @returns {{ card: HTMLDivElement, image: HTMLImageElement, posterFallback: HTMLDivElement | null }}
  */
 function buildGalleryCardElement(options) {
-    const { documentObject, entry, isSelected, tags = [] } = options;
+    const { documentObject, entry, isSelected, tags = [], uiDom = null } = options;
+    const mediaKind = getMediaKind(entry.relativePath);
+    const formatBadgeText = getMediaFormatBadge(entry.relativePath);
 
     const card = documentObject.createElement("div");
     card.className = isSelected ? "app-gallery-card is-selected" : "app-gallery-card";
@@ -913,10 +1141,12 @@ function buildGalleryCardElement(options) {
     card.tabIndex = 0;
     card.setAttribute("aria-label", entry.fileName);
     card.setAttribute("data-relative-path", entry.relativePath);
+    card.setAttribute("data-media-kind", mediaKind);
     card.title = entry.relativePath;
 
     const thumbBox = documentObject.createElement("div");
     thumbBox.className = "app-gallery-card-thumb";
+
     const selectBadge = documentObject.createElement("button");
     selectBadge.type = "button";
     selectBadge.className = "app-gallery-card-select-badge";
@@ -924,13 +1154,37 @@ function buildGalleryCardElement(options) {
     selectBadge.setAttribute("aria-label", `Select ${entry.fileName}`);
     selectBadge.setAttribute("aria-pressed", isSelected ? "true" : "false");
     selectBadge.textContent = isSelected ? "✓" : "";
+
     const image = documentObject.createElement("img");
     image.className = "app-gallery-card-img";
     image.alt = entry.fileName;
     image.loading = "lazy";
     image.decoding = "async";
     image.draggable = false;
-    thumbBox.append(selectBadge, image);
+
+    /** @type {HTMLDivElement | null} */
+    let posterFallback = null;
+    if (mediaKind === "video") {
+        const videoBadge = documentObject.createElement("span");
+        videoBadge.className = "app-gallery-video-badge";
+        videoBadge.setAttribute("data-video-badge", "");
+        videoBadge.setAttribute("aria-hidden", "true");
+        videoBadge.appendChild(createPlayTriangleIcon(documentObject, uiDom));
+
+        posterFallback = documentObject.createElement("div");
+        posterFallback.className = "app-gallery-video-poster";
+        posterFallback.setAttribute("data-video-poster", "");
+        posterFallback.hidden = true;
+        const posterIcon = createFilmIcon(documentObject, uiDom);
+        const posterFormat = documentObject.createElement("span");
+        posterFormat.className = "app-gallery-video-poster-format";
+        posterFormat.textContent = formatBadgeText;
+        posterFallback.append(posterIcon, posterFormat);
+
+        thumbBox.append(selectBadge, videoBadge, posterFallback, image);
+    } else {
+        thumbBox.append(selectBadge, image);
+    }
 
     const footer = documentObject.createElement("div");
     footer.className = "app-gallery-card-footer";
@@ -942,7 +1196,7 @@ function buildGalleryCardElement(options) {
     metaRow.className = "app-gallery-card-meta";
     const formatBadge = documentObject.createElement("span");
     formatBadge.className = "app-gallery-format-pill";
-    formatBadge.textContent = getImageFormatBadge(entry.relativePath);
+    formatBadge.textContent = formatBadgeText;
     const sizeSpan = documentObject.createElement("span");
     sizeSpan.textContent = formatByteSize(entry.sizeBytes);
     metaRow.append(formatBadge, sizeSpan);
@@ -951,7 +1205,97 @@ function buildGalleryCardElement(options) {
     card.append(thumbBox, footer);
     updateCardTagPill(documentObject, card, tags);
 
-    return { card, image };
+    return { card, image, posterFallback };
+}
+
+/**
+ * Creates a toolbar button via `context.ui.components.createButton` with a safe DOM fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
+ * @param {{
+ *   action: string,
+ *   className?: string,
+ *   label: string,
+ *   onClick: () => void,
+ *   pressed?: boolean,
+ *   signal: AbortSignal,
+ *   title?: string,
+ *   variant?: "danger" | "default" | "primary",
+ * }} spec Button specification.
+ * @returns {HTMLButtonElement}
+ */
+function buildToolbarButton(documentObject, components, spec) {
+    if (typeof components?.createButton === "function") {
+        return components.createButton(documentObject, {
+            attrs: { "data-action": spec.action },
+            className: spec.className,
+            label: spec.label,
+            onClick: spec.onClick,
+            pressed: spec.pressed,
+            signal: spec.signal,
+            size: "xs",
+            title: spec.title,
+            variant: spec.variant ?? "default",
+        });
+    }
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    const variantClass =
+        spec.variant === "primary"
+            ? " btn-primary"
+            : spec.variant === "danger"
+              ? " btn-danger"
+              : "";
+    button.className = `btn btn-xs${variantClass}${spec.className ? ` ${spec.className}` : ""}`;
+    button.setAttribute("data-action", spec.action);
+    if (typeof spec.pressed === "boolean") {
+        button.setAttribute("aria-pressed", String(spec.pressed));
+    }
+    if (spec.title) {
+        button.title = spec.title;
+    }
+    button.textContent = spec.label;
+    button.addEventListener("click", spec.onClick, { signal: spec.signal });
+    return button;
+}
+
+/**
+ * Creates a compact toolbar `<select>` via `context.ui.components.createSelect` with a safe fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
+ * @param {{
+ *   ariaLabel: string,
+ *   onChange: (value: string) => void,
+ *   options: ReadonlyArray<{ label: string, value: string }>,
+ *   signal: AbortSignal,
+ *   value: string,
+ * }} spec Select specification.
+ * @returns {HTMLSelectElement}
+ */
+function buildToolbarSelect(documentObject, components, spec) {
+    if (typeof components?.createSelect === "function") {
+        return components.createSelect(documentObject, {
+            ariaLabel: spec.ariaLabel,
+            className: "app-gallery-bar-select",
+            onChange: spec.onChange,
+            options: spec.options,
+            signal: spec.signal,
+            size: "sm",
+            value: spec.value,
+        });
+    }
+    const select = documentObject.createElement("select");
+    select.className = "select-input app-gallery-bar-select";
+    select.setAttribute("aria-label", spec.ariaLabel);
+    for (const item of spec.options) {
+        const optionElement = documentObject.createElement("option");
+        optionElement.value = item.value;
+        optionElement.textContent = item.label;
+        select.appendChild(optionElement);
+    }
+    select.value = spec.value;
+    select.addEventListener("change", () => spec.onChange(select.value), { signal: spec.signal });
+    return select;
 }
 
 /**
@@ -1010,6 +1354,163 @@ function buildVirtualGridLayoutSpec(gridSize, showCardInfo, surfaceWidth, surfac
         },
         minColumnWidth,
     };
+}
+
+/**
+ * Creates a simple `<span>` fallback for badge labels.
+ * @param {Document} documentObject DOM factory.
+ * @param {string} className CSS class names.
+ * @param {string} textContent Initial text.
+ * @returns {HTMLSpanElement}
+ */
+function createFallbackSpan(documentObject, className, textContent) {
+    const span = documentObject.createElement("span");
+    span.className = className;
+    span.textContent = textContent;
+    return span;
+}
+
+/**
+ * Creates a monochrome SVG film/video poster icon via safe DOM nodes.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiDomApi> | null} uiDom Optional UI DOM helpers.
+ * @returns {Element}
+ */
+function createFilmIcon(documentObject, uiDom) {
+    /** @type {ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>} */
+    const shapes = [
+        ["rect", { height: "16", rx: "2", width: "20", x: "2", y: "4" }],
+        ["polygon", { fill: "currentColor", points: "10,9 16,12 10,15", stroke: "none" }],
+    ];
+    if (typeof uiDom?.createSvgIcon === "function") {
+        return uiDom.createSvgIcon(documentObject, shapes, {
+            className: "app-gallery-video-poster-icon",
+            size: "md",
+        });
+    }
+    return createSafeSvgFallback(documentObject, shapes, "app-gallery-video-poster-icon");
+}
+
+/**
+ * Builds the `All | Images | Videos` segmented filter control via `createTabs` with a safe fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
+ * @param {{
+ *   activeId: "all" | "images" | "videos",
+ *   onChange: (nextType: "all" | "images" | "videos") => void,
+ *   signal: AbortSignal,
+ * }} spec Control options.
+ * @returns {{ dispose: () => void, root: HTMLElement, setActiveId: (nextId: "all" | "images" | "videos") => void }}
+ */
+function createMediaTypeSegmentedControl(documentObject, components, spec) {
+    if (typeof components?.createTabs === "function") {
+        const handle = components.createTabs(documentObject, {
+            activeId: spec.activeId,
+            ariaLabel: "Media type filter",
+            attrs: { "data-action": "media-type-filter" },
+            className: "app-gallery-type-tabs",
+            onChange: (id) => {
+                if (GALLERY_MEDIA_TYPE_FILTERS.includes(/** @type {any} */ (id))) {
+                    spec.onChange(/** @type {"all" | "images" | "videos"} */ (id));
+                }
+            },
+            signal: spec.signal,
+            tabs: MEDIA_TYPE_TAB_ITEMS,
+            variant: "segmented",
+        });
+        return {
+            dispose: () => handle.dispose(),
+            root: handle.root,
+            setActiveId: (nextId) => handle.setActiveId(nextId),
+        };
+    }
+
+    const root = documentObject.createElement("div");
+    root.className = "app-gallery-type-tabs";
+    root.setAttribute("role", "tablist");
+    root.setAttribute("aria-label", "Media type filter");
+    root.setAttribute("data-action", "media-type-filter");
+    /** @type {Map<string, HTMLButtonElement>} */
+    const buttonsById = new Map();
+    const syncActive = (activeId) => {
+        for (const [id, button] of buttonsById.entries()) {
+            const isSelected = id === activeId;
+            button.setAttribute("aria-selected", String(isSelected));
+            button.className = isSelected
+                ? "btn btn-xs app-gallery-type-tab is-active"
+                : "btn btn-xs app-gallery-type-tab";
+        }
+    };
+    for (const tab of MEDIA_TYPE_TAB_ITEMS) {
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.setAttribute("role", "tab");
+        button.setAttribute("data-tab-id", tab.id);
+        button.textContent = tab.label;
+        button.addEventListener(
+            "click",
+            () => {
+                syncActive(tab.id);
+                spec.onChange(/** @type {"all" | "images" | "videos"} */ (tab.id));
+            },
+            { signal: spec.signal }
+        );
+        buttonsById.set(tab.id, button);
+        root.appendChild(button);
+    }
+    syncActive(spec.activeId);
+    return {
+        dispose: () => {},
+        root,
+        setActiveId: syncActive,
+    };
+}
+
+/**
+ * Creates a small monochrome play-triangle SVG icon for the top-right video badge.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiDomApi> | null} uiDom Optional UI DOM helpers.
+ * @returns {Element}
+ */
+function createPlayTriangleIcon(documentObject, uiDom) {
+    /** @type {ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>} */
+    const shapes = [["polygon", { fill: "currentColor", points: "7,5 19,12 7,19", stroke: "none" }]];
+    if (typeof uiDom?.createSvgIcon === "function") {
+        return uiDom.createSvgIcon(documentObject, shapes, {
+            className: "app-gallery-video-badge-icon",
+            size: "xs",
+        });
+    }
+    return createSafeSvgFallback(documentObject, shapes, "app-gallery-video-badge-icon");
+}
+
+/**
+ * Builds an inline SVG element via `createElementNS` for minimal test mocks lacking `context.ui`.
+ * @param {Document} documentObject DOM factory.
+ * @param {ReadonlyArray<readonly [string, Readonly<Record<string, string>>]>} shapes SVG shapes.
+ * @param {string} className CSS class name.
+ * @returns {Element}
+ */
+function createSafeSvgFallback(documentObject, shapes, className) {
+    const createSvg =
+        typeof documentObject.createElementNS === "function"
+            ? (tag) => documentObject.createElementNS(SVG_NS, tag)
+            : (tag) => documentObject.createElement(tag);
+    const svg = createSvg("svg");
+    svg.setAttribute("class", className);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.75");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [tag, attrs] of shapes) {
+        const node = createSvg(tag);
+        for (const [key, value] of Object.entries(attrs)) {
+            node.setAttribute(key, value);
+        }
+        svg.appendChild(node);
+    }
+    return svg;
 }
 
 /**

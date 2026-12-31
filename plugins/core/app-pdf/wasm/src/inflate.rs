@@ -96,6 +96,12 @@ impl<'a> BitReader<'a> {
         self.bit_count -= discard;
     }
 
+    /// Aligns to the next byte boundary and returns the exact consumed byte offset in `self.bytes`.
+    fn aligned_byte_offset(&mut self) -> usize {
+        self.align_to_byte();
+        self.offset.saturating_sub(usize::from(self.bit_count / 8))
+    }
+
     /// Ensures at least `needed` bits (up to `24`) are available in `bit_buffer`.
     fn fill_bits(&mut self, needed: u8) -> Result<(), InflateError> {
         while self.bit_count < needed {
@@ -281,7 +287,8 @@ pub(crate) fn apply_pdf_predictor(
     Err(InflateError::UnsupportedFormat)
 }
 
-/// Decompresses an RFC 1950 zlib stream (as used by PDF `/FlateDecode`) enforcing `max_output_bytes`.
+/// Decompresses an RFC 1950 zlib stream (as used by PDF `/FlateDecode`), enforcing
+/// `max_output_bytes` and verifying the trailing 4-byte big-endian Adler-32 checksum.
 pub(crate) fn inflate_zlib(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, InflateError> {
     if input.len() < 2 {
         return Err(InflateError::InvalidData);
@@ -295,47 +302,18 @@ pub(crate) fn inflate_zlib(input: &[u8], max_output_bytes: usize) -> Result<Vec<
     if (flg & 0x20) != 0 {
         return Err(InflateError::UnsupportedFormat);
     }
-    inflate_raw_deflate(&input[2..], max_output_bytes)
-}
-
-/// Decompresses a raw RFC 1951 DEFLATE stream enforcing `max_output_bytes`.
-pub(crate) fn inflate_raw_deflate(
-    input: &[u8],
-    max_output_bytes: usize,
-) -> Result<Vec<u8>, InflateError> {
-    let mut reader = BitReader::new(input);
-    let mut output = Vec::with_capacity(input.len().saturating_mul(2).min(max_output_bytes));
-
-    loop {
-        let is_final = reader.read_bit()? != 0;
-        let block_type = reader.read_bits(2)?;
-        match block_type {
-            0 => decode_stored_block(&mut reader, &mut output, max_output_bytes)?,
-            1 => {
-                let (lit_table, dist_table) = build_fixed_tables()?;
-                decode_huffman_block(
-                    &mut reader,
-                    &lit_table,
-                    &dist_table,
-                    &mut output,
-                    max_output_bytes,
-                )?;
-            }
-            2 => {
-                let (lit_table, dist_table) = decode_dynamic_tables(&mut reader)?;
-                decode_huffman_block(
-                    &mut reader,
-                    &lit_table,
-                    &dist_table,
-                    &mut output,
-                    max_output_bytes,
-                )?;
-            }
-            _ => return Err(InflateError::InvalidData),
-        }
-        if is_final {
-            break;
-        }
+    if input.len() < 6 {
+        return Err(InflateError::InvalidData);
+    }
+    let deflate_body = &input[2..];
+    let (output, consumed) = inflate_raw_deflate_with_consumed(deflate_body, max_output_bytes)?;
+    let trailer_end = consumed.checked_add(4).ok_or(InflateError::InvalidData)?;
+    let trailer = deflate_body
+        .get(consumed..trailer_end)
+        .ok_or(InflateError::InvalidData)?;
+    let expected_adler = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    if compute_adler32(&output) != expected_adler {
+        return Err(InflateError::InvalidData);
     }
     Ok(output)
 }
@@ -362,10 +340,22 @@ fn build_fixed_tables() -> Result<(HuffmanTable, HuffmanTable), InflateError> {
     ))
 }
 
-/// Decodes RFC 1951 Section 3.2.7 dynamic Huffman literal/length and distance tables.
+/// Computes the RFC 1950 Adler-32 checksum over `bytes`.
+fn compute_adler32(bytes: &[u8]) -> u32 {
+    const ADLER32_MOD: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &byte in bytes {
+        s1 = (s1 + u32::from(byte)) % ADLER32_MOD;
+        s2 = (s2 + s1) % ADLER32_MOD;
+    }
+    (s2 << 16) | s1
+}
+
+/// Decodes RFC 1951 Section 3.2.7 dynamic Huffman literal/length and optional distance tables.
 fn decode_dynamic_tables(
     reader: &mut BitReader<'_>,
-) -> Result<(HuffmanTable, HuffmanTable), InflateError> {
+) -> Result<(HuffmanTable, Option<HuffmanTable>), InflateError> {
     let literal_count =
         usize::try_from(reader.read_bits(5)? + 257).map_err(|_| InflateError::InvalidData)?;
     let distance_count =
@@ -417,10 +407,11 @@ fn decode_dynamic_tables(
     let lit_table = HuffmanTable::from_lengths(&lengths[..literal_count])?;
     let dist_slice = &lengths[literal_count..];
     let dist_table = if dist_slice.iter().all(|&bits| bits == 0) {
-        // RFC 1951 permits an empty distance tree when a block emits only literals.
-        HuffmanTable::from_lengths(&[1])?
+        // RFC 1951 permits an empty distance tree when a block emits only literals;
+        // backreferences (>= 257) must be rejected when no distance codes exist.
+        None
     } else {
-        HuffmanTable::from_lengths(dist_slice)?
+        Some(HuffmanTable::from_lengths(dist_slice)?)
     };
     Ok((lit_table, dist_table))
 }
@@ -429,7 +420,7 @@ fn decode_dynamic_tables(
 fn decode_huffman_block(
     reader: &mut BitReader<'_>,
     lit_table: &HuffmanTable,
-    dist_table: &HuffmanTable,
+    dist_table: Option<&HuffmanTable>,
     output: &mut Vec<u8>,
     max_output_bytes: usize,
 ) -> Result<(), InflateError> {
@@ -445,6 +436,7 @@ fn decode_huffman_block(
         if symbol == 256 {
             return Ok(());
         }
+        let active_dist_table = dist_table.ok_or(InflateError::InvalidData)?;
         let length_index = usize::from(symbol)
             .checked_sub(257)
             .ok_or(InflateError::InvalidData)?;
@@ -457,7 +449,7 @@ fn decode_huffman_block(
         let copy_length = usize::from(base_length)
             + usize::try_from(reader.read_bits(extra_length_bits)?).unwrap_or(0);
 
-        let distance_symbol = usize::from(dist_table.decode(reader)?);
+        let distance_symbol = usize::from(active_dist_table.decode(reader)?);
         let Some(&base_distance) = DISTANCE_BASE.get(distance_symbol) else {
             return Err(InflateError::InvalidData);
         };
@@ -515,6 +507,48 @@ fn fill_repeated_lengths(
     }
     *index = end;
     Ok(())
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream returning `(output, consumed_bytes)`.
+fn inflate_raw_deflate_with_consumed(
+    input: &[u8],
+    max_output_bytes: usize,
+) -> Result<(Vec<u8>, usize), InflateError> {
+    let mut reader = BitReader::new(input);
+    let mut output = Vec::with_capacity(input.len().saturating_mul(2).min(max_output_bytes));
+
+    loop {
+        let is_final = reader.read_bit()? != 0;
+        let block_type = reader.read_bits(2)?;
+        match block_type {
+            0 => decode_stored_block(&mut reader, &mut output, max_output_bytes)?,
+            1 => {
+                let (lit_table, dist_table) = build_fixed_tables()?;
+                decode_huffman_block(
+                    &mut reader,
+                    &lit_table,
+                    Some(&dist_table),
+                    &mut output,
+                    max_output_bytes,
+                )?;
+            }
+            2 => {
+                let (lit_table, dist_table) = decode_dynamic_tables(&mut reader)?;
+                decode_huffman_block(
+                    &mut reader,
+                    &lit_table,
+                    dist_table.as_ref(),
+                    &mut output,
+                    max_output_bytes,
+                )?;
+            }
+            _ => return Err(InflateError::InvalidData),
+        }
+        if is_final {
+            break;
+        }
+    }
+    Ok((output, reader.aligned_byte_offset()))
 }
 
 /// Computes the PNG Paeth predictor byte per RFC 2083 Section 6.6.
@@ -633,25 +667,77 @@ mod tests {
 
     #[test]
     fn inflate_zlib_decodes_stored_fixed_and_dynamic_blocks() {
-        // Zlib stored block for b"Hello PDF".
+        // Zlib stored block for b"Hello PDF" (Adler-32 = 0x0F9E_02EF).
         let stored = [
             0x78, 0x01, 0x01, 0x09, 0x00, 0xF6, 0xFF, b'H', b'e', b'l', b'l', b'o', b' ', b'P',
-            b'D', b'F', 0x00, 0x00, 0x00, 0x00,
+            b'D', b'F', 0x0F, 0x9E, 0x02, 0xEF,
         ];
         assert_eq!(
             inflate_zlib(&stored, 64).expect("stored block must decode"),
             b"Hello PDF"
         );
 
-        // Standard zlib fixed-Huffman compression of b"Hello Stratomicon PDF!".
+        // Standard zlib fixed-Huffman compression of b"Hello Stratomicon PDF!" (Adler-32 = 0x5E4C_07C3).
         let fixed_payload = [
             0x78, 0x9C, 0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0x08, 0x2E, 0x29, 0x4A, 0x2C, 0xC9,
-            0xCF, 0xCD, 0x4C, 0xCE, 0xCF, 0x53, 0x08, 0x70, 0x71, 0x53, 0x04, 0x00, 0x5C, 0x42,
-            0x08, 0x10,
+            0xCF, 0xCD, 0x4C, 0xCE, 0xCF, 0x53, 0x08, 0x70, 0x71, 0x53, 0x04, 0x00, 0x5E, 0x4C,
+            0x07, 0xC3,
         ];
         assert_eq!(
             inflate_zlib(&fixed_payload, 128).expect("fixed Huffman must decode"),
             b"Hello Stratomicon PDF!"
+        );
+    }
+
+    #[test]
+    fn inflate_zlib_verifies_adler32_and_rejects_corrupted_or_truncated_checksum() {
+        let mut corrupted_stored = [
+            0x78, 0x01, 0x01, 0x09, 0x00, 0xF6, 0xFF, b'H', b'e', b'l', b'l', b'o', b' ', b'P',
+            b'D', b'F', 0x0F, 0x9E, 0x02, 0xEF,
+        ];
+        corrupted_stored[19] ^= 0x01;
+        assert_eq!(
+            inflate_zlib(&corrupted_stored, 64),
+            Err(InflateError::InvalidData)
+        );
+        // Truncated 3-byte Adler-32 trailer must fail.
+        assert_eq!(
+            inflate_zlib(&corrupted_stored[..19], 64),
+            Err(InflateError::InvalidData)
+        );
+
+        let mut corrupted_fixed = [
+            0x78, 0x9C, 0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0x08, 0x2E, 0x29, 0x4A, 0x2C, 0xC9,
+            0xCF, 0xCD, 0x4C, 0xCE, 0xCF, 0x53, 0x08, 0x70, 0x71, 0x53, 0x04, 0x00, 0x5E, 0x4C,
+            0x07, 0xC3,
+        ];
+        corrupted_fixed[26] ^= 0xFF;
+        assert_eq!(
+            inflate_zlib(&corrupted_fixed, 128),
+            Err(InflateError::InvalidData)
+        );
+    }
+
+    #[test]
+    fn inflate_zlib_handles_empty_dynamic_distance_tree_for_literals_and_rejects_backrefs() {
+        // Dynamic DEFLATE block with empty distance tree (HDIST=0, length 0) emitting literals b"AA".
+        let literal_only_dynamic = [
+            0x78, 0x01, 0x0D, 0xC0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0xA0, 0x6D, 0xFE, 0x3F,
+            0x55, 0x10, 0x00, 0xC5, 0x00, 0x83,
+        ];
+        assert_eq!(
+            inflate_zlib(&literal_only_dynamic, 64).expect("literal-only dynamic block"),
+            b"AA"
+        );
+
+        // Same empty distance tree, but emitting symbol 257 (backreference) with a 0 distance bit.
+        let backref_with_empty_distance_tree = [
+            0x78, 0x01, 0x0D, 0xC0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0xA0, 0x6D, 0xFE, 0x3F,
+            0x55, 0x58, 0x02, 0x8E, 0x01, 0x05,
+        ];
+        assert_eq!(
+            inflate_zlib(&backref_with_empty_distance_tree, 64),
+            Err(InflateError::InvalidData)
         );
     }
 

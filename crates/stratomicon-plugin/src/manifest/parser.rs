@@ -496,7 +496,8 @@ pub(crate) fn peek_manifest_identity(source: &str) -> Option<ManifestIdentityHin
                     matches!(
                         token,
                         ArgumentToken::BareWord(name)
-                            if matches!(name.as_str(), "log:read" | "log:manage")
+                            if PluginPermission::from_str_name(name)
+                                .is_some_and(PluginPermission::is_core_only)
                     )
                 }) =>
             {
@@ -1584,6 +1585,31 @@ plugin 6lNkTeSt01 2026-12-27T00:00:00Z {
         assert!(
             masked_hint.uses_core_only,
             "duplicate origin after origin core must stay latched as uses_core_only"
+        );
+
+        assert!(PluginPermission::LogRead.is_core_only());
+        assert!(PluginPermission::LogManage.is_core_only());
+        assert!(PluginPermission::SyncManage.is_core_only());
+        assert!(!PluginPermission::FileRead.is_core_only());
+
+        let legacy_sync_manage = concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7sYnCmAn01 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id legacy-sync-ext\n",
+            "    name \"Legacy sync ext\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions file:read sync:manage\n",
+            "}\n",
+        );
+        let sync_hint =
+            peek_manifest_identity(legacy_sync_manage).expect("identity hint for sync:manage");
+        assert_eq!(sync_hint.id, "legacy-sync-ext");
+        assert_eq!(sync_hint.origin, Some(PluginOrigin::External));
+        assert!(
+            sync_hint.uses_core_only,
+            "older-spec external manifest declaring sync:manage must set uses_core_only"
         );
 
         let mut valid_manifest = parse_plugin_manifest(concat!(

@@ -277,6 +277,7 @@ function mountPdfViewerIntoHost(host, pluginContext) {
         revealSupported: platformCaps?.revealInExplorerSupported !== false,
         signal,
         transport: pluginContext.transport ?? null,
+        ui: pluginContext.ui ?? null,
         wasmEnabled: Boolean(pluginContext.wasmEnabled),
     });
     state.controller = controller;

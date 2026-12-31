@@ -31,11 +31,6 @@
 }
 
 .log-viewer-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
     flex-shrink: 0;
 }
 
@@ -55,27 +50,17 @@
 }
 
 .log-view-mode-switch {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--surface-alt);
+    flex-shrink: 0;
 }
 
-.log-view-mode-btn {
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-weight: 500;
+.log-bridge-probe-banner-host,
+.log-diag-probe-banner-host {
+    flex-shrink: 0;
 }
 
-.log-view-mode-btn-active {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
+.log-bridge-probe-banner-host[hidden],
+.log-diag-probe-banner-host[hidden] {
+    display: none;
 }
 
 .log-bridge-inspector {
@@ -236,12 +221,9 @@
 
 .log-bridge-event-list {
     flex: 1;
-    min-height: 100px;
+    min-height: 140px;
     overflow: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    padding: 8px 10px;
+    padding: 6px 8px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -250,12 +232,14 @@
 }
 
 .log-bridge-event-row {
+    box-sizing: border-box;
+    height: 28px;
     display: grid;
     grid-template-columns: auto minmax(90px, 140px) minmax(120px, 1fr) auto minmax(80px, 180px) auto;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
-    padding: 3px 6px;
-    border-radius: var(--radius-sm);
+    padding: 2px 6px;
+    border-bottom: 1px solid var(--border-subtle);
     background: var(--surface-alt);
     color: var(--text);
 }
@@ -896,6 +880,18 @@
 .log-line-crash .log-cell-time,
 .log-line-crash .log-cell-source {
     color: var(--danger);
+}
+
+.log-settings-root {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+.log-settings-section .skit-section-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
 }
 
 .settings-diagnostics-footer {

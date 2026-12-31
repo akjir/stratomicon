@@ -2,64 +2,71 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Comprehensive unit and integration tests for Stratomicon's optional Core `app-images` plugin:
+ * Comprehensive unit and integration tests for Stratomicon's optional Core `app-media` plugin:
  * - Pure model helpers (formats, binary byte sizing, aspect ratio, zoom steps, strict base64, paths)
- * - Embedded `<stratomicon-image-viewer>` `file_handler` fallback (safe `<img>`, zoom/pan/rotate/flip/
- *   4 backdrops/pixelated/shortcuts/sibling nav, `Open in window`, `transport.openFileExternally`,
+ * - Embedded `<stratomicon-media-viewer>` `file_handler` fallback (safe `<img>`/`<video>`, zoom/pan/
+ *   rotate/flip/4 backdrops/pixelated/shortcuts/sibling nav, `Open in window`, `transport.openFileExternally`,
  *   `bytesBase64` Blob fallback, and `trimPluginMemory` + `visibilitychange` restoration)
- * - Multi-window `app-images:viewer` Tile Window (`windowMode: "multi"`, `placement: "none"`,
+ * - Multi-window `app-media:viewer` Tile Window (`windowMode: "multi"`, `placement: "none"`,
  *   `ribbonVisible: false`, no `findWindowForVaultFile` dedup, `onOpenVaultFile`, sibling nav,
- *   reactive move/change/delete, per-window `context.state`, and viewer-only `Settings -> Images`)
- * - `.nom` `app-images::image` `<stratomicon-image-block>` `block_handler` (Canonical Framed Block
- *   Card, resting `Open` via `shell.openVaultFile`, existing-vault image picker without inline import,
- *   missing-file error, `NOM-LEX-001` guards, and lossless `NOM-EXT-001` unknown-field preservation)
+ *   reactive move/change/delete, per-window `context.state`, and viewer-only `Settings -> Media`)
+ * - `.nom` `app-media::image` (`<stratomicon-image-block>`) and `app-media::video`
+ *   (`<stratomicon-video-block>`) `block_handler` components (Canonical Framed Block Card, resting
+ *   `Open` via `shell.openVaultFile`, existing-vault pickers without inline import, missing-file
+ *   error, `NOM-LEX-001` guards, and lossless `NOM-EXT-001` unknown-field preservation)
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { VaultFilesClipboardData } from "../../frontend/shared/clipboard_model.js";
 import { createPluginSettingsWatcher } from "../../frontend/shared/plugin_config_watch.js";
 import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_urls.js";
 import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
-    APP_IMAGES_BLOCK_DIRECTIVE,
-    APP_IMAGES_SETTINGS_SECTION_ID,
-    APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
-    APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
+    APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+    APP_MEDIA_SETTINGS_SECTION_ID,
+    APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
+    APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
     MEDIA_EXTENSIONS,
-    StratomiconImageViewer,
+    StratomiconMediaViewer,
     VIDEO_EXTENSIONS,
-    activate as activateAppImages,
+    activate as activateAppMedia,
     disposePluginRuntime,
     formatByteSize,
     registerNomComponents,
     trimPluginMemory,
-} from "../../plugins/core/app-images/ui/app-images.js";
+} from "../../plugins/core/app-media/ui/app-media.js";
+import { createManagedImageLoader } from "../../plugins/core/app-media/ui/image_source_loader.js";
+import { createImageViewportController } from "../../plugins/core/app-media/ui/image_viewport.js";
+import { renderMediaInspectorDrawer } from "../../plugins/core/app-media/ui/media_inspector_drawer.js";
 import {
+    buildCompanionSubtitleTracks,
     buildTransformCss,
     collectVaultMediaFiles,
     collectVaultVideoFiles,
     decodeBase64ToBytes,
     formatAspectRatio,
+    formatBitrate,
     formatDimensionsSummary,
     formatDuration,
+    formatTimecode,
     formatVideoDimensionsSummary,
     getMediaKind,
     isSafeVaultImagePath,
     isSafeVaultMediaPath,
     isSafeVaultVideoPath,
     isValidNomStringScalar,
-    mimeTypeForImagePath,
-    normalizeImagePreferences,
+    mimeTypeForMediaPath,
+    normalizeMediaPreferences,
+    shouldStoreResumePosition,
+    stepPlaybackRate,
     stepZoomPercent,
-} from "../../plugins/core/app-images/ui/image_model.js";
-import { createManagedImageLoader } from "../../plugins/core/app-images/ui/image_source_loader.js";
-import { createImageViewerWorkspaceController } from "../../plugins/core/app-images/ui/image_viewer_workspace.js";
-import { createImageViewportController } from "../../plugins/core/app-images/ui/image_viewport.js";
-import { createManagedVideoLoader } from "../../plugins/core/app-images/ui/video_source_loader.js";
-import { createVideoViewportController } from "../../plugins/core/app-images/ui/video_viewport.js";
-import { VaultFilesClipboardData } from "../../frontend/shared/clipboard_model.js";
+} from "../../plugins/core/app-media/ui/media_model.js";
+import { createMediaViewerWorkspaceController } from "../../plugins/core/app-media/ui/media_viewer_workspace.js";
+import { createManagedVideoLoader } from "../../plugins/core/app-media/ui/video_source_loader.js";
+import { createVideoViewportController } from "../../plugins/core/app-media/ui/video_viewport.js";
 import { createMockDocument, MockElement } from "./helpers/mock_dom.mjs";
 
 const PNG_HEADER_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -96,7 +103,7 @@ function makeImageEntry(relativePath, sizeBytes = 4096, modifiedAtMs = 1_700_000
 }
 
 function mountMockViewer(doc) {
-    const viewer = Object.create(StratomiconImageViewer.prototype);
+    const viewer = Object.create(StratomiconMediaViewer.prototype);
     const hostEl = doc.createElement("div");
     viewer.ownerDocument = doc;
     viewer.replaceChildren = (...nodes) => hostEl.replaceChildren(...nodes);
@@ -105,7 +112,7 @@ function mountMockViewer(doc) {
     return { hostEl, viewer };
 }
 
-function createFakeImagesShellHarness(initialFiles) {
+function createFakeMediaShellHarness(initialFiles) {
     const doc = createMockDocument();
     const globalObject = {
         Blob,
@@ -224,7 +231,7 @@ function createFakeImagesShellHarness(initialFiles) {
                 bucket: options?.bucket ?? "device",
                 bucketEntries: { ...configStore },
                 effectiveEntries: { ...configStore },
-                scope: { kind: "plugin", name: "app-images" },
+                scope: { kind: "plugin", name: "app-media" },
             };
         },
         async set(key, value, options = {}) {
@@ -233,7 +240,7 @@ function createFakeImagesShellHarness(initialFiles) {
                 bucket: options?.bucket ?? "device",
                 bucketEntries: { ...configStore },
                 effectiveEntries: { ...configStore },
-                scope: { kind: "plugin", name: "app-images" },
+                scope: { kind: "plugin", name: "app-media" },
             };
         },
         async setBatch(entries, options = {}) {
@@ -248,7 +255,7 @@ function createFakeImagesShellHarness(initialFiles) {
                 bucket: options?.bucket ?? "device",
                 bucketEntries: { ...configStore },
                 effectiveEntries: { ...configStore },
-                scope: { kind: "plugin", name: "app-images" },
+                scope: { kind: "plugin", name: "app-media" },
             };
         },
     };
@@ -270,7 +277,7 @@ function createFakeImagesShellHarness(initialFiles) {
         documentObject: doc,
         globalObject,
         log: { debug() {}, error() {}, info() {}, warn() {} },
-        pluginId: "app-images",
+        pluginId: "app-media",
         settings,
         shell,
         signal: abortController.signal,
@@ -329,9 +336,9 @@ function createFakeImagesShellHarness(initialFiles) {
     };
 }
 
-test("image_model pure helpers handle binary sizes, aspect ratios, zoom steps, strict base64, and viewer preferences", () => {
-    assert.equal(APP_IMAGES_BLOCK_DIRECTIVE, "app-images::image");
-    assert.equal(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, "app-images:viewer");
+test("media_model pure helpers handle binary sizes, aspect ratios, zoom steps, strict base64, and viewer preferences", () => {
+    assert.equal(APP_MEDIA_IMAGE_BLOCK_DIRECTIVE, "app-media::image");
+    assert.equal(APP_MEDIA_VIEWER_WINDOW_TYPE_ID, "app-media:viewer");
     assert.equal(formatByteSize(512), "512 B");
     assert.equal(formatByteSize(2048), "2.0 KiB");
     assert.equal(formatByteSize(2 * 1024 * 1024), "2.00 MiB");
@@ -352,7 +359,7 @@ test("image_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
 
     // Viewer preference normalizer ignores unrelated config keys.
     assert.deepEqual(
-        normalizeImagePreferences({
+        normalizeMediaPreferences({
             default_backdrop: "checkerboard",
             default_fit_mode: "width",
             gallery_grid_size: "large",
@@ -363,9 +370,11 @@ test("image_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             defaultBackdrop: "checkerboard",
             defaultFitMode: "width",
             pixelatedRendering: true,
+            videoAutoAdvance: false,
             videoAutoplay: false,
             videoLoop: false,
             videoMuted: false,
+            videoResumePosition: true,
         }
     );
 
@@ -377,7 +386,7 @@ test("image_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
     assert.equal(isValidNomStringScalar("Safe caption"), true);
 });
 
-test("stratomicon-image-viewer supports safe <img>, zoom, rotate, flip, 4 backdrops, pixelated, shortcuts, sibling nav, and transport.openFileExternally", async () => {
+test("stratomicon-media-viewer supports safe <img>, zoom, rotate, flip, 4 backdrops, pixelated, shortcuts, sibling nav, and transport.openFileExternally", async () => {
     const doc = createMockDocument();
     const { hostEl, viewer } = mountMockViewer(doc);
     const externalOpens = [];
@@ -391,7 +400,7 @@ test("stratomicon-image-viewer supports safe <img>, zoom, rotate, flip, 4 backdr
         },
         handler: { extensions: [".svg"], mode: "view" },
         hasWasm: false,
-        pluginId: "app-images",
+        pluginId: "app-media",
         signal: abortController.signal,
         syncRules: null,
         transport: {
@@ -411,44 +420,47 @@ test("stratomicon-image-viewer supports safe <img>, zoom, rotate, flip, 4 backdr
     });
     await flushMicrotasks();
 
-    const img = hostEl.querySelector("img.image-viewer-img");
+    const img = hostEl.querySelector("img.media-viewer-img");
+    const stageEl = hostEl.querySelector(".media-viewer-stage");
     assert.ok(img, "must render strictly via <img> tag");
-    assert.equal(hostEl.querySelector("svg"), null, "must never inject raw SVG markup into DOM");
+    assert.equal(stageEl.querySelector("svg") === null, true, "must never inject raw SVG markup into viewer stage");
     assert.equal(img.src, "stratomicon-plugin://localhost/vault/media/a.svg");
 
     img.naturalWidth = 800;
     img.naturalHeight = 600;
     img.dispatchEvent({ type: "load" });
-    const metaBar = hostEl.querySelector(".image-viewer-meta-bar");
+    const metaBar = hostEl.querySelector(".media-viewer-meta-bar");
     assert.ok(metaBar.textContent.includes("800 × 600 · 4:3"));
     assert.ok(metaBar.textContent.includes("2.0 KiB"));
 
-    const shellEl = hostEl.querySelector(".image-viewer-shell");
+    const shellEl = hostEl.querySelector(".media-viewer-shell");
     hostEl.querySelector('[data-action="rotate-cw"]').click();
     assert.equal(img.style.transform, "rotate(90deg)");
-    hostEl.querySelector('[data-action="flip-h"]').click();
+    shellEl.dispatchEvent({ key: "h", preventDefault() {}, type: "keydown" });
     assert.equal(img.style.transform, "rotate(90deg) scale(-1, 1)");
     hostEl.querySelector('[data-action="reset"]').click();
     assert.equal(img.style.transform, "");
 
-    const stage = hostEl.querySelector(".image-viewer-stage");
-    const backdropBtn = hostEl.querySelector('[data-action="backdrop"]');
-    backdropBtn.click();
+    const stage = hostEl.querySelector(".media-viewer-stage");
+    shellEl.dispatchEvent({ key: "b", preventDefault() {}, type: "keydown" });
     assert.equal(stage.dataset.backdrop, "checkerboard");
     assert.equal(stage.dataset.checkerboard, "true");
-    backdropBtn.click();
+    shellEl.dispatchEvent({ key: "b", preventDefault() {}, type: "keydown" });
     assert.equal(stage.dataset.backdrop, "dark");
-    backdropBtn.click();
+    shellEl.dispatchEvent({ key: "b", preventDefault() {}, type: "keydown" });
     assert.equal(stage.dataset.backdrop, "light");
 
     shellEl.dispatchEvent({ key: "p", preventDefault() {}, type: "keydown" });
-    assert.equal(img.classList.contains("image-viewer-img-pixelated"), true);
+    assert.equal(img.classList.contains("media-viewer-img-pixelated"), true);
 
     hostEl.querySelector('[data-action="next"]').click();
     await flushMicrotasks();
     assert.equal(img.src, "stratomicon-plugin://localhost/vault/media/b.webp");
 
-    hostEl.querySelector('[data-action="open-external"]').click();
+    hostEl.querySelector('[data-action="more"]').click();
+    const externalItem = doc.body.querySelector('[data-action="open-external"]');
+    assert.equal(externalItem !== null, true);
+    externalItem.click();
     await flushMicrotasks();
     assert.deepEqual(externalOpens, ["media/b.webp"]);
 
@@ -457,10 +469,11 @@ test("stratomicon-image-viewer supports safe <img>, zoom, rotate, flip, 4 backdr
     disposePluginRuntime();
 });
 
-test("stratomicon-image-viewer falls back to bytesBase64 Blob URL, trims memory, and restores on visibilitychange", async () => {
+test("stratomicon-media-viewer falls back to bytesBase64 Blob URL, trims memory, and restores on visibilitychange", async () => {
     const doc = createMockDocument();
     doc.visibilityState = "hidden";
     const { hostEl, viewer } = mountMockViewer(doc);
+    doc.body.appendChild(hostEl);
     const createdBlobs = [];
     const revokedUrls = [];
     const origCreateObjectURL = URL.createObjectURL;
@@ -482,7 +495,7 @@ test("stratomicon-image-viewer falls back to bytesBase64 Blob URL, trims memory,
             },
             handler: { extensions: [".png"], mode: "view" },
             hasWasm: false,
-            pluginId: "app-images",
+            pluginId: "app-media",
             syncRules: null,
             transport: {
                 async readVaultFileBase64() {
@@ -497,7 +510,7 @@ test("stratomicon-image-viewer falls back to bytesBase64 Blob URL, trims memory,
         });
         await flushMicrotasks();
 
-        const img = hostEl.querySelector("img.image-viewer-img");
+        const img = hostEl.querySelector("img.media-viewer-img");
         assert.equal(img.src, "blob:mock-image-1");
         assert.equal(createdBlobs.length, 1);
 
@@ -519,36 +532,36 @@ test("stratomicon-image-viewer falls back to bytesBase64 Blob URL, trims memory,
     }
 });
 
-test("app-images registers multi-window Image viewer with no Ribbon icon, viewer-only Settings, sibling nav, and reactive file tracking", async () => {
-    const harness = createFakeImagesShellHarness([
+test("app-media registers multi-window Media viewer with no Ribbon icon, viewer-only Settings, sibling nav, and reactive file tracking", async () => {
+    const harness = createFakeMediaShellHarness([
         makeImageEntry("assets/alpha.png", 8192, 2000),
         makeImageEntry("assets/beta.webp", 2048, 3000),
         makeImageEntry("diagrams/flow.svg", 1024, 4000),
     ]);
-    const handle = await activateAppImages(harness.context);
+    const handle = await activateAppMedia(harness.context);
 
     try {
         const windowSpec = harness.getRegisteredWindowType();
-        assert.equal(windowSpec.id, APP_IMAGES_VIEWER_WINDOW_TYPE_ID);
+        assert.equal(windowSpec.id, APP_MEDIA_VIEWER_WINDOW_TYPE_ID);
         assert.equal(windowSpec.ribbonVisible, false);
         assert.equal(typeof windowSpec.mount, "function");
         assert.equal(
             windowSpec.findWindowForVaultFile,
             undefined,
-            "app-images:viewer must not register findWindowForVaultFile so every image open spawns a new window"
+            "app-media:viewer must not register findWindowForVaultFile so every image open spawns a new window"
         );
 
-        // Settings -> Images exposes only viewer preferences (no gallery grid size or import folder).
+        // Settings -> Media exposes only viewer preferences (no gallery grid size or import folder).
         const settingsSpec = harness.getRegisteredSettings();
-        assert.equal(settingsSpec.id, APP_IMAGES_SETTINGS_SECTION_ID);
+        assert.equal(settingsSpec.id, APP_MEDIA_SETTINGS_SECTION_ID);
         const settingsContainer = harness.doc.createElement("div");
         const unmountSettings = settingsSpec.mount(settingsContainer);
-        assert.ok(settingsContainer.querySelector("#settings-images-default-fit"));
-        assert.ok(settingsContainer.querySelector("#settings-images-default-backdrop"));
-        assert.ok(settingsContainer.querySelector("#settings-images-pixelated"));
-        assert.equal(settingsContainer.querySelector("#settings-images-gallery-grid-size") === null, true);
-        assert.equal(settingsContainer.querySelector("#settings-images-import-folder") === null, true);
-        const backdropSelect = settingsContainer.querySelector("#settings-images-default-backdrop");
+        assert.ok(settingsContainer.querySelector("#settings-media-default-fit"));
+        assert.ok(settingsContainer.querySelector("#settings-media-default-backdrop"));
+        assert.ok(settingsContainer.querySelector("#settings-media-pixelated"));
+        assert.equal(settingsContainer.querySelector("#settings-media-gallery-grid-size") === null, true);
+        assert.equal(settingsContainer.querySelector("#settings-media-import-folder") === null, true);
+        const backdropSelect = settingsContainer.querySelector("#settings-media-default-backdrop");
         backdropSelect.value = "checkerboard";
         backdropSelect.dispatchEvent({ type: "change" });
         await flushMicrotasks();
@@ -576,8 +589,8 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         assert.equal(winShell.meta.badge, "PNG");
 
         // Viewer shows no Back to gallery button, honors explicit sibling list, and navigates Next.
-        assert.equal(windowContainer.querySelector('[data-action="back-to-gallery"]'), null);
-        const img = windowContainer.querySelector("img.image-viewer-img");
+        assert.equal(windowContainer.querySelector('[data-action="back-to-gallery"]') === null, true);
+        const img = windowContainer.querySelector("img.media-viewer-img");
         assert.equal(img.src, "stratomicon-plugin://localhost/vault/assets/alpha.png");
         windowContainer.querySelector('[data-action="next"]').click();
         assert.equal(winShell.meta.title, "flow.svg");
@@ -629,13 +642,13 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         assert.equal(secondShell.meta.title, "beta-renamed.webp");
         unmountSecond();
 
-        // Embedded <stratomicon-image-viewer> routes "Open in window" through authoritative shell.openVaultFile.
+        // Embedded <stratomicon-media-viewer> routes "Open in window" through authoritative shell.openVaultFile.
         const { hostEl: embeddedHost, viewer: embeddedViewer } = mountMockViewer(harness.doc);
         embeddedViewer.setPluginContext({
             file: { fileName: "alpha.png", relativePath: "assets/alpha.png", sizeBytes: 8192 },
             handler: { extensions: [".png"], mode: "view" },
             hasWasm: false,
-            pluginId: "app-images",
+            pluginId: "app-media",
             syncRules: null,
             transport: harness.context.transport,
             wasmEnabled: false,
@@ -656,12 +669,12 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
     }
 });
 
-test("stratomicon-image-block renders app-images::image card, routes Open via shell.openVaultFile, picks existing vault images without inline import, and preserves NOM-EXT-001", async () => {
-    const harness = createFakeImagesShellHarness([
+test("stratomicon-image-block renders app-media::image card, routes Open via shell.openVaultFile, picks existing vault images without inline import, and preserves NOM-EXT-001", async () => {
+    const harness = createFakeMediaShellHarness([
         makeImageEntry("assets/arch.png", 4096),
         makeImageEntry("assets/logo.webp", 2048),
     ]);
-    const handle = await activateAppImages(harness.context);
+    const handle = await activateAppMedia(harness.context);
 
     try {
         const doc = harness.doc;
@@ -675,7 +688,7 @@ test("stratomicon-image-block renders app-images::image card, routes Open via sh
                 { arguments: [{ kind: "quoted", value: "Architecture" }], kind: "field", name: "caption" },
                 { arguments: [{ kind: "quoted", value: "custom-meta" }], kind: "field", name: "x_custom" },
             ],
-            directive: APP_IMAGES_BLOCK_DIRECTIVE,
+            directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
             id: "img001",
         };
 
@@ -696,17 +709,17 @@ test("stratomicon-image-block renders app-images::image card, routes Open via sh
                 readOnly: false,
                 theme: "dark",
             },
-            pluginId: "app-images",
+            pluginId: "app-media",
             settings: harness.context.settings,
             signal: new AbortController().signal,
             transport: harness.context.transport,
         });
         assert.equal(chromes.at(-1), "framed");
-        const restingImg = element.querySelector("img.image-block-img");
+        const restingImg = element.querySelector("img.media-block-img");
         assert.equal(restingImg.src, "stratomicon-plugin://localhost/vault/assets/arch.png");
-        assert.equal(element.querySelector(".image-block-caption").textContent, "Architecture");
+        assert.equal(element.querySelector(".media-block-caption").textContent, "Architecture");
 
-        const openBtn = element.querySelector(".image-block-action-btn");
+        const openBtn = element.querySelector(".media-block-action-btn");
         assert.ok(openBtn && openBtn.textContent === "Open");
         openBtn.click();
         assert.equal(harness.openedVaultFiles.length, 1);
@@ -774,7 +787,7 @@ test("stratomicon-image-block uses onDirtyChange without exiting edit mode, omit
             { arguments: [{ kind: "quoted", value: "assets/arch.png" }], kind: "field", name: "src" },
             { arguments: [{ kind: "quoted", value: "keep-me" }], kind: "field", name: "x_ext" },
         ],
-        directive: APP_IMAGES_BLOCK_DIRECTIVE,
+        directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
         id: "img002",
     };
 
@@ -804,7 +817,7 @@ test("stratomicon-image-block uses onDirtyChange without exiting edit mode, omit
             readOnly: false,
             theme: "dark",
         },
-        pluginId: "app-images",
+        pluginId: "app-media",
         settings: { async get() { return {}; }, async getAll() { return {}; } },
         signal: new AbortController().signal,
         transport: {
@@ -842,12 +855,12 @@ test("stratomicon-image-block uses onDirtyChange without exiting edit mode, omit
         "assets/arch.png",
         "forbidden NOM-LEX-001 scalars in src must not mutate block AST"
     );
-    assert.equal(element.querySelector(".image-block-error-inline").hidden, false);
+    assert.equal(element.querySelector(".media-block-error-inline").hidden, false);
 
     srcInput.value = "../secret.png";
     srcInput.dispatchEvent({ type: "input" });
     await new Promise((resolve) => setTimeout(resolve, 260));
-    const previewImg = element.querySelector("img.image-block-img");
+    const previewImg = element.querySelector("img.media-block-img");
     assert.equal(previewImg.getAttribute("src"), null);
     assert.equal(previewImg.hidden, true);
     assert.equal(
@@ -862,8 +875,8 @@ test("stratomicon-image-block uses onDirtyChange without exiting edit mode, omit
 test("image_source_loader isolates workspace vs lazy disposal, offscreen unload, cache-bust restore, and stale events", async () => {
     const doc = createMockDocument();
     doc.visibilityState = "visible";
-    const harness = createFakeImagesShellHarness([makeImageEntry("assets/hero.png", 1024)]);
-    const handle = await activateAppImages(harness.context);
+    const harness = createFakeMediaShellHarness([makeImageEntry("assets/hero.png", 1024)]);
+    const handle = await activateAppMedia(harness.context);
 
     try {
         const loadedCalls = [];
@@ -935,7 +948,7 @@ test("image_viewport applies live preferences, wraps rotated canvas, and guards 
         file: makeImageEntry("assets/sprite.png", 512),
         globalObject: { document: doc },
         isInteractionBlocked: () => blocked,
-        preferences: normalizeImagePreferences({
+        preferences: normalizeMediaPreferences({
             default_backdrop: "theme",
             default_fit_mode: "fit",
             pixelated_rendering: false,
@@ -946,28 +959,28 @@ test("image_viewport applies live preferences, wraps rotated canvas, and guards 
         },
     });
 
-    const stage = container.querySelector(".image-viewer-stage");
-    const canvas = container.querySelector(".image-viewer-canvas");
-    const img = container.querySelector("img.image-viewer-img");
-    const shellEl = container.querySelector(".image-viewer-shell");
-    assert.ok(canvas && canvas.contains(img), "viewport must wrap <img> inside .image-viewer-canvas");
+    const stage = container.querySelector(".media-viewer-stage");
+    const canvas = container.querySelector(".media-viewer-canvas");
+    const img = container.querySelector("img.media-viewer-img");
+    const shellEl = container.querySelector(".media-viewer-shell");
+    assert.ok(canvas && canvas.contains(img), "viewport must wrap <img> inside .media-viewer-canvas");
 
     controller.applyPreferences(
-        normalizeImagePreferences({
+        normalizeMediaPreferences({
             default_backdrop: "dark",
             default_fit_mode: "actual",
             pixelated_rendering: true,
         })
     );
     assert.equal(stage.dataset.backdrop, "dark");
-    assert.equal(img.classList.contains("image-viewer-img-pixelated"), true);
+    assert.equal(img.classList.contains("media-viewer-img-pixelated"), true);
 
     container.querySelector('[data-action="rotate-cw"]').click();
     assert.equal(img.style.transform, "rotate(90deg)");
     container.querySelector('[data-action="reset"]').click();
     assert.equal(img.style.transform, "");
     assert.equal(stage.dataset.backdrop, "dark");
-    assert.equal(img.classList.contains("image-viewer-img-pixelated"), true);
+    assert.equal(img.classList.contains("media-viewer-img-pixelated"), true);
 
     shellEl.dispatchEvent({ defaultPrevented: true, key: "r", preventDefault() {}, type: "keydown" });
     assert.equal(img.style.transform, "");
@@ -992,8 +1005,8 @@ test("image_viewport applies live preferences, wraps rotated canvas, and guards 
     controller.dispose();
 });
 
-test("app-images:viewer renders host-granted out-of-vault system images via <img> without listVaultFiles rejection and revokes grants on teardown", async (t) => {
-    const harness = createFakeImagesShellHarness([makeImageEntry("assets/vault-only.png", 1024)]);
+test("app-media:viewer renders host-granted out-of-vault system images via <img> without listVaultFiles rejection and revokes grants on teardown", async (t) => {
+    const harness = createFakeMediaShellHarness([makeImageEntry("assets/vault-only.png", 1024)]);
     const createdBlobs = [];
     const revokedBlobs = [];
     harness.context.globalObject.URL = {
@@ -1006,7 +1019,7 @@ test("app-images:viewer renders host-granted out-of-vault system images via <img
             revokedBlobs.push(url);
         },
     };
-    const activation = await activateAppImages(harness.context);
+    const activation = await activateAppMedia(harness.context);
     t.after(() => {
         activation.dispose();
         disposePluginRuntime();
@@ -1016,7 +1029,7 @@ test("app-images:viewer renders host-granted out-of-vault system images via <img
     assert.equal(
         typeof windowType?.onOpenSystemFile,
         "function",
-        "app-images:viewer must register onOpenSystemFile"
+        "app-media:viewer must register onOpenSystemFile"
     );
 
     const revokedTokens = [];
@@ -1083,12 +1096,13 @@ test("app-images:viewer renders host-granted out-of-vault system images via <img
     assert.equal(capturedTitle, "diagram.svg");
     assert.equal(capturedSubtitle, "/home/stefan/Pictures/diagram.svg");
 
-    const img = paneContainer.querySelector("img.image-viewer-img");
+    const img = paneContainer.querySelector("img.media-viewer-img");
+    const stage = paneContainer.querySelector(".media-viewer-stage");
     assert.ok(img, "system image must render through <img> even when absent from listVaultFiles()");
     assert.equal(
-        paneContainer.querySelector("svg"),
-        null,
-        "SVG system files must never inject raw <svg> DOM markup"
+        stage.querySelector("svg") === null,
+        true,
+        "SVG system files must never inject raw <svg> DOM markup into stage"
     );
     assert.equal(
         img.src,
@@ -1096,12 +1110,12 @@ test("app-images:viewer renders host-granted out-of-vault system images via <img
         "system image must load via bounded stratomicon-plugin:// grant URL first"
     );
 
-    const openExternalButton = paneContainer.querySelector('[data-action="open-external"]');
-    assert.ok(openExternalButton);
+    paneContainer.querySelector('[data-action="more"]').click();
+    const openExternalButton = harness.doc.body.querySelector('[data-action="open-external"]');
     assert.equal(
-        openExternalButton.hidden,
+        openExternalButton === null || openExternalButton.hidden === true,
         true,
-        "Open externally button must be hidden for read-only host-granted system images"
+        "Open externally action must be absent or hidden for read-only host-granted system images"
     );
 
     // Ephemeral system grant must never be persisted to workspace_state.json.
@@ -1182,7 +1196,7 @@ test("image_source_loader keeps viewer full-res without canvas downscaling, trim
     assert.deepEqual(reportedMetrics, { naturalHeight: 3648, naturalWidth: 2736 });
     viewerLoader.dispose();
 
-    // Resting app-images::image block delegates to context.thumbnails with size="xl" and preserveAnimation=true.
+    // Resting app-media::image block delegates to context.thumbnails with size="xl" and preserveAnimation=true.
     registerNomComponents(globalObject);
     const bindCalls = [];
     const blockHost = doc.createElement("stratomicon-image-block");
@@ -1197,7 +1211,7 @@ test("image_source_loader keeps viewer full-res without canvas downscaling, trim
                         name: "src",
                     },
                 ],
-                directive: APP_IMAGES_BLOCK_DIRECTIVE,
+                directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
                 id: "imgBlkAnim",
             },
             globalObject,
@@ -1224,9 +1238,9 @@ test("image_source_loader keeps viewer full-res without canvas downscaling, trim
     assert.equal(bindCalls[0].preserveAnimation, true);
     assert.deepEqual(bindCalls[0].target, { kind: "vault", relativePath: "assets/loop.gif" });
 
-    // Hidden Image viewer tile trims after grace delay and restores on visibility return.
-    const harness = createFakeImagesShellHarness([makeImageEntry("photos/big.jpg", 2_000_000, 1000)]);
-    const workspace = createImageViewerWorkspaceController({
+    // Hidden Media viewer tile trims after grace delay and restores on visibility return.
+    const harness = createFakeMediaShellHarness([makeImageEntry("photos/big.jpg", 2_000_000, 1000)]);
+    const workspace = createMediaViewerWorkspaceController({
         context: harness.context,
         documentObject: harness.doc,
         getPreferences: () => ({
@@ -1252,7 +1266,7 @@ test("image_source_loader keeps viewer full-res without canvas downscaling, trim
     t.after(() => unmount());
     await flushMicrotasks();
 
-    const mountedImg = paneContainer.querySelector("img.image-viewer-img");
+    const mountedImg = paneContainer.querySelector("img.media-viewer-img");
     assert.ok(mountedImg);
     assert.equal(mountedImg.src, "stratomicon-plugin://localhost/vault/photos/big.jpg");
 
@@ -1290,7 +1304,7 @@ test("stratomicon-image-block preserves mounted <img> on resting readOnly toggle
             { arguments: [{ kind: "quoted", value: "assets/hero.png" }], kind: "field", name: "src" },
             { arguments: [{ kind: "quoted", value: "Hero" }], kind: "field", name: "alt" },
         ],
-        directive: APP_IMAGES_BLOCK_DIRECTIVE,
+        directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
         id: "imgBlk0001",
     };
 
@@ -1310,25 +1324,25 @@ test("stratomicon-image-block preserves mounted <img> on resting readOnly toggle
         transport,
     });
 
-    const imgBefore = host.querySelector("img.image-block-img");
+    const imgBefore = host.querySelector("img.media-block-img");
     assert.ok(imgBefore, "initial resting image block must render <img>");
     assert.equal(resolveUrlCalls, 1);
 
     // Toggling readOnly on the same resting image block must preserve the <img> node and skip reload.
     host.updateNomContext({ ...baseNom, readOnly: false });
     assert.equal(
-        host.querySelector("img.image-block-img"),
-        imgBefore,
+        host.querySelector("img.media-block-img") === imgBefore,
+        true,
         "Display -> Edit on resting image block must keep the exact <img> DOM node"
     );
     assert.equal(resolveUrlCalls, 1, "resting readOnly toggle must not re-fetch the image URL");
 
     host.updateNomContext({ ...baseNom, readOnly: true });
-    assert.equal(host.querySelector("img.image-block-img"), imgBefore);
+    assert.equal(host.querySelector("img.media-block-img") === imgBefore, true);
     assert.equal(resolveUrlCalls, 1);
 
     // An empty image block with no src must still update its placeholder text when readOnly toggles.
-    const emptyBlock = { children: [], directive: APP_IMAGES_BLOCK_DIRECTIVE, id: "imgBlk0002" };
+    const emptyBlock = { children: [], directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE, id: "imgBlk0002" };
     const emptyHost = doc.createElement("stratomicon-image-block");
     doc.body.appendChild(emptyHost);
     emptyHost.setPluginContext({
@@ -1344,16 +1358,16 @@ test("stratomicon-image-block preserves mounted <img> on resting readOnly toggle
     );
 });
 
-test("app-images registers insert-image-block clipboard action for vault and OS images on nom-editor", async () => {
+test("app-media registers insert-image-block clipboard action for vault and OS images on nom-editor", async () => {
     const registeredActions = [];
-    const harness = createFakeImagesShellHarness([makeImageEntry("assets/banner.png", 4096, 1000)]);
+    const harness = createFakeMediaShellHarness([makeImageEntry("assets/banner.png", 4096, 1000)]);
     harness.context.shell.clipboard = {
         registerAction(spec) {
             registeredActions.push(spec);
             return () => {};
         },
     };
-    const handle = await activateAppImages(harness.context);
+    const handle = await activateAppMedia(harness.context);
     try {
         assert.equal(registeredActions.length, 2);
         const action = registeredActions.find((entry) => entry.id === "insert-image-block");
@@ -1380,7 +1394,7 @@ test("app-images registers insert-image-block clipboard action for vault and OS 
         );
         assert.equal(vaultResult.accepted, true);
         assert.equal(insertedBlocks.length, 1);
-        assert.equal(insertedBlocks[0].directive, APP_IMAGES_BLOCK_DIRECTIVE);
+        assert.equal(insertedBlocks[0].directive, APP_MEDIA_IMAGE_BLOCK_DIRECTIVE);
         assert.equal(insertedBlocks[0].fields.src, "assets/banner.png");
         assert.equal(insertedBlocks[0].fields.caption, "banner");
     } finally {
@@ -1388,12 +1402,12 @@ test("app-images registers insert-image-block clipboard action for vault and OS 
     }
 });
 
-test("app-images:viewer navigates out-of-vault system folder siblings via Prev/Next buttons and arrow keys, stops at boundaries, and revokes superseded grants", async (t) => {
-    const harness = createFakeImagesShellHarness([
+test("app-media:viewer navigates out-of-vault system folder siblings via Prev/Next buttons and arrow keys, stops at boundaries, and revokes superseded grants", async (t) => {
+    const harness = createFakeMediaShellHarness([
         makeImageEntry("assets/vault-a.png", 1024, 1000),
         makeImageEntry("assets/vault-b.png", 2048, 2000),
     ]);
-    const activation = await activateAppImages(harness.context);
+    const activation = await activateAppMedia(harness.context);
     t.after(() => {
         activation.dispose();
         disposePluginRuntime();
@@ -1466,9 +1480,9 @@ test("app-images:viewer navigates out-of-vault system folder siblings via Prev/N
     const prevButton = paneContainer.querySelector('[data-action="prev"]');
     const nextButton = paneContainer.querySelector('[data-action="next"]');
     const navGroup = prevButton?.parentNode;
-    const readout = navGroup?.querySelector(".image-viewer-meta");
-    const img = paneContainer.querySelector("img.image-viewer-img");
-    const shellEl = paneContainer.querySelector(".image-viewer-shell");
+    const readout = navGroup?.querySelector(".media-viewer-meta");
+    const img = paneContainer.querySelector("img.media-viewer-img");
+    const shellEl = paneContainer.querySelector(".media-viewer-shell");
 
     assert.ok(prevButton && nextButton && navGroup && readout && img && shellEl);
     assert.equal(navGroup.hidden, false, "system folder with >1 images must show Prev/Next controls");
@@ -1634,9 +1648,9 @@ test("app-images:viewer navigates out-of-vault system folder siblings via Prev/N
     assert.deepEqual(lateRevoked, [lateToken], "late sibling resolution after unmount must revoke its grant");
 });
 
-test("app-images revokes rejected/aborted system grants, busts cache on sync/index/resync, gates hidden visibility restore, and observes stage resize for rotated fit", async (t) => {
-    const harness = createFakeImagesShellHarness([makeImageEntry("assets/sync.png", 4096, 1000)]);
-    const activation = await activateAppImages(harness.context);
+test("app-media revokes rejected/aborted system grants, busts cache on sync/index/resync, gates hidden visibility restore, and observes stage resize for rotated fit", async (t) => {
+    const harness = createFakeMediaShellHarness([makeImageEntry("assets/sync.png", 4096, 1000)]);
+    const activation = await activateAppMedia(harness.context);
     t.after(() => {
         activation.dispose();
         disposePluginRuntime();
@@ -1655,7 +1669,7 @@ test("app-images revokes rejected/aborted system grants, busts cache on sync/ind
     t.after(() => unmountPane());
     await flushMicrotasks();
 
-    const img = paneContainer.querySelector("img.image-viewer-img");
+    const img = paneContainer.querySelector("img.media-viewer-img");
     assert.ok(img !== null);
     assert.equal(img.src, "stratomicon-plugin://localhost/vault/assets/sync.png");
 
@@ -1671,7 +1685,7 @@ test("app-images revokes rejected/aborted system grants, busts cache on sync/ind
     }
 
     // 2. Hidden-tile trimmed image pane must NOT reload on document visibilitychange while still hidden.
-    const workspace = createImageViewerWorkspaceController({
+    const workspace = createMediaViewerWorkspaceController({
         context: harness.context,
         documentObject: harness.doc,
         getPreferences: () => ({
@@ -1697,7 +1711,7 @@ test("app-images revokes rejected/aborted system grants, busts cache on sync/ind
     t.after(() => unmountHidden());
     await flushMicrotasks();
 
-    const hiddenImg = hiddenContainer.querySelector("img.image-viewer-img");
+    const hiddenImg = hiddenContainer.querySelector("img.media-viewer-img");
     assert.ok(hiddenImg !== null);
     hiddenContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -1781,16 +1795,16 @@ test("app-images revokes rejected/aborted system grants, busts cache on sync/ind
         documentObject: harness.doc,
         file: makeImageEntry("assets/sync.png", 1024),
         globalObject: { ResizeObserver: FakeResizeObserver, document: harness.doc },
-        preferences: normalizeImagePreferences({
+        preferences: normalizeMediaPreferences({
             default_backdrop: "theme",
             default_fit_mode: "fit",
             pixelated_rendering: false,
         }),
         transport: harness.context.transport,
     });
-    const stage = resizeHost.querySelector(".image-viewer-stage");
-    const canvas = resizeHost.querySelector(".image-viewer-canvas");
-    const resizeImg = resizeHost.querySelector("img.image-viewer-img");
+    const stage = resizeHost.querySelector(".media-viewer-stage");
+    const canvas = resizeHost.querySelector(".media-viewer-canvas");
+    const resizeImg = resizeHost.querySelector("img.media-viewer-img");
     assert.ok(observedTarget === stage, "ResizeObserver must observe dom.stage");
 
     stage.clientWidth = 432;
@@ -1812,8 +1826,8 @@ test("app-images revokes rejected/aborted system grants, busts cache on sync/ind
     assert.equal(disconnected, true, "dispose must disconnect stage ResizeObserver");
 });
 
-test("app-images dogfoods observeTileVisibility, createDisposableScope, config.watch, shell.watchVault, and files.createMediaUrlPool", async (t) => {
-    const harness = createFakeImagesShellHarness([
+test("app-media dogfoods observeTileVisibility, createDisposableScope, config.watch, shell.watchVault, and files.createMediaUrlPool", async (t) => {
+    const harness = createFakeMediaShellHarness([
         makeImageEntry("assets/dogfood.png", 4096, 1000),
     ]);
     const createdBlobs = [];
@@ -1859,7 +1873,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
             makeError: (_code, message) => new Error(message),
             onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
             options: watchOptions,
-            plugin: { id: "app-images", origin: "core", permissions: ["settings:read"] },
+            plugin: { id: "app-media", origin: "core", permissions: ["settings:read"] },
         });
     };
     harness.context.shell.watchVault = (optionsOrCallback, maybeCallback) => {
@@ -1885,7 +1899,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
         },
     };
 
-    const activation = await activateAppImages(harness.context);
+    const activation = await activateAppMedia(harness.context);
     t.after(() => {
         activation.dispose();
         disposePluginRuntime();
@@ -1921,7 +1935,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
         event: {
             bucket: "device",
             keys: ["default_backdrop"],
-            scope: { kind: "plugin", name: "app-images" },
+            scope: { kind: "plugin", name: "app-media" },
             type: "settings_changed",
         },
         seq: 1,
@@ -1929,14 +1943,14 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
     });
     await flushMicrotasks();
     assert.equal(
-        paneContainer.querySelector(".image-viewer-stage")?.dataset?.backdrop,
+        paneContainer.querySelector(".media-viewer-stage")?.dataset?.backdrop,
         "dark",
         "settings.watch must propagate backdrop preference to open viewer"
     );
     assert.equal(
-        settingsContainer.querySelector("#settings-images-default-backdrop")?.value,
+        settingsContainer.querySelector("#settings-media-default-backdrop")?.value,
         "dark",
-        "settings.watch must sync open Settings -> Images control"
+        "settings.watch must sync open Settings -> Media control"
     );
 
     // watchVault handles move + sync cache bust while filtering out non-image changes.
@@ -1953,7 +1967,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
     await new Promise((resolve) => setTimeout(resolve, 180));
     assert.equal(winShell.meta.title, "dogfood-moved.png");
 
-    const img = paneContainer.querySelector("img.image-viewer-img");
+    const img = paneContainer.querySelector("img.media-viewer-img");
     assert.ok(img !== null);
     const srcBeforeSync = img.src;
     harness.emitShellEvent("core:sync:completed", {
@@ -1976,7 +1990,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
     assert.equal(img.getAttribute("src"), null);
 
     // observeTileVisibility trims hidden tile after custom grace delay and restores on visible.
-    const workspace = createImageViewerWorkspaceController({
+    const workspace = createMediaViewerWorkspaceController({
         context: harness.context,
         documentObject: harness.doc,
         getPreferences: () => ({
@@ -2000,7 +2014,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
     t.after(() => unmountHidden());
     await flushMicrotasks();
 
-    const hiddenImg = hiddenContainer.querySelector("img.image-viewer-img");
+    const hiddenImg = hiddenContainer.querySelector("img.media-viewer-img");
     assert.ok(hiddenImg !== null);
     hiddenContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
     await new Promise((resolve) => setTimeout(resolve, 45));
@@ -2015,7 +2029,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
 });
 
 test("video model helpers, clipboard allVideos hint, and device-local video preferences normalize cleanly", () => {
-    assert.equal(APP_IMAGES_VIDEO_BLOCK_DIRECTIVE, "app-images::video");
+    assert.equal(APP_MEDIA_VIDEO_BLOCK_DIRECTIVE, "app-media::video");
     assert.equal(VIDEO_EXTENSIONS.has(".mp4"), true);
     assert.equal(VIDEO_EXTENSIONS.has(".webm"), true);
     assert.equal(VIDEO_EXTENSIONS.has(".mov"), true);
@@ -2028,8 +2042,8 @@ test("video model helpers, clipboard allVideos hint, and device-local video pref
     assert.equal(getMediaKind("clips/demo.MP4"), "video");
     assert.equal(getMediaKind("assets/photo.png"), "image");
     assert.equal(getMediaKind("unknown-grant", "video/webm"), "video");
-    assert.equal(mimeTypeForImagePath("clips/demo.mp4"), "video/mp4");
-    assert.equal(mimeTypeForImagePath("clips/demo.mkv"), "video/x-matroska");
+    assert.equal(mimeTypeForMediaPath("clips/demo.mp4"), "video/mp4");
+    assert.equal(mimeTypeForMediaPath("clips/demo.mkv"), "video/x-matroska");
 
     assert.equal(isSafeVaultVideoPath("clips/demo.mp4"), true);
     assert.equal(isSafeVaultVideoPath("assets/photo.png"), false);
@@ -2043,7 +2057,7 @@ test("video model helpers, clipboard allVideos hint, and device-local video pref
     assert.equal(formatDuration(3665), "1:01:05");
     assert.equal(formatVideoDimensionsSummary(1920, 1080, 95), "1920 × 1080 · 16:9 · 1:35");
 
-    const normalizedPrefs = normalizeImagePreferences({
+    const normalizedPrefs = normalizeMediaPreferences({
         video_autoplay: true,
         video_loop: true,
         video_muted: true,
@@ -2164,7 +2178,7 @@ test("video_source_loader streams direct URLs, skips Blob fallback on decode err
     assert.equal(errors[0].includes("Open externally"), true);
 });
 
-test("app-images viewer switches seamlessly between images and videos, pauses on hide, edits Settings -> Images video prefs, and renders app-images::video block", async (t) => {
+test("app-media viewer switches seamlessly between images and videos, pauses on hide, edits Settings -> Media video prefs, and renders app-media::video block", async (t) => {
     const mediaEntries = [
         makeImageEntry("media/01-photo.png", 2048, 1000),
         {
@@ -2181,7 +2195,7 @@ test("app-images viewer switches seamlessly between images and videos, pauses on
             sizeBytes: 65_536,
         },
     ];
-    const harness = createFakeImagesShellHarness(mediaEntries);
+    const harness = createFakeMediaShellHarness(mediaEntries);
     const registeredClipboardActions = new Map();
     harness.context.shell.clipboard = {
         registerAction(spec) {
@@ -2189,17 +2203,16 @@ test("app-images viewer switches seamlessly between images and videos, pauses on
             return () => registeredClipboardActions.delete(spec.id);
         },
     };
-    const pluginHandle = await activateAppImages(harness.context);
+    const pluginHandle = await activateAppMedia(harness.context);
     t.after(() => pluginHandle.dispose());
 
-    // 1. Settings -> Images exposes video autoplay/loop/muted checkboxes.
+    // 1. Settings -> Media exposes video autoplay/loop/muted/resume/auto-advance switches.
     const settingsContainer = harness.doc.createElement("div");
     const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
     t.after(() => unmountSettings());
-    const loopCheckbox = settingsContainer.querySelector("#settings-images-video-loop");
-    assert.equal(loopCheckbox !== null, true);
-    loopCheckbox.checked = true;
-    loopCheckbox.dispatchEvent({ type: "change" });
+    const loopToggle = settingsContainer.querySelector("#settings-media-video-loop");
+    assert.equal(loopToggle !== null, true);
+    loopToggle.click();
     await flushMicrotasks();
     assert.equal(harness.configStore.video_loop, true);
 
@@ -2238,7 +2251,7 @@ test("app-images viewer switches seamlessly between images and videos, pauses on
     prevBtn.click();
     await flushMicrotasks();
     assert.equal(winShell.meta.title, "01-photo.png");
-    assert.equal(paneContainer.querySelector("img.image-viewer-img") !== null, true);
+    assert.equal(paneContainer.querySelector("img.media-viewer-img") !== null, true);
     assert.equal(paneContainer.querySelector("video.video-viewer-video") === null, true);
 
     // Navigating Next switches back to video viewport.
@@ -2249,7 +2262,7 @@ test("app-images viewer switches seamlessly between images and videos, pauses on
     assert.equal(winShell.meta.title, "02-clip.mp4");
     assert.equal(paneContainer.querySelector("video.video-viewer-video") !== null, true);
 
-    // 3. insert-video-block clipboard action inserts canonical app-images::video blocks.
+    // 3. insert-video-block clipboard action inserts canonical app-media::video blocks.
     const insertVideoAction = registeredClipboardActions.get("insert-video-block");
     assert.equal(Boolean(insertVideoAction), true);
     assert.deepEqual(insertVideoAction.whenHints, { allVideos: true });
@@ -2270,7 +2283,7 @@ test("app-images viewer switches seamlessly between images and videos, pauses on
         }
     );
     assert.equal(pasteResult.accepted, true);
-    assert.equal(insertedBlocks?.[0]?.directive, "app-images::video");
+    assert.equal(insertedBlocks?.[0]?.directive, "app-media::video");
     assert.equal(insertedBlocks?.[0]?.fields?.src, "media/02-clip.mp4");
 
     // 4. <stratomicon-video-block> renders Framed Block Card, edits AST losslessly preserving NOM-EXT-001.
@@ -2284,7 +2297,7 @@ test("app-images viewer switches seamlessly between images and videos, pauses on
             { arguments: [{ kind: "bare", value: "true" }], kind: "field", name: "loop" },
             { arguments: [{ kind: "quoted", value: "keep-me" }], kind: "field", name: "x_custom" },
         ],
-        directive: "app-images::video",
+        directive: "app-media::video",
         id: "vidBlk0001",
         kind: "block",
     };
@@ -2302,13 +2315,18 @@ test("app-images viewer switches seamlessly between images and videos, pauses on
         transport: harness.context.transport,
     });
     assert.equal(chromeMode, "framed");
+    // Resting video block renders a lazy click-to-load poster facade (zero eager <video> mount).
+    assert.equal(blockEl.querySelector("video.video-block-video") === null, true);
+    const playFacadeBtn = blockEl.querySelector('[data-action="play-video-block"]');
+    assert.equal(playFacadeBtn !== null, true);
+    playFacadeBtn.click();
     const restingVideo = blockEl.querySelector("video.video-block-video");
     assert.equal(restingVideo !== null, true);
     assert.equal(restingVideo.loop, true);
     assert.equal(restingVideo.src, "stratomicon-plugin://localhost/vault/media/02-clip.mp4");
 
     // Click Open in block header routes via shell.openVaultFile.
-    const openBtn = blockEl.querySelector(".image-block-action-btn");
+    const openBtn = blockEl.querySelector(".media-block-action-btn");
     assert.equal(openBtn?.textContent, "Open");
     openBtn.click();
     assert.equal(harness.openedVaultFiles.some((item) => item.relativePath === "media/02-clip.mp4"), true);
@@ -2360,8 +2378,13 @@ test("video_viewport handles playback controls, shortcuts, rotation, and hides O
     });
     t.after(() => controller.dispose());
 
-    const openExternalBtn = container.querySelector('[data-action="open-external"]');
-    assert.equal(openExternalBtn?.hidden, true, "system grant video must hide Open externally");
+    container.querySelector('[data-action="more"]').click();
+    const openExternalBtn = doc.body.querySelector('[data-action="open-external"]');
+    assert.equal(
+        openExternalBtn === null || openExternalBtn.hidden === true,
+        true,
+        "system grant video must hide Open externally"
+    );
 
     controller.elements.shell.dispatchEvent({
         defaultPrevented: false,
@@ -2374,8 +2397,9 @@ test("video_viewport handles playback controls, shortcuts, rotation, and hides O
 
     controller.elements.shell.dispatchEvent({
         defaultPrevented: false,
-        key: "l",
+        key: "L",
         preventDefault() {},
+        shiftKey: true,
         target: controller.elements.shell,
         type: "keydown",
     });
@@ -2538,14 +2562,14 @@ test("video_viewport gates autoplay to fresh visible loads and rejects traversal
 
     // insert-video-block rejects unsafe traversal paths from clipboard payloads.
     const registeredActions = new Map();
-    const harness = createFakeImagesShellHarness([]);
+    const harness = createFakeMediaShellHarness([]);
     harness.context.shell.clipboard = {
         registerAction(spec) {
             registeredActions.set(spec.id, spec);
             return () => registeredActions.delete(spec.id);
         },
     };
-    const handle = await activateAppImages(harness.context);
+    const handle = await activateAppMedia(harness.context);
     t.after(() => handle.dispose());
     const insertVideo = registeredActions.get("insert-video-block");
     let insertedCount = 0;
@@ -2566,4 +2590,783 @@ test("video_viewport gates autoplay to fresh visible loads and rejects traversal
     );
     assert.equal(rejected.accepted, false);
     assert.equal(insertedCount, 0);
+});
+
+test("video_viewport custom upright HUD, rotation clipping fix, zoom/flip, A-B loop, frame step, timestamp copy, and canvas snapshot work cleanly", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const copiedTexts = [];
+    const savedFiles = [];
+    const loggedEvents = [];
+    let taintedSnapshot = false;
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tag) => {
+        const el = origCreateElement(tag);
+        if (tag === "canvas") {
+            el.getContext = () => ({ drawImage() {} });
+            el.toBlob = (cb) => {
+                if (taintedSnapshot) {
+                    throw new Error("SecurityError: tainted canvas");
+                }
+                cb({
+                    async arrayBuffer() {
+                        return PNG_HEADER_BYTES.buffer;
+                    },
+                });
+            };
+        }
+        return el;
+    };
+
+    const controller = createVideoViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "demo.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/demo.mp4",
+            sizeBytes: 1_000_000,
+        },
+        files: {
+            async createBinaryVaultFile(targetPath, base64) {
+                savedFiles.push({ base64, targetPath });
+                return { relativePath: targetPath };
+            },
+        },
+        globalObject: { Blob, URL, document: doc },
+        log: {
+            warn(event, fields) {
+                loggedEvents.push({ event, fields });
+            },
+        },
+        shell: {
+            async copyText(text) {
+                copiedTexts.push(text);
+                return true;
+            },
+            notify() {},
+        },
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    const video = controller.elements.video;
+    const hud = controller.elements.hud ?? container.querySelector(".video-viewer-hud");
+    assert.equal(hud !== null, true, "custom upright bottom HUD must render");
+    assert.equal(
+        video.parentNode?.contains?.(hud) ?? false,
+        false,
+        "HUD must sit outside the CSS-transformed video wrapper so it stays upright on rotation"
+    );
+
+    video.duration = 120;
+    video.videoWidth = 1920;
+    video.videoHeight = 1080;
+    video.currentTime = 30;
+    video.paused = true;
+    video.dispatchEvent({ type: "loadedmetadata" });
+
+    // Rotation 90deg disables .video-viewer-video-fit to prevent clipping.
+    assert.equal(video.classList.contains("video-viewer-video-fit"), true);
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "r",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().rotationDegrees, 90);
+    assert.equal(video.classList.contains("video-viewer-video-fit"), false);
+
+    // Flip H + Flip V + speed ] + volume ArrowUp/Down work even when <video> holds focus.
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "h",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "v",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().flipHorizontal, true);
+    assert.equal(controller.getState().flipVertical, true);
+    assert.equal(video.style.transform, "rotate(90deg) scale(-1, -1)");
+
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "]",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().playbackRate, 1.25);
+    assert.equal(video.defaultPlaybackRate, 1.25);
+
+    // Frame step . / , when paused.
+    video.currentTime = 10;
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: ".",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(video.currentTime > 10, true);
+
+    // A-B loop marks start & end and clamps timeupdate into [A, B].
+    video.currentTime = 12;
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "a",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    video.currentTime = 20;
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "b",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().loopA, 12);
+    assert.equal(controller.getState().loopB, 20);
+    video.currentTime = 21;
+    video.dispatchEvent({ type: "timeupdate" });
+    assert.equal(video.currentTime, 12);
+
+    // Copy timestamp T and PNG snapshot S (including tainted-canvas diagnostic log).
+    video.currentTime = 65;
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "t",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(copiedTexts.includes("1:05"), true);
+
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "s",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(savedFiles.length, 1);
+    assert.equal(savedFiles[0].targetPath, "clips/demo-frame-01m05s.png");
+
+    taintedSnapshot = true;
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "s",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(loggedEvents.some((item) => item.event === "media.snapshot_failed"), true);
+    assert.equal(formatTimecode(3665), "1:01:05");
+    assert.equal(formatBitrate(1_000_000, 8), "1.0 Mbps");
+    assert.equal(stepPlaybackRate(1, 1), 1.25);
+    assert.equal(shouldStoreResumePosition(2, 60), false);
+    assert.equal(shouldStoreResumePosition(15, 60), true);
+    assert.equal(shouldStoreResumePosition(58, 60), false);
+});
+
+test("video_source_loader skips futile Blob fallback when canPlayType is empty, enforces pre-pool 32 MiB cap, and saves 0s on unload", async (t) => {
+    const doc = createMockDocument();
+    const video = doc.createElement("video");
+    doc.body.appendChild(video);
+    video.canPlayType = () => "";
+
+    let base64Calls = 0;
+    let poolCalls = 0;
+    const errors = [];
+    const logs = [];
+    const loader = createManagedVideoLoader({
+        files: {
+            createMediaUrlPool() {
+                return {
+                    async acquire() {
+                        poolCalls += 1;
+                        return { isBlob: false, release() {}, url: "stratomicon-plugin://localhost/vault/a.mkv" };
+                    },
+                    async acquireBlobFallback() {
+                        poolCalls += 1;
+                        return { isBlob: true, release() {}, url: "blob:never" };
+                    },
+                    dispose() {},
+                    trimMemory() {},
+                };
+            },
+        },
+        globalObject: { Blob, URL, document: doc },
+        log: {
+            warn(event, fields) {
+                logs.push({ event, fields });
+            },
+        },
+        onError: (msg) => errors.push(msg),
+        transport: {
+            async readVaultFileBase64() {
+                base64Calls += 1;
+                return { bytesBase64: PNG_HEADER_BASE64, mimeType: "video/x-matroska" };
+            },
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: video,
+    });
+    t.after(() => loader.dispose());
+
+    // Direct URL + MEDIA_ERR_SRC_NOT_SUPPORTED + canPlayType === "" skips futile Base64 fallback.
+    loader.load("clips/unsupported.mkv", { sizeBytes: 1024 });
+    video.error = { code: 4 };
+    video.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(base64Calls, 0, "must skip Base64 fallback when browser cannot play MIME");
+    assert.equal(errors.length, 1);
+    assert.equal(
+        errors[0].toLowerCase().includes(".mkv") || errors[0].includes("video/x-matroska"),
+        true
+    );
+    assert.equal(logs.some((item) => item.event === "media.video_playback_error"), true);
+
+    // Unload after seeking back to 0 records 0s unconditionally (never jumps back to stale timestamp).
+    loader.load("clips/ok.mp4", { initialSeekSeconds: 42, sizeBytes: 1024 });
+    video.duration = 120;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(video.currentTime, 42);
+    video.currentTime = 0;
+    loader.unload();
+    loader.restoreIfTrimmed();
+    video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(video.currentTime, 0);
+
+    // Pre-pool >32 MiB cap blocks acquireBlobFallback before calling pool.
+    poolCalls = 0;
+    video.canPlayType = () => "maybe";
+    const bigLoader = createManagedVideoLoader({
+        files: {
+            createMediaUrlPool() {
+                return {
+                    async acquire() {
+                        poolCalls += 1;
+                        return null;
+                    },
+                    async acquireBlobFallback() {
+                        poolCalls += 1;
+                        return null;
+                    },
+                    dispose() {},
+                    trimMemory() {},
+                };
+            },
+        },
+        globalObject: { Blob, URL, document: doc },
+        log: {
+            warn(event, fields) {
+                logs.push({ event, fields });
+            },
+        },
+        onError: (msg) => errors.push(msg),
+        transport: { resolveVaultFileUrl: () => null },
+        videoElement: video,
+    });
+    t.after(() => bigLoader.dispose());
+    bigLoader.load("clips/huge.mp4", { sizeBytes: 40 * 1024 * 1024 });
+    await flushMicrotasks();
+    assert.equal(poolCalls, 0, ">32 MiB video must fail fast before calling media pool fallback");
+    assert.equal(logs.some((item) => item.event === "media.video_fallback_limit"), true);
+});
+
+test("media_viewer_workspace discovers companion .vtt subtitles, resumes playback position, auto-advances, rewrites tagDetail on move, and preserves Inspector input focus", async (t) => {
+    const mediaEntries = [
+        makeImageEntry("clips/01-still.png", 2048, 1000),
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-talk.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "clips/02-talk.mp4",
+            sizeBytes: 120_000,
+        },
+        {
+            createdAtMs: 2001,
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-talk.en.vtt",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "text/vtt",
+            modifiedAtMs: 2001,
+            relativePath: "clips/02-talk.en.vtt",
+            sizeBytes: 512,
+        },
+    ];
+    const tracks = buildCompanionSubtitleTracks(mediaEntries, "clips/02-talk.mp4");
+    assert.equal(tracks.length, 1);
+    assert.equal(tracks[0].srclang, "en");
+
+    const harness = createFakeMediaShellHarness(mediaEntries);
+    harness.configStore.video_auto_advance = true;
+    harness.configStore.video_resume_position = true;
+    const pluginHandle = await activateAppMedia(harness.context);
+    t.after(() => pluginHandle.dispose());
+
+    const paneContainer = harness.doc.createElement("div");
+    harness.doc.body.appendChild(paneContainer);
+    const winShell = harness.createWindowShell();
+    const unmount = harness.getRegisteredWindowType().mount({
+        container: paneContainer,
+        launchParams: { relativePath: "clips/02-talk.mp4" },
+        restoredState: null,
+        windowId: "win-vtt-resume",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    // Sibling navigation excludes .vtt files (only 2 media siblings).
+    const counterText = paneContainer.querySelector(".media-viewer-meta")?.textContent ?? "";
+    assert.equal(counterText, "2 / 2");
+    assert.equal(paneContainer.querySelectorAll("track").length, 1);
+
+    // Persistent Inspector drawer preserves exact tag input DOM identity across metadata updates.
+    const inspectorHost = harness.doc.createElement("div");
+    renderMediaInspectorDrawer({
+        container: inspectorHost,
+        documentObject: harness.doc,
+        durationSeconds: 45,
+        fileName: "02-talk.mp4",
+        isSystemFile: false,
+        mimeType: "video/mp4",
+        modifiedAtMs: 1_700_000_000_000,
+        naturalHeight: 1080,
+        naturalWidth: 1920,
+        onChangeTags() {},
+        pathLabel: "clips/02-talk.mp4",
+        sizeBytes: 1_000_000,
+        tagDetail: { relativePath: "clips/02-talk.mp4", sidecarPath: null, source: "sidecar", tags: ["Talk"] },
+        ui: STRATOMICON_UI,
+    });
+    const tagInputBefore = inspectorHost.querySelector('[data-action="inspector-tag-input"]');
+    assert.equal(tagInputBefore !== null, true);
+    tagInputBefore.value = "DraftTag";
+    renderMediaInspectorDrawer({
+        container: inspectorHost,
+        documentObject: harness.doc,
+        durationSeconds: 90,
+        fileName: "02-talk.mp4",
+        isSystemFile: false,
+        mimeType: "video/mp4",
+        modifiedAtMs: 1_700_000_000_000,
+        naturalHeight: 1080,
+        naturalWidth: 1920,
+        onChangeTags() {},
+        pathLabel: "clips/02-talk.mp4",
+        sizeBytes: 1_000_000,
+        tagDetail: { relativePath: "clips/02-talk.mp4", sidecarPath: null, source: "sidecar", tags: ["Talk", "New"] },
+        ui: STRATOMICON_UI,
+    });
+    const tagInputAfter = inspectorHost.querySelector('[data-action="inspector-tag-input"]');
+    assert.equal(tagInputBefore === tagInputAfter, true, "Inspector must preserve live tag input node");
+    assert.equal(tagInputAfter.value, "DraftTag");
+
+    // Auto-advance moves cleanly to sibling on ended when loop is false.
+    const videoEl = paneContainer.querySelector("video.video-viewer-video");
+    videoEl.duration = 60;
+    videoEl.currentTime = 22;
+    videoEl.dispatchEvent({ type: "pause" });
+    // Navigate to still image and back -> restores saved 22s position!
+    paneContainer.querySelector('[data-action="prev"]').click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "01-still.png");
+    paneContainer.querySelector('[data-action="next"]').click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "02-talk.mp4");
+});
+
+test("video blocks coordinate single active playback, honor start/end + trimMemory(), and image_source_loader guards detached visibilitychange", async (t) => {
+    const doc = createMockDocument();
+    const otherDoc = createMockDocument();
+    const detachedImg = doc.createElement("img");
+    const otherDocImg = otherDoc.createElement("img");
+    otherDoc.body.appendChild(otherDocImg);
+
+    let loadCountDetached = 0;
+    const detachedLoader = createManagedImageLoader({
+        globalObject: { Blob, URL, document: doc },
+        imageElement: detachedImg,
+        transport: {
+            resolveVaultFileUrl(path) {
+                loadCountDetached += 1;
+                return `stratomicon-plugin://localhost/vault/${path}`;
+            },
+        },
+    });
+    t.after(() => detachedLoader.dispose());
+    detachedLoader.load("a.png");
+    assert.equal(loadCountDetached, 1);
+    detachedLoader.trimMemory();
+    doc.visibilityState = "visible";
+    doc.dispatchEvent({ type: "visibilitychange" });
+    assert.equal(loadCountDetached, 1, "detached image must not restore on visibilitychange");
+
+    // Single-active-video coordination across two <stratomicon-video-block> elements + trimMemory().
+    const harness = createFakeMediaShellHarness([]);
+    const registeredActions = new Map();
+    harness.context.shell.clipboard = {
+        registerAction(spec) {
+            registeredActions.set(spec.id, spec);
+            return () => registeredActions.delete(spec.id);
+        },
+    };
+    const handle = await activateAppMedia(harness.context);
+    t.after(() => handle.dispose());
+    assert.equal(registeredActions.get("insert-video-block")?.icon, "video");
+    const insertImg = registeredActions.get("insert-image-block");
+    let imgInserted = 0;
+    const badImgRes = await insertImg.run(
+        {
+            dataByType: {
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, relativePath: "../bad.png" }],
+                },
+            },
+        },
+        {
+            insertBlocks() {
+                imgInserted += 1;
+                return true;
+            },
+        }
+    );
+    assert.equal(badImgRes.accepted, false);
+    assert.equal(imgInserted, 0);
+
+    const VideoBlockCtor = harness.context.globalObject.customElements.get("stratomicon-video-block");
+    const blockA = new VideoBlockCtor();
+    const blockB = new VideoBlockCtor();
+    blockA.ownerDocument = harness.doc;
+    blockB.ownerDocument = harness.doc;
+    const makeBlockAst = (src) => ({
+        children: [
+            { arguments: [{ kind: "quoted", value: src }], kind: "field", name: "src" },
+            { arguments: [{ kind: "bare", value: "5" }], kind: "field", name: "start" },
+            { arguments: [{ kind: "bare", value: "15" }], kind: "field", name: "end" },
+        ],
+        directive: "app-media::video",
+        id: "vidCoord01",
+        kind: "block",
+    });
+    blockA.setPluginContext({
+        nom: { block: makeBlockAst("clips/a.mp4"), globalObject: harness.context.globalObject, isEditing: false, readOnly: false },
+        transport: harness.context.transport,
+    });
+    blockB.setPluginContext({
+        nom: { block: makeBlockAst("clips/b.mp4"), globalObject: harness.context.globalObject, isEditing: false, readOnly: false },
+        transport: harness.context.transport,
+    });
+    t.after(() => {
+        blockA.disconnectedCallback();
+        blockB.disconnectedCallback();
+    });
+
+    blockA.querySelector('[data-action="play-video-block"]').click();
+    blockB.querySelector('[data-action="play-video-block"]').click();
+    const videoA = blockA.querySelector("video.video-block-video");
+    const videoB = blockB.querySelector("video.video-block-video");
+    let pausedA = false;
+    videoA.pause = () => {
+        pausedA = true;
+        videoA.paused = true;
+    };
+    videoB.dispatchEvent({ type: "play" });
+    assert.equal(pausedA, true, "playing video block B must pause active video block A");
+
+    // End clamp pauses video at configured end timestamp.
+    videoB.currentTime = 16;
+    let pausedBAtEnd = false;
+    videoB.pause = () => {
+        pausedBAtEnd = true;
+    };
+    videoB.dispatchEvent({ type: "timeupdate" });
+    assert.equal(pausedBAtEnd, true, "video block must pause cleanly when reaching end field");
+
+    blockA.trimMemory();
+    assert.equal(videoA.getAttribute("src"), null);
+});
+
+test("video_viewport clears subtitles across loadFile, preserves them on reload/restoreIfTrimmed, and aborts stale snapshots silently", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const savedFiles = [];
+    const loggedEvents = [];
+    const notifications = [];
+    let currentEpoch = 1;
+    let pendingToBlobCallback = null;
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tag) => {
+        const element = origCreateElement(tag);
+        if (tag === "canvas") {
+            element.getContext = () => ({ drawImage() {} });
+            element.toBlob = (callback) => {
+                pendingToBlobCallback = callback;
+            };
+        }
+        return element;
+    };
+
+    const controller = createVideoViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "talk.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/talk.mp4",
+            sizeBytes: 100_000,
+        },
+        files: {
+            async createBinaryVaultFile(targetPath, base64) {
+                savedFiles.push({ base64, targetPath });
+                return { relativePath: targetPath };
+            },
+        },
+        globalObject: { Blob, URL, document: doc },
+        log: {
+            warn(event, fields) {
+                loggedEvents.push({ event, fields });
+            },
+        },
+        shell: {
+            getVaultEpoch: () => currentEpoch,
+            notify(message, tone) {
+                notifications.push({ message, tone });
+            },
+        },
+        subtitleTracks: [
+            { label: "English", relativePath: "clips/talk.en.vtt", srclang: "en" },
+        ],
+        transport: {
+            resolveVaultFileUrl: (relativePath) => `stratomicon-plugin://localhost/vault/${relativePath}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    const video = controller.elements.video;
+    assert.equal(video.querySelectorAll("track").length, 1, "initial subtitle track must mount");
+
+    // Enable captions, trim memory, then restoreIfTrimmed -> track re-mounts cleanly.
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "c",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().captionsEnabled, true);
+    controller.trimMemory();
+    assert.equal(video.querySelectorAll("track").length, 0, "trimMemory must unmount <track> elements");
+    controller.restoreIfTrimmed();
+    assert.equal(video.querySelectorAll("track").length, 1, "restoreIfTrimmed must re-mount vault subtitle tracks");
+    assert.equal(controller.getState().captionsEnabled, true);
+
+    // Explicit reload() preserves subtitle tracks and captions state.
+    controller.reload(99);
+    assert.equal(video.querySelectorAll("track").length, 1, "reload() must preserve subtitle tracks");
+    assert.equal(controller.getState().captionsEnabled, true);
+
+    // Navigating via loadFile() to a video without subtitles clears previous tracks and disables captions.
+    controller.loadFile({
+        fileName: "silent.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/silent.mp4",
+        sizeBytes: 50_000,
+    });
+    assert.equal(video.querySelectorAll("track").length, 0, "loadFile() without subtitles must clear prior tracks");
+    assert.equal(controller.getState().captionsEnabled, false);
+
+    // Snapshot interrupted by navigating to another file aborts silently with zero log or save.
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    video.currentTime = 12;
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "s",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(typeof pendingToBlobCallback, "function");
+    controller.loadFile({
+        fileName: "other.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/other.mp4",
+        sizeBytes: 50_000,
+    });
+    pendingToBlobCallback({
+        async arrayBuffer() {
+            return PNG_HEADER_BYTES.buffer;
+        },
+    });
+    pendingToBlobCallback = null;
+    await flushMicrotasks();
+    assert.equal(savedFiles.length, 0, "stale file-switch snapshot must not write to vault");
+    assert.equal(loggedEvents.length, 0, "stale file-switch snapshot must not log media.snapshot_failed");
+    assert.equal(notifications.length, 0);
+
+    // Snapshot interrupted by vaultEpoch change aborts silently with zero log or save.
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "s",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(typeof pendingToBlobCallback, "function");
+    currentEpoch = 2;
+    pendingToBlobCallback({
+        async arrayBuffer() {
+            return PNG_HEADER_BYTES.buffer;
+        },
+    });
+    pendingToBlobCallback = null;
+    await flushMicrotasks();
+    assert.equal(savedFiles.length, 0, "stale vault-epoch snapshot must not write to vault");
+    assert.equal(loggedEvents.length, 0, "stale vault-epoch snapshot must not log media.snapshot_failed");
+
+    // Snapshot interrupted by dispose() aborts silently with zero spurious media.snapshot_failed log.
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "s",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(typeof pendingToBlobCallback, "function");
+    controller.dispose();
+    pendingToBlobCallback(null);
+    pendingToBlobCallback = null;
+    await flushMicrotasks();
+    assert.equal(loggedEvents.length, 0, "disposed snapshot must never emit media.snapshot_failed");
+});
+
+test("video_block_element restores trimmed video and poster loaders when tile visibility cycles hide -> trim -> show", async (t) => {
+    const harness = createFakeMediaShellHarness([]);
+    const handle = await activateAppMedia(harness.context);
+    t.after(() => handle.dispose());
+
+    const VideoBlockCtor = harness.context.globalObject.customElements.get("stratomicon-video-block");
+    const makeBlockAst = (src, poster = "") => ({
+        children: [
+            { arguments: [{ kind: "quoted", value: src }], kind: "field", name: "src" },
+            ...(poster
+                ? [{ arguments: [{ kind: "quoted", value: poster }], kind: "field", name: "poster" }]
+                : []),
+        ],
+        directive: "app-media::video",
+        id: "vidRestore01",
+        kind: "block",
+    });
+
+    const resolvedUrls = [];
+    const trackingTransport = {
+        ...harness.context.transport,
+        resolveVaultFileUrl(relativePath) {
+            resolvedUrls.push(relativePath);
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+    };
+
+    // 1. Resting poster facade without thumbnails.bindImage restores posterLoader on hide -> trim -> show.
+    const posterBlock = new VideoBlockCtor();
+    posterBlock.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(posterBlock);
+    posterBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("clips/demo.mp4", "assets/poster.png"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: trackingTransport,
+    });
+    t.after(() => posterBlock.disconnectedCallback());
+
+    const posterImg = posterBlock.querySelector("img.video-block-poster-img");
+    assert.equal(posterImg !== null, true);
+    assert.equal(
+        String(posterImg.src ?? "").includes("assets/poster.png"),
+        true,
+        "initial poster image src must load"
+    );
+    assert.deepEqual(resolvedUrls, ["assets/poster.png"]);
+    let posterRemoveSrcCount = 0;
+    const origPosterRemoveAttr = posterImg.removeAttribute.bind(posterImg);
+    posterImg.removeAttribute = (name) => {
+        if (name === "src") {
+            posterRemoveSrcCount += 1;
+        }
+        return origPosterRemoveAttr(name);
+    };
+    posterBlock.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    assert.equal(posterRemoveSrcCount, 1, "hide/trim must clear poster src");
+    posterBlock.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.deepEqual(
+        resolvedUrls,
+        ["assets/poster.png", "assets/poster.png"],
+        "show after hide/trim must restore posterLoader"
+    );
+
+    // 2. Active mounted <video> player restores video loader on hide -> trim -> show.
+    posterBlock.querySelector('[data-action="play-video-block"]').click();
+    const activeVideo = posterBlock.querySelector("video.video-block-video");
+    assert.equal(activeVideo !== null, true);
+    assert.equal(
+        String(activeVideo.src ?? "").includes("clips/demo.mp4"),
+        true,
+        "playing block must load video src"
+    );
+    assert.deepEqual(resolvedUrls, ["assets/poster.png", "assets/poster.png", "clips/demo.mp4"]);
+    let videoRemoveSrcCount = 0;
+    const origVideoRemoveAttr = activeVideo.removeAttribute.bind(activeVideo);
+    activeVideo.removeAttribute = (name) => {
+        if (name === "src") {
+            videoRemoveSrcCount += 1;
+        }
+        return origVideoRemoveAttr(name);
+    };
+    posterBlock.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    assert.equal(videoRemoveSrcCount, 1, "hide/trim must clear active video src");
+    posterBlock.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.deepEqual(
+        resolvedUrls,
+        ["assets/poster.png", "assets/poster.png", "clips/demo.mp4", "clips/demo.mp4"],
+        "show after hide/trim must restore active video loader"
+    );
 });

@@ -198,10 +198,41 @@ export function createGraphDataLoader(options) {
             pane.lastRequestedMaxNodes = effectiveMaxNodes;
             pane.lastRequestedDirection = effectiveDirection;
             pane.loadErrorMessage = null;
-            pane.degradedMessage =
-                snapshot.indexStatus === "degraded" || snapshot.indexStatus === "rebuilding"
-                    ? "The search index is degraded. Rebuild the index to refresh graph data."
-                    : null;
+            const isDegradedSnapshot =
+                snapshot.indexStatus === "degraded" || snapshot.indexStatus === "rebuilding";
+            pane.degradedMessage = isDegradedSnapshot
+                ? "The search index is degraded. Rebuild the index to refresh graph data."
+                : null;
+            if (isDegradedSnapshot) {
+                emitGraphLoaderLog(
+                    log,
+                    "warn",
+                    "graph.index_degraded",
+                    {
+                        indexStatus: snapshot.indexStatus,
+                        mode: pane.state.mode,
+                    },
+                    "Search index is degraded while loading graph."
+                );
+            }
+            if (snapshot.truncated === true) {
+                const nodeCount = Array.isArray(snapshot.nodes) ? snapshot.nodes.length : 0;
+                emitGraphLoaderLog(
+                    log,
+                    "warn",
+                    "graph.truncated",
+                    {
+                        maxNodes: effectiveMaxNodes,
+                        mode: pane.state.mode,
+                        nodeCount,
+                        totalEntityCount:
+                            typeof snapshot.totalEntityCount === "number"
+                                ? snapshot.totalEntityCount
+                                : nodeCount,
+                    },
+                    "Graph snapshot was truncated to the configured maxNodes cap."
+                );
+            }
             onRecomputeAndRender(pane, {
                 autoFit: Boolean(refreshOptions.autoFit),
                 preservePositions: refreshOptions.preservePositions !== false,
@@ -223,22 +254,36 @@ export function createGraphDataLoader(options) {
                 pane.degradedMessage =
                     "The search index is degraded or rebuilding. Rebuild the index to load the graph.";
                 pane.loadErrorMessage = null;
+                emitGraphLoaderLog(
+                    log,
+                    "warn",
+                    "graph.index_degraded",
+                    {
+                        code: errorCode,
+                        mode: pane.state.mode,
+                    },
+                    "Graph load failed because the search index is degraded."
+                );
             } else if (errorCode === "not_found" && pane.state.mode === "local") {
                 pane.rawGraph = null;
                 pane.degradedMessage = null;
                 pane.loadErrorMessage =
                     "The centered document is no longer present in the active vault.";
+                emitGraphLoaderLog(log, "warn", "graph.load_failed", {
+                    code: errorCode,
+                    mode: pane.state.mode,
+                });
             } else {
                 pane.degradedMessage = null;
                 pane.loadErrorMessage =
                     typeof error?.message === "string" && error.message.length > 0
                         ? error.message
                         : "Could not load graph data.";
+                emitGraphLoaderLog(log, "warn", "graph.load_failed", {
+                    code: errorCode,
+                    mode: pane.state.mode,
+                });
             }
-            void log?.warn?.("graph.load_failed", {
-                code: errorCode,
-                mode: pane.state.mode,
-            });
             onRecomputeAndRender(pane, { autoFit: false, preservePositions: true });
         }
     };
@@ -328,4 +373,24 @@ export function createGraphDataLoader(options) {
         scheduleRefreshAll,
         syncAfterStateMutation,
     };
+}
+
+/**
+ * Emits a structured graph data loader log entry safely without risking unhandled rejections.
+ * @param {Readonly<PluginLogApi> | null | undefined} log Scoped plugin log API.
+ * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {string} event Event identifier.
+ * @param {Record<string, unknown>} fields Sanitized metadata.
+ * @param {string | null} [message] Optional human summary.
+ */
+function emitGraphLoaderLog(log, level, event, fields, message = null) {
+    const emitter = log?.[level];
+    if (typeof emitter !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(emitter.call(log, event, fields, message)).catch(() => {});
+    } catch {
+        // Isolate diagnostic logging failures from graph rendering.
+    }
 }

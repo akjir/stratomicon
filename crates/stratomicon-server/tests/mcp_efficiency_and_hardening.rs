@@ -417,8 +417,8 @@ mod tests {
 
         // T1-T5: Byte-budget regression guards against MCP token bloat.
         // Compact tools/list covers all 47 MCP tools (including get/list/set_vault_file_tags).
-        // Compact schema resource covers all 11 bundled Core block rules (7 app-docs + app-images::image + app-images::video + app-table::table + app-table::query) and ent-template default_folder/title_pattern fields.
-        // Compact plugins resource covers all 8 bundled Core plugins (app-docs, app-gallery, app-graph, app-images, app-log, app-pdf, app-sync, app-table) including declared/approved clipboard host permissions.
+        // Compact schema resource covers all 11 bundled Core block rules (7 app-docs + app-media::image + app-media::video + app-table::table + app-table::query) and ent-template default_folder/title_pattern fields.
+        // Compact plugins resource covers all 8 bundled Core plugins (app-docs, app-gallery, app-graph, app-log, app-media, app-pdf, app-sync, app-table) including declared/approved clipboard host permissions.
         assert!(
             tools_list_bytes < 24_000,
             "expected compact tools/list (< 24000 bytes), got {tools_list_bytes}"

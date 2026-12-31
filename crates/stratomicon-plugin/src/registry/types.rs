@@ -22,6 +22,7 @@ use crate::package::directory::{
     ConditionalAssetRequest, ConditionalPluginAssetRead, PluginPackageFormat, PluginPackageSource,
 };
 use crate::package::safe_fs::{AssetIntegrityCheck, PackageHashSummary, VerifiedPackageFile};
+use crate::package::whitelist::CorePluginLoadReport;
 use crate::security::{
     PluginCodeAuditability, PluginExecutionModel, PluginIsolationLevel, PluginStatus,
     PluginTrustRequirement, RiskLevel, WasmSandboxLimits,
@@ -214,6 +215,35 @@ pub struct PluginDescriptor {
     pub wasm_enabled: bool,
     /// Effective WebAssembly dependency mode (`none`, `optional`, or `required`).
     pub wasm_mode: WasmMode,
+}
+
+/// Validated Core plugins, load report, and excluded Core IDs staged prior to atomic
+/// replacement in [`crate::registry::PluginRegistry`].
+pub struct PreparedCorePluginsReload {
+    /// Structured Core plugin load and whitelist rejection report.
+    pub(crate) report: CorePluginLoadReport,
+    /// Staged Core plugin entries and excluded Core IDs ready to commit atomically.
+    pub(crate) staged: StagedCorePlugins,
+}
+
+impl PreparedCorePluginsReload {
+    /// Consumes this staged reload and returns its [`CorePluginLoadReport`].
+    #[must_use]
+    pub fn into_report(self) -> CorePluginLoadReport {
+        self.report
+    }
+
+    /// Returns the number of Core plugins staged for activation.
+    #[must_use]
+    pub fn loaded_count(&self) -> usize {
+        self.staged.entries.len()
+    }
+
+    /// Returns the structured Core plugin load and rejection report captured during preparation.
+    #[must_use]
+    pub const fn report(&self) -> &CorePluginLoadReport {
+        &self.report
+    }
 }
 
 /// Self-contained validated WASM invocation handle safe to execute completely off-lock.

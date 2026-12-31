@@ -4,20 +4,19 @@
 //! Disposable `SQLite` v8 image metadata and hierarchical tag indexing, incremental stat-based
 //! fast-path synchronization, and WAL-safe listing/prefix queries.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, DirEntry};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 use stratomicon_library::{
-    fallback_xmp_sidecar_path, is_taggable_media_path, is_valid_relative_path_segment,
-    is_xmp_sidecar_path, normalize_tag, normalize_tag_key, preferred_xmp_sidecar_path,
-    rewrite_relative_path_prefix, tag_ancestor_paths, PathExclusionSet,
+    normalize_tag, normalize_tag_key, rewrite_relative_path_prefix, tag_ancestor_paths,
+    PathExclusionSet,
 };
 
 use crate::error::CoreError;
-use crate::fs_util::{is_symlink_or_reparse_point, FileStatSignature};
+use crate::fs_util::FileStatSignature;
 use crate::index_health::IndexHealthStatus;
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 use crate::storage::file_tags::{
@@ -25,15 +24,11 @@ use crate::storage::file_tags::{
     VaultFileTagFilter, VaultFileTagSummary, VaultFileTagsListing, VaultTagCount,
 };
 
-use super::schema::{wrap_sqlite_error, INDEX_BATCH_SIZE, MAX_VAULT_FILES};
-
-/// Discovered regular vault image file paired with its optional active companion `.xmp` sidecar.
-struct DiscoveredImageEntry {
-    image_abs: PathBuf,
-    image_rel: String,
-    image_stat: FileStatSignature,
-    sidecar: Option<(PathBuf, String, FileStatSignature)>,
-}
+use super::query::folder_prefix_bounds;
+use super::schema::{
+    discover_vault_entries_under, run_bounded_parallel, wrap_sqlite_error, DiscoveredImageEntry,
+    INDEX_BATCH_SIZE,
+};
 
 /// Stored `SQLite` stat fingerprint for one indexed image row used by incremental sync.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,117 +38,22 @@ struct IndexedImageStatRow {
     sidecar_stat: Option<FileStatSignature>,
 }
 
-/// Discovers all non-hidden, non-excluded taggable vault images and associates their active `.xmp`
-/// sidecars (`<image>.<ext>.xmp` preferred, unambiguous `<stem>.xmp` fallback) in one bounded walk.
-fn discover_vault_images_and_sidecars(
+/// Discovers all non-hidden, non-excluded taggable media files and their companion `.xmp` sidecars
+/// beneath `start_directory` using the shared bounded vault discovery helper.
+pub(super) fn discover_vault_images_and_sidecars_under(
     vault_root: &Path,
+    start_directory: &Path,
     exclusions: &PathExclusionSet,
 ) -> Result<Vec<DiscoveredImageEntry>, CoreError> {
-    let mut pending = vec![vault_root.to_path_buf()];
-    let mut images: Vec<(PathBuf, String, FileStatSignature)> = Vec::new();
-    let mut sidecars: HashMap<String, (PathBuf, FileStatSignature)> = HashMap::new();
-
-    while let Some(directory) = pending.pop() {
-        let Ok(read_dir) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry_result in read_dir {
-            let Ok(entry) = entry_result else {
-                continue;
-            };
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if is_symlink_type(file_type) {
-                continue;
-            }
-            let entry_path = entry.path();
-            let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !is_valid_relative_path_segment(&file_name) {
-                continue;
-            }
-            let Ok(relative) = entry_path.strip_prefix(vault_root) else {
-                continue;
-            };
-            let Some(relative_str) = relative.to_str() else {
-                continue;
-            };
-            let normalized = relative_str.replace('\\', "/");
-
-            if file_type.is_dir() {
-                if !exclusions.is_dir_excluded(&normalized) {
-                    pending.push(entry_path);
-                }
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-
-            if is_taggable_media_path(&normalized) {
-                if exclusions.is_file_excluded(&normalized) {
-                    continue;
-                }
-                if images.len() >= MAX_VAULT_FILES {
-                    return Err(CoreError::VaultFileLimitExceeded {
-                        max_files: MAX_VAULT_FILES,
-                    });
-                }
-                if let Some(stat) = regular_entry_stat(&entry) {
-                    images.push((entry_path, normalized, stat));
-                }
-            } else if is_xmp_sidecar_path(&normalized) && !exclusions.is_file_excluded(&normalized)
-            {
-                if let Some(stat) = regular_entry_stat(&entry) {
-                    sidecars.insert(normalized, (entry_path, stat));
-                }
-            }
-        }
-    }
-
-    // Count sibling images per `<folder>/<stem>` to ensure fallback `<stem>.xmp` is unambiguous.
-    let mut stem_counts: HashMap<String, usize> = HashMap::new();
-    for (_, image_rel, _) in &images {
-        if let Some(fallback_rel) = fallback_xmp_sidecar_path(image_rel) {
-            *stem_counts.entry(fallback_rel).or_insert(0) += 1;
-        }
-    }
-
-    images.sort_unstable_by(|left, right| left.1.cmp(&right.1));
-    let mut resolved = Vec::with_capacity(images.len());
-    for (image_abs, image_rel, image_stat) in images {
-        let preferred_rel = preferred_xmp_sidecar_path(&image_rel);
-        let sidecar = if let Some((abs, stat)) = sidecars.get(&preferred_rel) {
-            Some((abs.clone(), preferred_rel, *stat))
-        } else if let Some(fallback_rel) = fallback_xmp_sidecar_path(&image_rel) {
-            if stem_counts.get(&fallback_rel).copied().unwrap_or(0) == 1 {
-                sidecars
-                    .get(&fallback_rel)
-                    .map(|(abs, stat)| (abs.clone(), fallback_rel, *stat))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        resolved.push(DiscoveredImageEntry {
-            image_abs,
-            image_rel,
-            image_stat,
-            sidecar,
-        });
-    }
-    Ok(resolved)
+    let entries = discover_vault_entries_under(vault_root, start_directory, exclusions, true)?;
+    Ok(entries.images)
 }
 
 /// Bulk-rebuilds `vault_file_metadata` and `vault_file_tags` inside an active `SQLite` transaction
-/// using bounded `rayon` parallel extraction chunks.
-pub(super) fn rebuild_vault_file_tags_in_tx(
+/// from pre-discovered media entries using bounded `rayon` parallel extraction chunks.
+pub(super) fn rebuild_vault_file_tags_from_discovered_in_tx(
     transaction: &Transaction<'_>,
-    vault_root: &Path,
-    exclusions: &PathExclusionSet,
+    discovered: &[DiscoveredImageEntry],
 ) -> Result<(), CoreError> {
     transaction
         .execute_batch(
@@ -162,35 +62,30 @@ pub(super) fn rebuild_vault_file_tags_in_tx(
         )
         .map_err(wrap_sqlite_error)?;
 
-    let discovered = discover_vault_images_and_sidecars(vault_root, exclusions)?;
-    insert_extracted_chunks_in_tx(transaction, &discovered)
+    insert_extracted_chunks_in_tx(transaction, discovered)
 }
 
-/// Incrementally synchronizes `vault_file_metadata` and `vault_file_tags` inside `transaction`,
-/// skipping unchanged images via `(file_mtime_ns, file_size_bytes, sidecar_path, sidecar_mtime_ns,
-/// sidecar_size_bytes)` so warm opens perform zero image or XMP file opens.
+/// Incrementally synchronizes `vault_file_metadata` and `vault_file_tags` inside `transaction`
+/// from pre-discovered media entries, requiring `mtime_ns > 0 && size_bytes > 0` for both media
+/// and sidecar stat fast-path matches so zero-sentinel timestamps never skip re-extraction.
 ///
 /// Returns `Ok(true)` when any row changed in `SQLite`.
-pub(super) fn sync_vault_file_tags_in_tx(
+pub(super) fn sync_vault_file_tags_from_discovered_in_tx(
     transaction: &Transaction<'_>,
-    vault_root: &Path,
-    exclusions: &PathExclusionSet,
+    discovered: &[DiscoveredImageEntry],
 ) -> Result<bool, CoreError> {
-    let discovered = discover_vault_images_and_sidecars(vault_root, exclusions)?;
     let existing = load_indexed_image_stats(transaction)?;
 
     let mut live_paths: HashSet<&str> = HashSet::with_capacity(discovered.len());
     let mut to_extract: Vec<&DiscoveredImageEntry> = Vec::new();
     let mut to_delete: Vec<String> = Vec::new();
 
-    for entry in &discovered {
+    for entry in discovered {
         live_paths.insert(entry.image_rel.as_str());
-        let expected_stat = IndexedImageStatRow {
-            file_stat: entry.image_stat,
-            sidecar_path: entry.sidecar.as_ref().map(|(_, rel, _)| rel.clone()),
-            sidecar_stat: entry.sidecar.as_ref().map(|(_, _, stat)| *stat),
-        };
-        if existing.get(&entry.image_rel) != Some(&expected_stat) {
+        let unchanged = existing
+            .get(&entry.image_rel)
+            .is_some_and(|indexed| image_row_matches_fast_path(indexed, entry));
+        if !unchanged {
             if existing.contains_key(&entry.image_rel) {
                 to_delete.push(entry.image_rel.clone());
             }
@@ -409,7 +304,9 @@ pub(super) fn query_vault_file_tags_by_path(
     }))
 }
 
-/// Queries all indexed vault images matching `filter` along with rolled-up hierarchical tag counts.
+/// Queries all indexed vault images matching `filter` along with rolled-up hierarchical tag counts,
+/// pushing `folder_prefix`, `tag_prefix`, and `include_untagged` predicates down into `SQLite`
+/// and aggregating ancestor counts with a reusable per-file scratch `HashSet` (zero path cloning).
 pub(super) fn query_vault_file_tags_listing(
     connection: &Connection,
     filter: &VaultFileTagFilter,
@@ -429,15 +326,14 @@ pub(super) fn query_vault_file_tags_listing(
         }
     };
 
-    let mut meta_stmt = connection
-        .prepare(
-            "SELECT relative_path, sidecar_path, tag_source
-             FROM vault_file_metadata
-             ORDER BY relative_path ASC",
-        )
-        .map_err(wrap_sqlite_error)?;
+    let (meta_sql, meta_params) = build_vault_file_tags_meta_query(
+        normalized_folder.as_deref(),
+        normalized_tag_prefix_key.as_deref(),
+        filter.include_untagged,
+    );
+    let mut meta_stmt = connection.prepare(&meta_sql).map_err(wrap_sqlite_error)?;
     let meta_rows: Vec<(String, Option<String>, FileTagSource)> = meta_stmt
-        .query_map([], |row| {
+        .query_map(params_from_iter(meta_params), |row| {
             let path: String = row.get(0)?;
             let sidecar: Option<String> = row.get(1)?;
             let source_raw: String = row.get(2)?;
@@ -451,17 +347,20 @@ pub(super) fn query_vault_file_tags_listing(
         .collect::<Result<Vec<_>, _>>()
         .map_err(wrap_sqlite_error)?;
 
-    let mut tags_by_path: HashMap<String, Vec<String>> = HashMap::new();
+    if meta_rows.is_empty() {
+        return Ok(VaultFileTagsListing {
+            files: Vec::new(),
+            index_status,
+            tag_counts: Vec::new(),
+        });
+    }
+
+    let mut tags_by_path: HashMap<String, Vec<String>> = HashMap::with_capacity(meta_rows.len());
     {
-        let mut tag_stmt = connection
-            .prepare(
-                "SELECT relative_path, tag_display
-                 FROM vault_file_tags
-                 ORDER BY relative_path ASC, tag_key ASC",
-            )
-            .map_err(wrap_sqlite_error)?;
+        let (tag_sql, tag_params) = build_vault_file_tags_rows_query(normalized_folder.as_deref());
+        let mut tag_stmt = connection.prepare(&tag_sql).map_err(wrap_sqlite_error)?;
         let rows = tag_stmt
-            .query_map([], |row| {
+            .query_map(params_from_iter(tag_params), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(wrap_sqlite_error)?;
@@ -471,44 +370,23 @@ pub(super) fn query_vault_file_tags_listing(
         }
     }
 
-    let mut files = Vec::new();
-    // Roll up deduplicated image paths per lowercase ancestor tag key.
-    let mut rolled_up: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
-    let folder_prefix_slash = normalized_folder
-        .as_ref()
-        .map(|folder| format!("{folder}/"));
+    let mut files = Vec::with_capacity(meta_rows.len());
+    let mut rolled_up: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut seen_ancestors_in_file: HashSet<String> = HashSet::new();
 
     for (relative_path, sidecar_path, source) in meta_rows {
-        if let Some(ref prefix) = folder_prefix_slash {
-            if !relative_path.starts_with(prefix.as_str()) {
-                continue;
-            }
-        }
         let file_tags = tags_by_path.remove(&relative_path).unwrap_or_default();
-        if file_tags.is_empty() && !filter.include_untagged {
-            continue;
-        }
-        if let Some(ref tag_prefix_key) = normalized_tag_prefix_key {
-            let matched = file_tags.iter().any(|tag| {
-                let key = normalize_tag_key(tag);
-                key == *tag_prefix_key
-                    || key
-                        .strip_prefix(tag_prefix_key.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            });
-            if !matched {
-                continue;
-            }
-        }
-
+        seen_ancestors_in_file.clear();
         for tag in &file_tags {
             for ancestor in tag_ancestor_paths(tag) {
                 let ancestor_key = normalize_tag_key(ancestor);
-                rolled_up
-                    .entry(ancestor_key)
-                    .or_insert_with(|| (ancestor.to_owned(), BTreeSet::new()))
-                    .1
-                    .insert(relative_path.clone());
+                if seen_ancestors_in_file.insert(ancestor_key.clone()) {
+                    if let Some((_, count)) = rolled_up.get_mut(&ancestor_key) {
+                        *count = count.saturating_add(1);
+                    } else {
+                        rolled_up.insert(ancestor_key, (ancestor.to_owned(), 1));
+                    }
+                }
             }
         }
 
@@ -522,11 +400,7 @@ pub(super) fn query_vault_file_tags_listing(
 
     let tag_counts = rolled_up
         .into_iter()
-        .map(|(key, (tag, paths))| VaultTagCount {
-            count: paths.len(),
-            key,
-            tag,
-        })
+        .map(|(key, (tag, count))| VaultTagCount { count, key, tag })
         .collect();
 
     Ok(VaultFileTagsListing {
@@ -534,6 +408,111 @@ pub(super) fn query_vault_file_tags_listing(
         index_status,
         tag_counts,
     })
+}
+
+/// Builds the `SQLite` query filtering `vault_file_metadata` by optional folder prefix, tag
+/// prefix, and `include_untagged` predicate so `SQLite` uses range/tag indexes before returning rows.
+fn build_vault_file_tags_meta_query(
+    folder_prefix: Option<&str>,
+    tag_prefix_key: Option<&str>,
+    include_untagged: bool,
+) -> (String, Vec<SqlValue>) {
+    let mut sql = String::from(
+        "SELECT m.relative_path, m.sidecar_path, m.tag_source
+         FROM vault_file_metadata m",
+    );
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params_out: Vec<SqlValue> = Vec::new();
+
+    if let Some(folder) = folder_prefix {
+        let (lower, upper) = folder_prefix_bounds(folder);
+        let p1 = params_out.len() + 1;
+        let p2 = params_out.len() + 2;
+        clauses.push(format!(
+            "m.relative_path >= ?{p1} AND m.relative_path < ?{p2}"
+        ));
+        params_out.push(SqlValue::Text(lower));
+        params_out.push(SqlValue::Text(upper));
+    }
+
+    if let Some(tag_key) = tag_prefix_key {
+        let (lower, upper) = folder_prefix_bounds(tag_key);
+        let p1 = params_out.len() + 1;
+        let p2 = params_out.len() + 2;
+        let p3 = params_out.len() + 3;
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM vault_file_tags t \
+             WHERE t.relative_path = m.relative_path \
+               AND (t.tag_key = ?{p1} OR (t.tag_key >= ?{p2} AND t.tag_key < ?{p3})))"
+        ));
+        params_out.push(SqlValue::Text(tag_key.to_owned()));
+        params_out.push(SqlValue::Text(lower));
+        params_out.push(SqlValue::Text(upper));
+    } else if !include_untagged {
+        clauses.push(
+            "EXISTS (SELECT 1 FROM vault_file_tags t WHERE t.relative_path = m.relative_path)"
+                .to_owned(),
+        );
+    }
+
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY m.relative_path ASC");
+    (sql, params_out)
+}
+
+/// Builds the folder-scoped `vault_file_tags` fetch query matching `folder_prefix` when provided.
+fn build_vault_file_tags_rows_query(folder_prefix: Option<&str>) -> (String, Vec<SqlValue>) {
+    if let Some(folder) = folder_prefix {
+        let (lower, upper) = folder_prefix_bounds(folder);
+        (
+            "SELECT relative_path, tag_display
+             FROM vault_file_tags
+             WHERE relative_path >= ?1 AND relative_path < ?2
+             ORDER BY relative_path ASC, tag_key ASC"
+                .to_owned(),
+            vec![SqlValue::Text(lower), SqlValue::Text(upper)],
+        )
+    } else {
+        (
+            "SELECT relative_path, tag_display
+             FROM vault_file_tags
+             ORDER BY relative_path ASC, tag_key ASC"
+                .to_owned(),
+            Vec::new(),
+        )
+    }
+}
+
+/// Returns `true` when `stat` has strictly positive mtime and size (disallowing zero sentinels).
+const fn is_valid_fast_path_stat(stat: FileStatSignature) -> bool {
+    stat.mtime_ns > 0 && stat.size_bytes > 0
+}
+
+/// Returns `true` when an indexed media row strictly matches `entry` with valid positive stats
+/// for both the media file and any companion `.xmp` sidecar.
+fn image_row_matches_fast_path(
+    indexed: &IndexedImageStatRow,
+    entry: &DiscoveredImageEntry,
+) -> bool {
+    if !is_valid_fast_path_stat(indexed.file_stat) || indexed.file_stat != entry.image_stat {
+        return false;
+    }
+    match (
+        indexed.sidecar_path.as_deref(),
+        indexed.sidecar_stat,
+        entry.sidecar.as_ref(),
+    ) {
+        (None, None, None) => true,
+        (Some(indexed_path), Some(indexed_stat), Some((_, current_path, current_stat))) => {
+            indexed_path == current_path.as_str()
+                && is_valid_fast_path_stat(indexed_stat)
+                && indexed_stat == *current_stat
+        }
+        _ => false,
+    }
 }
 
 /// Resolves the vault image path paired with a vault-relative `.xmp` sidecar using `SQLite`
@@ -628,21 +607,23 @@ fn insert_extracted_ref_chunks_in_tx(
     let mut tag_stmt = prepare_tag_insert(transaction)?;
 
     for chunk in entries.chunks(INDEX_BATCH_SIZE) {
-        let extracted: Vec<PreparedVaultFileTags> = chunk
-            .par_iter()
-            .map(|entry| {
-                let sidecar_ref = entry
-                    .sidecar
-                    .as_ref()
-                    .map(|(abs, rel, stat)| (abs.as_path(), rel.as_str(), *stat));
-                extract_vault_image_tags_from_paths(
-                    &entry.image_abs,
-                    &entry.image_rel,
-                    entry.image_stat,
-                    sidecar_ref,
-                )
-            })
-            .collect();
+        let extracted: Vec<PreparedVaultFileTags> = run_bounded_parallel(|| {
+            chunk
+                .par_iter()
+                .map(|entry| {
+                    let sidecar_ref = entry
+                        .sidecar
+                        .as_ref()
+                        .map(|(abs, rel, stat)| (abs.as_path(), rel.as_str(), *stat));
+                    extract_vault_image_tags_from_paths(
+                        &entry.image_abs,
+                        &entry.image_rel,
+                        entry.image_stat,
+                        sidecar_ref,
+                    )
+                })
+                .collect()
+        });
         for prepared in &extracted {
             insert_single_prepared(&mut meta_stmt, &mut tag_stmt, prepared)?;
         }
@@ -702,28 +683,6 @@ fn insert_single_prepared(
             .map_err(wrap_sqlite_error)?;
     }
     Ok(())
-}
-
-/// Reads non-symlink regular file metadata for a discovered directory entry.
-fn regular_entry_stat(entry: &DirEntry) -> Option<FileStatSignature> {
-    let metadata = entry.metadata().ok()?;
-    if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
-        return None;
-    }
-    Some(FileStatSignature::from_metadata(&metadata))
-}
-
-/// Cross-platform symlink/reparse check on `DirEntry::file_type()`.
-fn is_symlink_type(file_type: fs::FileType) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        file_type.is_symlink() || file_type.is_symlink_dir() || file_type.is_symlink_file()
-    }
-    #[cfg(not(windows))]
-    {
-        file_type.is_symlink()
-    }
 }
 
 /// Ensures `relative_path` is a valid non-empty vault path before executing indexed lookups.

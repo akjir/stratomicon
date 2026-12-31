@@ -343,7 +343,7 @@ mod tests {
         assert!(is_valid_directive_name("NOM"));
         assert!(is_valid_directive_name("_private"));
         assert!(is_valid_directive_name("file-handling"));
-        assert!(is_valid_directive_name("app-images::image"));
+        assert!(is_valid_directive_name("app-media::image"));
         assert!(is_valid_directive_name("acme-ext::item_ref"));
         assert!(is_valid_directive_name("_ns::_priv"));
         assert!(is_valid_directive_name(&"a".repeat(NOM_MAX_DIRECTIVE_LEN)));

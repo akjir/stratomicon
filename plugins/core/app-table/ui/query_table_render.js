@@ -8,6 +8,7 @@
 import { extractQueryCellValue } from "./query_table_model.js";
 import { appendRenderedCellText } from "./table_editor_view.js";
 
+/** @type {Map<string, "accent" | "danger" | "neutral" | "success" | "warn">} */
 const BADGE_TONE_MAP = new Map([
     ["active", "success"],
     ["blocked", "danger"],
@@ -34,6 +35,7 @@ const BADGE_TONE_MAP = new Map([
 ]);
 const BOOLEAN_FALSE_SET = new Set(["0", "false", "no"]);
 const BOOLEAN_TRUE_SET = new Set(["1", "true", "yes"]);
+const MAX_ERROR_CODE_LENGTH = 64;
 
 /**
  * Creates a compact action button that stops click propagation inside the resting block card.
@@ -61,6 +63,161 @@ export function buildQueryActionButton(documentObject, spec) {
         spec.onClick();
     });
     return btn;
+}
+
+/**
+ * Builds a semantic pill badge delegating to `ui.components.createBadge` when available.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
+ * @param {UiBadgeOptions} options Badge configuration.
+ * @returns {HTMLElement}
+ */
+export function buildQueryBadge(documentObject, ui, options) {
+    if (typeof ui?.components?.createBadge === "function") {
+        return ui.components.createBadge(documentObject, options);
+    }
+    const badge = documentObject.createElement("span");
+    const tone = options.tone ?? "neutral";
+    const classes = ["query-table-badge", `query-table-badge-${tone}`];
+    if (options.tabular) {
+        classes.push("skit-tabular");
+    }
+    if (typeof options.className === "string" && options.className.length > 0) {
+        classes.push(options.className);
+    }
+    badge.className = classes.join(" ");
+    badge.textContent = String(options.label ?? "");
+    if (typeof options.title === "string" && options.title.length > 0) {
+        badge.title = options.title;
+    }
+    return badge;
+}
+
+/**
+ * Builds a semantic notice banner delegating to `ui.components.createBanner` when available.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
+ * @param {UiBannerOptions} options Banner configuration.
+ * @returns {HTMLElement}
+ */
+export function buildQueryBanner(documentObject, ui, options) {
+    if (typeof ui?.components?.createBanner === "function") {
+        return ui.components.createBanner(documentObject, options);
+    }
+    const banner = documentObject.createElement("div");
+    banner.setAttribute("role", options.tone === "danger" ? "alert" : "status");
+    const fallbackTone =
+        options.tone === "danger" ? "query-table-notice-error" : "query-table-notice-warn";
+    banner.className =
+        typeof options.className === "string" && options.className.length > 0
+            ? options.className
+            : `query-table-notice ${fallbackTone}`;
+    banner.textContent = String(options.message ?? options.title ?? "");
+    return banner;
+}
+
+/**
+ * Builds a compact empty-state container delegating to `ui.components.createEmptyState` when available.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
+ * @param {{ className?: string, description?: string, title: string }} options Empty-state copy.
+ * @returns {HTMLElement}
+ */
+export function buildQueryEmptyState(documentObject, ui, options) {
+    if (typeof ui?.components?.createEmptyState === "function") {
+        return ui.components.createEmptyState(documentObject, {
+            className: options.className,
+            compact: true,
+            description: options.description,
+            title: options.title,
+        });
+    }
+    const box = documentObject.createElement("div");
+    box.className = options.className ?? "query-table-empty";
+    box.textContent = options.title;
+    return box;
+}
+
+/**
+ * Builds the compact quick-filter search control delegating to `ui.components.createSearchInput`
+ * (`size: "sm"`) when available while preserving `.query-table-filter-input` and `nomPlainInput`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
+ * @param {{
+ *   ariaLabel: string,
+ *   onInput: (value: string) => void,
+ *   placeholder?: string,
+ *   signal?: AbortSignal,
+ *   value: string,
+ * }} options Search input bindings.
+ * @returns {{ dispose: () => void, input: HTMLInputElement, root: HTMLElement, setValue: (nextValue: string) => void }}
+ */
+export function buildQuerySearchInput(documentObject, ui, options) {
+    if (typeof ui?.components?.createSearchInput === "function") {
+        const handle = ui.components.createSearchInput(documentObject, {
+            ariaLabel: options.ariaLabel,
+            className: "query-table-filter",
+            onInput: (value) => options.onInput(value),
+            placeholder: options.placeholder ?? "Filter...",
+            signal: options.signal,
+            size: "sm",
+            value: options.value,
+        });
+        handle.input.classList.add("query-table-filter-input");
+        handle.input.dataset.nomPlainInput = "true";
+        return {
+            dispose: handle.dispose,
+            input: handle.input,
+            root: handle.root,
+            setValue: handle.setValue,
+        };
+    }
+    const input = documentObject.createElement("input");
+    input.type = "search";
+    input.className = "text-input query-table-filter-input";
+    input.dataset.nomPlainInput = "true";
+    input.placeholder = options.placeholder ?? "Filter...";
+    input.setAttribute("aria-label", options.ariaLabel);
+    input.value = options.value;
+    const onInput = () => options.onInput(input.value);
+    input.addEventListener("input", onInput);
+    return {
+        dispose() {
+            input.removeEventListener("input", onInput);
+        },
+        input,
+        root: input,
+        setValue(nextValue) {
+            input.value = nextValue;
+        },
+    };
+}
+
+/**
+ * Extracts a bounded, sanitized error code token safe for structured plugin logs.
+ * @param {unknown} error Caught error.
+ * @returns {string}
+ */
+export function extractQueryErrorCode(error) {
+    if (error && typeof error === "object") {
+        const record = /** @type {Record<string, unknown>} */ (error);
+        if (typeof record.code === "string") {
+            const cleaned = record.code.trim().replace(/[^A-Za-z0-9_.:-]/g, "_");
+            if (cleaned.length > 0) {
+                return cleaned.slice(0, MAX_ERROR_CODE_LENGTH);
+            }
+        }
+        if (typeof record.status === "number" && Number.isSafeInteger(record.status)) {
+            return `http_${record.status}`;
+        }
+        if (typeof record.name === "string") {
+            const cleanedName = record.name.trim().replace(/[^A-Za-z0-9_.:-]/g, "_");
+            if (cleanedName.length > 0 && cleanedName !== "Error") {
+                return cleanedName.slice(0, MAX_ERROR_CODE_LENGTH);
+            }
+        }
+    }
+    return "unknown_error";
 }
 
 /**
@@ -163,8 +320,9 @@ export function matchesQuickFilter(hit, columns, needle, nom) {
  * @param {QueryResultItem} hit Row hit item.
  * @param {import("./query_table_model.js").QueryTableColumn} column Column spec.
  * @param {{ blockId: string | null, entityId: string } | null} navTarget Enclosing hit navigation target.
+ * @param {Readonly<StratomiconUiApi> | null} [ui] Optional UI kit namespace.
  */
-export function renderQueryCell(documentObject, nom, td, hit, column, navTarget) {
+export function renderQueryCell(documentObject, nom, td, hit, column, navTarget, ui = null) {
     const extracted = extractQueryCellValue(hit, column);
     if (extracted.rawValues.length === 0 || extracted.text.length === 0) {
         const empty = documentObject.createElement("span");
@@ -201,11 +359,14 @@ export function renderQueryCell(documentObject, nom, td, hit, column, navTarget)
             if (trimmed.length === 0) {
                 continue;
             }
-            const pill = documentObject.createElement("span");
             const tone = BADGE_TONE_MAP.get(trimmed.toLowerCase().replace(/\s+/g, "_")) ?? "neutral";
-            pill.className = `query-table-badge query-table-badge-${tone}`;
-            pill.textContent = trimmed;
-            wrap.appendChild(pill);
+            wrap.appendChild(
+                buildQueryBadge(documentObject, ui, {
+                    className: "query-table-badge",
+                    label: trimmed,
+                    tone,
+                })
+            );
         }
         td.appendChild(wrap);
         return;
@@ -213,17 +374,27 @@ export function renderQueryCell(documentObject, nom, td, hit, column, navTarget)
 
     if (column.renderer === "boolean") {
         const lower = extracted.rawValues[0].trim().toLowerCase();
-        const pill = documentObject.createElement("span");
         if (BOOLEAN_TRUE_SET.has(lower)) {
-            pill.className = "query-table-badge query-table-badge-success";
-            pill.textContent = "Yes";
+            td.appendChild(
+                buildQueryBadge(documentObject, ui, {
+                    className: "query-table-badge",
+                    label: "Yes",
+                    tone: "success",
+                })
+            );
         } else if (BOOLEAN_FALSE_SET.has(lower)) {
-            pill.className = "query-table-badge query-table-badge-neutral";
-            pill.textContent = "No";
+            td.appendChild(
+                buildQueryBadge(documentObject, ui, {
+                    className: "query-table-badge",
+                    label: "No",
+                    tone: "neutral",
+                })
+            );
         } else {
-            pill.textContent = extracted.text;
+            const span = documentObject.createElement("span");
+            span.textContent = extracted.text;
+            td.appendChild(span);
         }
-        td.appendChild(pill);
         return;
     }
 

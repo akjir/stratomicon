@@ -32,8 +32,12 @@ impl CoreBridge {
         request_dto: ConfigureWebDavSyncRequestDto,
     ) -> Result<WebDavSyncConfigDto, CoreBridgeError> {
         let request = ConfigureWebDavSyncRequest::from(request_dto);
-        self.mutate_core("configure_webdav_sync", |api| {
-            api.configure_webdav_sync(&request)
+        let prepared = self.mutate_core("configure_webdav_sync.prepare", |api| {
+            api.prepare_configure_webdav_sync(&request)
+        })?;
+        let outcome = prepared.execute_off_lock();
+        self.mutate_core("configure_webdav_sync.finish", |api| {
+            api.finish_configure_webdav_sync(outcome)
         })
         .map(WebDavSyncConfigDto::from)
     }
@@ -73,8 +77,12 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open.
     pub fn get_webdav_sync_config(&self) -> Result<WebDavSyncConfigDto, CoreBridgeError> {
-        self.read_core("get_webdav_sync_config", CoreApi::get_webdav_sync_config)
-            .map(WebDavSyncConfigDto::from)
+        let prepared = self.read_core(
+            "get_webdav_sync_config",
+            CoreApi::prepare_get_webdav_sync_config,
+        )?;
+        let snapshot = prepared.execute_off_lock();
+        Ok(WebDavSyncConfigDto::from(snapshot))
     }
 
     /// Lists all unresolved persistent synchronization conflicts in `.stratomicon/sync/conflicts.json`.
@@ -162,8 +170,12 @@ impl CoreBridge {
         request_dto: TestWebDavConnectionRequestDto,
     ) -> Result<WebDavConnectionTestResultDto, CoreBridgeError> {
         let request = TestWebDavConnectionRequest::from(request_dto);
-        let remote = self.mutate_core("test_webdav_connection", |api| {
-            api.prepare_webdav_connection_test(&request)
+        let prepared = self.read_core("test_webdav_connection.prepare", |api| {
+            api.prepare_webdav_connection_test_off_lock(&request)
+        })?;
+        let resolved = prepared.execute_off_lock()?;
+        let remote = self.mutate_core("test_webdav_connection.finish", |api| {
+            api.finish_webdav_connection_test_prepare(resolved)
         })?;
         let result = remote.test_connection();
         for retry in remote.take_retry_diagnostics() {

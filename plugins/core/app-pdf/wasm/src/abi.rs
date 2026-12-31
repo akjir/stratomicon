@@ -27,7 +27,7 @@ const OK_RESPONSE_PREFIX: &str = "{\"ok\":true,\"data\":";
 const OK_RESPONSE_SUFFIX: &str = ",\"error\":null}";
 
 /// Static JSON payload returned by `stratomicon_plugin_info` (`ABI v2`).
-const PLUGIN_INFO_JSON: &str = r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.12.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;
+const PLUGIN_INFO_JSON: &str = r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.13.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "stratomicon_host")]

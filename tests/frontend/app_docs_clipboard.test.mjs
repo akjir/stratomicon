@@ -13,7 +13,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { buildContextMenuActions } from "../../plugins/core/app-docs/ui/app_docs_registrations.js";
-import { registerAppDocsClipboardActions } from "../../plugins/core/app-docs/ui/clipboard_actions.js";
+import {
+    insertBlocksIntoPane,
+    registerAppDocsClipboardActions,
+    registerAppDocsWindowClipboardTarget,
+} from "../../plugins/core/app-docs/ui/clipboard_actions.js";
 import { copyFolderToFolder } from "../../plugins/core/app-docs/ui/file_actions.js";
 import {
     CORE_DESIGN_ENTITY_ID,
@@ -632,4 +636,340 @@ test("copyFolderToFolder allocates collision-free '<name> Copy' suffix from stat
         { sourceRelativePath: "projects/alpha", targetRelativePath: "projects/alpha Copy 2" },
         { sourceRelativePath: "implicit", targetRelativePath: "implicit Copy 2" },
     ]);
+});
+
+test("registerAppDocsWindowClipboardTarget dispatches copied vault media in Edit mode to highest-priority nom-editor paste action while keeping Display mode and cut fallback on folder paste", async () => {
+    const pastedFiles = [];
+    const insertedBlocks = [];
+    const resolvedSurfaces = [];
+
+    let registeredTarget = null;
+    const pane = /** @type {any} */ ({
+        activeDetail: {
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [],
+                    directive: "document",
+                    fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                    id: WELCOME_ENTITY_ID,
+                    modified: "2026-12-30T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
+            },
+            relativePath: "notes/Draft.nom",
+            revision: "rev-1",
+        },
+        activeVaultFile: null,
+        editMode: true,
+        inlineTarget: null,
+        paneId: "win-media-paste",
+        rawMode: false,
+        windowShell: {
+            registerClipboardTarget(config) {
+                registeredTarget = config;
+                return () => {};
+            },
+        },
+    });
+
+    let capturedPasteMenu = [];
+    const runtime = /** @type {any} */ ({
+        disposed: false,
+        filesApi: {
+            async copyVaultFile(sourceRelativePath, targetRelativePath) {
+                pastedFiles.push({ kind: "copy", sourceRelativePath, targetRelativePath });
+                return { relativePath: targetRelativePath };
+            },
+            async moveVaultFile(sourceRelativePath, targetRelativePath) {
+                pastedFiles.push({ kind: "move", sourceRelativePath, targetRelativePath });
+                return { relativePath: targetRelativePath };
+            },
+        },
+        getPane: () => pane,
+        shell: {
+            clipboard: {
+                resolvePasteMenuSync(surfaceContext) {
+                    resolvedSurfaces.push({
+                        folderPath: surfaceContext.folderPath,
+                        hasInsertBlocks: typeof surfaceContext.insertBlocks === "function",
+                        surface: surfaceContext.surface,
+                    });
+                    return capturedPasteMenu.map((item) => ({
+                        ...item,
+                        run: () => item.run(surfaceContext),
+                    }));
+                },
+            },
+        },
+        state: {
+            activeSchema: {
+                blockRules: [
+                    {
+                        appliesTo: { kind: "wildcard" },
+                        directive: "app-media::image",
+                        fields: [
+                            { fixedArgs: [{ primitiveType: "string" }], name: "src" },
+                            {
+                                fixedArgs: [{ enumValues: ["left", "center", "right"], primitiveType: "enum" }],
+                                name: "align",
+                            },
+                        ],
+                    },
+                    {
+                        appliesTo: { kind: "wildcard" },
+                        directive: "app-media::video",
+                        fields: [
+                            { fixedArgs: [{ primitiveType: "string" }], name: "src" },
+                            { fixedArgs: [{ primitiveType: "bool" }], name: "loop" },
+                            { fixedArgs: [{ primitiveType: "float" }], name: "start" },
+                        ],
+                    },
+                ],
+                entityRules: [
+                    {
+                        allowBlocks: ["app-media::image", "app-media::video"],
+                        blocksMode: "open",
+                        directive: "document",
+                    },
+                ],
+            },
+            allEntities: [],
+            vaultFiles: [{ relativePath: "assets/clip.mp4" }, { relativePath: "assets/photo.png" }],
+            vaultFolders: ["assets", "notes"],
+            vaultGeneration: 1,
+        },
+    });
+    const controllers = /** @type {any} */ ({
+        explorer: {
+            async copyFileToFolder(sourceRelativePath, targetFolder) {
+                const name = sourceRelativePath.split("/").pop();
+                const targetRelativePath = targetFolder ? `${targetFolder}/${name}` : name;
+                pastedFiles.push({ kind: "copy", sourceRelativePath, targetRelativePath });
+                return true;
+            },
+            async moveFileToFolder(sourceRelativePath, targetFolder) {
+                const name = sourceRelativePath.split("/").pop();
+                const targetRelativePath = targetFolder ? `${targetFolder}/${name}` : name;
+                pastedFiles.push({ kind: "move", sourceRelativePath, targetRelativePath });
+                return true;
+            },
+        },
+        inline: {
+            async commitInlineEdit() {
+                return true;
+            },
+        },
+        save: {
+            async refreshCatalogAndStats() {},
+            async saveStructuredEntity(filePayload) {
+                insertedBlocks.push(JSON.parse(JSON.stringify(filePayload.entity.blocks)));
+                pane.activeDetail.file = JSON.parse(JSON.stringify(filePayload));
+                return true;
+            },
+            setNotice() {},
+        },
+    });
+
+    registerAppDocsWindowClipboardTarget(runtime, controllers, pane);
+    assert.equal(Boolean(registeredTarget), true, "window clipboard target must register");
+
+    // 1. Edit mode + copied vault image -> dispatches highest-priority insert-image-block action (not folder copy).
+    capturedPasteMenu = [
+        {
+            actionId: "app-media:insert-image-block",
+            label: "Insert image block",
+            priority: 40,
+            run: async (surfaceContext) => {
+                await surfaceContext.insertBlocks([
+                    {
+                        directive: "app-media::image",
+                        fields: { align: "center", src: "assets/photo.png" },
+                    },
+                ]);
+                return { accepted: true, consumeCut: false, effect: "copy" };
+            },
+        },
+    ];
+    const imagePasteResult = await registeredTarget.onPaste({
+        dataByType: {
+            "stratomicon/vault-files": { entries: [{ isDir: false, relativePath: "assets/photo.png" }] },
+        },
+        effect: "copy",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(imagePasteResult.accepted, true);
+    assert.equal(pastedFiles.length, 0, "Edit-mode media copy paste must not duplicate vault file");
+    assert.equal(insertedBlocks.length, 1);
+    assert.equal(insertedBlocks[0][0].directive, "app-media::image");
+    assert.deepEqual(resolvedSurfaces[0], {
+        folderPath: "notes",
+        hasInsertBlocks: true,
+        surface: "nom-editor",
+    });
+
+    // 2. Edit mode + copied vault video -> dispatches insert-video-block and encodes bare bool/number fields.
+    capturedPasteMenu = [
+        {
+            actionId: "app-media:insert-video-block",
+            label: "Insert video block",
+            priority: 40,
+            run: async (surfaceContext) => {
+                await surfaceContext.insertBlocks([
+                    {
+                        directive: "app-media::video",
+                        fields: { loop: true, src: "assets/clip.mp4", start: 15 },
+                    },
+                ]);
+                return { accepted: true, consumeCut: false, effect: "copy" };
+            },
+        },
+    ];
+    const videoPasteResult = await registeredTarget.onPaste({
+        dataByType: {
+            "stratomicon/vault-files": { entries: [{ isDir: false, relativePath: "assets/clip.mp4" }] },
+        },
+        effect: "copy",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(videoPasteResult.accepted, true);
+    assert.equal(pastedFiles.length, 0, "Edit-mode video copy paste must not duplicate vault file");
+    const lastVideoBlock = insertedBlocks.at(-1).at(-1);
+    assert.equal(lastVideoBlock.directive, "app-media::video");
+    assert.deepEqual(
+        lastVideoBlock.children.map((field) => [field.name, field.arguments[0]]),
+        [
+            ["loop", { kind: "bare", value: "true" }],
+            ["src", { kind: "quoted", value: "assets/clip.mp4" }],
+            ["start", { kind: "bare", value: "15" }],
+        ]
+    );
+
+    // 3. Cut media file (`effect: "cut"`) falls back to folder move instead of inserting a block.
+    const cutResult = await registeredTarget.onPaste({
+        dataByType: {
+            "stratomicon/vault-files": { entries: [{ isDir: false, relativePath: "assets/photo.png" }] },
+        },
+        effect: "cut",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(cutResult.accepted, true);
+    assert.equal(pastedFiles.length, 1);
+    assert.equal(pastedFiles[0].kind, "move");
+    assert.equal(pastedFiles[0].targetRelativePath, "notes/photo.png");
+
+    // 4. Display mode (`editMode: false`) falls back to folder copy.
+    pane.editMode = false;
+    const displayPasteResult = await registeredTarget.onPaste({
+        dataByType: {
+            "stratomicon/vault-files": { entries: [{ isDir: false, relativePath: "assets/clip.mp4" }] },
+        },
+        effect: "copy",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(displayPasteResult.accepted, true);
+    assert.equal(pastedFiles.length, 2);
+    assert.equal(pastedFiles[1].kind, "copy");
+    assert.equal(pastedFiles[1].targetRelativePath, "notes/clip.mp4");
+});
+
+test("insertBlocksIntoPane encodes booleans, finite numbers, and schema enums as bare tokens while skipping non-finite numbers and quoting strings", async () => {
+    const savedFiles = [];
+    const pane = /** @type {any} */ ({
+        activeDetail: {
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [],
+                    directive: "document",
+                    fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                    id: WELCOME_ENTITY_ID,
+                    modified: "2026-12-30T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
+            },
+            relativePath: "Welcome.nom",
+            revision: "rev-1",
+        },
+        editMode: true,
+        inlineTarget: null,
+        paneId: "win-ast",
+        rawMode: false,
+    });
+    const runtime = /** @type {any} */ ({
+        disposed: false,
+        getPane: () => pane,
+        state: {
+            activeSchema: {
+                blockRules: [
+                    {
+                        appliesTo: { kind: "wildcard" },
+                        directive: "app-media::video",
+                        fields: [
+                            { fixedArgs: [{ primitiveType: "string" }], name: "src" },
+                            { fixedArgs: [{ primitiveType: "string" }], name: "caption" },
+                            { fixedArgs: [{ primitiveType: "bool" }], name: "loop" },
+                            { fixedArgs: [{ primitiveType: "bool" }], name: "muted" },
+                            { fixedArgs: [{ primitiveType: "float" }], name: "start" },
+                            { fixedArgs: [{ primitiveType: "float" }], name: "end" },
+                            { fixedArgs: [{ primitiveType: "float" }], name: "bad_nan" },
+                            { fixedArgs: [{ primitiveType: "float" }], name: "bad_inf" },
+                            {
+                                fixedArgs: [{ enumValues: ["left", "center", "right"], primitiveType: "enum" }],
+                                name: "align",
+                            },
+                        ],
+                    },
+                ],
+                entityRules: [
+                    {
+                        allowBlocks: ["app-media::video"],
+                        blocksMode: "open",
+                        directive: "document",
+                    },
+                ],
+            },
+            vaultGeneration: 1,
+        },
+    });
+    const controllers = /** @type {any} */ ({
+        inline: { async commitInlineEdit() { return true; } },
+        save: {
+            async saveStructuredEntity(filePayload) {
+                savedFiles.push(JSON.parse(JSON.stringify(filePayload)));
+                return true;
+            },
+            setNotice() {},
+        },
+    });
+
+    const ok = await insertBlocksIntoPane(runtime, controllers, "win-ast", [
+        {
+            directive: "app-media::video",
+            fields: {
+                align: "center",
+                bad_inf: Number.POSITIVE_INFINITY,
+                bad_nan: Number.NaN,
+                caption: "Demo reel",
+                end: 42.5,
+                loop: true,
+                muted: false,
+                src: "media/demo.mp4",
+                start: 15,
+            },
+        },
+    ]);
+    assert.equal(ok, true);
+    assert.equal(savedFiles.length, 1);
+    const block = savedFiles[0].entity.blocks[0];
+    const encoded = new Map(block.children.map((field) => [field.name, field.arguments[0]]));
+    assert.deepEqual(encoded.get("loop"), { kind: "bare", value: "true" });
+    assert.deepEqual(encoded.get("muted"), { kind: "bare", value: "false" });
+    assert.deepEqual(encoded.get("start"), { kind: "bare", value: "15" });
+    assert.deepEqual(encoded.get("end"), { kind: "bare", value: "42.5" });
+    assert.deepEqual(encoded.get("align"), { kind: "bare", value: "center" });
+    assert.deepEqual(encoded.get("src"), { kind: "quoted", value: "media/demo.mp4" });
+    assert.deepEqual(encoded.get("caption"), { kind: "quoted", value: "Demo reel" });
+    assert.equal(encoded.has("bad_nan"), false, "NaN must be omitted instead of emitting invalid bare token");
+    assert.equal(encoded.has("bad_inf"), false, "Infinity must be omitted instead of emitting invalid bare token");
 });

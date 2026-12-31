@@ -36,6 +36,7 @@ use super::types::OsThumbnailOutcome;
 #[cfg(target_os = "windows")]
 use super::types::{
     OsThumbnailRequest, THUMBNAIL_JOB_TIMEOUT_SECS, THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
+    VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS,
 };
 
 /// Maximum sanitized detail bytes retained from a Windows worker error reply.
@@ -324,9 +325,19 @@ impl OsThumbnailBackend for WindowsOsThumbnailBackend {
             });
         }
 
+        let job_timeout_secs = if request
+            .mime_type
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("video/")
+        {
+            VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS
+        } else {
+            THUMBNAIL_JOB_TIMEOUT_SECS
+        };
         let raw_line = match active
             .stdout_rx
-            .recv_timeout(Duration::from_secs(THUMBNAIL_JOB_TIMEOUT_SECS))
+            .recv_timeout(Duration::from_secs(job_timeout_secs))
         {
             Ok(line) => {
                 active.last_used = Instant::now();

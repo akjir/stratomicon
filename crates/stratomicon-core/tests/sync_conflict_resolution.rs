@@ -34,6 +34,16 @@ mod tests {
     };
     use stratomicon_plugin::ConflictResolutionPolicy;
 
+    const NON_DOC_CORE_PLUGINS: [&str; 7] = [
+        "app-gallery",
+        "app-graph",
+        "app-log",
+        "app-media",
+        "app-pdf",
+        "app-sync",
+        "app-table",
+    ];
+
     static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn repo_core_plugins_dir() -> PathBuf {
@@ -153,6 +163,7 @@ mod tests {
             .add_device(
                 DeviceConfig::new("device-a")
                     .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS)
                     .with_sync_config(strict_config),
             )
             .expect("add device-a");
@@ -160,6 +171,7 @@ mod tests {
             .add_device(
                 DeviceConfig::new("device-b")
                     .with_core_plugins_dir(&plugins_dir)
+                    .with_excluded_core_plugins(NON_DOC_CORE_PLUGINS)
                     .with_sync_config(strict_config),
             )
             .expect("add device-b");

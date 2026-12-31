@@ -26,8 +26,8 @@ import {
     parseTagInputList,
     suggestHierarchicalTags,
 } from "../../plugins/core/app-gallery/ui/gallery_tags_model.js";
-import { activate as activateAppImages } from "../../plugins/core/app-images/ui/app-images.js";
-import { normalizeInspectorTagInput } from "../../plugins/core/app-images/ui/image_inspector_drawer.js";
+import { activate as activateAppMedia } from "../../plugins/core/app-media/ui/app-media.js";
+import { normalizeInspectorTagInput } from "../../plugins/core/app-media/ui/media_inspector_drawer.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 async function flushMicrotasks() {
@@ -404,7 +404,7 @@ test("app-gallery hides paired .xmp sidecars, filters by hierarchical tag tree/U
     assert.equal(batchCalls.length, 1);
 });
 
-test("app-images collapsible Right Inspector edits vault tags live, handles core:file-tags:updated, and renders system files read-only", async (t) => {
+test("app-media collapsible Right Inspector edits vault tags live, handles core:file-tags:updated, and renders system files read-only", async (t) => {
     const documentObject = createMockDocument();
     const listeners = new Map();
     const emitShellEvent = (topic, payload) => {
@@ -489,7 +489,7 @@ test("app-images collapsible Right Inspector edits vault tags live, handles core
         },
     };
 
-    const pluginHandle = await activateAppImages(context);
+    const pluginHandle = await activateAppMedia(context);
     t.after(() => pluginHandle.dispose());
 
     const windowShell = createWindowShellMock(documentObject);
@@ -514,7 +514,7 @@ test("app-images collapsible Right Inspector edits vault tags live, handles core
         "XMP sidecar"
     );
     assert.equal(
-        inspectorContainer.querySelectorAll(".app-images-inspector-chip").length,
+        inspectorContainer.querySelectorAll(".app-media-inspector-chip").length,
         1
     );
 
@@ -530,7 +530,7 @@ test("app-images collapsible Right Inspector edits vault tags live, handles core
     assert.equal(savedTagCalls.length, 1);
     assert.deepEqual(savedTagCalls[0].tags, ["Trips/Japan", "Architecture/Temples"]);
     assert.equal(
-        inspectorContainer.querySelectorAll(".app-images-inspector-chip").length,
+        inspectorContainer.querySelectorAll(".app-media-inspector-chip").length,
         2
     );
 
@@ -552,7 +552,7 @@ test("app-images collapsible Right Inspector edits vault tags live, handles core
         "Embedded XMP"
     );
     assert.equal(
-        inspectorContainer.querySelectorAll(".app-images-inspector-chip").length,
+        inspectorContainer.querySelectorAll(".app-media-inspector-chip").length,
         1
     );
 
@@ -664,7 +664,7 @@ test("Settings -> File handling renders Image tag storage section and persists c
     );
 });
 
-test("Image viewer Inspector displays video duration and edits hierarchical XMP tags on vault videos while Gallery ignores video-only tags", async (t) => {
+test("Media viewer Inspector displays video duration and edits hierarchical XMP tags on vault videos while unified Gallery includes video tags", async (t) => {
     const documentObject = createMockDocument();
     const savedTagCalls = [];
     let currentVideoDetail = {
@@ -689,7 +689,7 @@ test("Image viewer Inspector displays video duration and edits hierarchical XMP 
             return () => {};
         },
     };
-    const pluginHandle = await activateAppImages({
+    const pluginHandle = await activateAppMedia({
         documentObject,
         files: {
             async getVaultFileTags() {
@@ -861,7 +861,7 @@ test("Image viewer Inspector displays video duration and edits hierarchical XMP 
     assert.equal(foldersDrawer.textContent.includes("Photos"), true);
     assert.equal(
         foldersDrawer.textContent.includes("VideoOnly"),
-        false,
-        "Gallery tag sidebar must exclude tags belonging exclusively to vault videos"
+        true,
+        "Unified Media Gallery tag sidebar must include hierarchical XMP tags on vault videos"
     );
 });

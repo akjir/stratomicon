@@ -103,7 +103,7 @@
   <g transform="translate(902, 96)">
     <rect x="0" y="0" width="270" height="206" rx="8" class="tier-core" />
     <text x="14" y="24" class="title-sm">D. Verified Core Plugin</text>
-    <text x="14" y="42" class="mono">app-docs / images / gallery / pdf / sync / log</text>
+    <text x="14" y="42" class="mono">app-docs / media / gallery / pdf / sync / log</text>
     <line x1="14" y1="52" x2="256" y2="52" stroke="#2c4360" />
     <text x="14" y="72" class="label-md">Compile-time SHA-256 Whitelist</text>
     <text x="14" y="92" class="label-muted">• Runs in Shell realm for zero-</text>
@@ -154,8 +154,8 @@
   <!-- Abstraction Box 3: context.ui -->
   <rect x="608" y="398" width="268" height="140" rx="7" class="api-card" />
   <text x="622" y="418" class="title-sm">context.ui (stratomicon-ui)</text>
-  <text x="622" y="438" class="mono">• components (19 .skit-* UI)</text>
-  <text x="622" y="455" class="mono">• theme (28 Tier 2 tokens)</text>
+  <text x="622" y="438" class="mono">• components (25 .skit-* UI)</text>
+  <text x="622" y="455" class="mono">• theme (30 Tier 2 tokens)</text>
   <text x="622" y="472" class="mono">• dom (safe builders, SVG)</text>
   <text x="622" y="489" class="mono">• overlays (confirm/prompt)</text>
   <text x="622" y="506" class="mono">• selection / pointerDrag</text>
@@ -212,7 +212,7 @@
   <rect x="898" y="644" width="274" height="144" rx="8" class="tier-decl" />
   <text x="912" y="668" class="title-sm">Vault &amp; Local Persistence</text>
   <text x="912" y="688" class="label-muted">• .nom files (Sole Source of Truth)</text>
-  <text x="912" y="706" class="label-muted">• SQLite v7 (Disposable cache)</text>
+  <text x="912" y="706" class="label-muted">• SQLite v8 (Disposable cache)</text>
   <text x="912" y="724" class="label-muted">• Settings: JSON local + .nom sync</text>
   <text x="912" y="742" class="label-muted">• workspace_state.json (v2 flat)</text>
   <text x="912" y="766" class="mono-green">Zero plugin direct disk access</text>

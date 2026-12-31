@@ -13,7 +13,9 @@
 /**
  * @typedef {{
  *   dispose: () => void,
+ *   ownerDocument: Document | null,
  *   restoreIfTrimmed: () => void,
+ *   restoreOnVisibilityChange: () => void,
  *   thumbnailPool: Readonly<PluginThumbnailPool> | null,
  *   trimMemory: () => void,
  * }} ManagedGalleryEntry
@@ -309,6 +311,13 @@ export function createManagedGalleryLoader(options) {
         load(currentRelativePath, { cacheBustToken: lastCacheBustToken });
     };
 
+    const restoreOnVisibilityChange = () => {
+        if (imageElement.isConnected === false || imageElement.hidden === true) {
+            return;
+        }
+        restoreIfTrimmed();
+    };
+
     const dispose = () => {
         if (disposed) {
             return;
@@ -327,7 +336,9 @@ export function createManagedGalleryLoader(options) {
     /** @type {ManagedGalleryEntry} */
     const entry = {
         dispose,
+        ownerDocument,
         restoreIfTrimmed,
+        restoreOnVisibilityChange,
         thumbnailPool,
         trimMemory,
     };
@@ -437,7 +448,9 @@ function retainVisibilityListener(documentObject) {
     const handleVisibilityChange = () => {
         if (documentObject.visibilityState === "visible") {
             for (const entry of [...ACTIVE_GALLERY_LOADERS]) {
-                entry.restoreIfTrimmed();
+                if (entry.ownerDocument === documentObject) {
+                    entry.restoreOnVisibilityChange();
+                }
             }
         }
     };

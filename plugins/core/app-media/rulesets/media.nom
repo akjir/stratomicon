@@ -3,11 +3,11 @@ NOM 1.0.0
 ruleset 6iMgRs0100 2026-12-27T00:00:00Z {
     ruleset_spec 0.5.0
     version 0.1.0
-    namespace app-images
-    description "Optional core image and video embed block schemas provided by app-images."
+    namespace app-media
+    description "Optional core image and video embed block schemas provided by app-media."
 
     block_rule blk-image 2026-12-27T00:00:00Z {
-        directive app-images::image
+        directive app-media::image
         applies_to *
         description "Embedded vault image block."
         sub_blocks closed
@@ -74,7 +74,7 @@ ruleset 6iMgRs0100 2026-12-27T00:00:00Z {
     }
 
     block_rule blk-video 2026-12-30T00:00:00Z {
-        directive app-images::video
+        directive app-media::video
         applies_to *
         description "Embedded vault video block."
         sub_blocks closed
@@ -145,6 +145,33 @@ ruleset 6iMgRs0100 2026-12-27T00:00:00Z {
             arg 1 {
                 type bool
                 default false
+            }
+        }
+        field poster {
+            name poster
+            cardinality 0 1
+            description "Optional vault-relative poster image path."
+            arg 1 {
+                type string
+                length 0 512
+            }
+        }
+        field start {
+            name start
+            cardinality 0 1
+            description "Optional playback start offset in seconds."
+            arg 1 {
+                type float
+                range 0 86400
+            }
+        }
+        field end {
+            name end
+            cardinality 0 1
+            description "Optional playback end offset in seconds."
+            arg 1 {
+                type float
+                range 0 86400
             }
         }
     }

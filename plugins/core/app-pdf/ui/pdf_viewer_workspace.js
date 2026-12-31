@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Multi-window `app-pdf:viewer` Tile Window controller mirroring `app-images:viewer`:
+ * Multi-window `app-pdf:viewer` Tile Window controller mirroring `app-media:viewer`:
  * dedicated multi-window PDF viewer (no Ribbon icon) with Right `WindowShell` drawers for
  * `Inspector` and `Tools`, reactive vault/plugin lifecycle updates, and authoritative
  * `shell.openVaultFile(...)` opening for toolkit outputs.
@@ -294,15 +294,14 @@ export function createPdfViewerWorkspaceController(options) {
         pane.lastInspectionState = null;
         const root = documentObject.createElement("div");
         root.className = "app-pdf-viewer-root";
-        const empty = documentObject.createElement("div");
-        empty.className = "app-pdf-viewer-empty";
-        const title = documentObject.createElement("div");
-        title.className = "app-pdf-viewer-empty-title";
-        title.textContent = "PDF viewer";
-        const copy = documentObject.createElement("p");
-        copy.className = "app-pdf-viewer-empty-copy";
-        copy.textContent = message;
-        empty.append(title, copy);
+        const empty =
+            typeof context.ui?.components?.createEmptyState === "function"
+                ? context.ui.components.createEmptyState(documentObject, {
+                      className: "app-pdf-viewer-empty",
+                      description: message,
+                      title: "PDF viewer",
+                  })
+                : buildFallbackEmptySurface(documentObject, message);
         root.appendChild(empty);
         pane.container.replaceChildren(root);
         syncDrawerControllers(pane, true);
@@ -402,9 +401,11 @@ export function createPdfViewerWorkspaceController(options) {
                 pane.windowShell.setDrawerOpen("right", true);
             },
             revealSupported,
+            showDrawerToolbarButtons: typeof pane.windowShell.registerDrawerView !== "function",
             siblings,
             signal: pane.signal ?? context.signal,
             transport,
+            ui: context.ui ?? null,
             wasmEnabled,
         });
     };
@@ -669,6 +670,7 @@ export function createPdfViewerWorkspaceController(options) {
                             documentObject,
                             onCopySummary: (text) => void copySummaryText(text),
                             onRefresh: () => void pane.viewportController?.refreshInspection(),
+                            ui: context.ui ?? null,
                         });
                         pane.inspectorController = inspector;
                         syncDrawerControllers(pane);
@@ -716,6 +718,7 @@ export function createPdfViewerWorkspaceController(options) {
                                 : null,
                             signal: windowContext.signal,
                             transport,
+                            ui: context.ui ?? null,
                         });
                         pane.toolkitController = toolkit;
                         syncDrawerControllers(pane);
@@ -1131,6 +1134,25 @@ function attachTileVisibilityObserver(ui, container, options) {
         clearTrimTimer();
         container.removeEventListener("stratomicon:tile-visibility", handleTileVisibility);
     };
+}
+
+/**
+ * Builds a minimal empty-state container when `ui.components.createEmptyState` is absent.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} message Empty-state copy.
+ * @returns {HTMLDivElement}
+ */
+function buildFallbackEmptySurface(documentObject, message) {
+    const empty = documentObject.createElement("div");
+    empty.className = "app-pdf-viewer-empty";
+    const title = documentObject.createElement("div");
+    title.className = "app-pdf-viewer-empty-title";
+    title.textContent = "PDF viewer";
+    const copy = documentObject.createElement("p");
+    copy.className = "app-pdf-viewer-empty-copy";
+    copy.textContent = message;
+    empty.append(title, copy);
+    return empty;
 }
 
 /**

@@ -33,6 +33,7 @@ const POLL_INTERVAL_MS = 2000;
  *   alertPillMounted: boolean,
  *   bridgeDiagnostics: Readonly<BridgeDiagnosticsSnapshot> | null,
  *   configRequestGeneration: number,
+ *   diagnosticsProbeErrors: { bridge: string | null, index: string | null, lock: string | null },
  *   diagnosticsRequestGeneration: number,
  *   dirtyWhileHidden: boolean,
  *   disposed: boolean,
@@ -97,6 +98,7 @@ export function createAppLogRuntime(options) {
             alertPillMounted: false,
             bridgeDiagnostics: null,
             configRequestGeneration: 0,
+            diagnosticsProbeErrors: { bridge: null, index: null, lock: null },
             diagnosticsRequestGeneration: 0,
             dirtyWhileHidden: false,
             disposed: false,
@@ -151,6 +153,7 @@ export function createAppLogRuntime(options) {
                 : runtime.state.snapshot,
         getAlertCounts: () => runtime.state.alertCounts,
         getBridgeDiagnostics: () => runtime.state.bridgeDiagnostics,
+        getDiagnosticsProbeErrors: () => runtime.state.diagnosticsProbeErrors,
         getIndexHealth: () => runtime.state.indexHealth,
         getKnownPlugins: () => runtime.state.knownPlugins,
         getLiveSnapshot: () => runtime.state.snapshot,
@@ -826,19 +829,26 @@ async function loadDiagnostics(runtime) {
         return;
     }
     const requestGeneration = ++runtime.state.diagnosticsRequestGeneration;
+    const probeCall = async (fn) => {
+        try {
+            return { error: null, ok: true, value: await fn() };
+        } catch (error) {
+            return { error: formatLogError(error), ok: false, value: null };
+        }
+    };
     const lockPromise =
         typeof runtime.transport?.pluginGetLockTelemetry === "function"
-            ? runtime.transport.pluginGetLockTelemetry(runtime.pluginId).catch(() => null)
-            : Promise.resolve(null);
+            ? probeCall(() => runtime.transport.pluginGetLockTelemetry(runtime.pluginId))
+            : Promise.resolve({ error: null, ok: true, value: null });
     const indexPromise =
         typeof runtime.transport?.getIndexHealth === "function"
-            ? runtime.transport.getIndexHealth().catch(() => null)
-            : Promise.resolve(null);
+            ? probeCall(() => runtime.transport.getIndexHealth())
+            : Promise.resolve({ error: null, ok: true, value: null });
     const bridgePromise =
         typeof runtime.shell?.getBridgeDiagnosticsSnapshot === "function"
-            ? Promise.resolve(runtime.shell.getBridgeDiagnosticsSnapshot()).catch(() => null)
-            : Promise.resolve(null);
-    const [lockTelemetry, indexHealth, bridgeDiagnostics] = await Promise.all([
+            ? probeCall(() => Promise.resolve(runtime.shell.getBridgeDiagnosticsSnapshot()))
+            : Promise.resolve({ error: null, ok: true, value: null });
+    const [lockResult, indexResult, bridgeResult] = await Promise.all([
         lockPromise,
         indexPromise,
         bridgePromise,
@@ -849,11 +859,20 @@ async function loadDiagnostics(runtime) {
     ) {
         return;
     }
-    if (lockTelemetry !== null) {
-        runtime.state.lockTelemetry = lockTelemetry;
+    if (lockResult.ok && lockResult.value !== null) {
+        runtime.state.lockTelemetry = lockResult.value;
     }
-    runtime.state.indexHealth = indexHealth;
-    runtime.state.bridgeDiagnostics = bridgeDiagnostics;
+    if (indexResult.ok) {
+        runtime.state.indexHealth = indexResult.value;
+    }
+    if (bridgeResult.ok) {
+        runtime.state.bridgeDiagnostics = bridgeResult.value;
+    }
+    runtime.state.diagnosticsProbeErrors = {
+        bridge: bridgeResult.ok ? null : bridgeResult.error,
+        index: indexResult.ok ? null : indexResult.error,
+        lock: lockResult.ok ? null : lockResult.error,
+    };
     runtime.viewerController?.syncDiagnostics?.();
 }
 

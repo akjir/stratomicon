@@ -40,6 +40,18 @@ export const MAX_HOVER_PREVIEW_TAGS = 8;
 export const MAX_HOVER_PREVIEW_TARGET_PROPERTIES = 12;
 export const MAX_HOVER_PREVIEW_TEXT_CHARS = 600;
 
+const ENCODED_TRAVERSAL_PATTERN = /%(?:2f|5c|00)/i;
+const IMAGE_PREVIEW_EXTENSIONS = new Set([
+    ".avif",
+    ".bmp",
+    ".gif",
+    ".ico",
+    ".jpeg",
+    ".jpg",
+    ".png",
+    ".svg",
+    ".webp",
+]);
 const KNOWN_META_ENTITY_FIELDS = new Set([
     "aliases",
     "default_folder",
@@ -54,15 +66,21 @@ const KNOWN_META_ENTITY_FIELDS = new Set([
 const MAX_ADDRESS_BLOCK_DEPTH = 7;
 const MAX_GENERIC_BLOCK_FIELDS = 6;
 const MAX_LIST_DEPTH = 6;
+const MAX_MEDIA_CAPTION_CHARS = 180;
+const MAX_VAULT_MEDIA_PATH_CHARS = 1024;
 const MIN_CARD_MAX_HEIGHT_PX = 120;
 const TARGET_BLOCK_TEXT_BUDGET_CHARS = 900;
+const UNSAFE_MEDIA_PATH_CHARS_PATTERN = /[\u0000-\u001f\u007f\\]/;
+const UNSAFE_MEDIA_URL_SCHEME_PATTERN = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/;
 const VALID_LIST_ITEM_KINDS = new Set(["bullet", "checked", "ordered", "unchecked"]);
+const VIDEO_PREVIEW_EXTENSIONS = new Set([".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm"]);
 
 /**
  * @typedef {{ key: string, value: string }} HoverPreviewKeyValue
  * @typedef {{ depth: number, itemKind: "bullet" | "checked" | "ordered" | "unchecked", marker: string, text: string }} HoverPreviewListItem
  * @typedef {{
  *   body?: string,
+ *   caption?: string | null,
  *   directiveLabel?: string,
  *   entries?: Array<HoverPreviewKeyValue>,
  *   fields?: Array<HoverPreviewKeyValue>,
@@ -71,10 +89,12 @@ const VALID_LIST_ITEM_KINDS = new Set(["bullet", "checked", "ordered", "unchecke
  *   id: string,
  *   isSectionFollow: boolean,
  *   items?: Array<HoverPreviewListItem>,
- *   kind: "callout" | "code" | "divider" | "generic" | "heading" | "list" | "properties" | "text",
+ *   kind: "callout" | "code" | "divider" | "generic" | "heading" | "list" | "media" | "properties" | "text",
  *   language?: string,
  *   level?: number,
+ *   mediaKind?: "image" | "video",
  *   overflowCount?: number,
+ *   src?: string,
  *   style?: "ordered" | "unordered",
  *   text?: string,
  *   tone?: "info" | "note" | "warn",
@@ -94,11 +114,12 @@ const VALID_LIST_ITEM_KINDS = new Set(["bullet", "checked", "ordered", "unchecke
  *   errorMessage: string | null,
  *   hasMoreBlocks: boolean,
  *   loading: boolean,
+ *   mediaKind?: "image" | "video" | null,
  *   missingBlockPath: string | null,
  *   properties: Array<HoverPreviewKeyValue>,
  *   propertiesOverflow: number,
  *   relativePath: string,
- *   status: "block" | "broken" | "entity" | "error" | "loading" | "missing_block",
+ *   status: "block" | "broken" | "entity" | "error" | "loading" | "media_file" | "missing_block",
  *   tags: Array<string>,
  *   tagsOverflow: number,
  *   targetBlockLabel: string | null,
@@ -236,6 +257,103 @@ export function buildHoverPreviewModel(input) {
     }
 
     return populateWholeEntityModel(baseModel, topLevelBlocks, headingNumbers, entityLookup);
+}
+
+/**
+ * Builds a lightweight hover preview model for a safe vault image or video file row in the explorer.
+ * Returns `null` when `relativePath` is unsafe or does not refer to a supported image/video file.
+ * @param {string} relativePath Vault-relative media file path.
+ * @param {string | null} [displayName] Optional extension-free display label from the file tree.
+ * @returns {HoverPreviewModel | null}
+ */
+export function buildMediaFileHoverPreviewModel(relativePath, displayName = null) {
+    const trimmed = typeof relativePath === "string" ? relativePath.trim() : "";
+    const mediaKind = classifyVaultMediaPath(trimmed);
+    if (mediaKind === null) {
+        return null;
+    }
+    const fileName = trimmed.split("/").pop() || trimmed;
+    const resolvedTitle =
+        typeof displayName === "string" && displayName.trim().length > 0
+            ? displayName.trim()
+            : fileName;
+    return {
+        aliases: [],
+        aliasesOverflow: 0,
+        blockPath: null,
+        blocks: [
+            {
+                caption: null,
+                id: "",
+                isSectionFollow: false,
+                kind: "media",
+                mediaKind,
+                src: trimmed,
+            },
+        ],
+        description: null,
+        directFields: [],
+        directFieldsOverflow: 0,
+        directive: null,
+        directiveBadge: mediaKind === "video" ? "VIDEO" : "IMAGE",
+        entityId: "",
+        errorMessage: null,
+        hasMoreBlocks: false,
+        loading: false,
+        mediaKind,
+        missingBlockPath: null,
+        properties: [],
+        propertiesOverflow: 0,
+        relativePath: trimmed,
+        status: "media_file",
+        tags: [],
+        tagsOverflow: 0,
+        targetBlockLabel: null,
+        title: resolvedTitle,
+    };
+}
+
+/**
+ * Validates that `rawPath` is a safe vault-relative image or video path (rejecting traversal,
+ * absolute paths, backslashes, control characters, and URL schemes) and returns its media kind.
+ * @param {unknown} rawPath Candidate vault-relative media path.
+ * @returns {"image" | "video" | null}
+ */
+export function classifyVaultMediaPath(rawPath) {
+    if (typeof rawPath !== "string") {
+        return null;
+    }
+    const trimmed = rawPath.trim();
+    if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_VAULT_MEDIA_PATH_CHARS ||
+        trimmed.startsWith("/") ||
+        trimmed.endsWith("/") ||
+        UNSAFE_MEDIA_PATH_CHARS_PATTERN.test(trimmed) ||
+        UNSAFE_MEDIA_URL_SCHEME_PATTERN.test(trimmed) ||
+        ENCODED_TRAVERSAL_PATTERN.test(trimmed)
+    ) {
+        return null;
+    }
+    const segments = trimmed.split("/");
+    for (const segment of segments) {
+        if (segment.length === 0 || segment === "." || segment === "..") {
+            return null;
+        }
+    }
+    const fileName = segments[segments.length - 1].toLowerCase();
+    const dotIndex = fileName.lastIndexOf(".");
+    if (dotIndex <= 0) {
+        return null;
+    }
+    const extension = fileName.slice(dotIndex);
+    if (IMAGE_PREVIEW_EXTENSIONS.has(extension)) {
+        return "image";
+    }
+    if (VIDEO_PREVIEW_EXTENSIONS.has(extension)) {
+        return "video";
+    }
+    return null;
 }
 
 /**
@@ -649,6 +767,28 @@ function buildPreviewBlockItem(block, headingNumbers, entityLookup, options) {
                 id,
                 isSectionFollow,
                 kind: "divider",
+            },
+        };
+    }
+
+    // Entity-blind media-block detection: any custom/plugin block exposing a safe vault image/video `src`
+    // renders a bounded lazy thumbnail + optional caption instead of dumping raw AST layout fields.
+    const rawMediaSrc = getBlockFieldString(block, "src", "").trim();
+    const mediaKind = classifyVaultMediaPath(rawMediaSrc);
+    if (mediaKind !== null) {
+        const rawCaption = getBlockFieldString(block, "caption", "").trim();
+        const caption =
+            rawCaption.length > 0 ? clampTextScalar(rawCaption, MAX_MEDIA_CAPTION_CHARS).text : null;
+        return {
+            charsUsed: 120,
+            item: {
+                caption,
+                directiveLabel: formatDirectiveLabel(directive),
+                id,
+                isSectionFollow,
+                kind: "media",
+                mediaKind,
+                src: rawMediaSrc,
             },
         };
     }

@@ -2195,10 +2195,10 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         assert_eq!(outside_symlink_err.code(), "system_fs_invalid_path");
     }
 
-    // Default Settings -> File handling routes .webp to app-images:viewer with a single-file grant.
+    // Default Settings -> File handling routes .webp to app-media:viewer with a single-file grant.
     let resolved = state
         .plugin_resolve_system_file_open("files-host", outside_str, None, None)
-        .expect("out-of-vault webp resolves to app-images");
+        .expect("out-of-vault webp resolves to app-media");
     let grant_token = match resolved {
         ResolvedSystemFileOpenDto::PluginHandled {
             display_path,
@@ -2214,7 +2214,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
             assert_eq!(display_path, outside_str);
             assert_eq!(file_name, "photo.webp");
             assert_eq!(mime_type, "image/webp");
-            assert_eq!(plugin_id, "app-images");
+            assert_eq!(plugin_id, "app-media");
             assert_eq!(sibling_count, 1);
             assert_eq!(sibling_index, 0);
             assert_eq!(window_slot, "viewer");
@@ -2342,16 +2342,16 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
     }
     .expect("expected PluginHandled for target disable test");
     let _ = state
-        .set_plugin_enabled("app-images", false)
-        .expect("disable app-images");
+        .set_plugin_enabled("app-media", false)
+        .expect("disable app-media");
     assert_eq!(state.system_fs_runtime().active_grant_count(), 0);
     assert!(state
         .read_system_file_grant_base64(&token_for_target_disable)
         .is_err());
 
     let _ = state
-        .set_plugin_enabled("app-images", true)
-        .expect("re-enable app-images");
+        .set_plugin_enabled("app-media", true)
+        .expect("re-enable app-media");
     let token_for_vault_close = match state
         .plugin_resolve_system_file_open("files-host", outside_str, None, None)
         .expect("mint grant 3")
@@ -2442,7 +2442,7 @@ fn system_file_grant_supports_same_folder_and_explicit_sibling_navigation_with_s
         .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
         .expect("approve system_fs:read");
 
-    // Override .svg to external so it is excluded from app-images:viewer sibling discovery.
+    // Override .svg to external so it is excluded from app-media:viewer sibling discovery.
     let _ = state
         .core()
         .set_file_handler(".svg", "external")
@@ -3065,6 +3065,131 @@ fn app_state_job_progress_emitter_tags_owner_and_stays_silent_on_unauthorized_or
     assert_eq!(events[1].phase, SystemFsJobPhase::Completed);
     assert_eq!(events[1].items_done, 1);
     assert_eq!(events[1].bytes_done, 42);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn app_state_logs_host_permission_denials_server_lifecycle_and_shutdown() {
+    use std::net::TcpListener;
+
+    let root = unique_temp_vault("ipc-lifecycle-logs");
+    let vault_dir = root.join("vault");
+    let external_dir = root.join("external");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("log-perm-check");
+    fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+    fs::create_dir_all(&external_dir).expect("create external dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7lOgPeRm01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id log-perm-check\n    name \"Log Perm Check\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
+        name: "logging".to_owned(),
+    };
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: Value::Bool(true),
+        })
+        .expect("enable logging");
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: Value::String("info".to_owned()),
+        })
+        .expect("set info level");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+
+    // 1. Denied host permission logs Warn system_fs.permission_denied.
+    let denied = state.plugin_system_fs_watch_directory(
+        "log-perm-check",
+        external_dir.to_str().expect("utf8 external"),
+    );
+    assert!(denied.is_err());
+
+    // 2. Embedded server start/stop and shutdown_for_exit emit lifecycle Info events.
+    let ephemeral_port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "bind_address".to_owned(),
+            scope: SettingsScopeDto {
+                kind: "global".to_owned(),
+                name: "server".to_owned(),
+            },
+            value: Value::String(format!("127.0.0.1:{ephemeral_port}")),
+        })
+        .expect("set bind_address");
+    let started = state.start_server().expect("start embedded server");
+    assert_eq!(started.state, "running");
+    let stopped = state.stop_server().expect("stop embedded server");
+    assert_eq!(stopped.state, "stopped");
+    state.shutdown_for_exit();
+
+    let logs = state.core().get_logs().expect("read logs");
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("system_fs.permission_denied")
+                && line.level == Some("warn")
+                && line.fields.get("plugin_id").map(String::as_str) == Some("log-perm-check")
+                && line.fields.get("permission").map(String::as_str) == Some("system_fs:read")
+        }),
+        "expected system_fs.permission_denied warn log: {:?}",
+        logs.lines
+    );
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("server.started") && line.level == Some("info")
+        }),
+        "expected server.started info log: {:?}",
+        logs.lines
+    );
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("server.stopped") && line.level == Some("info")
+        }),
+        "expected server.stopped info log: {:?}",
+        logs.lines
+    );
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("app.shutdown") && line.level == Some("info")
+        }),
+        "expected app.shutdown info log: {:?}",
+        logs.lines
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

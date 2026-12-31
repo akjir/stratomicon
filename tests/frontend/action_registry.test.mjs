@@ -995,3 +995,56 @@ test("regression: iframe RPC registerAction rejects invalid contexts without clo
     assert.equal(commandState.activeCount, 0);
     assert.equal(registry.listAllActions({ pluginId: "ext-rpc" }).length, 0);
 });
+
+test("context menu focuses root menu on open, supports Home/End keyboard navigation, and restores focus on dismiss", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    const triggerButton = documentObject.createElement("button");
+    triggerButton.textContent = "Trigger";
+    documentObject.body.appendChild(triggerButton);
+    triggerButton.focus();
+    assert.equal(documentObject.activeElement === triggerButton, true);
+
+    const menu = createContextMenu({ documentObject, globalObject });
+    t.after(() => menu.dispose());
+
+    menu.open(60, 80, [
+        { label: "First", onSelect() {} },
+        { disabled: true, label: "Disabled", onSelect() {} },
+        { label: "Middle", onSelect() {} },
+        { label: "Last", onSelect() {} },
+    ]);
+
+    const rootMenu = documentObject.body.querySelector(".context-menu");
+    assert.ok(rootMenu !== null);
+    assert.equal(rootMenu.tabIndex, -1, "root menu must have tabIndex = -1");
+    assert.equal(
+        documentObject.activeElement === rootMenu,
+        true,
+        "open() must move focus to root context menu"
+    );
+
+    const buttons = [...rootMenu.querySelectorAll("button.context-menu-item")];
+    assert.equal(buttons.length, 4);
+
+    // End jumps straight to the last enabled item.
+    const endEvent = documentObject.dispatchEvent({ key: "End", type: "keydown" });
+    assert.equal(endEvent.defaultPrevented, true);
+    assert.equal(documentObject.activeElement === buttons[3], true, "End must focus last enabled item");
+    assert.equal(buttons[3].classList.contains("context-menu-item-active"), true);
+
+    // Home jumps straight to the first enabled item.
+    const homeEvent = documentObject.dispatchEvent({ key: "Home", type: "keydown" });
+    assert.equal(homeEvent.defaultPrevented, true);
+    assert.equal(documentObject.activeElement === buttons[0], true, "Home must focus first enabled item");
+    assert.equal(buttons[0].classList.contains("context-menu-item-active"), true);
+
+    // Escape dismisses and restores focus cleanly to the triggering control.
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(menu.isOpen(), false);
+    assert.equal(
+        documentObject.activeElement === triggerButton,
+        true,
+        "dismissing context menu must restore focus to previous element"
+    );
+});

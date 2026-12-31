@@ -172,7 +172,7 @@ test("clipboard broker handles cut consumption, action ranking, hints, target pr
         },
         surfaces: ["nom-editor"],
     });
-    broker.registerAction("app-images", true, {
+    broker.registerAction("app-media", true, {
         accepts: ["stratomicon/vault-files"],
         id: "insert-image",
         label: "Insert image block",
@@ -199,7 +199,7 @@ test("clipboard broker handles cut consumption, action ranking, hints, target pr
     const menuForImages = await broker.resolvePasteMenu({ surface: "nom-editor" });
     assert.deepEqual(
         menuForImages.map((item) => item.actionId),
-        ["app-images:insert-image", "app-docs:core-tiebreak", "acme-ext:ext-action"]
+        ["app-media:insert-image", "app-docs:core-tiebreak", "acme-ext:ext-action"]
     );
 
     // Execute tiebreak action with consumeCut: true -> consumes cut and emits clipboard:consumed.

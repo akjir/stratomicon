@@ -6,29 +6,38 @@
 //! concurrency control.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::{
-    crc32_ieee, is_valid_sha256_hex, SanitizedPng, ThumbnailBucket, MAX_THUMBNAIL_BYTES,
-    MAX_THUMBNAIL_OUTPUT_EDGE_PX,
+    crc32_ieee, is_valid_sha256_hex, sanitize_single_line_label, SanitizedPng, ThumbnailBucket,
+    MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_OUTPUT_EDGE_PX,
 };
 
 use crate::error::CoreError;
 use crate::fs_util::{
     ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
-    open_regular_file_nofollow, read_regular_file_bounded_bytes, strip_path_prefix_with_case,
-    write_bytes_atomically,
+    open_regular_file_nofollow, strip_path_prefix_with_case, write_bytes_atomically,
 };
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 
 use super::types::{ThumbnailCacheStats, ThumbnailClearReport, ThumbnailDomain};
 
+/// Minimum age elapsed before a disk cache hit refreshes the file's mtime for true LRU eviction.
+const CACHE_HIT_LRU_TOUCH_THRESHOLD: Duration = Duration::from_secs(60);
+
 /// Number of cache writes between forced disk-quota reconciliation walks when below quota.
 const EVICTION_RECONCILE_CADENCE: u64 = 64;
+
+/// Maximum sanitized detail bytes retained inside a shared singleflight failure outcome.
+const MAX_SINGLEFLIGHT_DETAIL_BYTES: usize = 160;
+
+/// Maximum age permitted for orphaned `.tmp/` staging files before quota eviction sweeps them.
+const ORPHAN_STAGING_MAX_AGE: Duration = Duration::from_secs(600);
 
 /// Maximum concurrent thumbnail generation jobs permitted on Android.
 #[cfg(target_os = "android")]
@@ -75,6 +84,7 @@ pub(crate) struct CacheQuotaTracker {
     #[cfg(test)]
     eviction_walks: AtomicU64,
     initialized: AtomicBool,
+    log_queue: Option<DeferredLogQueue>,
     writes_since_reconcile: AtomicU64,
 }
 
@@ -88,6 +98,21 @@ impl CacheQuotaTracker {
             #[cfg(test)]
             eviction_walks: AtomicU64::new(0),
             initialized: AtomicBool::new(false),
+            log_queue: None,
+            writes_since_reconcile: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates an uninitialized cache quota tracker wired to `log_queue` for eviction diagnostics.
+    #[must_use]
+    pub(crate) const fn with_log_queue(log_queue: DeferredLogQueue) -> Self {
+        Self {
+            approx_bytes: AtomicU64::new(0),
+            eviction_lock: Mutex::new(()),
+            #[cfg(test)]
+            eviction_walks: AtomicU64::new(0),
+            initialized: AtomicBool::new(false),
+            log_queue: Some(log_queue),
             writes_since_reconcile: AtomicU64::new(0),
         }
     }
@@ -135,8 +160,12 @@ impl CacheQuotaTracker {
             let before_walk = self.approx_bytes.load(Ordering::Acquire);
             #[cfg(test)]
             self.eviction_walks.fetch_add(1, Ordering::Relaxed);
-            let remaining_bytes =
-                evict_lru_if_over_quota(cache_root, max_cache_bytes, protect_path);
+            let remaining_bytes = evict_lru_if_over_quota(
+                cache_root,
+                max_cache_bytes,
+                protect_path,
+                self.log_queue.as_ref(),
+            );
             let after_walk = self.approx_bytes.load(Ordering::Acquire);
             let concurrent_delta = after_walk.saturating_sub(before_walk);
             let next_approx = remaining_bytes.saturating_add(concurrent_delta);
@@ -326,15 +355,105 @@ impl SingleflightRegistry {
     }
 }
 
+/// Sanitized leader failure snapshot delivered to singleflight followers so concurrent callers
+/// fail immediately without re-running backend generation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SingleflightFailure {
+    FileNotFound,
+    InvalidRelativeVaultPath,
+    Io { detail: String },
+    ThumbnailInvalidOutput,
+    ThumbnailOsBackendFailed { detail: String },
+    ThumbnailOsBackendUnavailable { detail: String },
+    ThumbnailProviderFailed { detail: String },
+    ThumbnailTimeout,
+    ThumbnailTooLarge { length: usize, max_length: usize },
+    ThumbnailUnsupportedType,
+}
+
+impl SingleflightFailure {
+    /// Captures a sanitized, cloneable failure snapshot from `error`.
+    #[must_use]
+    pub(crate) fn from_core_error(error: &CoreError) -> Self {
+        match error {
+            CoreError::FileNotFound => Self::FileNotFound,
+            CoreError::InvalidRelativeVaultPath => Self::InvalidRelativeVaultPath,
+            CoreError::ThumbnailInvalidOutput => Self::ThumbnailInvalidOutput,
+            CoreError::ThumbnailOsBackendFailed { detail } => Self::ThumbnailOsBackendFailed {
+                detail: sanitize_single_line_label(detail, MAX_SINGLEFLIGHT_DETAIL_BYTES),
+            },
+            CoreError::ThumbnailOsBackendUnavailable { detail } => {
+                Self::ThumbnailOsBackendUnavailable {
+                    detail: sanitize_single_line_label(detail, MAX_SINGLEFLIGHT_DETAIL_BYTES),
+                }
+            }
+            CoreError::ThumbnailProviderFailed { detail } => Self::ThumbnailProviderFailed {
+                detail: sanitize_single_line_label(detail, MAX_SINGLEFLIGHT_DETAIL_BYTES),
+            },
+            CoreError::ThumbnailTimeout => Self::ThumbnailTimeout,
+            CoreError::ThumbnailTooLarge { length, max_length } => Self::ThumbnailTooLarge {
+                length: *length,
+                max_length: *max_length,
+            },
+            CoreError::ThumbnailUnsupportedType => Self::ThumbnailUnsupportedType,
+            CoreError::Io(io_error) => Self::Io {
+                detail: sanitize_single_line_label(
+                    &io_error.to_string(),
+                    MAX_SINGLEFLIGHT_DETAIL_BYTES,
+                ),
+            },
+            other => Self::ThumbnailOsBackendFailed {
+                detail: sanitize_single_line_label(
+                    other.public_message(),
+                    MAX_SINGLEFLIGHT_DETAIL_BYTES,
+                ),
+            },
+        }
+    }
+
+    /// Reconstructs the corresponding [`CoreError`] for a waiting follower.
+    #[must_use]
+    pub(crate) fn into_core_error(self) -> CoreError {
+        match self {
+            Self::FileNotFound => CoreError::FileNotFound,
+            Self::InvalidRelativeVaultPath => CoreError::InvalidRelativeVaultPath,
+            Self::Io { detail } => CoreError::Io(std::io::Error::other(detail)),
+            Self::ThumbnailInvalidOutput => CoreError::ThumbnailInvalidOutput,
+            Self::ThumbnailOsBackendFailed { detail } => {
+                CoreError::ThumbnailOsBackendFailed { detail }
+            }
+            Self::ThumbnailOsBackendUnavailable { detail } => {
+                CoreError::ThumbnailOsBackendUnavailable { detail }
+            }
+            Self::ThumbnailProviderFailed { detail } => {
+                CoreError::ThumbnailProviderFailed { detail }
+            }
+            Self::ThumbnailTimeout => CoreError::ThumbnailTimeout,
+            Self::ThumbnailTooLarge { length, max_length } => {
+                CoreError::ThumbnailTooLarge { length, max_length }
+            }
+            Self::ThumbnailUnsupportedType => CoreError::ThumbnailUnsupportedType,
+        }
+    }
+
+    /// Fallback failure emitted if a singleflight leader drops without recording an outcome.
+    #[must_use]
+    fn leader_aborted() -> Self {
+        Self::ThumbnailOsBackendFailed {
+            detail: "thumbnail singleflight leader aborted unexpectedly".into(),
+        }
+    }
+}
+
 /// Shared leader completion state delivered to concurrent singleflight followers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SingleflightOutcome {
     /// Leader wrote a sanitized PNG to disk cache; followers can read directly from disk.
     Cached,
+    /// Leader failed with a sanitized error that followers return immediately without re-running.
+    Failed(SingleflightFailure),
     /// Leader confirmed the file type has no thumbnail provider; followers avoid redundant spawns.
     Unsupported { animated: bool, mime_type: String },
-    /// Leader failed or panicked without publishing a reusable result.
-    Failed,
 }
 
 /// Outcome of entering [`SingleflightRegistry`].
@@ -358,12 +477,16 @@ impl SingleflightSlot {
             while guard.is_none() {
                 match self.wakeup.wait(guard) {
                     Ok(next) => guard = next,
-                    Err(_) => return SingleflightOutcome::Failed,
+                    Err(_) => {
+                        return SingleflightOutcome::Failed(SingleflightFailure::leader_aborted());
+                    }
                 }
             }
-            guard.clone().unwrap_or(SingleflightOutcome::Failed)
+            guard.clone().unwrap_or_else(|| {
+                SingleflightOutcome::Failed(SingleflightFailure::leader_aborted())
+            })
         } else {
-            SingleflightOutcome::Failed
+            SingleflightOutcome::Failed(SingleflightFailure::leader_aborted())
         }
     }
 }
@@ -391,7 +514,9 @@ impl Drop for SingleflightLeaderGuard<'_> {
         }
         if let Ok(mut guard) = self.slot.outcome.lock() {
             if guard.is_none() {
-                *guard = Some(SingleflightOutcome::Failed);
+                *guard = Some(SingleflightOutcome::Failed(
+                    SingleflightFailure::leader_aborted(),
+                ));
             }
             self.slot.wakeup.notify_all();
         }
@@ -486,38 +611,49 @@ pub(crate) fn collect_cache_stats(cache_root: &Path, max_cache_bytes: u64) -> Th
     stats
 }
 
-/// Reads and lightly validates a cached PNG thumbnail from disk, verifying ancestor non-symlink
-/// containment and deleting only confirmed corrupt or oversized regular cache files.
+/// Reads and lightly validates a cached PNG thumbnail from disk, refreshing mtime on stale hits
+/// for true LRU retention, verifying ancestor non-symlink containment, and deleting only confirmed
+/// corrupt or oversized regular cache files.
 #[must_use]
 pub(crate) fn read_cached_png(
     cache_root: &Path,
     domain: &ThumbnailDomain,
     bucket: ThumbnailBucket,
     cache_key: &str,
+    log_queue: Option<&DeferredLogQueue>,
 ) -> Option<SanitizedPng> {
     let path = resolve_cache_file_path(cache_root, domain, bucket, cache_key)?;
     if !verify_safe_cache_ancestors(cache_root, &path) {
         return None;
     }
     let max_bytes = bucket.max_output_bytes();
-    let bytes = match read_regular_file_bounded_bytes(&path, max_bytes, |_, _| {
-        CoreError::ThumbnailInvalidOutput
-    }) {
-        Ok(data) => data,
-        Err(CoreError::ThumbnailInvalidOutput) => {
-            remove_regular_cache_file(&path);
-            return None;
-        }
-        Err(_) => return None,
-    };
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let (file, metadata) = open_regular_file_nofollow(&path).ok()?;
+    if metadata.len() > max_bytes_u64 {
+        drop(file);
+        remove_regular_cache_file_and_log(&path, domain, bucket, "oversized", log_queue);
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0).min(max_bytes));
+    let limit = max_bytes_u64.saturating_add(1);
+    if (&file).take(limit).read_to_end(&mut bytes).is_err() {
+        return None;
+    }
+    if bytes.len() > max_bytes {
+        drop(file);
+        remove_regular_cache_file_and_log(&path, domain, bucket, "oversized", log_queue);
+        return None;
+    }
     if let Some((width, height)) = validate_cached_png_header(&bytes, max_bytes) {
+        touch_cache_hit_if_stale(&file, &path, &metadata);
         Some(SanitizedPng {
             bytes,
             height,
             width,
         })
     } else {
-        remove_regular_cache_file(&path);
+        drop(file);
+        remove_regular_cache_file_and_log(&path, domain, bucket, "corrupt_png", log_queue);
         None
     }
 }
@@ -530,6 +666,7 @@ pub(crate) fn read_cached_png_header(
     domain: &ThumbnailDomain,
     bucket: ThumbnailBucket,
     cache_key: &str,
+    log_queue: Option<&DeferredLogQueue>,
 ) -> Option<CachedPngHeader> {
     let path = resolve_cache_file_path(cache_root, domain, bucket, cache_key)?;
     if !verify_safe_cache_ancestors(cache_root, &path) {
@@ -541,8 +678,9 @@ pub(crate) fn read_cached_png_header(
     let min_bytes = u64::try_from(MIN_CACHED_PNG_BYTES).unwrap_or(45);
     let byte_len = metadata.len();
     if byte_len < min_bytes || byte_len > effective_limit {
+        drop(file);
         if verify_safe_cache_ancestors(cache_root, &path) {
-            remove_regular_cache_file(&path);
+            remove_regular_cache_file_and_log(&path, domain, bucket, "invalid_size", log_queue);
         }
         return None;
     }
@@ -550,8 +688,15 @@ pub(crate) fn read_cached_png_header(
     match file.read_exact(&mut header) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+            drop(file);
             if verify_safe_cache_ancestors(cache_root, &path) {
-                remove_regular_cache_file(&path);
+                remove_regular_cache_file_and_log(
+                    &path,
+                    domain,
+                    bucket,
+                    "truncated_header",
+                    log_queue,
+                );
             }
             return None;
         }
@@ -568,22 +713,31 @@ pub(crate) fn read_cached_png_header(
     match file.read_exact(&mut tail) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+            drop(file);
             if verify_safe_cache_ancestors(cache_root, &path) {
-                remove_regular_cache_file(&path);
+                remove_regular_cache_file_and_log(
+                    &path,
+                    domain,
+                    bucket,
+                    "truncated_trailer",
+                    log_queue,
+                );
             }
             return None;
         }
         Err(_) => return None,
     }
     if let Some((width, height)) = validate_png_header_and_tail(&header, &tail) {
+        touch_cache_hit_if_stale(&file, &path, &metadata);
         Some(CachedPngHeader {
             byte_len: final_len,
             height,
             width,
         })
     } else {
+        drop(file);
         if verify_safe_cache_ancestors(cache_root, &path) {
-            remove_regular_cache_file(&path);
+            remove_regular_cache_file_and_log(&path, domain, bucket, "corrupt_header", log_queue);
         }
         None
     }
@@ -696,9 +850,17 @@ fn ensure_safe_ancestor_chain(base: &Path, target: &Path) -> Result<(), CoreErro
     Ok(())
 }
 
-/// Evicts oldest cached PNGs across both partitions when cumulative bytes exceed `max_cache_bytes`,
-/// returning the remaining cumulative byte total on disk.
-fn evict_lru_if_over_quota(cache_root: &Path, max_cache_bytes: u64, protect_path: &Path) -> u64 {
+/// Evicts oldest cached PNGs across both partitions when cumulative bytes exceed `max_cache_bytes`
+/// and sweeps orphaned `.tmp/` staging files older than [`ORPHAN_STAGING_MAX_AGE`], returning the
+/// remaining cumulative byte total on disk.
+fn evict_lru_if_over_quota(
+    cache_root: &Path,
+    max_cache_bytes: u64,
+    protect_path: &Path,
+    log_queue: Option<&DeferredLogQueue>,
+) -> u64 {
+    sweep_stale_staging_files(cache_root, ORPHAN_STAGING_MAX_AGE);
+
     let mut entries = Vec::new();
     collect_png_files(&cache_root.join(VAULT_PARTITION_SUBDIRECTORY), &mut entries);
     collect_png_files(
@@ -713,6 +875,8 @@ fn evict_lru_if_over_quota(cache_root: &Path, max_cache_bytes: u64, protect_path
     }
 
     let target_bytes = max_cache_bytes.saturating_mul(9) / 10;
+    let mut evicted_files: usize = 0;
+    let mut reclaimed_bytes: u64 = 0;
     entries.sort_unstable_by_key(|item| item.modified_ns);
     for entry in entries {
         if total_bytes <= target_bytes {
@@ -723,6 +887,24 @@ fn evict_lru_if_over_quota(cache_root: &Path, max_cache_bytes: u64, protect_path
         }
         if fs::remove_file(&entry.path).is_ok() {
             total_bytes = total_bytes.saturating_sub(entry.size_bytes);
+            evicted_files = evicted_files.saturating_add(1);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(entry.size_bytes);
+        }
+    }
+    if evicted_files > 0 {
+        if let Some(queue) = log_queue {
+            let _ = queue.record_lazy(
+                LogLevel::Debug,
+                LogSubsystem::Core,
+                "thumbnail.cache.evicted",
+                None,
+                |fields| {
+                    fields.insert("evicted_files".to_owned(), evicted_files.to_string());
+                    fields.insert("max_cache_bytes".to_owned(), max_cache_bytes.to_string());
+                    fields.insert("reclaimed_bytes".to_owned(), reclaimed_bytes.to_string());
+                    fields.insert("remaining_bytes".to_owned(), total_bytes.to_string());
+                },
+            );
         }
     }
     total_bytes
@@ -775,12 +957,105 @@ fn remove_partition_files(partition_dir: &Path, report: &mut ThumbnailClearRepor
     }
 }
 
-/// Removes `path` only after confirming it is a regular non-symlink file.
-fn remove_regular_cache_file(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file() {
-            let _ = fs::remove_file(path);
+/// Removes `path` only after confirming it is a regular non-symlink file, emitting a sanitized
+/// `WARN thumbnail.cache.corrupt_removed` diagnostic when removed.
+fn remove_regular_cache_file_and_log(
+    path: &Path,
+    domain: &ThumbnailDomain,
+    bucket: ThumbnailBucket,
+    reason: &'static str,
+    log_queue: Option<&DeferredLogQueue>,
+) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+        return;
+    }
+    if fs::remove_file(path).is_ok() {
+        if let Some(queue) = log_queue {
+            let domain_label = match domain {
+                ThumbnailDomain::System => "system",
+                ThumbnailDomain::Vault { .. } => "vault",
+            };
+            let _ = queue.record_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Core,
+                "thumbnail.cache.corrupt_removed",
+                Some("Removed corrupt or oversized cached thumbnail file."),
+                |fields| {
+                    fields.insert("bucket".to_owned(), bucket.as_str().to_owned());
+                    fields.insert("domain".to_owned(), domain_label.to_owned());
+                    fields.insert("reason".to_owned(), reason.to_owned());
+                },
+            );
         }
+    }
+}
+
+/// Removes orphaned regular non-symlink files inside `<cache_root>/.tmp/` older than `max_age`.
+fn sweep_stale_staging_files(cache_root: &Path, max_age: Duration) {
+    let staging_dir = cache_root.join(STAGING_SUBDIRECTORY);
+    if !staging_dir.exists() || path_is_symlink(&staging_dir) {
+        return;
+    }
+    let now = SystemTime::now();
+    let Ok(entries) = fs::read_dir(&staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > max_age);
+        if is_stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Best-effort mtime refresh on disk cache hits when the file's mtime is older than
+/// [`CACHE_HIT_LRU_TOUCH_THRESHOLD`] so LRU eviction preserves frequently accessed thumbnails.
+#[cfg(unix)]
+fn touch_cache_hit_if_stale(file: &File, _path: &Path, metadata: &fs::Metadata) {
+    let is_stale = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > CACHE_HIT_LRU_TOUCH_THRESHOLD);
+    if is_stale {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Best-effort mtime refresh on Windows disk cache hits when the file's mtime is older than
+/// [`CACHE_HIT_LRU_TOUCH_THRESHOLD`] so LRU eviction preserves frequently accessed thumbnails.
+#[cfg(not(unix))]
+fn touch_cache_hit_if_stale(_file: &File, path: &Path, metadata: &fs::Metadata) {
+    let is_stale = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > CACHE_HIT_LRU_TOUCH_THRESHOLD);
+    if !is_stale {
+        return;
+    }
+    let Ok(check_meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&check_meta) || !check_meta.file_type().is_file() {
+        return;
+    }
+    if let Ok(writable) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = writable.set_modified(SystemTime::now());
     }
 }
 
@@ -1049,11 +1324,25 @@ mod tests {
         );
 
         assert!(
-            read_cached_png(&cache_root, &vault_domain, ThumbnailBucket::Sm, &key_one).is_none(),
+            read_cached_png(
+                &cache_root,
+                &vault_domain,
+                ThumbnailBucket::Sm,
+                &key_one,
+                None
+            )
+            .is_none(),
             "oldest entry must be evicted when over quota"
         );
         assert!(
-            read_cached_png(&cache_root, &vault_domain, ThumbnailBucket::Sm, &key_two).is_some(),
+            read_cached_png(
+                &cache_root,
+                &vault_domain,
+                ThumbnailBucket::Sm,
+                &key_two,
+                None
+            )
+            .is_some(),
             "newly written entry must be preserved"
         );
 
@@ -1065,7 +1354,8 @@ mod tests {
                 &cache_root,
                 &ThumbnailDomain::System,
                 ThumbnailBucket::Sm,
-                &key_sys
+                &key_sys,
+                None
             )
             .is_some(),
             "system partition must remain intact after vault clear"
@@ -1086,7 +1376,7 @@ mod tests {
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(&path, b"corrupted-not-a-png").expect("write corrupt");
 
-        assert!(read_cached_png(&cache_root, &domain, ThumbnailBucket::Sm, &key).is_none());
+        assert!(read_cached_png(&cache_root, &domain, ThumbnailBucket::Sm, &key, None).is_none());
         assert!(!path.exists(), "corrupt cache entry must be removed");
         let _ = fs::remove_dir_all(cache_root);
     }
@@ -1122,7 +1412,8 @@ mod tests {
             &cache_root,
             &ThumbnailDomain::System,
             ThumbnailBucket::Sm,
-            &key
+            &key,
+            None
         )
         .is_none());
         assert!(
@@ -1146,7 +1437,8 @@ mod tests {
             &cache_root,
             &vault_domain,
             ThumbnailBucket::Sm,
-            &escaped_key
+            &escaped_key,
+            None
         )
         .is_none());
         assert!(
@@ -1259,8 +1551,9 @@ mod tests {
         )
         .expect("write cached png");
 
-        let header = read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Md, &valid_key)
-            .expect("header fast-path must match valid cached png");
+        let header =
+            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Md, &valid_key, None)
+                .expect("header fast-path must match valid cached png");
         assert_eq!(header.byte_len, u64::try_from(png.len()).unwrap_or(0));
         assert_eq!((header.width, header.height), (2, 2));
 
@@ -1275,8 +1568,14 @@ mod tests {
                 .expect("resolve bad tail path");
         fs::write(&bad_tail_path, &bad_tail_png).expect("write bad tail png");
         assert!(
-            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Md, &bad_tail_key)
-                .is_none(),
+            read_cached_png_header(
+                &cache_root,
+                &domain,
+                ThumbnailBucket::Md,
+                &bad_tail_key,
+                None
+            )
+            .is_none(),
             "corrupt IEND trailer must be rejected by header fast path"
         );
         assert!(
@@ -1290,9 +1589,14 @@ mod tests {
             resolve_cache_file_path(&cache_root, &domain, ThumbnailBucket::Md, &short_key)
                 .expect("resolve short path");
         fs::write(&short_path, b"\x89PNG\r\n\x1a\nshort").expect("write short file");
-        assert!(
-            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Md, &short_key).is_none()
-        );
+        assert!(read_cached_png_header(
+            &cache_root,
+            &domain,
+            ThumbnailBucket::Md,
+            &short_key,
+            None
+        )
+        .is_none());
         assert!(!short_path.exists());
 
         let _ = fs::remove_dir_all(cache_root);
@@ -1320,7 +1624,7 @@ mod tests {
         symlink(&outside_file, &linked).expect("create symlink");
 
         assert!(
-            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Sm, &key).is_none(),
+            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Sm, &key, None).is_none(),
             "symlinked cache entry must be rejected by read_cached_png_header"
         );
         assert!(
@@ -1328,5 +1632,77 @@ mod tests {
             "external symlink target must never be unlinked"
         );
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stale_cache_hit_touches_mtime_for_true_lru_and_eviction_sweeps_old_tmp_orphans() {
+        let cache_root = unique_cache_dir("lru-touch-and-tmp-sweep");
+        let tracker = CacheQuotaTracker::new();
+        let png = valid_png_bytes();
+        let domain = ThumbnailDomain::System;
+        let key = "9".repeat(64);
+        write_cached_png(
+            &cache_root,
+            &domain,
+            ThumbnailBucket::Sm,
+            &key,
+            &png,
+            100_000,
+            &tracker,
+        )
+        .expect("write cached png");
+        let cached_path = resolve_cache_file_path(&cache_root, &domain, ThumbnailBucket::Sm, &key)
+            .expect("resolve cached path");
+
+        // Backdate cached PNG by 120 seconds (> 60s threshold) and verify read refreshes mtime.
+        let backdated = SystemTime::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("backdated timestamp");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&cached_path)
+            .expect("open cached png")
+            .set_modified(backdated)
+            .expect("backdate cached png");
+
+        let hit = read_cached_png(&cache_root, &domain, ThumbnailBucket::Sm, &key, None);
+        assert!(hit.is_some(), "stale cached entry must still read as hit");
+        let refreshed_mtime = fs::metadata(&cached_path)
+            .expect("stat cached png")
+            .modified()
+            .expect("modified time");
+        assert!(
+            refreshed_mtime > backdated,
+            "cache hit older than 60s must refresh mtime for true LRU"
+        );
+
+        // Place one stale (>10 min) orphan and one fresh file under `.tmp/`, then run eviction.
+        let tmp_dir = cache_root.join(STAGING_SUBDIRECTORY);
+        fs::create_dir_all(&tmp_dir).expect("create .tmp dir");
+        let stale_orphan = tmp_dir.join("thumb-stale-orphan.png");
+        let fresh_staging = tmp_dir.join("thumb-fresh.png");
+        fs::write(&stale_orphan, b"orphan").expect("write stale orphan");
+        fs::write(&fresh_staging, b"fresh").expect("write fresh staging");
+        let old_tmp_time = SystemTime::now()
+            .checked_sub(Duration::from_secs(700))
+            .expect("old tmp timestamp");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_orphan)
+            .expect("open stale orphan")
+            .set_modified(old_tmp_time)
+            .expect("backdate stale orphan");
+
+        let _ = evict_lru_if_over_quota(&cache_root, 100_000, &cached_path, None);
+        assert!(
+            !stale_orphan.exists(),
+            "orphaned .tmp staging file older than 10 minutes must be swept during quota eviction"
+        );
+        assert!(
+            fresh_staging.exists(),
+            "fresh .tmp staging file must remain intact during quota eviction"
+        );
+
+        let _ = fs::remove_dir_all(cache_root);
     }
 }

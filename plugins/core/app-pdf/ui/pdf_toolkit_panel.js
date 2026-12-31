@@ -68,10 +68,11 @@ import { readVaultPdfBytes } from "./pdf_source_loader.js";
  *   onRevealFile?: ((relativePath: string) => void) | null,
  *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Toolkit dependencies.
  */
 export function createPdfToolkitController(options) {
-    const { container, documentObject } = options;
+    const { container, documentObject, ui = null } = options;
     const globalObject = options.globalObject ?? globalThis;
 
     let activeTab = /** @type {ToolkitTabId} */ ("extract");
@@ -117,10 +118,6 @@ export function createPdfToolkitController(options) {
     root.className = "app-pdf-drawer-panel app-pdf-toolkit";
     root.setAttribute("aria-label", "PDF tools");
 
-    const tabList = documentObject.createElement("div");
-    tabList.className = "app-pdf-tabs";
-    tabList.setAttribute("role", "tablist");
-
     /** @type {Array<{ id: ToolkitTabId, label: string }>} */
     const tabSpecs = [
         { id: "extract", label: "Extract & remove" },
@@ -128,33 +125,33 @@ export function createPdfToolkitController(options) {
         { id: "reorder", label: "Rotate & reorder" },
         { id: "metadata", label: "Metadata" },
     ];
-    /** @type {Map<ToolkitTabId, HTMLButtonElement>} */
-    const tabButtons = new Map();
+    /** @type {Set<string>} */
+    const validTabIds = new Set(tabSpecs.map((spec) => spec.id));
     /** @type {Array<() => void>} */
     const staticDisposers = [];
 
-    for (const spec of tabSpecs) {
-        const button = documentObject.createElement("button");
-        button.type = "button";
-        button.className = "app-pdf-tab-btn";
-        button.setAttribute("role", "tab");
-        button.setAttribute("data-tab", spec.id);
-        button.textContent = spec.label;
-        const onClick = () => {
-            if (!disposed && !busy && activeTab !== spec.id) {
-                activeTab = spec.id;
+    const tabsControl = buildToolkitTabs(documentObject, ui, {
+        activeId: activeTab,
+        onChange: (nextTabId) => {
+            if (disposed || !validTabIds.has(nextTabId)) {
+                return;
+            }
+            if (busy) {
+                tabsControl.setActiveId(activeTab);
+                return;
+            }
+            if (activeTab !== nextTabId) {
+                activeTab = /** @type {ToolkitTabId} */ (nextTabId);
                 renderPanel();
             }
-        };
-        button.addEventListener("click", onClick);
-        staticDisposers.push(() => button.removeEventListener("click", onClick));
-        tabButtons.set(spec.id, button);
-        tabList.appendChild(button);
-    }
+        },
+        signal: options.signal ?? undefined,
+        tabs: tabSpecs,
+    });
+    staticDisposers.push(() => tabsControl.dispose());
 
     const statusBox = documentObject.createElement("div");
-    statusBox.className = "app-pdf-banner";
-    statusBox.setAttribute("role", "status");
+    statusBox.className = "app-pdf-status-host";
     statusBox.hidden = true;
 
     const panelBody = documentObject.createElement("div");
@@ -164,7 +161,7 @@ export function createPdfToolkitController(options) {
     resultsSection.className = "app-pdf-results";
     resultsSection.hidden = true;
 
-    root.append(tabList, statusBox, panelBody, resultsSection);
+    root.append(tabsControl.root, statusBox, panelBody, resultsSection);
     container.replaceChildren(root);
 
     const isStale = (capturedGeneration, capturedEpoch, capturedSourceKey) => {
@@ -195,12 +192,11 @@ export function createPdfToolkitController(options) {
     const setStatus = (message, tone = "info") => {
         statusMessage = message;
         if (message.length === 0) {
-            statusBox.textContent = "";
+            statusBox.replaceChildren();
             statusBox.hidden = true;
             return;
         }
-        statusBox.className = `app-pdf-banner app-pdf-banner-${tone}`;
-        statusBox.textContent = message;
+        statusBox.replaceChildren(buildToolkitBanner(documentObject, ui, message, tone));
         statusBox.hidden = false;
     };
 
@@ -300,7 +296,7 @@ export function createPdfToolkitController(options) {
         resultsSection.replaceChildren(fragment);
     };
 
-    const runTransformBatch = async (jobs) => {
+    const runTransformBatch = async (jobs, operation) => {
         if (
             busy ||
             disposed ||
@@ -385,6 +381,17 @@ export function createPdfToolkitController(options) {
                 options.onFileCreated?.(createdRecord);
             }
 
+            const totalPageCount = newlyCreated.reduce((sum, item) => sum + item.pageCount, 0);
+            emitPdfToolkitLog(
+                options.log,
+                "info",
+                "pdf.transform_completed",
+                {
+                    operation,
+                    pageCount: totalPageCount,
+                },
+                "PDF transform completed."
+            );
             const summaryMessage =
                 newlyCreated.length === 1
                     ? `Created ${extractFileName(newlyCreated[0].relativePath)} (${formatByteSize(newlyCreated[0].sizeBytes)}).`
@@ -559,13 +566,16 @@ export function createPdfToolkitController(options) {
                 return;
             }
             const suffix = extractSuffixText.trim() || "extract";
-            void runTransformBatch([
-                {
-                    metadata: { mode: "keep" },
-                    pages: selection.pages.map((page) => ({ page, rotateDelta: 0 })),
-                    suffix,
-                },
-            ]);
+            void runTransformBatch(
+                [
+                    {
+                        metadata: { mode: "keep" },
+                        pages: selection.pages.map((page) => ({ page, rotateDelta: 0 })),
+                        suffix,
+                    },
+                ],
+                "extract"
+            );
         });
 
         bindListener(removeButton, "click", () => {
@@ -582,13 +592,16 @@ export function createPdfToolkitController(options) {
                 return;
             }
             const suffix = extractSuffixText.trim() || "trimmed";
-            void runTransformBatch([
-                {
-                    metadata: { mode: "keep" },
-                    pages: complement.pages.map((page) => ({ page, rotateDelta: 0 })),
-                    suffix,
-                },
-            ]);
+            void runTransformBatch(
+                [
+                    {
+                        metadata: { mode: "keep" },
+                        pages: complement.pages.map((page) => ({ page, rotateDelta: 0 })),
+                        suffix,
+                    },
+                ],
+                "remove"
+            );
         });
 
         actionRow.append(extractButton, removeButton);
@@ -684,7 +697,8 @@ export function createPdfToolkitController(options) {
                     metadata: { mode: "keep" },
                     pages: chunk.pages.map((page) => ({ page, rotateDelta: 0 })),
                     suffix: chunk.suffix,
-                }))
+                })),
+                "split"
             );
         });
         fragment.appendChild(runButton);
@@ -722,13 +736,16 @@ export function createPdfToolkitController(options) {
                     setStatus(parsed.error, "danger");
                     return;
                 }
-                void runTransformBatch([
-                    {
-                        metadata: { mode: "keep" },
-                        pages: parsed.pages.map((page) => ({ page, rotateDelta: 0 })),
-                        suffix: "edited",
-                    },
-                ]);
+                void runTransformBatch(
+                    [
+                        {
+                            metadata: { mode: "keep" },
+                            pages: parsed.pages.map((page) => ({ page, rotateDelta: 0 })),
+                            suffix: "edited",
+                        },
+                    ],
+                    "reorder"
+                );
             });
             fragment.appendChild(saveButton);
             return;
@@ -859,16 +876,19 @@ export function createPdfToolkitController(options) {
                 setStatus("Keep at least one page before saving.", "danger");
                 return;
             }
-            void runTransformBatch([
-                {
-                    metadata: { mode: "keep" },
-                    pages: reorderEntries.map((entry) => ({
-                        page: entry.page,
-                        rotateDelta: entry.rotateDelta,
-                    })),
-                    suffix: "edited",
-                },
-            ]);
+            void runTransformBatch(
+                [
+                    {
+                        metadata: { mode: "keep" },
+                        pages: reorderEntries.map((entry) => ({
+                            page: entry.page,
+                            rotateDelta: entry.rotateDelta,
+                        })),
+                        suffix: "edited",
+                    },
+                ],
+                "reorder"
+            );
         });
         fragment.appendChild(saveButton);
     };
@@ -912,20 +932,23 @@ export function createPdfToolkitController(options) {
         saveButton.disabled = busy;
         saveButton.textContent = "Save copy with metadata";
         bindListener(saveButton, "click", () => {
-            void runTransformBatch([
-                {
-                    metadata: {
-                        author: metadataFields.author.trim() || null,
-                        creator: metadataFields.creator.trim() || null,
-                        keywords: metadataFields.keywords.trim() || null,
-                        mode: "set",
-                        subject: metadataFields.subject.trim() || null,
-                        title: metadataFields.title.trim() || null,
+            void runTransformBatch(
+                [
+                    {
+                        metadata: {
+                            author: metadataFields.author.trim() || null,
+                            creator: metadataFields.creator.trim() || null,
+                            keywords: metadataFields.keywords.trim() || null,
+                            mode: "set",
+                            subject: metadataFields.subject.trim() || null,
+                            title: metadataFields.title.trim() || null,
+                        },
+                        pages: allPages,
+                        suffix: "metadata",
                     },
-                    pages: allPages,
-                    suffix: "metadata",
-                },
-            ]);
+                ],
+                "metadata_set"
+            );
         });
 
         const stripButton = documentObject.createElement("button");
@@ -935,13 +958,16 @@ export function createPdfToolkitController(options) {
         stripButton.disabled = busy;
         stripButton.textContent = "Save copy without metadata";
         bindListener(stripButton, "click", () => {
-            void runTransformBatch([
-                {
-                    metadata: { mode: "strip" },
-                    pages: allPages,
-                    suffix: "clean",
-                },
-            ]);
+            void runTransformBatch(
+                [
+                    {
+                        metadata: { mode: "strip" },
+                        pages: allPages,
+                        suffix: "clean",
+                    },
+                ],
+                "metadata_strip"
+            );
         });
 
         actions.append(saveButton, stripButton);
@@ -953,12 +979,8 @@ export function createPdfToolkitController(options) {
             return;
         }
         clearTabDisposers();
-        for (const [tabId, button] of tabButtons.entries()) {
-            const selected = tabId === activeTab;
-            button.setAttribute("aria-selected", selected ? "true" : "false");
-            button.className = selected ? "app-pdf-tab-btn is-active" : "app-pdf-tab-btn";
-            button.disabled = busy;
-        }
+        tabsControl.setActiveId(activeTab);
+        tabsControl.setDisabled(busy);
 
         const fragment = documentObject.createDocumentFragment();
         const file = inputState.file;
@@ -966,16 +988,25 @@ export function createPdfToolkitController(options) {
         const activePath = file?.displayPath || file?.relativePath || "";
 
         if (file === null || activePath.length === 0) {
-            fragment.appendChild(buildNotice(documentObject, "Open a PDF file to run PDF tools."));
+            fragment.appendChild(
+                buildToolkitEmptyState(
+                    documentObject,
+                    ui,
+                    "No PDF selected",
+                    "Open a PDF file to run PDF tools."
+                )
+            );
             panelBody.replaceChildren(fragment);
             renderResults();
             return;
         }
         if (file.sourceKind === "system") {
             fragment.appendChild(
-                buildNotice(
+                buildToolkitBanner(
                     documentObject,
-                    "PDF tools are available for vault PDF files. Copy this PDF into the vault to extract, split, rotate, or edit metadata."
+                    ui,
+                    "PDF tools are available for vault PDF files. Copy this PDF into the vault to extract, split, rotate, or edit metadata.",
+                    "info"
                 )
             );
             panelBody.replaceChildren(fragment);
@@ -984,9 +1015,11 @@ export function createPdfToolkitController(options) {
         }
         if (!inputState.wasmEnabled) {
             fragment.appendChild(
-                buildNotice(
+                buildToolkitBanner(
                     documentObject,
-                    "WebAssembly is disabled in Settings -> Plugins. Enable WebAssembly to use the PDF toolkit."
+                    ui,
+                    "WebAssembly is disabled in Settings -> Plugins. Enable WebAssembly to use the PDF toolkit.",
+                    "warn"
                 )
             );
             panelBody.replaceChildren(fragment);
@@ -994,13 +1027,15 @@ export function createPdfToolkitController(options) {
             return;
         }
         if (inputState.loading) {
-            fragment.appendChild(buildNotice(documentObject, "Loading PDF structure for tools..."));
+            fragment.appendChild(
+                buildToolkitBanner(documentObject, ui, "Loading PDF structure for tools...", "info")
+            );
             panelBody.replaceChildren(fragment);
             renderResults();
             return;
         }
         if (inputState.error !== null) {
-            fragment.appendChild(buildNotice(documentObject, inputState.error, true));
+            fragment.appendChild(buildToolkitBanner(documentObject, ui, inputState.error, "danger"));
             panelBody.replaceChildren(fragment);
             renderResults();
             return;
@@ -1009,16 +1044,18 @@ export function createPdfToolkitController(options) {
             const reason =
                 report?.transformBlockReason ??
                 "This PDF cannot be transformed cleanly by the in-app toolkit.";
-            fragment.appendChild(buildNotice(documentObject, reason));
+            fragment.appendChild(buildToolkitBanner(documentObject, ui, reason, "warn"));
             panelBody.replaceChildren(fragment);
             renderResults();
             return;
         }
         if ((report.fileSizeBytes || file.sizeBytes) > MAX_VAULT_BINARY_BYTES) {
             fragment.appendChild(
-                buildNotice(
+                buildToolkitBanner(
                     documentObject,
-                    "Files larger than 32 MiB exceed the vault binary write limit."
+                    ui,
+                    "Files larger than 32 MiB exceed the vault binary write limit.",
+                    "warn"
                 )
             );
             panelBody.replaceChildren(fragment);
@@ -1106,8 +1143,9 @@ export function createPdfToolkitController(options) {
         getCreatedFiles: () => [...createdFiles],
         getStatusMessage: () => statusMessage,
         setActiveTab(nextTab) {
-            if (!disposed && !busy && tabButtons.has(nextTab)) {
+            if (!disposed && !busy && validTabIds.has(nextTab)) {
                 activeTab = nextTab;
+                tabsControl.setActiveId(nextTab);
                 renderPanel();
             }
         },
@@ -1197,18 +1235,118 @@ function buildFieldGroup(documentObject, labelText) {
     return label;
 }
 
-/**
- * Builds a concise status or blocked notice node.
- * @param {Document} documentObject DOM document factory.
- * @param {string} message Notice copy.
- * @param {boolean} [isDanger] Render with error accent styling.
- * @returns {HTMLElement}
- */
-function buildNotice(documentObject, message, isDanger = false) {
+function buildToolkitBanner(documentObject, ui, message, tone = "info") {
+    if (typeof ui?.components?.createBanner === "function") {
+        return ui.components.createBanner(documentObject, {
+            className: `app-pdf-banner app-pdf-banner-${tone}`,
+            message,
+            tone,
+        });
+    }
     const box = documentObject.createElement("div");
-    box.className = isDanger ? "app-pdf-banner app-pdf-banner-danger" : "app-pdf-note";
+    box.className = `app-pdf-banner app-pdf-banner-${tone}`;
+    box.setAttribute("role", tone === "danger" ? "alert" : "status");
     box.textContent = message;
     return box;
+}
+
+function buildToolkitEmptyState(documentObject, ui, title, description) {
+    if (typeof ui?.components?.createEmptyState === "function") {
+        return ui.components.createEmptyState(documentObject, {
+            compact: true,
+            description,
+            title,
+        });
+    }
+    const box = documentObject.createElement("div");
+    box.className = "app-pdf-note";
+    box.textContent = description;
+    return box;
+}
+
+function buildToolkitTabs(documentObject, ui, options) {
+    if (typeof ui?.components?.createTabs === "function") {
+        const handle = ui.components.createTabs(documentObject, {
+            activeId: options.activeId,
+            ariaLabel: "PDF tools",
+            className: "app-pdf-tabs",
+            onChange: options.onChange,
+            signal: options.signal,
+            tabs: options.tabs,
+            variant: "segmented",
+        });
+        for (const button of Array.from(handle.root.querySelectorAll('[role="tab"]'))) {
+            const tabId = button.getAttribute("data-tab-id");
+            if (tabId) {
+                button.setAttribute("data-tab", tabId);
+            }
+        }
+        return {
+            dispose: handle.dispose,
+            root: handle.root,
+            setActiveId: handle.setActiveId,
+            setDisabled(disabled) {
+                for (const button of Array.from(handle.root.querySelectorAll('[role="tab"]'))) {
+                    /** @type {HTMLButtonElement} */ (button).disabled = Boolean(disabled);
+                }
+            },
+        };
+    }
+
+    const tabList = documentObject.createElement("div");
+    tabList.className = "app-pdf-tabs";
+    tabList.setAttribute("role", "tablist");
+    /** @type {Map<string, HTMLButtonElement>} */
+    const buttons = new Map();
+    /** @type {Array<() => void>} */
+    const cleanups = [];
+    for (const spec of options.tabs) {
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = "app-pdf-tab-btn";
+        button.setAttribute("role", "tab");
+        button.setAttribute("data-tab", spec.id);
+        button.setAttribute("data-tab-id", spec.id);
+        button.textContent = spec.label;
+        const onClick = () => options.onChange(spec.id);
+        button.addEventListener("click", onClick);
+        cleanups.push(() => button.removeEventListener("click", onClick));
+        buttons.set(spec.id, button);
+        tabList.appendChild(button);
+    }
+    return {
+        dispose() {
+            for (const fn of cleanups) {
+                fn();
+            }
+            cleanups.length = 0;
+        },
+        root: tabList,
+        setActiveId(nextId) {
+            for (const [id, button] of buttons.entries()) {
+                const selected = id === nextId;
+                button.setAttribute("aria-selected", selected ? "true" : "false");
+                button.className = selected ? "app-pdf-tab-btn is-active" : "app-pdf-tab-btn";
+            }
+        },
+        setDisabled(disabled) {
+            for (const button of buttons.values()) {
+                button.disabled = Boolean(disabled);
+            }
+        },
+    };
+}
+
+function emitPdfToolkitLog(log, level, event, fields, message) {
+    const emitter = log?.[level];
+    if (typeof emitter !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(emitter.call(log, event, fields, message)).catch(() => {});
+    } catch {
+        // Never allow diagnostic logging errors to fail PDF toolkit saves.
+    }
 }
 
 /**

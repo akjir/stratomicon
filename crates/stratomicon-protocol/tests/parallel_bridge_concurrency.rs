@@ -14,19 +14,20 @@ mod tests {
     use std::panic;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc, Barrier};
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use stratomicon_core::{
-        CoreError, CoreEvent, IndexHealthStatus, MutationSource, OsThumbnailBackend,
-        OsThumbnailOutcome, OsThumbnailRequest, Revision, RuntimeMode,
+        CoreError, CoreEvent, HostSecretStore, HostSecretStoreError, IndexHealthStatus,
+        MutationSource, OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest, Revision,
+        RuntimeMode, SecretString, PLUGIN_SECRET_NAMESPACE, WEBDAV_SECRET_NAMESPACE,
     };
     use stratomicon_protocol::{
         ConditionalBinaryResponse, ConditionalThumbnailResponse, ConfigureWebDavSyncRequestDto,
         CoreBridge, CoreBridgeError, CreateEntityRequestDto, EntityFilterDto, NomArgTokenDto,
-        NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto, VaultFileFilterDto,
-        WebDavSyncModeDto,
+        NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto, PluginSecretScopeDto,
+        VaultFileFilterDto, WebDavSyncModeDto,
     };
 
     static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1190,5 +1191,183 @@ mod tests {
         let _ = bridge.close_vault();
         let _ = fs::remove_dir_all(&vault_root);
         let _ = fs::remove_dir_all(&cache_root);
+    }
+
+    struct BlockingHostSecretStore {
+        plugin_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        plugin_release_rx: Mutex<mpsc::Receiver<()>>,
+        webdav_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        webdav_release_rx: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl HostSecretStore for BlockingHostSecretStore {
+        fn backend_name(&self) -> &'static str {
+            "os:test:channel_blocked_keyring"
+        }
+
+        fn delete_secret(
+            &self,
+            _namespace: &str,
+            _account_key: &str,
+        ) -> Result<bool, HostSecretStoreError> {
+            Ok(false)
+        }
+
+        fn get_secret(
+            &self,
+            namespace: &str,
+            _account_key: &str,
+        ) -> Result<Option<SecretString>, HostSecretStoreError> {
+            if namespace == PLUGIN_SECRET_NAMESPACE {
+                if let Ok(mut guard) = self.plugin_entered_tx.lock() {
+                    if let Some(sender) = guard.take() {
+                        let _ = sender.send(());
+                    }
+                }
+                let rx = self.plugin_release_rx.lock().map_err(|_| {
+                    HostSecretStoreError::Unavailable {
+                        detail: "plugin release lock poisoned".to_owned(),
+                    }
+                })?;
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                return Ok(SecretString::new("keyring-plugin-secret"));
+            }
+            if namespace == WEBDAV_SECRET_NAMESPACE {
+                if let Ok(mut guard) = self.webdav_entered_tx.lock() {
+                    if let Some(sender) = guard.take() {
+                        let _ = sender.send(());
+                    }
+                }
+                let rx = self.webdav_release_rx.lock().map_err(|_| {
+                    HostSecretStoreError::Unavailable {
+                        detail: "webdav release lock poisoned".to_owned(),
+                    }
+                })?;
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                return Ok(SecretString::from_host_record(
+                    r#"{"v":1,"t":"bearer","k":"keyring-webdav-token"}"#,
+                ));
+            }
+            Ok(None)
+        }
+
+        fn set_secret(
+            &self,
+            _namespace: &str,
+            _account_key: &str,
+            _secret: &SecretString,
+        ) -> Result<(), HostSecretStoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn core_bridge_get_runtime_status_completes_while_keyring_io_blocks_off_lock() {
+        let vault_root = unique_temp_vault("keyring-off-lock-vault");
+        let plugins_root = unique_temp_vault("keyring-off-lock-plugins");
+        let secret_plugin_dir = plugins_root.join("secret-core");
+        fs::create_dir_all(&vault_root).expect("create temp vault dir");
+        fs::create_dir_all(&secret_plugin_dir).expect("create temp plugin dir");
+        fs::write(
+            secret_plugin_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7sEcReT001 2026-12-30T00:00:00Z {\n",
+                "    plugin_spec 0.5.0\n",
+                "    id secret-core\n",
+                "    name \"Secret core\"\n",
+                "    version 0.1.0\n",
+                "    description \"Off-lock keyring concurrency fixture.\"\n",
+                "    origin core\n",
+                "    required true\n",
+                "    permissions secrets:read secrets:write\n",
+                "}\n",
+            ),
+        )
+        .expect("write secret-core plugin.nom");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let loaded = bridge
+            .configure_core_plugins_dir(&plugins_root)
+            .expect("load secret-core plugin");
+        assert_eq!(loaded, 1);
+        let _ = bridge
+            .open_vault(vault_root.to_str().expect("utf8 vault path"), false)
+            .expect("open vault");
+        let _ = bridge
+            .configure_webdav_sync(ConfigureWebDavSyncRequestDto {
+                allow_insecure_local_http: false,
+                base_path: "vault".to_owned(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncModeDto::Manual,
+                url: "https://cloud.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure webdav url");
+
+        let (plugin_entered_tx, plugin_entered_rx) = mpsc::channel();
+        let (plugin_release_tx, plugin_release_rx) = mpsc::channel();
+        let (webdav_entered_tx, webdav_entered_rx) = mpsc::channel();
+        let (webdav_release_tx, webdav_release_rx) = mpsc::channel();
+        let blocking_store = Arc::new(BlockingHostSecretStore {
+            plugin_entered_tx: Mutex::new(Some(plugin_entered_tx)),
+            plugin_release_rx: Mutex::new(plugin_release_rx),
+            webdav_entered_tx: Mutex::new(Some(webdav_entered_tx)),
+            webdav_release_rx: Mutex::new(webdav_release_rx),
+        });
+        bridge
+            .set_host_secret_store(blocking_store)
+            .expect("install blocking host secret store");
+
+        let plugin_bridge = bridge.clone();
+        let plugin_worker = thread::spawn(move || {
+            plugin_bridge.plugin_get_secret("secret-core", "api_key", PluginSecretScopeDto::Vault)
+        });
+        let webdav_bridge = bridge.clone();
+        let webdav_worker = thread::spawn(move || webdav_bridge.get_webdav_sync_config());
+
+        plugin_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("plugin_get_secret must enter HostSecretStore::get_secret");
+        webdav_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("get_webdav_sync_config must enter HostSecretStore::get_secret");
+
+        // While BOTH keyring reads are blocked, get_runtime_status MUST acquire CoreApi immediately.
+        let status_bridge = bridge.clone();
+        let (status_tx, status_rx) = mpsc::channel();
+        let status_worker = thread::spawn(move || {
+            let _ = status_tx.send(status_bridge.get_runtime_status());
+        });
+        let status = status_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("get_runtime_status must not block on in-flight keyring I/O")
+            .expect("get_runtime_status succeeds");
+        assert_eq!(status.vault_state, "open");
+        status_worker.join().expect("join status probe thread");
+
+        let _ = plugin_release_tx.send(());
+        let _ = webdav_release_tx.send(());
+
+        let plugin_secret = plugin_worker
+            .join()
+            .expect("join plugin_get_secret thread")
+            .expect("plugin_get_secret succeeds");
+        assert_eq!(plugin_secret.as_deref(), Some("keyring-plugin-secret"));
+
+        let webdav_config = webdav_worker
+            .join()
+            .expect("join get_webdav_sync_config thread")
+            .expect("get_webdav_sync_config succeeds");
+        assert!(webdav_config.configured);
+        assert!(webdav_config.has_credentials);
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&plugins_root);
     }
 }

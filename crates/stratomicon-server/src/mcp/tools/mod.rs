@@ -11,7 +11,10 @@ mod executors;
 mod schemas;
 mod validation;
 
+use std::time::Instant;
+
 use serde_json::Value as JsonValue;
+use stratomicon_core::{LogLevel, LogSubsystem};
 
 use crate::error::{McpRpcError, JSONRPC_INVALID_PARAMS};
 use crate::state::ServerState;
@@ -27,6 +30,7 @@ pub(crate) fn call_tool(
     tool_name: &str,
     arguments: JsonValue,
 ) -> Result<JsonValue, McpRpcError> {
+    let started_at = Instant::now();
     let mcp_state = state.as_mcp();
     let outcome = match tool_name {
         "append_block" => executors::execute_append_block(&mcp_state, arguments),
@@ -77,6 +81,15 @@ pub(crate) fn call_tool(
         "set_vault_file_tags" => executors::execute_set_vault_file_tags(&mcp_state, arguments),
         "update_block" => executors::execute_update_block(&mcp_state, arguments),
         _ => {
+            let _ = state.core().log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Mcp,
+                "mcp.tool.not_found",
+                None,
+                |fields| {
+                    fields.insert("tool".to_owned(), tool_name.to_owned());
+                },
+            );
             return Err(McpRpcError::new(
                 JSONRPC_INVALID_PARAMS,
                 "Requested MCP tool was not found.",
@@ -84,8 +97,35 @@ pub(crate) fn call_tool(
         }
     };
 
+    let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(match outcome {
-        Ok(structured) => executors::tool_success(tool_name, structured),
-        Err(error) => executors::tool_error(&error),
+        Ok(structured) => {
+            let _ = state.core().log_event_lazy(
+                LogLevel::Debug,
+                LogSubsystem::Mcp,
+                "mcp.tool.called",
+                None,
+                |fields| {
+                    fields.insert("duration_ms".to_owned(), duration_ms.to_string());
+                    fields.insert("tool".to_owned(), tool_name.to_owned());
+                },
+            );
+            executors::tool_success(tool_name, structured)
+        }
+        Err(error) => {
+            let error_code = error.code();
+            let _ = state.core().log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Mcp,
+                "mcp.tool.failed",
+                None,
+                |fields| {
+                    fields.insert("duration_ms".to_owned(), duration_ms.to_string());
+                    fields.insert("error_code".to_owned(), error_code.to_owned());
+                    fields.insert("tool".to_owned(), tool_name.to_owned());
+                },
+            );
+            executors::tool_error(&error)
+        }
     })
 }

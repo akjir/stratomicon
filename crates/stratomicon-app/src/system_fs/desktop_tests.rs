@@ -1246,7 +1246,9 @@ fn read_bounded_follow_symlinks_must_not_hang_on_fifo_toctou_swap() {
     fs::hard_link(&regular_template, &target).expect("seed target");
 
     let stop = Arc::new(AtomicBool::new(false));
+    let swaps = Arc::new(AtomicU64::new(0));
     let stop_swap = Arc::clone(&stop);
+    let swaps_writer = Arc::clone(&swaps);
     let regular_swap = regular_template.clone();
     let fifo_swap = fifo_anchor.clone();
     let target_swap = target.clone();
@@ -1255,8 +1257,10 @@ fn read_bounded_follow_symlinks_must_not_hang_on_fifo_toctou_swap() {
         while !stop_swap.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&stage_swap);
             let source = if use_fifo { &fifo_swap } else { &regular_swap };
-            if fs::hard_link(source, &stage_swap).is_ok() {
-                let _ = fs::rename(&stage_swap, &target_swap);
+            if fs::hard_link(source, &stage_swap).is_ok()
+                && fs::rename(&stage_swap, &target_swap).is_ok()
+            {
+                swaps_writer.fetch_add(1, Ordering::Relaxed);
             }
             use_fifo = !use_fifo;
         }
@@ -1267,15 +1271,28 @@ fn read_bounded_follow_symlinks_must_not_hang_on_fifo_toctou_swap() {
     let progress_reader = Arc::clone(&progress);
     let finished_reader = Arc::clone(&finished);
     let stop_reader = Arc::clone(&stop);
+    let swaps_reader = Arc::clone(&swaps);
     let target_reader = target.clone();
     let reader = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_regular = false;
+        let mut saw_rejected = false;
         for _ in 0..50_000_usize {
             if stop_reader.load(Ordering::Relaxed) || Instant::now() >= deadline {
                 break;
             }
-            let _ = shared::read_bounded_follow_symlinks(&target_reader, 1024);
-            progress_reader.fetch_add(1, Ordering::Relaxed);
+            match shared::read_bounded_follow_symlinks(&target_reader, 1024) {
+                Some(_) => saw_regular = true,
+                None => saw_rejected = true,
+            }
+            let completed_reads = progress_reader.fetch_add(1, Ordering::Relaxed) + 1;
+            if saw_regular
+                && saw_rejected
+                && completed_reads >= 500
+                && swaps_reader.load(Ordering::Relaxed) >= 50
+            {
+                break;
+            }
         }
         finished_reader.store(true, Ordering::Release);
     });
@@ -1284,7 +1301,7 @@ fn read_bounded_follow_symlinks_must_not_hang_on_fifo_toctou_swap() {
     let mut last_advance = Instant::now();
     let mut hung = false;
     while !finished.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
         let current = progress.load(Ordering::Relaxed);
         if current != last_progress {
             last_progress = current;

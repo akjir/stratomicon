@@ -18,7 +18,9 @@ mod common;
 mod tests {
     use std::fmt::Write as _;
     use std::fs;
+    use std::num::NonZeroUsize;
     use std::path::Path;
+    use std::thread;
     use std::time::Instant;
 
     use stratomicon_core::{
@@ -85,35 +87,53 @@ mod tests {
         }
 
         let ids: Vec<String> = (0..doc_count).map(deterministic_entity_id).collect();
-        let mut content = String::with_capacity(512);
-        for index in 0..doc_count {
-            let entity_id = &ids[index];
-            let linked_id = &ids[(index + 1) % doc_count];
-            let folder_index = index % FOLDER_COUNT;
-            let bucket = index % 20;
-            let file_path = vault_dir
-                .join(format!("folder_{folder_index:02}"))
-                .join(format!("Doc {index:06}.nom"));
+        let worker_count = thread::available_parallelism()
+            .map_or(4, NonZeroUsize::get)
+            .clamp(1, 8)
+            .min(doc_count.max(1));
+        let chunk_size = doc_count.div_ceil(worker_count);
+        thread::scope(|scope| {
+            for worker_index in 0..worker_count {
+                let start = worker_index * chunk_size;
+                let end = (start + chunk_size).min(doc_count);
+                if start >= end {
+                    continue;
+                }
+                let ids_ref = &ids;
+                scope.spawn(move || {
+                    let mut content = String::with_capacity(512);
+                    for index in start..end {
+                        let entity_id = &ids_ref[index];
+                        let linked_id = &ids_ref[(index + 1) % doc_count];
+                        let folder_index = index % FOLDER_COUNT;
+                        let bucket = index % 20;
+                        let file_path = vault_dir
+                            .join(format!("folder_{folder_index:02}"))
+                            .join(format!("Doc {index:06}.nom"));
 
-            content.clear();
-            let _ = writeln!(content, "NOM 1.0.0\n");
-            let _ = writeln!(content, "document {entity_id} 2026-12-23T00:00:00Z {{");
-            let _ = writeln!(content, "    doc_spec 0.1.0");
-            let _ = writeln!(content, "    tags \"bench\" \"bucket-{bucket:02}\"");
-            let _ = writeln!(content, "    heading hD01 2026-12-23T00:00:00Z {{");
-            let _ = writeln!(content, "        level 2");
-            let _ = writeln!(content, "        text \"Section {index} overview\"");
-            let _ = writeln!(content, "    }}");
-            let _ = writeln!(content, "    text tX01 2026-12-23T00:00:00Z {{");
-            let _ = writeln!(
-            content,
-            "        body \"Deterministic telemetry-needle-{bucket:02} record {index} referencing [[{linked_id}]] in vault benchmark.\""
-        );
-            let _ = writeln!(content, "    }}");
-            let _ = writeln!(content, "}}");
+                        content.clear();
+                        let _ = writeln!(content, "NOM 1.0.0\n");
+                        let _ = writeln!(content, "document {entity_id} 2026-12-23T00:00:00Z {{");
+                        let _ = writeln!(content, "    doc_spec 0.1.0");
+                        let _ = writeln!(content, "    tags \"bench\" \"bucket-{bucket:02}\"");
+                        let _ = writeln!(content, "    heading hD01 2026-12-23T00:00:00Z {{");
+                        let _ = writeln!(content, "        level 2");
+                        let _ = writeln!(content, "        text \"Section {index} overview\"");
+                        let _ = writeln!(content, "    }}");
+                        let _ = writeln!(content, "    text tX01 2026-12-23T00:00:00Z {{");
+                        let _ = writeln!(
+                            content,
+                            "        body \"Deterministic telemetry-needle-{bucket:02} record {index} referencing [[{linked_id}]] in vault benchmark.\""
+                        );
+                        let _ = writeln!(content, "    }}");
+                        let _ = writeln!(content, "}}");
 
-            fs::write(&file_path, content.as_bytes()).expect("write generated .nom file");
-        }
+                        fs::write(&file_path, content.as_bytes())
+                            .expect("write generated .nom file");
+                    }
+                });
+            }
+        });
         ids
     }
 

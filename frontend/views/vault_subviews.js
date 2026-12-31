@@ -7,6 +7,13 @@
  */
 
 import { createShellIcon } from "../shared/icons.js";
+import {
+    createBanner,
+    createButton,
+    createCard,
+    createField,
+    createInput,
+} from "../stratomicon-ui/components.js";
 
 const TRAILING_SEPARATOR_PATTERN = /[\\/]+$/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:$/;
@@ -429,7 +436,12 @@ export function setInlineError(errorBanner, message) {
     if (!errorBanner) {
         return;
     }
-    errorBanner.textContent = message;
+    const messageNode = errorBanner.querySelector?.(".skit-banner-message") ?? null;
+    if (messageNode !== null) {
+        messageNode.textContent = message;
+    } else {
+        errorBanner.textContent = message;
+    }
     errorBanner.hidden = message.length === 0;
 }
 
@@ -518,22 +530,21 @@ function buildCheckboxToggle(documentObject, id, labelText) {
  * @returns {{ input: HTMLInputElement, wrapper: HTMLElement }}
  */
 function buildLabeledField(documentObject, id, labelText, placeholder, initialValue) {
-    const wrapper = documentObject.createElement("div");
-    wrapper.className = "field-stack-sm";
-    const label = documentObject.createElement("label");
-    label.className = "settings-label";
-    label.setAttribute("for", id);
-    label.textContent = labelText;
-
-    const input = documentObject.createElement("input");
+    const input = createInput(documentObject, {
+        attrs: { id },
+        className: "text-input",
+        placeholder,
+        value: initialValue,
+    });
     input.id = id;
-    input.type = "text";
-    input.className = "text-input";
-    input.placeholder = placeholder;
-    input.value = initialValue;
-    wrapper.appendChild(label);
-    wrapper.appendChild(input);
-    return { input, wrapper };
+    const field = createField(documentObject, {
+        className: "field-stack-sm",
+        control: input,
+        id,
+        label: labelText,
+    });
+    field.labelNode.className = "skit-field-label settings-label";
+    return { input, wrapper: field.root };
 }
 
 /**
@@ -556,27 +567,36 @@ function buildPathField(
     showBrowse,
     onBrowse
 ) {
-    const { input, wrapper } = buildLabeledField(
-        documentObject,
-        id,
-        labelText,
+    const input = createInput(documentObject, {
+        attrs: { id },
+        className: "text-input mono-input",
+        mono: true,
         placeholder,
-        initialValue
-    );
-    input.className = "text-input mono-input";
+        value: initialValue,
+    });
+    input.id = id;
+    const field = createField(documentObject, {
+        className: "field-stack-sm",
+        control: input,
+        id,
+        label: labelText,
+    });
+    field.labelNode.className = "skit-field-label settings-label";
+
     const row = documentObject.createElement("div");
     row.className = "vault-path-row";
     row.appendChild(input);
     if (showBrowse) {
-        const browseButton = documentObject.createElement("button");
-        browseButton.type = "button";
-        browseButton.className = "btn";
-        browseButton.textContent = "Browse";
-        browseButton.addEventListener("click", onBrowse);
-        row.appendChild(browseButton);
+        row.appendChild(
+            createButton(documentObject, {
+                className: "btn",
+                label: "Browse",
+                onClick: onBrowse,
+            })
+        );
     }
-    wrapper.appendChild(row);
-    return { input, wrapper };
+    field.root.replaceChildren(field.labelNode, row, field.errorNode);
+    return { input, wrapper: field.root };
 }
 
 /**
@@ -589,11 +609,14 @@ function buildPathField(
 function buildSubViewSubmitActions(documentObject, buttonId, label) {
     const wrapper = documentObject.createElement("div");
     wrapper.className = "vault-subview-actions";
-    const submitButton = documentObject.createElement("button");
-    submitButton.type = "submit";
+    const submitButton = createButton(documentObject, {
+        attrs: { id: buttonId },
+        className: "btn btn-accent-solid",
+        label,
+        variant: "solid",
+    });
     submitButton.id = buttonId;
-    submitButton.className = "btn btn-accent-solid";
-    submitButton.textContent = label;
+    submitButton.type = "submit";
     wrapper.appendChild(submitButton);
     return { submitButton, wrapper };
 }
@@ -663,46 +686,54 @@ function mountSubViewShell(documentObject, elements, title, description, onBack)
     if (elements.vaultManagerOverview) {
         elements.vaultManagerOverview.hidden = true;
     }
-    const wrapper = documentObject.createElement("div");
-    wrapper.className = "vault-subview";
-
     const header = documentObject.createElement("div");
     header.className = "vault-subview-header";
-    const backButton = documentObject.createElement("button");
-    backButton.type = "button";
-    backButton.className = "btn btn-ghost btn-xs vault-subview-back";
-    backButton.appendChild(createShellIcon(documentObject, "arrow-left", "ui-icon-xs"));
-    const backText = documentObject.createElement("span");
-    backText.textContent = "Back";
-    backButton.appendChild(backText);
-    backButton.addEventListener("click", onBack);
+    const backButton = createButton(documentObject, {
+        className: "btn btn-ghost btn-xs vault-subview-back",
+        icon: createShellIcon(documentObject, "arrow-left", "ui-icon-xs"),
+        label: "Back",
+        onClick: onBack,
+        size: "xs",
+        variant: "ghost",
+    });
     header.appendChild(backButton);
 
     const heading = documentObject.createElement("h3");
     heading.className = "vault-subview-title";
     heading.textContent = title;
     header.appendChild(heading);
-    wrapper.appendChild(header);
 
+    /** @type {Array<HTMLElement>} */
+    const children = [header];
     if (description) {
         const note = documentObject.createElement("p");
         note.className = "muted-note";
         note.textContent = description;
-        wrapper.appendChild(note);
+        children.push(note);
     }
 
-    const errorBanner = documentObject.createElement("div");
-    errorBanner.className = "error-banner";
+    const errorMessageNode = documentObject.createElement("div");
+    errorMessageNode.className = "skit-banner-message";
+    const errorBanner = createBanner(documentObject, {
+        children: errorMessageNode,
+        className: "error-banner",
+        tone: "danger",
+    });
     errorBanner.hidden = true;
-    wrapper.appendChild(errorBanner);
+    children.push(errorBanner);
 
     const form = documentObject.createElement("form");
     form.className = "vault-subview-form";
-    wrapper.appendChild(form);
+    children.push(form);
+
+    const wrapper = createCard(documentObject, {
+        children,
+        className: "vault-subview",
+    });
 
     elements.vaultManagerSubview.replaceChildren(wrapper);
     elements.vaultManagerSubview.hidden = false;
-    return { errorBanner, form };
+    return { errorBanner: /** @type {HTMLDivElement} */ (errorBanner), form };
 }
 
 /**

@@ -8,6 +8,11 @@
 
 import { createShellIcon } from "../shared/icons.js";
 import {
+    createButton,
+    createIconButton,
+    createToggle,
+} from "../stratomicon-ui/components.js";
+import {
     CODE_AUDITABILITY_LABELS,
     EXECUTION_MODEL_LABELS,
     HOST_PERMISSION_LABELS,
@@ -28,7 +33,9 @@ import {
     resolvePluginTrustProfile,
 } from "./plugins_trust.js";
 
-const INTERACTIVE_CARD_TAGS = new Set(["A", "BUTTON", "INPUT", "LABEL", "SELECT", "TEXTAREA"]);
+const UNSAFE_DOM_ID_CHARS_PATTERN = /[^a-zA-Z0-9_-]+/g;
+
+let pluginDetailsIdSequence = 0;
 
 export {
     CODE_AUDITABILITY_LABELS,
@@ -42,7 +49,8 @@ export {
 };
 
 /**
- * Builds one compact, background-clickable expandable plugin card row.
+ * Builds one compact expandable plugin card row with an accessible dedicated disclosure button
+ * sibling to the card's action controls (zero nested interactive elements).
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginNamesById?: Map<string, string> | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
@@ -52,12 +60,15 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
     const effectiveActive = isPluginEffectiveActive(plugin);
     let isExpanded = cardOptions.expandedPluginIds.has(plugin.id);
 
+    pluginDetailsIdSequence += 1;
+    const safeIdSegment =
+        String(plugin.id ?? "plugin").replace(UNSAFE_DOM_ID_CHARS_PATTERN, "-") || "plugin";
+    const detailsId = `plugin-details-${safeIdSegment}-${pluginDetailsIdSequence}`;
+
     const card = documentObject.createElement("article");
     card.className = "plugin-row-card";
-    card.tabIndex = 0;
     card.setAttribute("data-plugin-id", plugin.id);
     card.setAttribute("data-expanded", String(isExpanded));
-    card.setAttribute("aria-expanded", String(isExpanded));
     if (isExpanded) {
         card.classList.add("plugin-row-card-expanded");
     }
@@ -65,11 +76,20 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
         card.classList.add("plugin-row-card-inactive");
     }
 
-    card.appendChild(buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOptions));
-
     const details = documentObject.createElement("div");
+    details.id = detailsId;
     details.className = "plugin-row-details";
     details.hidden = !isExpanded;
+
+    const { disclosureButton, summary } = buildPluginSummaryRow(
+        documentObject,
+        plugin,
+        effectiveActive,
+        isExpanded,
+        detailsId,
+        cardOptions
+    );
+    card.appendChild(summary);
 
     const wasmModeKey = formatWasmMode(plugin);
     const trustProfile = resolvePluginTrustProfile(plugin);
@@ -131,7 +151,7 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
     const toggleExpansion = () => {
         isExpanded = !isExpanded;
         card.setAttribute("data-expanded", String(isExpanded));
-        card.setAttribute("aria-expanded", String(isExpanded));
+        disclosureButton.setAttribute("aria-expanded", String(isExpanded));
         card.classList.toggle("plugin-row-card-expanded", isExpanded);
         details.hidden = !isExpanded;
         if (isExpanded) {
@@ -142,55 +162,46 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
         cardOptions.onToggleExpanded?.(plugin.id, isExpanded);
     };
 
-    card.addEventListener("click", (event) => {
-        if (!isInteractiveCardTarget(event.target, card)) {
-            toggleExpansion();
-        }
-    });
-    card.addEventListener("keydown", (event) => {
-        if (event.target === card && (event.key === "Enter" || event.key === " ")) {
-            event.preventDefault();
-            toggleExpansion();
-        }
+    disclosureButton.addEventListener("click", () => {
+        toggleExpansion();
     });
     return card;
 }
 
 /**
- * Creates an accessible pill toggle switch control (`role="switch"`).
+ * Creates a controlled accessible pill toggle switch (`role="switch"`) backed by `stratomicon-ui`.
  * @param {Document} documentObject DOM document factory.
  * @param {{ action: string, ariaLabel: string, checked: boolean, disabled: boolean, onToggle: (event: Event) => void, pluginId?: string, title: string }} switchSpec Switch configuration.
  * @returns {HTMLButtonElement}
  */
 export function buildToggleSwitch(documentObject, switchSpec) {
-    const button = documentObject.createElement("button");
-    button.type = "button";
-    button.className = "toggle-switch";
-    button.setAttribute("role", "switch");
-    button.setAttribute("aria-checked", String(Boolean(switchSpec.checked)));
-    button.setAttribute("aria-label", switchSpec.ariaLabel);
+    const expectedChecked = Boolean(switchSpec.checked);
+    const toggle = createToggle(documentObject, {
+        ariaLabel: switchSpec.ariaLabel,
+        checked: expectedChecked,
+        disabled: Boolean(switchSpec.disabled),
+        onChange(_nextChecked, event) {
+            // Keep controlled switch aligned to authoritative props until parent state commits.
+            toggle.setChecked(expectedChecked);
+            switchSpec.onToggle(event);
+        },
+    });
+    const button = toggle.button;
+    button.className = "skit-toggle toggle-switch";
     button.setAttribute("data-action", switchSpec.action);
     if (typeof switchSpec.pluginId === "string" && switchSpec.pluginId.length > 0) {
         button.setAttribute("data-plugin-id", switchSpec.pluginId);
     }
     button.title = switchSpec.title;
-    button.disabled = Boolean(switchSpec.disabled);
     if (switchSpec.disabled) {
         button.setAttribute("disabled", "");
         button.setAttribute("aria-disabled", "true");
     }
-
-    const thumb = documentObject.createElement("span");
-    thumb.className = "toggle-switch-thumb";
-    thumb.setAttribute("aria-hidden", "true");
-    button.appendChild(thumb);
-    button.addEventListener("click", (event) => {
-        if (button.disabled) {
-            event.stopPropagation();
-            return;
-        }
-        switchSpec.onToggle(event);
-    });
+    const thumb = button.querySelector(".skit-toggle-thumb");
+    if (thumb !== null) {
+        thumb.className = "skit-toggle-thumb toggle-switch-thumb";
+        thumb.setAttribute("aria-hidden", "true");
+    }
     return button;
 }
 
@@ -203,6 +214,30 @@ function appendDetailRow(documentObject, gridElement, label, value, monospace = 
         createStyledSpan(documentObject, valueClass, value)
     );
     gridElement.appendChild(row);
+}
+
+/**
+ * Builds a read-only built-in host-permissions display for verified Core plugins without revoke controls.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Array<string>} declaredHostPermissions Declared host permissions from `plugin.nom`.
+ * @returns {HTMLDivElement}
+ */
+function buildCoreHostPermissionsSection(documentObject, declaredHostPermissions) {
+    const wrapper = documentObject.createElement("div");
+    wrapper.className = "plugin-host-permissions-box plugin-host-permissions-readonly";
+    wrapper.setAttribute("data-role", "core-host-permissions");
+
+    const list = documentObject.createElement("div");
+    list.className = "plugin-host-permissions-list";
+    for (const permission of declaredHostPermissions) {
+        const item = documentObject.createElement("div");
+        item.className = "plugin-host-permission-readonly-item";
+        item.setAttribute("data-permission", permission);
+        item.textContent = `${HOST_PERMISSION_LABELS.get(permission) ?? permission} (Built-in)`;
+        list.appendChild(item);
+    }
+    wrapper.appendChild(list);
+    return wrapper;
 }
 
 /**
@@ -230,41 +265,19 @@ function buildExternalWasmActionRow(documentObject, plugin, cardOptions) {
             ? plugin.wasmApproved
             : plugin.status !== "pending_wasm_approval";
     const isPending = !isApproved;
-    const wasmButton = documentObject.createElement("button");
-    wasmButton.type = "button";
-    wasmButton.className = isPending ? "btn btn-primary btn-xs" : "btn btn-xs";
-    wasmButton.setAttribute("data-action", isPending ? "approve-wasm" : "revoke-wasm");
-    wasmButton.textContent = isPending ? "Approve WASM" : "Revoke WASM";
-    wasmButton.addEventListener("click", (event) => {
-        event.stopPropagation();
-        cardOptions.onToggleExternalApproval(plugin.id, isPending);
+    const wasmButton = createButton(documentObject, {
+        attrs: { "data-action": isPending ? "approve-wasm" : "revoke-wasm" },
+        className: isPending ? "btn btn-primary btn-xs" : "btn btn-xs",
+        label: isPending ? "Approve WASM" : "Revoke WASM",
+        onClick: (event) => {
+            event.stopPropagation?.();
+            cardOptions.onToggleExternalApproval(plugin.id, isPending);
+        },
+        size: "xs",
+        variant: isPending ? "primary" : "default",
     });
     actionRow.appendChild(wasmButton);
     return actionRow;
-}
-
-/**
- * Builds a read-only built-in host-permissions display for verified Core plugins without revoke controls.
- * @param {Document} documentObject DOM document factory.
- * @param {Array<string>} declaredHostPermissions Declared host permissions from `plugin.nom`.
- * @returns {HTMLDivElement}
- */
-function buildCoreHostPermissionsSection(documentObject, declaredHostPermissions) {
-    const wrapper = documentObject.createElement("div");
-    wrapper.className = "plugin-host-permissions-box plugin-host-permissions-readonly";
-    wrapper.setAttribute("data-role", "core-host-permissions");
-
-    const list = documentObject.createElement("div");
-    list.className = "plugin-host-permissions-list";
-    for (const permission of declaredHostPermissions) {
-        const item = documentObject.createElement("div");
-        item.className = "plugin-host-permission-readonly-item";
-        item.setAttribute("data-permission", permission);
-        item.textContent = `${HOST_PERMISSION_LABELS.get(permission) ?? permission} (Built-in)`;
-        list.appendChild(item);
-    }
-    wrapper.appendChild(list);
-    return wrapper;
 }
 
 /**
@@ -306,7 +319,7 @@ function buildHostPermissionsSection(
         checkbox.setAttribute("data-permission", permission);
         checkboxByPermission.set(permission, checkbox);
         checkbox.addEventListener("change", (event) => {
-            event.stopPropagation();
+            event.stopPropagation?.();
             syncReadWriteCoupling(checkboxByPermission, permission, checkbox.checked);
             onSetHostPermissions(pluginId, collectCheckedPermissions(checkboxByPermission));
         });
@@ -319,22 +332,23 @@ function buildHostPermissionsSection(
 
     const actionRow = documentObject.createElement("div");
     actionRow.className = "plugin-detail-actions";
-    const actionButton = documentObject.createElement("button");
-    actionButton.type = "button";
-    actionButton.className = allApproved ? "btn btn-xs" : "btn btn-primary btn-xs";
-    actionButton.setAttribute(
-        "data-action",
-        allApproved ? "revoke-host-permissions" : "approve-host-permissions"
-    );
-    actionButton.setAttribute("data-plugin-id", pluginId);
-    actionButton.textContent = allApproved ? "Revoke host access" : "Approve host access";
-    actionButton.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const grantAll = !allApproved;
-        for (const checkbox of checkboxByPermission.values()) {
-            checkbox.checked = grantAll;
-        }
-        onSetHostPermissions(pluginId, grantAll ? [...declaredHostPermissions] : []);
+    const actionButton = createButton(documentObject, {
+        attrs: {
+            "data-action": allApproved ? "revoke-host-permissions" : "approve-host-permissions",
+            "data-plugin-id": pluginId,
+        },
+        className: allApproved ? "btn btn-xs" : "btn btn-primary btn-xs",
+        label: allApproved ? "Revoke host access" : "Approve host access",
+        onClick: (event) => {
+            event.stopPropagation?.();
+            const grantAll = !allApproved;
+            for (const checkbox of checkboxByPermission.values()) {
+                checkbox.checked = grantAll;
+            }
+            onSetHostPermissions(pluginId, grantAll ? [...declaredHostPermissions] : []);
+        },
+        size: "xs",
+        variant: allApproved ? "default" : "primary",
     });
     actionRow.appendChild(actionButton);
     wrapper.append(toggleList, actionRow);
@@ -363,7 +377,13 @@ function buildPluginDetailGrid(
 ) {
     const detailGrid = documentObject.createElement("div");
     detailGrid.className = "plugin-detail-grid";
-    appendDetailRow(documentObject, detailGrid, "Plugin ID", `${plugin.id} (v${plugin.version || "0.0.0"})`, true);
+    appendDetailRow(
+        documentObject,
+        detailGrid,
+        "Plugin ID",
+        `${plugin.id} (v${plugin.version || "0.0.0"})`,
+        true
+    );
     if (plugin.devMode === true) {
         appendDetailRow(
             documentObject,
@@ -387,11 +407,36 @@ function buildPluginDetailGrid(
         });
         appendDetailRow(documentObject, detailGrid, "Requires", formattedDependencies.join(", "));
     }
-    appendDetailRow(documentObject, detailGrid, "Execution model", EXECUTION_MODEL_LABELS.get(trustProfile.executionModel) ?? trustProfile.executionModel);
-    appendDetailRow(documentObject, detailGrid, "Technical isolation", ISOLATION_LEVEL_LABELS.get(trustProfile.isolationLevel) ?? trustProfile.isolationLevel);
-    appendDetailRow(documentObject, detailGrid, "Code auditability", CODE_AUDITABILITY_LABELS.get(trustProfile.codeAuditability) ?? trustProfile.codeAuditability);
-    appendDetailRow(documentObject, detailGrid, "Trust requirement", TRUST_REQUIREMENT_LABELS.get(trustProfile.trustRequirement) ?? trustProfile.trustRequirement);
-    appendDetailRow(documentObject, detailGrid, "WASM support", WASM_MODE_DESCRIPTIONS.get(wasmModeKey) ?? "No WebAssembly module");
+    appendDetailRow(
+        documentObject,
+        detailGrid,
+        "Execution model",
+        EXECUTION_MODEL_LABELS.get(trustProfile.executionModel) ?? trustProfile.executionModel
+    );
+    appendDetailRow(
+        documentObject,
+        detailGrid,
+        "Technical isolation",
+        ISOLATION_LEVEL_LABELS.get(trustProfile.isolationLevel) ?? trustProfile.isolationLevel
+    );
+    appendDetailRow(
+        documentObject,
+        detailGrid,
+        "Code auditability",
+        CODE_AUDITABILITY_LABELS.get(trustProfile.codeAuditability) ?? trustProfile.codeAuditability
+    );
+    appendDetailRow(
+        documentObject,
+        detailGrid,
+        "Trust requirement",
+        TRUST_REQUIREMENT_LABELS.get(trustProfile.trustRequirement) ?? trustProfile.trustRequirement
+    );
+    appendDetailRow(
+        documentObject,
+        detailGrid,
+        "WASM support",
+        WASM_MODE_DESCRIPTIONS.get(wasmModeKey) ?? "No WebAssembly module"
+    );
 
     const permissions = Array.isArray(plugin.permissions) ? plugin.permissions : [];
     if (permissions.length > 0) {
@@ -494,33 +539,47 @@ function buildPluginDetailGrid(
 }
 
 /**
- * Builds the top always-visible summary row of a plugin card (title, hints, options gear, switch).
+ * Builds the top always-visible summary row of a plugin card with a dedicated disclosure `<button>`
+ * sibling to `.plugin-row-controls`.
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {boolean} effectiveActive True when the plugin is currently active.
+ * @param {boolean} isExpanded True when details are initially expanded.
+ * @param {string} detailsId Controlled `.plugin-row-details` element ID.
  * @param {{ allowExternalPlugins: boolean, onOpenPluginSettings: ((tabId: string) => void) | null, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginNamesById?: Map<string, string> | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
- * @returns {HTMLDivElement}
+ * @returns {{ disclosureButton: HTMLButtonElement, summary: HTMLDivElement }}
  */
-function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOptions) {
+function buildPluginSummaryRow(
+    documentObject,
+    plugin,
+    effectiveActive,
+    isExpanded,
+    detailsId,
+    cardOptions
+) {
     const summary = documentObject.createElement("div");
     summary.className = "plugin-row-summary";
 
-    const mainColumn = documentObject.createElement("div");
-    mainColumn.className = "plugin-row-main";
+    const disclosureButton = documentObject.createElement("button");
+    disclosureButton.type = "button";
+    disclosureButton.className = "plugin-row-main plugin-row-disclosure";
+    disclosureButton.setAttribute("data-action", "toggle-plugin-details");
+    disclosureButton.setAttribute("aria-expanded", String(isExpanded));
+    disclosureButton.setAttribute("aria-controls", detailsId);
 
-    const titleLine = documentObject.createElement("div");
+    const titleLine = documentObject.createElement("span");
     titleLine.className = "plugin-row-title-line";
     titleLine.appendChild(
         createStyledSpan(documentObject, "plugin-row-title", plugin.name || plugin.id)
     );
     appendSummaryStatusBadges(documentObject, titleLine, plugin, resolvePluginTrustProfile(plugin));
-    mainColumn.appendChild(titleLine);
+    disclosureButton.appendChild(titleLine);
 
     if (typeof plugin.description === "string" && plugin.description.length > 0) {
-        const description = documentObject.createElement("p");
+        const description = documentObject.createElement("span");
         description.className = "plugin-row-description";
         description.textContent = plugin.description;
-        mainColumn.appendChild(description);
+        disclosureButton.appendChild(description);
     }
 
     const controls = documentObject.createElement("div");
@@ -535,17 +594,20 @@ function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOpti
         settingsTabId.length > 0 &&
         typeof onOpenPluginSettings === "function"
     ) {
-        const optionsButton = documentObject.createElement("button");
-        optionsButton.type = "button";
-        optionsButton.className = "icon-btn icon-btn-sm plugin-options-btn";
-        optionsButton.setAttribute("data-action", "open-plugin-options");
-        optionsButton.setAttribute("data-settings-tab", settingsTabId);
-        optionsButton.setAttribute("aria-label", `Options for ${plugin.name || plugin.id}`);
-        optionsButton.title = "Options";
-        optionsButton.appendChild(createShellIcon(documentObject, "settings", "ui-icon-xs"));
-        optionsButton.addEventListener("click", (event) => {
-            event.stopPropagation();
-            onOpenPluginSettings(settingsTabId);
+        const optionsButton = createIconButton(documentObject, {
+            ariaLabel: `Options for ${plugin.name || plugin.id}`,
+            attrs: {
+                "data-action": "open-plugin-options",
+                "data-settings-tab": settingsTabId,
+            },
+            className: "icon-btn icon-btn-sm plugin-options-btn",
+            icon: createShellIcon(documentObject, "settings", "ui-icon-xs"),
+            onClick: (event) => {
+                event.stopPropagation?.();
+                onOpenPluginSettings(settingsTabId);
+            },
+            size: "sm",
+            title: "Options",
         });
         controls.appendChild(optionsButton);
     }
@@ -562,7 +624,7 @@ function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOpti
             checked: switchState.checked,
             disabled: switchState.disabled,
             onToggle: (event) => {
-                event.stopPropagation();
+                event.stopPropagation?.();
                 if (!switchState.disabled) {
                     cardOptions.onTogglePluginEnabled?.(plugin.id, !switchState.checked);
                 }
@@ -571,8 +633,8 @@ function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOpti
             title: switchState.title,
         })
     );
-    summary.append(mainColumn, controls);
-    return summary;
+    summary.append(disclosureButton, controls);
+    return { disclosureButton, summary };
 }
 
 /**
@@ -613,29 +675,6 @@ function collectSlotRegions(uiSlots) {
         }
     }
     return collected;
-}
-
-/**
- * Returns true when `target` is inside an interactive control or `[data-no-expand]` region of `card`.
- * @param {EventTarget | Node | null | undefined} target Event target node.
- * @param {HTMLElement} card Owning plugin row card element.
- * @returns {boolean}
- */
-function isInteractiveCardTarget(target, card) {
-    let current = /** @type {Node | null} */ (target ?? null);
-    while (current !== null && current !== undefined && current !== card) {
-        if (current.nodeType === 1) {
-            const element = /** @type {Element} */ (current);
-            if (
-                INTERACTIVE_CARD_TAGS.has(element.tagName) ||
-                element.getAttribute?.("data-no-expand") === "true"
-            ) {
-                return true;
-            }
-        }
-        current = current.parentNode ?? null;
-    }
-    return false;
 }
 
 /**
@@ -695,7 +734,8 @@ function resolvePluginSwitchState(plugin, allowExternalPlugins, pluginNamesById 
             title: `Requires ${dependencySummary}. Enable required plugin(s) first.`,
         };
     }
-    const checked = typeof plugin.enabled === "boolean" ? plugin.enabled : plugin.status !== "disabled";
+    const checked =
+        typeof plugin.enabled === "boolean" ? plugin.enabled : plugin.status !== "disabled";
     return {
         checked,
         disabled: false,

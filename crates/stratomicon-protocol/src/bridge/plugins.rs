@@ -10,7 +10,7 @@ use serde_json::Value as JsonValue;
 use stratomicon_core::{
     ConditionalPluginAssetRead, CoreApi, CoreError, CorePluginLoadReport, CorePluginWhitelist,
     LogLevel, LogSubsystem, PluginError, PluginPermission, PluginSecretScope, ResolvedPluginAsset,
-    MAX_PLUGIN_ASSET_BYTES,
+    SecretString, MAX_PLUGIN_ASSET_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -289,7 +289,7 @@ impl CoreBridge {
     }
 
     /// Deletes one secret strictly inside `plugin_id`'s isolated namespace (requires active status
-    /// and approved host permission `secrets:write`).
+    /// and approved host permission `secrets:write`), executing OS keyring I/O off the core mutex.
     ///
     /// # Errors
     ///
@@ -302,13 +302,17 @@ impl CoreBridge {
         scope: PluginSecretScopeDto,
     ) -> Result<bool, CoreBridgeError> {
         let core_scope = PluginSecretScope::from(scope);
-        self.mutate_core("plugin_delete_secret", |core| {
-            core.plugin_delete_secret(plugin_id, key, core_scope)
+        let prepared = self.mutate_core("plugin_delete_secret.prepare", |core| {
+            core.prepare_plugin_secret_delete(plugin_id, key, core_scope)
+        })?;
+        let outcome = prepared.execute_off_lock();
+        self.mutate_core("plugin_delete_secret.finish", |core| {
+            core.finish_plugin_secret_delete(outcome)
         })
     }
 
     /// Reads one secret strictly inside `plugin_id`'s isolated namespace (requires active status
-    /// and approved host permission `secrets:read`).
+    /// and approved host permission `secrets:read`), executing OS keyring I/O off the core mutex.
     ///
     /// # Errors
     ///
@@ -321,14 +325,19 @@ impl CoreBridge {
         scope: PluginSecretScopeDto,
     ) -> Result<Option<String>, CoreBridgeError> {
         let core_scope = PluginSecretScope::from(scope);
-        self.mutate_core("plugin_get_secret", |core| {
-            core.plugin_get_secret(plugin_id, key, core_scope)
-                .map(|optional| optional.map(|secret| secret.expose_str().to_owned()))
-        })
+        let prepared = self.mutate_core("plugin_get_secret.prepare", |core| {
+            core.prepare_plugin_secret_get(plugin_id, key, core_scope)
+        })?;
+        let outcome = prepared.execute_off_lock();
+        let secret = self.mutate_core("plugin_get_secret.finish", |core| {
+            core.finish_plugin_secret_get(outcome)
+        })?;
+        Ok(secret.map(|value| value.expose_str().to_owned()))
     }
 
     /// Checks whether a secret exists strictly inside `plugin_id`'s isolated namespace without
-    /// exposing secret bytes (requires active status and approved host permission `secrets:read`).
+    /// exposing secret bytes (requires active status and approved host permission `secrets:read`),
+    /// executing OS keyring I/O off the core mutex.
     ///
     /// # Errors
     ///
@@ -341,8 +350,12 @@ impl CoreBridge {
         scope: PluginSecretScopeDto,
     ) -> Result<bool, CoreBridgeError> {
         let core_scope = PluginSecretScope::from(scope);
-        self.mutate_core("plugin_has_secret", |core| {
-            core.plugin_has_secret(plugin_id, key, core_scope)
+        let prepared = self.mutate_core("plugin_has_secret.prepare", |core| {
+            core.prepare_plugin_secret_has(plugin_id, key, core_scope)
+        })?;
+        let outcome = prepared.execute_off_lock();
+        self.mutate_core("plugin_has_secret.finish", |core| {
+            core.finish_plugin_secret_has(outcome)
         })
     }
 
@@ -366,7 +379,7 @@ impl CoreBridge {
     }
 
     /// Stores one secret strictly inside `plugin_id`'s isolated namespace (requires active status
-    /// and approved host permission `secrets:write`).
+    /// and approved host permission `secrets:write`), executing OS keyring I/O off the core mutex.
     ///
     /// # Errors
     ///
@@ -381,8 +394,19 @@ impl CoreBridge {
         scope: PluginSecretScopeDto,
     ) -> Result<CredentialStorageStatusDto, CoreBridgeError> {
         let core_scope = PluginSecretScope::from(scope);
-        self.mutate_core("plugin_set_secret", |core| {
-            core.plugin_set_secret(plugin_id, key, value, core_scope)
+        let prepared = self.mutate_core("plugin_set_secret.prepare", |core| {
+            core.require_plugin_host_permission(plugin_id, PluginPermission::SecretsWrite)?;
+            let secret =
+                SecretString::new(value).ok_or_else(|| CoreError::PluginSecretInvalidInput {
+                    detail: "Plugin secret value must be non-empty, at most 4096 bytes, and contain no NUL/CR/LF bytes."
+                        .to_owned(),
+                })?;
+            core.prepare_plugin_secret_set(plugin_id, key, &secret, core_scope)
+        })?;
+        let outcome = prepared.execute_off_lock();
+        self.mutate_core("plugin_set_secret.finish", |core| {
+            core.finish_plugin_secret_set(outcome)?;
+            core.plugin_secret_storage_status(plugin_id, core_scope)
         })
         .map(CredentialStorageStatusDto::from)
     }

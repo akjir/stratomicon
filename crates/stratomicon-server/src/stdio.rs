@@ -6,6 +6,7 @@
 use std::io::ErrorKind;
 
 use serde_json::Value as JsonValue;
+use stratomicon_core::{LogLevel, LogSubsystem};
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::error::{ServerError, JSONRPC_INVALID_REQUEST};
@@ -93,6 +94,7 @@ where
     match line_kind {
         BoundedLine::Eof => Ok(LoopStep::Stop),
         BoundedLine::Oversized => {
+            log_stdio_mcp_rejection(state, "oversized_frame", JSONRPC_INVALID_REQUEST);
             let error_payload = build_jsonrpc_error(
                 None,
                 JSONRPC_INVALID_REQUEST,
@@ -106,7 +108,18 @@ where
                 return Ok(LoopStep::Continue);
             }
             let outcome = match mcp::prepare_mcp_raw_message(line_buffer) {
-                McpDispatchPlan::Immediate(immediate) => immediate,
+                McpDispatchPlan::Immediate(immediate) => {
+                    if let McpWireOutcome::Response { ref payload, .. } = immediate {
+                        if let Some(rpc_code) = payload
+                            .get("error")
+                            .and_then(|err| err.get("code"))
+                            .and_then(JsonValue::as_i64)
+                        {
+                            log_stdio_mcp_rejection(state, "invalid_request", rpc_code);
+                        }
+                    }
+                    immediate
+                }
                 McpDispatchPlan::Live(live_request) => {
                     let cloned_state = state.clone();
                     run_blocking(move || {
@@ -126,6 +139,21 @@ where
             }
         }
     }
+}
+
+/// Logs a sanitized `Warn` diagnostic entry when an incoming stdio MCP frame is rejected.
+fn log_stdio_mcp_rejection(state: &ServerState, reason: &'static str, rpc_code: i64) {
+    let _ = state.core().log_event_lazy(
+        LogLevel::Warn,
+        LogSubsystem::Mcp,
+        "mcp.request.rejected",
+        None,
+        |fields| {
+            fields.insert("reason".to_owned(), reason.to_owned());
+            fields.insert("rpc_code".to_owned(), rpc_code.to_string());
+            fields.insert("transport".to_owned(), "stdio".to_owned());
+        },
+    );
 }
 
 /// Reads a single newline-delimited frame without allocating past [`MAX_MCP_MESSAGE_BYTES`].

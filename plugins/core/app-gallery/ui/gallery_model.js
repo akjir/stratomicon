@@ -3,7 +3,7 @@
 
 /**
  * Pure domain model, filtering, sorting, formatting, path sanitization, base64 codecs, clipboard
- * extraction, `.nom` `app-images::image` snippet generation, and preference helpers for
+ * extraction, `.nom` `app-media::image` snippet generation, and preference helpers for
  * Stratomicon's optional Core `app-gallery` plugin.
  */
 
@@ -12,11 +12,13 @@ import { matchesTagFilters } from "./gallery_tags_model.js";
 export const APP_GALLERY_PLUGIN_ID = "app-gallery";
 export const APP_GALLERY_SETTINGS_SECTION_ID = "gallery-settings";
 export const APP_GALLERY_WINDOW_TYPE_ID = "app-gallery:gallery";
-export const APP_IMAGES_BLOCK_DIRECTIVE = "app-images::image";
+export const APP_MEDIA_IMAGE_BLOCK_DIRECTIVE = "app-media::image";
+export const APP_MEDIA_VIDEO_BLOCK_DIRECTIVE = "app-media::video";
 
 export const MAX_VAULT_BINARY_BYTES = 32 * 1024 * 1024;
 
 export const GALLERY_GRID_SIZES = Object.freeze(["small", "medium", "large"]);
+export const GALLERY_MEDIA_TYPE_FILTERS = Object.freeze(["all", "images", "videos"]);
 export const IMAGE_SORT_MODES = Object.freeze([
     "name_asc",
     "name_desc",
@@ -36,6 +38,10 @@ export const IMAGE_EXTENSIONS = new Set([
     ".svg",
 ]);
 
+export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv"]);
+
+export const MEDIA_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ...VIDEO_EXTENSIONS]);
+
 export const IMAGE_MIME_BY_EXTENSION = Object.freeze({
     ".avif": "image/avif",
     ".bmp": "image/bmp",
@@ -48,6 +54,20 @@ export const IMAGE_MIME_BY_EXTENSION = Object.freeze({
     ".webp": "image/webp",
 });
 
+export const VIDEO_MIME_BY_EXTENSION = Object.freeze({
+    ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".mp4": "video/mp4",
+    ".ogv": "video/ogg",
+    ".webm": "video/webm",
+});
+
+export const MEDIA_MIME_BY_EXTENSION = Object.freeze({
+    ...IMAGE_MIME_BY_EXTENSION,
+    ...VIDEO_MIME_BY_EXTENSION,
+});
+
 export const EXTENSION_BY_IMAGE_MIME = Object.freeze({
     "image/avif": ".avif",
     "image/bmp": ".bmp",
@@ -58,6 +78,20 @@ export const EXTENSION_BY_IMAGE_MIME = Object.freeze({
     "image/vnd.microsoft.icon": ".ico",
     "image/webp": ".webp",
     "image/x-icon": ".ico",
+});
+
+export const EXTENSION_BY_VIDEO_MIME = Object.freeze({
+    "video/mp4": ".mp4",
+    "video/ogg": ".ogv",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-m4v": ".m4v",
+    "video/x-matroska": ".mkv",
+});
+
+export const EXTENSION_BY_MEDIA_MIME = Object.freeze({
+    ...EXTENSION_BY_IMAGE_MIME,
+    ...EXTENSION_BY_VIDEO_MIME,
 });
 
 export const DEFAULT_GALLERY_PREFERENCES = Object.freeze({
@@ -93,7 +127,7 @@ const WINDOWS_RESERVED_NAME_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
 let fallbackBlockIdCounter = 0;
 
 /**
- * Builds a minimal canonical `NOM Base 1.0.0` `app-images::image` block snippet omitting default enum fields.
+ * Builds a minimal canonical `NOM Base 1.0.0` `app-media::image` block snippet omitting default enum fields.
  * Generates a fresh 10-character Base62 block ID by default so pasting multiple snippets never creates duplicates.
  * @param {string} relativePath Vault-relative image path.
  * @param {string} [altText] Optional alt description.
@@ -107,7 +141,7 @@ export function buildNomImageBlockSnippet(relativePath, altText = "", blockId = 
             ? blockId
             : generateBase62BlockId();
     const lines = [
-        `${APP_IMAGES_BLOCK_DIRECTIVE} ${resolvedBlockId} ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")} {`,
+        `${APP_MEDIA_IMAGE_BLOCK_DIRECTIVE} ${resolvedBlockId} ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")} {`,
         `    src "${escapedSource}"`,
     ];
     const trimmedAlt = typeof altText === "string" ? altText.trim() : "";
@@ -119,14 +153,53 @@ export function buildNomImageBlockSnippet(relativePath, altText = "", blockId = 
 }
 
 /**
- * Builds a deterministic timestamped filename for pasted clipboard images.
- * @param {string | null | undefined} mimeType Clipboard image MIME type.
+ * Builds a minimal canonical `NOM Base 1.0.0` `app-media::image` or `app-media::video` block snippet.
+ * @param {string} relativePath Vault-relative media path.
+ * @param {string} [labelText] Optional alt/caption text.
+ * @param {string} [blockId] Optional explicit 10-character Base62 block ID override.
+ * @returns {string}
+ */
+export function buildNomMediaBlockSnippet(relativePath, labelText = "", blockId = "") {
+    if (isVideoRelativePath(relativePath)) {
+        return buildNomVideoBlockSnippet(relativePath, labelText, blockId);
+    }
+    return buildNomImageBlockSnippet(relativePath, labelText, blockId);
+}
+
+/**
+ * Builds a minimal canonical `NOM Base 1.0.0` `app-media::video` block snippet omitting defaults.
+ * @param {string} relativePath Vault-relative video path.
+ * @param {string} [captionText] Optional caption description.
+ * @param {string} [blockId] Optional explicit 10-character Base62 block ID override.
+ * @returns {string}
+ */
+export function buildNomVideoBlockSnippet(relativePath, captionText = "", blockId = "") {
+    const escapedSource = escapeNomQuotedString(relativePath);
+    const resolvedBlockId =
+        typeof blockId === "string" && /^[0-9A-Za-z]{1,64}$/.test(blockId)
+            ? blockId
+            : generateBase62BlockId();
+    const lines = [
+        `${APP_MEDIA_VIDEO_BLOCK_DIRECTIVE} ${resolvedBlockId} ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")} {`,
+        `    src "${escapedSource}"`,
+    ];
+    const trimmedCaption = typeof captionText === "string" ? captionText.trim() : "";
+    if (trimmedCaption.length > 0) {
+        lines.push(`    caption "${escapeNomQuotedString(trimmedCaption)}"`);
+    }
+    lines.push("}");
+    return lines.join("\n");
+}
+
+/**
+ * Builds a deterministic timestamped filename for pasted clipboard images or videos.
+ * @param {string | null | undefined} mimeType Clipboard media MIME type.
  * @param {Date} [nowDate] Clock source for deterministic testing.
  * @returns {string}
  */
 export function buildPastedImageFileName(mimeType, nowDate = new Date()) {
     const normalizedMime = typeof mimeType === "string" ? mimeType.trim().toLowerCase() : "";
-    const extension = EXTENSION_BY_IMAGE_MIME[normalizedMime] ?? ".png";
+    const extension = EXTENSION_BY_MEDIA_MIME[normalizedMime] ?? ".png";
     const year = String(nowDate.getUTCFullYear());
     const month = String(nowDate.getUTCMonth() + 1).padStart(2, "0");
     const day = String(nowDate.getUTCDate()).padStart(2, "0");
@@ -224,6 +297,29 @@ export function collectVaultImageFiles(vaultFiles) {
 }
 
 /**
+ * Filters vault file listings to supported non-hidden image and video files sorted by path.
+ * @param {Array<VaultFileEntry> | null | undefined} vaultFiles Complete vault file listing.
+ * @returns {Array<VaultFileEntry>}
+ */
+export function collectVaultMediaFiles(vaultFiles) {
+    if (!Array.isArray(vaultFiles)) {
+        return [];
+    }
+    return vaultFiles
+        .filter(
+            (entry) =>
+                Boolean(entry) &&
+                !entry.isNom &&
+                !entry.isHidden &&
+                !entry.isSidecar &&
+                isMediaRelativePath(entry.relativePath)
+        )
+        .sort((left, right) =>
+            left.relativePath.localeCompare(right.relativePath, undefined, { sensitivity: "base" })
+        );
+}
+
+/**
  * Decodes an RFC 4648 base64 string into a `Uint8Array`.
  * @param {string} base64Content Base64-encoded binary content.
  * @param {StratomiconGlobalObject} [globalObject] Global scope providing `atob`.
@@ -303,17 +399,26 @@ export function escapeNomQuotedString(rawText) {
 }
 
 /**
- * Extracts supported image `File` entries from a DOM `ClipboardEvent`.
+ * Extracts supported image and video `File` entries from a DOM `ClipboardEvent`.
  * @param {ClipboardEvent} event Paste event.
  * @returns {Array<File>}
  */
 export function extractClipboardImageFiles(event) {
+    return extractClipboardMediaFiles(event);
+}
+
+/**
+ * Extracts supported image and video `File` entries from a DOM `ClipboardEvent`.
+ * @param {ClipboardEvent} event Paste event.
+ * @returns {Array<File>}
+ */
+export function extractClipboardMediaFiles(event) {
     /** @type {Array<File>} */
     const results = [];
     for (const item of Array.from(event.clipboardData?.items ?? [])) {
         if (item.kind === "file") {
             const file = item.getAsFile();
-            if (file !== null && resolveSupportedImageExtension(file) !== null) {
+            if (file !== null && resolveSupportedMediaExtension(file) !== null) {
                 results.push(file);
             }
         }
@@ -322,7 +427,7 @@ export function extractClipboardImageFiles(event) {
         return results;
     }
     return Array.from(event.clipboardData?.files ?? []).filter(
-        (entry) => Boolean(entry) && resolveSupportedImageExtension(entry) !== null
+        (entry) => Boolean(entry) && resolveSupportedMediaExtension(entry) !== null
     );
 }
 
@@ -360,11 +465,13 @@ export function extractParentFolder(relativePath) {
 }
 
 /**
- * Filters and sorts vault image files according to folder, format, tags, search query, and sort mode.
- * @param {Array<VaultFileEntry>} imageFiles Full vault image list.
+ * Filters and sorts vault media files according to media type (`all`/`images`/`videos`), folder,
+ * format, tags, search query, and sort mode.
+ * @param {Array<VaultFileEntry>} mediaFiles Full vault media list.
  * @param {{
  *   folder?: string | null,
  *   format?: string | null,
+ *   mediaType?: "all" | "images" | "videos" | null,
  *   query?: string | null,
  *   selectedTags?: ReadonlyArray<string>,
  *   sort?: string | null,
@@ -373,7 +480,30 @@ export function extractParentFolder(relativePath) {
  * }} criteria Filter and sort options.
  * @returns {Array<VaultFileEntry>}
  */
-export function filterAndSortImages(imageFiles, criteria = {}) {
+export function filterAndSortImages(mediaFiles, criteria = {}) {
+    return filterAndSortMedia(mediaFiles, criteria);
+}
+
+/**
+ * Filters and sorts vault media files according to media type, folder, format, tags, query, and sort.
+ * @param {Array<VaultFileEntry>} mediaFiles Full vault media list.
+ * @param {{
+ *   folder?: string | null,
+ *   format?: string | null,
+ *   mediaType?: "all" | "images" | "videos" | null,
+ *   query?: string | null,
+ *   selectedTags?: ReadonlyArray<string>,
+ *   sort?: string | null,
+ *   tagsByPath?: Map<string, { tags?: ReadonlyArray<string> }> | null,
+ *   untaggedOnly?: boolean,
+ * }} criteria Filter and sort options.
+ * @returns {Array<VaultFileEntry>}
+ */
+export function filterAndSortMedia(mediaFiles, criteria = {}) {
+    const mediaType =
+        criteria.mediaType === "images" || criteria.mediaType === "videos"
+            ? criteria.mediaType
+            : "all";
     const folderFilter = typeof criteria.folder === "string" ? criteria.folder : null;
     const formatFilter =
         typeof criteria.format === "string" && criteria.format.length > 0
@@ -388,11 +518,17 @@ export function filterAndSortImages(imageFiles, criteria = {}) {
         ? /** @type {string} */ (criteria.sort)
         : "name_asc";
 
-    const filtered = (imageFiles ?? []).filter((entry) => {
+    const filtered = (mediaFiles ?? []).filter((entry) => {
+        if (mediaType === "images" && getMediaKind(entry.relativePath, entry.mimeType) !== "image") {
+            return false;
+        }
+        if (mediaType === "videos" && getMediaKind(entry.relativePath, entry.mimeType) !== "video") {
+            return false;
+        }
         if (folderFilter !== null && extractParentFolder(entry.relativePath) !== folderFilter) {
             return false;
         }
-        if (formatFilter !== null && getImageFormatBadge(entry.relativePath) !== formatFilter) {
+        if (formatFilter !== null && getMediaFormatBadge(entry.relativePath) !== formatFilter) {
             return false;
         }
         const entryTags = tagsByPath?.get(entry.relativePath)?.tags ?? [];
@@ -493,11 +629,36 @@ export function formatDimensionsSummary(width, height) {
  * @returns {string}
  */
 export function getImageFormatBadge(relativePath) {
+    return getMediaFormatBadge(relativePath);
+}
+
+/**
+ * Returns a concise uppercase format badge (`PNG`, `JPG`, `WEBP`, `MP4`, `WEBM`, `MKV`, etc.).
+ * @param {string | null | undefined} relativePath Vault-relative media path.
+ * @returns {string}
+ */
+export function getMediaFormatBadge(relativePath) {
     const extension = extractLowercaseExtension(relativePath);
     if (extension === ".jpeg") {
         return "JPG";
     }
     return extension.startsWith(".") ? extension.slice(1).toUpperCase() : "IMG";
+}
+
+/**
+ * Classifies a media file path or MIME type as `"video"` or `"image"`.
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @param {string | null | undefined} [mimeType] Optional MIME type hint.
+ * @returns {"image" | "video"}
+ */
+export function getMediaKind(relativePath, mimeType = "") {
+    if (isVideoRelativePath(relativePath)) {
+        return "video";
+    }
+    if (typeof mimeType === "string" && mimeType.trim().toLowerCase().startsWith("video/")) {
+        return "video";
+    }
+    return "image";
 }
 
 /**
@@ -524,6 +685,24 @@ export function isEditableEventTarget(target) {
  */
 export function isImageRelativePath(relativePath) {
     return IMAGE_EXTENSIONS.has(extractLowercaseExtension(relativePath));
+}
+
+/**
+ * Returns true when `relativePath` ends with a supported image or video extension.
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @returns {boolean}
+ */
+export function isMediaRelativePath(relativePath) {
+    return MEDIA_EXTENSIONS.has(extractLowercaseExtension(relativePath));
+}
+
+/**
+ * Returns true when `relativePath` ends with a supported video extension.
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @returns {boolean}
+ */
+export function isVideoRelativePath(relativePath) {
+    return VIDEO_EXTENSIONS.has(extractLowercaseExtension(relativePath));
 }
 
 /**
@@ -554,8 +733,17 @@ export function isValidPathSegment(segment) {
  * @returns {string}
  */
 export function mimeTypeForImagePath(relativePath) {
+    return mimeTypeForMediaPath(relativePath);
+}
+
+/**
+ * Returns the inferred MIME type for a supported image or video path or `"application/octet-stream"`.
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @returns {string}
+ */
+export function mimeTypeForMediaPath(relativePath) {
     const extension = extractLowercaseExtension(relativePath);
-    return IMAGE_MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
+    return MEDIA_MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
 }
 
 /**
@@ -661,6 +849,23 @@ export function resolveSupportedImageExtension(file) {
     }
     const normalizedMime = typeof file.type === "string" ? file.type.trim().toLowerCase() : "";
     return EXTENSION_BY_IMAGE_MIME[normalizedMime] ?? null;
+}
+
+/**
+ * Resolves a supported lowercase image or video extension for a browser `File`, or `null`.
+ * @param {{ name?: string, type?: string } | null | undefined} file Candidate browser File/Blob.
+ * @returns {string | null}
+ */
+export function resolveSupportedMediaExtension(file) {
+    if (!file || typeof file !== "object") {
+        return null;
+    }
+    const nameExtension = extractLowercaseExtension(file.name);
+    if (MEDIA_EXTENSIONS.has(nameExtension)) {
+        return nameExtension;
+    }
+    const normalizedMime = typeof file.type === "string" ? file.type.trim().toLowerCase() : "";
+    return EXTENSION_BY_MEDIA_MIME[normalizedMime] ?? null;
 }
 
 /**
@@ -830,9 +1035,9 @@ function sanitizeImportFileName(rawFileName, fallbackExtension) {
         .replace(TRAILING_DOTS_OR_SPACE_PATTERN, "");
     const { extension, stem } = splitStemExtension(baseName);
     const normalizedFallback = String(fallbackExtension ?? "").toLowerCase();
-    const safeExtension = IMAGE_EXTENSIONS.has(extension.toLowerCase())
+    const safeExtension = MEDIA_EXTENSIONS.has(extension.toLowerCase())
         ? extension.toLowerCase()
-        : IMAGE_EXTENSIONS.has(normalizedFallback)
+        : MEDIA_EXTENSIONS.has(normalizedFallback)
           ? normalizedFallback
           : ".png";
     let safeStem = stem
@@ -840,7 +1045,7 @@ function sanitizeImportFileName(rawFileName, fallbackExtension) {
         .replace(TRAILING_DOTS_OR_SPACE_PATTERN, "")
         .slice(0, 120);
     if (safeStem.length === 0 || WINDOWS_RESERVED_NAME_PATTERN.test(safeStem)) {
-        safeStem = "image";
+        safeStem = VIDEO_EXTENSIONS.has(safeExtension) ? "video" : "image";
     }
     return `${safeStem}${safeExtension}`;
 }

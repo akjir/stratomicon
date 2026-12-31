@@ -536,6 +536,7 @@ export function createGraphWorkspaceController(options) {
             canvasElement: pane.canvasController.getCanvasElement(),
             documentObject,
             globalObject,
+            log: context.log ?? null,
             palette: activePalette,
             shell,
         });
@@ -555,6 +556,7 @@ export function createGraphWorkspaceController(options) {
             globalObject,
             includeBackground,
             layout: snapshot.layout,
+            log: context.log ?? null,
             palette: activePalette,
             shell,
             showArrows: snapshot.showArrows,
@@ -722,6 +724,7 @@ export function createGraphWorkspaceController(options) {
                     }
                 });
             },
+            ui: context.ui ?? null,
         });
         syncEmptyOverlay({
             centerEntityId,
@@ -748,6 +751,7 @@ export function createGraphWorkspaceController(options) {
                 void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
             },
             state: pane.state,
+            ui: context.ui ?? null,
             viewModel: pane.viewModel,
         });
     };
@@ -1078,6 +1082,7 @@ export function createGraphWorkspaceController(options) {
             pathTargetNodeId: pane.pathTargetNodeId,
             pinnedCount: getPanePinnedCount(pane),
             selectedNodeId: pane.state.selectedNodeId,
+            ui: context.ui ?? null,
             viewModel: pane.viewModel,
             windowState: pane.state,
         });
@@ -1260,18 +1265,12 @@ export function createGraphWorkspaceController(options) {
         registerDomListener(paneDisposers, toolbar.unpinAllButtonElement, "click", () => {
             unpinAllNodesInPane(pane);
         });
-        registerDomListener(paneDisposers, toolbar.refreshButtonElement, "click", () => {
-            void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
-        });
         if (headerActions) {
             registerDomListener(paneDisposers, headerActions.backButtonElement, "click", () => {
                 navigatePaneHistory(pane, -1);
             });
             registerDomListener(paneDisposers, headerActions.forwardButtonElement, "click", () => {
                 navigatePaneHistory(pane, 1);
-            });
-            registerDomListener(paneDisposers, headerActions.fitButtonElement, "click", () => {
-                pane.canvasController.fitView();
             });
             registerDomListener(paneDisposers, headerActions.refreshButtonElement, "click", () => {
                 void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });

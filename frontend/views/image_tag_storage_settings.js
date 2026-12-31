@@ -7,6 +7,8 @@
  * `"embedded"` with automatic sidecar fallback for unsupported formats).
  */
 
+import { createBadge, createCard, createSelect } from "../stratomicon-ui/components.js";
+
 const IMAGE_TAG_STORAGE_MODES = Object.freeze([
     {
         label: "XMP sidecar (recommended)",
@@ -47,10 +49,12 @@ export function createImageTagStorageSettingsSection(documentObject, callbacks) 
     heading.className = "file-handling-section-title";
     heading.textContent = "Image tag storage";
 
-    const scopeBadge = documentObject.createElement("span");
-    scopeBadge.className = "settings-scope-badge";
-    scopeBadge.setAttribute("data-settings-scope-badge", "vault_shared");
-    scopeBadge.textContent = "Synced with vault";
+    const scopeBadge = createBadge(documentObject, {
+        attrs: { "data-settings-scope-badge": "vault_shared" },
+        className: "settings-scope-badge",
+        label: "Synced with vault",
+        tone: "accent",
+    });
 
     headerRow.append(heading, scopeBadge);
     section.appendChild(headerRow);
@@ -61,35 +65,31 @@ export function createImageTagStorageSettingsSection(documentObject, callbacks) 
         "Choose where edited image and video tags are written. Stratomicon always reads both .xmp sidecars (Immich and digiKam compatible) and embedded XMP metadata, with sidecars taking precedence.";
     section.appendChild(intro);
 
-    const panel = documentObject.createElement("div");
-    panel.className = "file-handling-panel image-tag-storage-settings-panel";
-
     const row = documentObject.createElement("div");
-    row.className = "thumbnail-settings-row image-tag-storage-settings-row";
+    row.className = "settings-panel-row image-tag-storage-settings-row";
 
     const label = documentObject.createElement("label");
-    label.className = "thumbnail-settings-label";
+    label.className = "image-tag-storage-label";
     label.textContent = "Tag write location";
     label.setAttribute("for", "settings-image-tag-storage");
 
-    const select = documentObject.createElement("select");
-    select.id = "settings-image-tag-storage";
-    select.className = "select-input";
-    select.setAttribute("data-action", "select-image-tag-storage");
-    select.setAttribute("aria-label", "Image tag write location");
-    for (const option of IMAGE_TAG_STORAGE_MODES) {
-        const optionElement = documentObject.createElement("option");
-        optionElement.value = option.value;
-        optionElement.textContent = option.label;
-        select.appendChild(optionElement);
-    }
-    select.addEventListener("change", () => {
-        const nextMode = select.value === "embedded" ? "embedded" : "sidecar";
-        callbacks.onSelectMode?.(nextMode);
+    const select = createSelect(documentObject, {
+        ariaLabel: "Image tag write location",
+        attrs: {
+            "data-action": "select-image-tag-storage",
+            id: "settings-image-tag-storage",
+        },
+        className: "select-input image-tag-storage-select",
+        onChange: (value) => {
+            const nextMode = value === "embedded" ? "embedded" : "sidecar";
+            callbacks.onSelectMode?.(nextMode);
+        },
+        options: IMAGE_TAG_STORAGE_MODES,
+        value: "sidecar",
     });
+    select.id = "settings-image-tag-storage";
 
     row.append(label, select);
-    panel.appendChild(row);
 
     const metaRow = documentObject.createElement("div");
     metaRow.className = "vault-watcher-settings-meta";
@@ -105,7 +105,12 @@ export function createImageTagStorageSettingsSection(documentObject, callbacks) 
     errorNote.hidden = true;
 
     metaRow.append(scopeNote, errorNote);
-    panel.appendChild(metaRow);
+
+    const panel = createCard(documentObject, {
+        children: [row, metaRow],
+        className: "file-handling-panel image-tag-storage-settings-panel",
+        padding: "none",
+    });
     section.appendChild(panel);
 
     /**

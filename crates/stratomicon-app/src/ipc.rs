@@ -10,12 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
-    CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase, MutationSource, PluginPermission,
-    RuntimeMode, SystemFileDispatch, VaultContainmentCheck, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
+    CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase, LogLevel, LogSubsystem,
+    MutationSource, PluginPermission, RuntimeMode, SystemFileDispatch, VaultContainmentCheck,
+    DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
 };
-use stratomicon_protocol::{
-    ConditionalBinaryResponse, CoreBridge, FilePreviewDto, ThumbnailResolutionDto,
-};
+use stratomicon_protocol::{CoreBridge, FilePreviewDto, ThumbnailResolutionDto};
 
 #[cfg(not(target_os = "android"))]
 use crate::dev_plugin_watcher::DevPluginWatcher;
@@ -23,7 +22,9 @@ use crate::dto::{
     PluginDescriptorDto, ResolvedSystemFileOpenDto, RuntimeStatusDto, ServerStatusDto,
     SystemFileBinaryDto, SystemFsCapabilitiesDto, SystemFsJobOperation,
 };
+use crate::http_conditional::RawIfRangeHeader;
 use crate::server_manager::EmbeddedServerManager;
+use crate::system_fs::grants::ConditionalGrantResponse;
 use crate::system_fs::{self, JobLease, JobProgressEmitter, SystemFsRuntime};
 #[cfg(not(target_os = "android"))]
 use crate::thumbnails_system::SystemThumbnailProtocolResponse;
@@ -165,18 +166,23 @@ impl AppState {
         &self,
         token: &str,
         if_none_match: Option<&str>,
+        if_range: &RawIfRangeHeader<'_>,
         range_header: Option<&str>,
-    ) -> Result<ConditionalBinaryResponse, IpcError> {
+    ) -> Result<ConditionalGrantResponse, IpcError> {
         #[cfg(target_os = "android")]
         {
-            let _ = (token, if_none_match, range_header);
+            let _ = (token, if_none_match, if_range, range_header);
             system_fs::grants::android_unavailable_conditional()
         }
         #[cfg(not(target_os = "android"))]
         {
             let grant = self.resolve_verified_grant(token)?;
-            let outcome =
-                system_fs::grants::head_grant_conditional(&grant, if_none_match, range_header);
+            let outcome = system_fs::grants::head_grant_conditional(
+                &grant,
+                if_none_match,
+                if_range,
+                range_header,
+            );
             if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
                 let _ = self.system_fs.revoke_grant_token(token);
             }
@@ -210,7 +216,18 @@ impl AppState {
         {
             let expected_epoch = {
                 let core = self.bridge.lock_core()?;
-                core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+                if let Err(error) =
+                    core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)
+                {
+                    drop(core);
+                    let ipc_error = IpcError::from(error);
+                    self.log_system_fs_permission_denied(
+                        plugin_id,
+                        PluginPermission::SystemFsRead.as_str(),
+                        &ipc_error,
+                    );
+                    return Err(ipc_error);
+                }
                 let epoch = core.get_runtime_status().vault_epoch;
                 match core.inspect_system_path_in_vault(&validated_path) {
                     Ok(VaultContainmentCheck::VaultFile { relative_path }) => {
@@ -380,18 +397,23 @@ impl AppState {
         &self,
         token: &str,
         if_none_match: Option<&str>,
+        if_range: &RawIfRangeHeader<'_>,
         range_header: Option<&str>,
-    ) -> Result<ConditionalBinaryResponse, IpcError> {
+    ) -> Result<ConditionalGrantResponse, IpcError> {
         #[cfg(target_os = "android")]
         {
-            let _ = (token, if_none_match, range_header);
+            let _ = (token, if_none_match, if_range, range_header);
             system_fs::grants::android_unavailable_conditional()
         }
         #[cfg(not(target_os = "android"))]
         {
             let grant = self.resolve_verified_grant(token)?;
-            let outcome =
-                system_fs::grants::read_grant_conditional(&grant, if_none_match, range_header);
+            let outcome = system_fs::grants::read_grant_conditional(
+                &grant,
+                if_none_match,
+                if_range,
+                range_header,
+            );
             if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
                 let _ = self.system_fs.revoke_grant_token(token);
             }
@@ -532,8 +554,7 @@ impl AppState {
         plugin_id: &str,
         watch_id: &str,
     ) -> Result<bool, IpcError> {
-        self.bridge
-            .require_plugin_host_permission(plugin_id, PluginPermission::SystemDevicesRead)?;
+        self.require_system_fs_host_permission(plugin_id, PluginPermission::SystemDevicesRead)?;
         self.system_fs.unwatch_devices(plugin_id, watch_id)
     }
 
@@ -547,9 +568,30 @@ impl AppState {
         plugin_id: &str,
         watch_id: &str,
     ) -> Result<bool, IpcError> {
-        self.bridge
-            .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+        self.require_system_fs_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
         self.system_fs.unwatch_directory(plugin_id, watch_id)
+    }
+
+    /// Enforces `permission` for a `system_fs` / `os:launch` call and records a sanitized `Warn`
+    /// `system_fs.permission_denied` diagnostic entry on denial.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin is missing, inactive, or lacks approved `permission`.
+    pub(crate) fn require_system_fs_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), IpcError> {
+        if let Err(error) = self
+            .bridge
+            .require_plugin_host_permission(plugin_id, permission)
+        {
+            let ipc_error = IpcError::from(error);
+            self.log_system_fs_permission_denied(plugin_id, permission.as_str(), &ipc_error);
+            return Err(ipc_error);
+        }
+        Ok(())
     }
 
     /// Starts a desktop storage/removable device hotplug watcher owned by `plugin_id` (`system_devices:read`).
@@ -723,9 +765,38 @@ impl AppState {
                     str::to_owned,
                 )
         };
-        let listen_address = self
+        let listen_address = match self
             .lock_server()?
-            .start_with_bridge(&self.bridge, &bind_address)?;
+            .start_with_bridge(&self.bridge, &bind_address)
+        {
+            Ok(address) => {
+                let _ = self.bridge.log_event_lazy(
+                    LogLevel::Info,
+                    LogSubsystem::Transport,
+                    "server.started",
+                    None,
+                    |fields| {
+                        fields.insert("listen".to_owned(), address.to_string());
+                        fields.insert("mode".to_owned(), "embedded".to_owned());
+                    },
+                );
+                address
+            }
+            Err(error) => {
+                let _ = self.bridge.log_event_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Transport,
+                    "server.started",
+                    None,
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                        fields.insert("mode".to_owned(), "embedded".to_owned());
+                        fields.insert("outcome".to_owned(), "failed".to_owned());
+                    },
+                );
+                return Err(error);
+            }
+        };
         Ok(self.bridge.build_server_status_from_core(
             Some(listen_address),
             "embedded",
@@ -898,7 +969,35 @@ impl AppState {
     ///
     /// Returns [`IpcError::ServerUnavailableOnMobile`] on Android or [`IpcError::StateUnavailable`] on lock failure.
     pub fn stop_server(&self) -> Result<ServerStatusDto, IpcError> {
-        self.lock_server()?.stop()?;
+        let (was_running, stop_result) = {
+            let mut server = self.lock_server()?;
+            let running = server.listen_address().is_some();
+            (running, server.stop())
+        };
+        if let Err(error) = stop_result {
+            let _ = self.bridge.log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Transport,
+                "server.stopped",
+                None,
+                |fields| {
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                    fields.insert("mode".to_owned(), "embedded".to_owned());
+                    fields.insert("outcome".to_owned(), "failed".to_owned());
+                },
+            );
+            return Err(error);
+        }
+        let _ = self.bridge.log_event_lazy(
+            LogLevel::Info,
+            LogSubsystem::Transport,
+            "server.stopped",
+            None,
+            |fields| {
+                fields.insert("mode".to_owned(), "embedded".to_owned());
+                fields.insert("was_running".to_owned(), was_running.to_string());
+            },
+        );
         self.get_server_status()
     }
 
@@ -974,6 +1073,19 @@ impl AppState {
     /// Tears down the embedded server, active `system_fs` jobs and directory watches, capability
     /// grants, live vault watcher, dev plugin watcher, and thumbnail workers cleanly on process exit.
     pub fn shutdown_for_exit(&self) {
+        let server_was_running = self
+            .server
+            .lock()
+            .is_ok_and(|server| server.listen_address().is_some());
+        let _ = self.bridge.log_event_lazy(
+            LogLevel::Info,
+            LogSubsystem::Core,
+            "app.shutdown",
+            None,
+            |fields| {
+                fields.insert("server_running".to_owned(), server_was_running.to_string());
+            },
+        );
         if let Ok(mut server) = self.server.lock() {
             let _ = server.stop();
         }
@@ -1053,6 +1165,21 @@ impl AppState {
         Arc::clone(&self.window_state)
     }
 
+    /// Records a sanitized `Warn` diagnostic entry when a `system_fs` host permission is denied.
+    fn log_system_fs_permission_denied(&self, plugin_id: &str, permission: &str, error: &IpcError) {
+        let _ = self.bridge.log_event_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Plugin,
+            "system_fs.permission_denied",
+            None,
+            |fields| {
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+                fields.insert("permission".to_owned(), permission.to_owned());
+                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+            },
+        );
+    }
+
     /// Locks the embedded desktop server controller, mapping mutex poisoning to [`IpcError::StateUnavailable`].
     fn lock_server(&self) -> Result<MutexGuard<'_, EmbeddedServerManager>, IpcError> {
         self.server.lock().map_err(|_| IpcError::StateUnavailable)
@@ -1101,25 +1228,30 @@ impl AppState {
 
     /// Verifies that `plugin_id` is active and holds at least one approved `system_fs:*` permission.
     fn require_any_system_fs_permission(&self, plugin_id: &str) -> Result<(), IpcError> {
-        let core = self.bridge.lock_core()?;
-        let mut best_error =
-            match core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead) {
+        let result = {
+            let core = self.bridge.lock_core()?;
+            let mut best_error = match core
+                .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)
+            {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-        for permission in [
-            PluginPermission::SystemFsWrite,
-            PluginPermission::SystemFsTrash,
-        ] {
-            match core.require_plugin_host_permission(plugin_id, permission) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.code() == "host_permission_approval_required" => {
-                    best_error = error;
+            for permission in [
+                PluginPermission::SystemFsWrite,
+                PluginPermission::SystemFsTrash,
+            ] {
+                match core.require_plugin_host_permission(plugin_id, permission) {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.code() == "host_permission_approval_required" => {
+                        best_error = error;
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
             }
-        }
-        Err(IpcError::from(best_error))
+            IpcError::from(best_error)
+        };
+        self.log_system_fs_permission_denied(plugin_id, "system_fs:*", &result);
+        Err(result)
     }
 
     /// Re-verifies `vault_epoch` and `permission` approval after registering a System-FS job lease.
@@ -1144,7 +1276,12 @@ impl AppState {
         permission: PluginPermission,
     ) -> Result<u64, IpcError> {
         let core = self.bridge.lock_core()?;
-        core.require_plugin_host_permission(plugin_id, permission)?;
+        if let Err(error) = core.require_plugin_host_permission(plugin_id, permission) {
+            drop(core);
+            let ipc_error = IpcError::from(error);
+            self.log_system_fs_permission_denied(plugin_id, permission.as_str(), &ipc_error);
+            return Err(ipc_error);
+        }
         Ok(core.get_runtime_status().vault_epoch)
     }
 
@@ -1174,7 +1311,12 @@ impl AppState {
         permission: PluginPermission,
     ) -> Result<u64, IpcError> {
         let core = self.bridge.lock_core()?;
-        core.require_plugin_host_permission(plugin_id, permission)?;
+        if let Err(error) = core.require_plugin_host_permission(plugin_id, permission) {
+            drop(core);
+            let ipc_error = IpcError::from(error);
+            self.log_system_fs_permission_denied(plugin_id, permission.as_str(), &ipc_error);
+            return Err(ipc_error);
+        }
         let status = core.get_runtime_status();
         if status.vault_state != CoreVaultPhase::Open {
             return Err(IpcError::Core(CoreError::VaultNotOpen));

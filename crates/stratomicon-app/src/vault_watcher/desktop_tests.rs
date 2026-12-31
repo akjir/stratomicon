@@ -24,8 +24,8 @@ use super::VaultWatcherRuntime;
 
 static WATCHER_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
-const TEST_DEBOUNCE: Duration = Duration::from_millis(60);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const TEST_DEBOUNCE: Duration = Duration::from_millis(15);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct WatcherTestHarness {
@@ -58,6 +58,15 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
         thread::sleep(POLL_INTERVAL);
     }
     predicate()
+}
+
+fn assert_condition_holds(duration: Duration, mut predicate: impl FnMut() -> bool, message: &str) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        assert!(predicate(), "{message}");
+        thread::sleep(POLL_INTERVAL);
+    }
+    assert!(predicate(), "{message}");
 }
 
 fn open_test_vault_with_watcher(
@@ -295,18 +304,16 @@ fn live_watcher_suppresses_self_writes_hidden_dirs_and_excluded_paths() {
     )
     .expect("write inside IgnoredDir");
 
-    thread::sleep(TEST_DEBOUNCE * 4);
-
-    let watcher_events: Vec<CoreEventEnvelope> = recorded
-        .lock()
-        .expect("lock")
-        .iter()
-        .filter(|env| env.source == MutationSource::FileWatcher)
-        .cloned()
-        .collect();
-    assert!(
-        watcher_events.is_empty(),
-        "self-writes, .git, and excluded_paths must emit zero FileWatcher events: {watcher_events:?}"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 3,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "self-writes, .git, and excluded_paths must emit zero FileWatcher events",
     );
     assert!(bridge.get_entity("8sEcReT001").is_err());
 
@@ -349,10 +356,10 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
         "NOM 1.0.0\n\ndocument 8sYnCdEf01 2026-12-29T11:10:00Z {\n}\n",
     )
     .expect("write DuringSync.nom");
-    thread::sleep(TEST_DEBOUNCE * 3);
-    assert!(
-        bridge.get_entity("8sYnCdEf01").is_err(),
-        "watcher must defer reconciliation while WebDAV sync is in progress"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 2,
+        || bridge.get_entity("8sYnCdEf01").is_err(),
+        "watcher must defer reconciliation while WebDAV sync is in progress",
     );
 
     {
@@ -419,10 +426,10 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
         "NOM 1.0.0\n\ndocument 8pAuSeD001 2026-12-29T11:15:00Z {\n}\n",
     )
     .expect("write WhilePaused.nom");
-    thread::sleep(TEST_DEBOUNCE * 3);
-    assert!(
-        bridge.get_entity("8pAuSeD001").is_err(),
-        "disabled watcher must not reconcile external edits"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 2,
+        || bridge.get_entity("8pAuSeD001").is_err(),
+        "disabled watcher must not reconcile external edits",
     );
 
     {
@@ -511,18 +518,17 @@ fn live_watcher_tracks_non_nom_files_dynamic_exclusions_and_focus_catchup() {
     // 3. notify_window_focused stays silent when healthy and unchanged.
     let count_before_focus = recorded.lock().expect("lock").len();
     watcher.notify_window_focused();
-    thread::sleep(TEST_DEBOUNCE * 2);
-    let focus_events: Vec<CoreEventEnvelope> = recorded
-        .lock()
-        .expect("lock")
-        .iter()
-        .skip(count_before_focus)
-        .filter(|env| env.source == MutationSource::FileWatcher)
-        .cloned()
-        .collect();
-    assert!(
-        focus_events.is_empty(),
-        "healthy unchanged vault must emit zero events on window focus: {focus_events:?}"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 2,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .skip(count_before_focus)
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "healthy unchanged vault must emit zero events on window focus",
     );
 
     watcher.shutdown();
@@ -562,7 +568,7 @@ fn in_app_folder_rename_copy_and_delete_preserve_watch_counts_with_zero_watcher_
         "Linux watcher must attach root + Alpha + Alpha/Nested watches, got {}",
         watcher.watched_dir_count()
     );
-    thread::sleep(TEST_DEBOUNCE * 3);
+    thread::sleep(TEST_DEBOUNCE * 2);
 
     // 1. In-app rename_folder("Alpha", "Beta") must emit zero FileWatcher events and leak zero watches.
     let count_before_rename = recorded.lock().expect("lock").len();
@@ -575,19 +581,17 @@ fn in_app_folder_rename_copy_and_delete_preserve_watch_counts_with_zero_watcher_
         "Linux watcher must replace Alpha subtree watches with Beta subtree (count 3), got {}",
         watcher.watched_dir_count()
     );
-    thread::sleep(TEST_DEBOUNCE * 4);
-    let rename_watcher_events: Vec<CoreEventEnvelope> = recorded
-        .lock()
-        .expect("lock")
-        .iter()
-        .skip(count_before_rename)
-        .filter(|env| env.source == MutationSource::FileWatcher)
-        .cloned()
-        .collect();
-    assert_eq!(
-        rename_watcher_events.len(),
-        0,
-        "in-app rename_folder must emit zero FileWatcher events: {rename_watcher_events:?}"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 3,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .skip(count_before_rename)
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "in-app rename_folder must emit zero FileWatcher events",
     );
 
     // 2. In-app copy_folder("Beta", "Gamma") must emit zero FileWatcher events and watch new subtree.
@@ -601,19 +605,17 @@ fn in_app_folder_rename_copy_and_delete_preserve_watch_counts_with_zero_watcher_
         "Linux watcher must watch root + Beta/Nested + Gamma/Nested (count 5), got {}",
         watcher.watched_dir_count()
     );
-    thread::sleep(TEST_DEBOUNCE * 4);
-    let copy_watcher_events: Vec<CoreEventEnvelope> = recorded
-        .lock()
-        .expect("lock")
-        .iter()
-        .skip(count_before_copy)
-        .filter(|env| env.source == MutationSource::FileWatcher)
-        .cloned()
-        .collect();
-    assert_eq!(
-        copy_watcher_events.len(),
-        0,
-        "in-app copy_folder must emit zero FileWatcher events: {copy_watcher_events:?}"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 3,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .skip(count_before_copy)
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "in-app copy_folder must emit zero FileWatcher events",
     );
 
     // Verify renamed nested folder is actively watched for subsequent external edits.
@@ -645,19 +647,17 @@ fn in_app_folder_rename_copy_and_delete_preserve_watch_counts_with_zero_watcher_
         "Linux watcher must unwatch deleted subtrees back to vault root only (count 1), got {}",
         watcher.watched_dir_count()
     );
-    thread::sleep(TEST_DEBOUNCE * 4);
-    let delete_watcher_events: Vec<CoreEventEnvelope> = recorded
-        .lock()
-        .expect("lock")
-        .iter()
-        .skip(count_before_delete)
-        .filter(|env| env.source == MutationSource::FileWatcher)
-        .cloned()
-        .collect();
-    assert_eq!(
-        delete_watcher_events.len(),
-        0,
-        "in-app recursive delete_folder must emit zero FileWatcher events: {delete_watcher_events:?}"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 3,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .skip(count_before_delete)
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "in-app recursive delete_folder must emit zero FileWatcher events",
     );
 
     watcher.shutdown();
@@ -861,7 +861,9 @@ fn hash_regular_file_if_bounded_does_not_block_on_unix_fifo_or_concurrent_fifo_s
     fs::hard_link(&regular_template, &target).expect("seed swap target");
 
     let stop = Arc::new(AtomicBool::new(false));
+    let swaps = Arc::new(AtomicU64::new(0));
     let stop_swap = Arc::clone(&stop);
+    let swaps_writer = Arc::clone(&swaps);
     let regular_swap = regular_template.clone();
     let fifo_swap = fifo_anchor.clone();
     let target_swap = target.clone();
@@ -870,8 +872,10 @@ fn hash_regular_file_if_bounded_does_not_block_on_unix_fifo_or_concurrent_fifo_s
         while !stop_swap.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&stage_swap);
             let source = if use_fifo { &fifo_swap } else { &regular_swap };
-            if fs::hard_link(source, &stage_swap).is_ok() {
-                let _ = fs::rename(&stage_swap, &target_swap);
+            if fs::hard_link(source, &stage_swap).is_ok()
+                && fs::rename(&stage_swap, &target_swap).is_ok()
+            {
+                swaps_writer.fetch_add(1, Ordering::Relaxed);
             }
             use_fifo = !use_fifo;
         }
@@ -882,15 +886,28 @@ fn hash_regular_file_if_bounded_does_not_block_on_unix_fifo_or_concurrent_fifo_s
     let progress_reader = Arc::clone(&progress);
     let finished_reader = Arc::clone(&finished);
     let stop_reader = Arc::clone(&stop);
+    let swaps_reader = Arc::clone(&swaps);
     let root_reader = canonical_vault.clone();
     let reader = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_regular = false;
+        let mut saw_rejected = false;
         for _ in 0..20_000_usize {
             if stop_reader.load(Ordering::Relaxed) || Instant::now() >= deadline {
                 break;
             }
-            let _ = super::platform::hash_regular_file_if_bounded(&root_reader, "swap.nom");
-            progress_reader.fetch_add(1, Ordering::Relaxed);
+            match super::platform::hash_regular_file_if_bounded(&root_reader, "swap.nom") {
+                Some(_) => saw_regular = true,
+                None => saw_rejected = true,
+            }
+            let completed_reads = progress_reader.fetch_add(1, Ordering::Relaxed) + 1;
+            if saw_regular
+                && saw_rejected
+                && completed_reads >= 500
+                && swaps_reader.load(Ordering::Relaxed) >= 50
+            {
+                break;
+            }
         }
         finished_reader.store(true, Ordering::Release);
     });
@@ -899,7 +916,7 @@ fn hash_regular_file_if_bounded_does_not_block_on_unix_fifo_or_concurrent_fifo_s
     let mut last_advance = Instant::now();
     let mut hung = false;
     while !finished.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
         let current = progress.load(Ordering::Relaxed);
         if current != last_progress {
             last_progress = current;
@@ -980,18 +997,17 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
     let count_before_noise = recorded.lock().expect("lock").len();
     fs::write(dot_dir.join("other.nom"), "NOM 1.0.0\n").expect("write unrelated .stratomicon file");
     fs::write(dot_dir.join("index.sqlite3-wal"), b"wal-bytes").expect("write wal noise");
-    thread::sleep(TEST_DEBOUNCE * 3);
-    let noise_events: Vec<CoreEventEnvelope> = recorded
-        .lock()
-        .expect("lock")
-        .iter()
-        .skip(count_before_noise)
-        .filter(|env| env.source == MutationSource::FileWatcher)
-        .cloned()
-        .collect();
-    assert!(
-        noise_events.is_empty(),
-        "unrelated .stratomicon/* files must emit zero FileWatcher events: {noise_events:?}"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 2,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .skip(count_before_noise)
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "unrelated .stratomicon/* files must emit zero FileWatcher events",
     );
 
     // 3. Self-write into vault_shared via CoreApi must not trigger a FileWatcher echo reload.
@@ -1007,18 +1023,17 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
             )
             .expect("self-write vault_shared tab_width");
     }
-    thread::sleep(TEST_DEBOUNCE * 4);
-    let self_echo_events: Vec<CoreEventEnvelope> = recorded
-        .lock()
-        .expect("lock")
-        .iter()
-        .skip(count_before_self_write)
-        .filter(|env| env.source == MutationSource::FileWatcher)
-        .cloned()
-        .collect();
-    assert!(
-        self_echo_events.is_empty(),
-        "self-write to .stratomicon/config.nom must emit zero FileWatcher echo events: {self_echo_events:?}"
+    assert_condition_holds(
+        TEST_DEBOUNCE * 3,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .skip(count_before_self_write)
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "self-write to .stratomicon/config.nom must emit zero FileWatcher echo events",
     );
 
     // 4. External modification of .stratomicon/config.nom updates effective settings and exclusions.

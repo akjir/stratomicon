@@ -74,7 +74,7 @@ export function formatVaultFileSize(rawBytes) {
  * isolated `<iframe sandbox="allow-scripts">` over `plugin-bridge/1` without main-realm `import()`.
  * @param {HTMLElement} container Host mount container.
  * @param {OpenedPluginHandledFile} openedFile `OpenedVaultFileDto` with `kind === "plugin_handled"`.
- * @param {{ entrySource?: string, fetchAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], getVaultEpoch?: () => number, globalObject?: StratomiconGlobalObject, handshakeTimeoutMs?: number, importModule?: (url: string) => Promise<unknown>, isCurrentEpoch?: () => boolean, isPluginActive?: (pluginId: string) => boolean, onFocusFromSandbox?: MountSandboxedPluginIframeOptions["onFocusFromSandbox"], onIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], onOpenExternally?: (path: string) => void, onSandboxShortcut?: MountSandboxedPluginIframeOptions["onSandboxShortcut"], onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void, plugin?: PluginDescriptor | null, stylesSource?: string | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport>, unmountTimeoutMs?: number, vaultEpoch?: number }} options Host callbacks, staleness guards, optional verified plugin descriptor, and transport.
+ * @param {{ entrySource?: string, fetchAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], getPluginDescriptor?: (() => PluginDescriptor | null | undefined) | null, getVaultEpoch?: () => number, globalObject?: StratomiconGlobalObject, handshakeTimeoutMs?: number, importModule?: (url: string) => Promise<unknown>, isCurrentEpoch?: () => boolean, isModalOpen?: () => boolean, isPluginActive?: (pluginId: string) => boolean, onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null, onFocusFromSandbox?: MountSandboxedPluginIframeOptions["onFocusFromSandbox"], onIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], onOpenExternally?: (path: string) => void, onSandboxShortcut?: MountSandboxedPluginIframeOptions["onSandboxShortcut"], onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void, plugin?: PluginDescriptor | null, stylesSource?: string | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport>, unmountTimeoutMs?: number, vaultEpoch?: number }} options Host callbacks, staleness guards, optional verified plugin descriptor, and transport.
  * @returns {Promise<{ dispose: () => void, element?: HTMLElement | null, ready?: Promise<boolean> }>}
  */
 export async function mountPluginHostView(container, openedFile, options) {
@@ -192,13 +192,16 @@ export async function mountPluginHostView(container, openedFile, options) {
                 syncRules: openedFile.syncRules ?? null,
                 wasmEnabled: Boolean(openedFile.wasmEnabled),
             },
+            getPluginDescriptor: options.getPluginDescriptor ?? null,
             globalObject,
             handshakeTimeoutMs: options.handshakeTimeoutMs,
             isAlive: () => !disposed,
             isCurrentEpoch: options.isCurrentEpoch,
+            isModalOpen: options.isModalOpen,
             isPluginActive: () =>
                 typeof options.isPluginActive !== "function" ||
                 Boolean(options.isPluginActive(openedFile.pluginId)),
+            onBridgeDiagnostic: options.onBridgeDiagnostic ?? null,
             onFocusFromSandbox: options.onFocusFromSandbox,
             onIframeMounted: options.onIframeMounted,
             onSandboxShortcut: options.onSandboxShortcut,
@@ -284,7 +287,13 @@ export async function mountPluginHostView(container, openedFile, options) {
         container.replaceChildren(element);
         mountedElement = element;
 
-        const scopedTransport = createScopedPluginTransport(options.transport, targetPlugin);
+        const getPluginDescriptor =
+            typeof options.getPluginDescriptor === "function" ? options.getPluginDescriptor : null;
+        const scopedTransport = createScopedPluginTransport(
+            options.transport,
+            targetPlugin,
+            getPluginDescriptor
+        );
         const pluginContext = Object.freeze({
             settings: createScopedPluginSettingsApi(scopedTransport, targetPlugin, {
                 getVaultEpoch:
@@ -304,15 +313,23 @@ export async function mountPluginHostView(container, openedFile, options) {
                 relativePath: openedFile.relativePath,
                 sizeBytes: openedFile.sizeBytes,
             }),
-            files: createScopedPluginFilesApi(scopedTransport, targetPlugin),
+            files: createScopedPluginFilesApi(scopedTransport, targetPlugin, {
+                globalObject,
+                signal: mountAbortController.signal,
+            }),
             handler: freezeFileHandlerSpec(openedFile.handler),
             hasWasm: Boolean(openedFile.hasWasm),
             log: createPluginLogApi(scopedTransport, openedFile.pluginId),
             pluginId: openedFile.pluginId,
-            previews: createScopedPluginPreviewsApi(options.transport, targetPlugin),
+            previews: createScopedPluginPreviewsApi(
+                options.transport,
+                targetPlugin,
+                getPluginDescriptor
+            ),
             signal: mountAbortController.signal,
             syncRules: openedFile.syncRules ?? null,
             thumbnails: createScopedPluginThumbnailsApi(options.transport, targetPlugin, {
+                getPluginDescriptor,
                 globalObject,
                 signal: mountAbortController.signal,
             }),
@@ -325,7 +342,15 @@ export async function mountPluginHostView(container, openedFile, options) {
         } else {
             element.pluginContext = pluginContext;
         }
-    } catch {
+    } catch (error) {
+        const scopedLog = createPluginLogApi(options.transport ?? null, openedFile.pluginId);
+        const errorMessage =
+            error instanceof Error ? error.message : String(error ?? "Unknown mount error");
+        void scopedLog.error(
+            "file_view.mount_failed",
+            { tagName },
+            `Failed to load or mount Core file-handler plugin UI: ${errorMessage}`
+        );
         const failedElement = mountedElement;
         mountedElement = null;
         unregisterMount();

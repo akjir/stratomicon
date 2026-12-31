@@ -457,7 +457,7 @@ document 1dEsIgN123 2026-12-28T00:00:00Z {
     text blk-1 2026-12-28T00:00:00Z {
         content "Central thumbnail architecture summary."
     }
-    app-images::image blk-2 2026-12-28T00:00:00Z {
+    app-media::image blk-2 2026-12-28T00:00:00Z {
         src "assets/hero.png"
     }
 }
@@ -599,7 +599,7 @@ fn tier_b_previews_skip_hidden_entries_symlinks_and_filter_exclusions_including_
         r#"NOM 1.0.0
 
 document 1cOvExCl01 2026-12-28T00:00:00Z {
-    app-images::image blk-1 2026-12-28T00:00:00Z {
+    app-media::image blk-1 2026-12-28T00:00:00Z {
         src "private/secret.png"
     }
 }
@@ -610,10 +610,10 @@ document 1cOvExCl01 2026-12-28T00:00:00Z {
         r#"NOM 1.0.0
 
 document 1cOvFbCk02 2026-12-28T00:00:00Z {
-    app-images::image blk-1 2026-12-28T00:00:00Z {
+    app-media::image blk-1 2026-12-28T00:00:00Z {
         src "private/secret.png"
     }
-    app-images::image blk-2 2026-12-28T00:00:00Z {
+    app-media::image blk-2 2026-12-28T00:00:00Z {
         src "assets/public.png"
     }
 }

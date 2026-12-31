@@ -330,8 +330,8 @@ export function createVirtualGrid(documentObject, options) {
         notifyMetricsIfChanged(metrics);
     };
 
-    const onScroll = () => {
-        if (disposed || items.length === 0) {
+    const scheduleRender = () => {
+        if (disposed) {
             return;
         }
         if (typeof animationFrameHost?.requestAnimationFrame !== "function") {
@@ -352,6 +352,13 @@ export function createVirtualGrid(documentObject, options) {
         if (!ranSynchronously && scrollFrameScheduled) {
             pendingScrollFrameId = frameId ?? null;
         }
+    };
+
+    const onScroll = () => {
+        if (disposed || items.length === 0) {
+            return;
+        }
+        scheduleRender();
     };
 
     const dispose = () => {
@@ -394,7 +401,7 @@ export function createVirtualGrid(documentObject, options) {
             signal: localController.signal,
         });
         resizeObserver = attachOptionalResizeObserver(documentObject, root, () => {
-            renderWindow(false);
+            scheduleRender();
         });
         renderWindow(true);
     }

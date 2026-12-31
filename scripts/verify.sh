@@ -65,6 +65,7 @@ E2E_TIMEOUT_SECS="${STRATOMICON_E2E_TIMEOUT_SECS:-90}"
 VERIFY_STAMP_FILE="build/.verify-stamp"
 WASM_TARGET_DIR="${STRATOMICON_WASM_TARGET_DIR:-${CARGO_TARGET_DIR:-build/wasm}}"
 PRE_VERIFY_STAMP_HASH=""
+SKIP_WASM_IN_WORKSPACE_STEPS=false
 
 print_usage() {
     cat <<'EOF'
@@ -88,8 +89,8 @@ Full & Inner-Loop Modes:
                         server, app, pdf-wasm, or full stratomicon-* name). Repeatable.
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
                         tiling, plugin-host, views, shell, root, styles, all). Repeatable.
-  --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-graph, app-images,
-                        app-log, app-pdf, app-sync, app-table). Repeatable.
+  --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-graph, app-log,
+                        app-media, app-pdf, app-sync, app-table). Repeatable.
 
 Modifiers:
   --verbose             Show full passing test output instead of quiet failure-only summaries.
@@ -103,9 +104,9 @@ Modifiers:
 
 Environment:
   CI=true|1                                   Strict tsc/wasm32 + app --no-default-features Clippy.
-  STRATOMICON_NODE_TEST_CONCURRENCY=N         Max parallel Node test workers (default: auto 4..8; 2 on Windows).
+  STRATOMICON_NODE_TEST_CONCURRENCY=N         Max parallel Node test workers (default: auto min(cores, 16); 2 on Windows).
   STRATOMICON_NODE_TEST_TIMEOUT_MS=MS         Per-test Node timeout in ms (default: 60000).
-  STRATOMICON_SCRIPT_TEST_WORKERS=N           Max parallel Python script test workers (default: auto 2..4).
+  STRATOMICON_SCRIPT_TEST_WORKERS=N           Max parallel Python script test workers (default: auto min(cores/2, 8); 2..4 on Windows).
   STRATOMICON_STEP_TIMEOUT_SECS=S             Per-step Cargo timeout in seconds (default: 300; 900 on Windows/CI).
   STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS=S   Frontend test suite timeout in seconds (default: 120; 240 on Windows/CI).
   STRATOMICON_RULES_TIMEOUT_SECS=S            Rule/tsc check timeout in seconds (default: 60; 120 on Windows/CI).
@@ -485,11 +486,11 @@ default_node_concurrency() {
     esac
     local cores
     cores="$(detect_cpu_cores)"
-    local target=$((cores / 2))
-    if ((target < 4)); then
-        target=4
-    elif ((target > 8)); then
-        target=8
+    local target="$cores"
+    if ((target < 1)); then
+        target=1
+    elif ((target > 16)); then
+        target=16
     fi
     echo "$target"
 }
@@ -522,10 +523,21 @@ default_script_test_workers() {
     local cores
     cores="$(detect_cpu_cores)"
     local target=$((cores / 2))
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if ((target < 2)); then
+                target=2
+            elif ((target > 4)); then
+                target=4
+            fi
+            echo "$target"
+            return 0
+            ;;
+    esac
     if ((target < 2)); then
         target=2
-    elif ((target > 4)); then
-        target=4
+    elif ((target > 8)); then
+        target=8
     fi
     echo "$target"
 }
@@ -549,7 +561,7 @@ run_python_script_tests() {
     local test_targets=("$@")
     local runner_code
     runner_code='
-import concurrent.futures, io, os, pathlib, signal, subprocess, sys, threading, time, unittest
+import concurrent.futures, io, json, os, pathlib, queue, signal, subprocess, sys, threading, time, unittest
 
 sys.dont_write_bytecode = True
 workers = max(1, int(sys.argv[1]))
@@ -599,13 +611,55 @@ if has_load_error or workers == 1 or len(test_ids) <= 1:
     print(f"Ran {len(test_ids)} script test(s) across 1 worker(s) in {elapsed:.2f}s.")
     raise SystemExit(0)
 
-shard_count = min(workers, len(test_ids))
-shards = [[] for _ in range(shard_count)]
-for index, test_id in enumerate(test_ids):
-    shards[index % shard_count].append(test_id)
+# Schedule heavy subprocess-driven modules first so dynamic work-stealing avoids tail stragglers.
+heavy_priority = {"test_wt": 0, "test_verify": 1, "test_impact_scope": 2, "test_plugin_sdk": 3}
+ordered_ids = sorted(test_ids, key=lambda test_id: heavy_priority.get(test_id.split(".", 1)[0], 4))
+worker_count = min(workers, len(ordered_ids))
+work_queue = queue.Queue()
+for test_id in ordered_ids:
+    work_queue.put(test_id)
+
+result_sentinel = "__STRATOMICON_SCRIPT_TEST_RESULT__:"
+worker_code = """
+import contextlib, io, json, os, sys, traceback, unittest
+sys.dont_write_bytecode = True
+quiet_mode = sys.argv[1] == "1"
+sentinel = sys.argv[2]
+proto_out = sys.stdout
+orig_cwd = os.getcwd()
+loader = unittest.TestLoader()
+for raw_line in sys.stdin:
+    test_id = raw_line.strip()
+    if not test_id:
+        continue
+    buf = io.StringIO()
+    ok = False
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            case = loader.loadTestsFromName(test_id)
+            result = unittest.TextTestRunner(stream=buf, verbosity=1 if quiet_mode else 2).run(case)
+            ok = result.wasSuccessful()
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        buf.write(traceback.format_exc())
+        ok = False
+    finally:
+        try:
+            if os.getcwd() != orig_cwd:
+                os.chdir(orig_cwd)
+        except OSError:
+            pass
+    payload = json.dumps({"ok": ok, "output": buf.getvalue()})
+    proto_out.write(f"{sentinel}{payload}\\n")
+    proto_out.flush()
+"""
 
 active_lock = threading.Lock()
 active_procs = set()
+results_lock = threading.Lock()
+failures = []
+outputs = []
 
 def signal_proc(proc, sig):
     if os.name == "posix":
@@ -651,7 +705,7 @@ for sig_name in ("SIGINT", "SIGTERM"):
     if sig is not None:
         signal.signal(sig, on_signal)
 
-def run_shard(shard_ids):
+def spawn_worker_proc():
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing_pythonpath = env.get("PYTHONPATH", "")
@@ -660,15 +714,13 @@ def run_shard(shard_ids):
         if existing_pythonpath
         else str(start_dir.resolve())
     )
-    cmd = [sys.executable, "-B", "-m", "unittest"]
-    if not quiet:
-        cmd.append("-v")
-    cmd.extend(shard_ids)
+    cmd = [sys.executable, "-B", "-c", worker_code, "1" if quiet else "0", result_sentinel]
     popen_kwargs = {}
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -679,22 +731,89 @@ def run_shard(shard_ids):
     )
     with active_lock:
         active_procs.add(proc)
+    return proc
+
+def close_worker_proc(proc):
+    if proc is None:
+        return
     try:
-        output, _ = proc.communicate()
-        return proc.returncode, output
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        signal_proc(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            signal_proc(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+    except OSError:
+        pass
     finally:
         with active_lock:
             active_procs.discard(proc)
 
-failures = []
-outputs = []
+def run_worker():
+    proc = None
+    try:
+        while True:
+            try:
+                test_id = work_queue.get_nowait()
+            except queue.Empty:
+                break
+            if proc is None or proc.poll() is not None:
+                close_worker_proc(proc)
+                proc = spawn_worker_proc()
+            try:
+                proc.stdin.write(test_id + "\n")
+                proc.stdin.flush()
+            except OSError as error:
+                with results_lock:
+                    failures.append(f"Worker stdin failed while dispatching {test_id}: {error}\n")
+                close_worker_proc(proc)
+                proc = None
+                continue
+            extra_lines = []
+            payload = None
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if line.startswith(result_sentinel):
+                    try:
+                        payload = json.loads(line[len(result_sentinel):])
+                    except json.JSONDecodeError as error:
+                        extra_lines.append(f"Malformed worker result for {test_id}: {error}\n")
+                    break
+                extra_lines.append(line)
+            if payload is None:
+                rc = proc.wait()
+                detail = "".join(extra_lines)
+                with results_lock:
+                    failures.append(f"Worker exited unexpectedly while running {test_id} (exit {rc}):\n{detail}\n")
+                close_worker_proc(proc)
+                proc = None
+                continue
+            combined_output = "".join(extra_lines) + str(payload.get("output", ""))
+            with results_lock:
+                if not payload.get("ok"):
+                    failures.append(combined_output)
+                elif not quiet:
+                    outputs.append(combined_output)
+    finally:
+        close_worker_proc(proc)
+
 try:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=shard_count) as pool:
-        for returncode, output in pool.map(run_shard, shards):
-            if returncode != 0:
-                failures.append(output)
-            elif not quiet:
-                outputs.append(output)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+        worker_futures = [pool.submit(run_worker) for _ in range(worker_count)]
+        for future in worker_futures:
+            future.result()
 finally:
     terminate_active()
 
@@ -706,7 +825,7 @@ if failures:
 if not quiet:
     for output in outputs:
         sys.stdout.write(output)
-print(f"Ran {len(test_ids)} script test(s) across {shard_count} worker(s) in {elapsed:.2f}s.")
+print(f"Ran {len(test_ids)} script test(s) across {worker_count} worker(s) in {elapsed:.2f}s.")
 '
     if [[ -n "$bash_for_tests" ]]; then
         PYTHONDONTWRITEBYTECODE=1 STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "$quiet_flag" "${test_targets[@]}"
@@ -746,6 +865,9 @@ run_rules_and_shell_checks() {
 run_rust_fmt_checks() {
     check_pinned_rust_toolchain
     run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --all -- --check
+    if [[ "${SKIP_WASM_IN_WORKSPACE_STEPS:-false}" == "true" ]]; then
+        return 0
+    fi
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
         run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path "$manifest" -- --check
@@ -762,7 +884,7 @@ run_clippy_checks() {
         run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-app --no-default-features --all-targets -- -D warnings
     fi
 
-    if ((${#PLUGIN_WASM_MANIFESTS[@]} == 0)); then
+    if [[ "${SKIP_WASM_IN_WORKSPACE_STEPS:-false}" == "true" ]] || ((${#PLUGIN_WASM_MANIFESTS[@]} == 0)); then
         return 0
     fi
 
@@ -1020,6 +1142,9 @@ run_rustdoc_checks() {
     [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
 
     RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${quiet_args[@]}" --workspace --no-deps
+    if [[ "${SKIP_WASM_IN_WORKSPACE_STEPS:-false}" == "true" ]]; then
+        return 0
+    fi
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
         RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-deps
@@ -1035,10 +1160,28 @@ run_rust_tests() {
     if [[ "$FULL_MODE" == "true" ]]; then
         run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --workspace --doc --no-fail-fast
     fi
+    if [[ "${SKIP_WASM_IN_WORKSPACE_STEPS:-false}" == "true" ]]; then
+        return 0
+    fi
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
         run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-fail-fast
     done
+}
+
+sort_files_by_size_desc() {
+    node -e '
+        const fs = require("node:fs");
+        const items = process.argv.slice(1).map((filePath, index) => {
+            let size = 0;
+            try { size = fs.statSync(filePath).size; } catch {}
+            return { filePath, index, size };
+        });
+        items.sort((left, right) => (right.size - left.size) || (left.index - right.index));
+        for (const item of items) {
+            process.stdout.write(item.filePath + "\n");
+        }
+    ' -- "$@"
 }
 
 run_frontend_tests() {
@@ -1058,6 +1201,17 @@ run_frontend_tests() {
     if ((${#test_files[@]} == 0)); then
         echo "No frontend test files found under tests/frontend." >&2
         return 1
+    fi
+    if ((${#test_files[@]} > 1)); then
+        local sorted_files=()
+        local sorted_path=""
+        while IFS= read -r sorted_path; do
+            sorted_path="${sorted_path%$'\r'}"
+            [[ -n "$sorted_path" ]] && sorted_files+=("$sorted_path")
+        done < <(sort_files_by_size_desc "${test_files[@]}")
+        if ((${#sorted_files[@]} == ${#test_files[@]})); then
+            test_files=("${sorted_files[@]}")
+        fi
     fi
     local concurrency="${STRATOMICON_NODE_TEST_CONCURRENCY:-$(default_node_concurrency)}"
     local timeout_ms="${STRATOMICON_NODE_TEST_TIMEOUT_MS:-60000}"
@@ -1533,11 +1687,32 @@ run_scoped_verification() {
     done
 
     local has_js_track=false
-    if [[ "$check_full_rules" == "true" || "$run_tsc" == "true" ]] || ((${#rule_paths[@]} > 0 || ${#shell_checks[@]} > 0 || ${#script_tests[@]} > 0 || ${#js_tests[@]} > 0)); then
+    local has_static_track=false
+    if [[ "$check_full_rules" == "true" || "$run_tsc" == "true" ]] || ((${#rule_paths[@]} > 0 || ${#shell_checks[@]} > 0)); then
+        has_static_track=true
+    fi
+    local has_script_track=false
+    if ((${#script_tests[@]} > 0)); then
+        has_script_track=true
+    fi
+    local has_frontend_track=false
+    if ((${#js_tests[@]} > 0)); then
+        has_frontend_track=true
+    fi
+    local has_js_track=false
+    if [[ "$has_static_track" == "true" || "$has_script_track" == "true" || "$has_frontend_track" == "true" ]]; then
         has_js_track=true
     fi
+    local has_workspace_rust_track=false
+    if ((${#rust_crates[@]} > 0)); then
+        has_workspace_rust_track=true
+    fi
+    local has_wasm_track=false
+    if [[ "$rust_wasm" == "true" ]] && ((${#PLUGIN_WASM_MANIFESTS[@]} > 0)); then
+        has_wasm_track=true
+    fi
     local has_rust_track=false
-    if [[ "$rust_wasm" == "true" ]] || ((${#rust_crates[@]} > 0)); then
+    if [[ "$has_workspace_rust_track" == "true" || "$has_wasm_track" == "true" ]]; then
         has_rust_track=true
     fi
 
@@ -1567,11 +1742,14 @@ run_scoped_verification() {
         fi
     }
 
-    run_scoped_dynamic_js_tests() {
+    run_scoped_script_tests() {
         if ((${#script_tests[@]} > 0)); then
             echo "[scope] Running ${#script_tests[@]} Python script test suite(s)..."
             run_python_script_tests "${script_tests[@]}"
         fi
+    }
+
+    run_scoped_frontend_tests() {
         if ((${#js_tests[@]} > 0)); then
             echo "[scope] Running ${#js_tests[@]} targeted frontend test suite(s)..."
             run_frontend_tests "${js_tests[@]}"
@@ -1580,10 +1758,11 @@ run_scoped_verification() {
 
     run_scoped_js_rules_track() {
         run_scoped_static_checks
-        run_scoped_dynamic_js_tests
+        run_scoped_script_tests
+        run_scoped_frontend_tests
     }
 
-    run_scoped_rust_track() {
+    run_scoped_workspace_rust_track() {
         check_pinned_rust_toolchain
         local quiet_args=()
         [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
@@ -1664,155 +1843,174 @@ run_scoped_verification() {
                 fi
             done
         fi
-
-        if [[ "$rust_wasm" == "true" ]]; then
-            local wasm_doc=false
-            [[ "$SCOPE_MODE" == "merge" ]] && wasm_doc=true
-            run_scoped_wasm_checks "$wasm_doc"
-        fi
     }
 
-    local has_static_js=false
-    if [[ "$check_full_rules" == "true" || "$run_tsc" == "true" ]] || ((${#rule_paths[@]} > 0 || ${#shell_checks[@]} > 0)); then
-        has_static_js=true
-    fi
-    local has_dynamic_js=false
-    if ((${#script_tests[@]} > 0 || ${#js_tests[@]} > 0)); then
-        has_dynamic_js=true
-    fi
+    run_scoped_wasm_track() {
+        check_pinned_rust_toolchain
+        local wasm_doc=false
+        [[ "$SCOPE_MODE" == "merge" ]] && wasm_doc=true
+        run_scoped_wasm_checks "$wasm_doc"
+    }
 
-    if [[ "$has_js_track" == "true" && "$has_rust_track" == "true" && "$SERIAL_MODE" != "true" ]]; then
-        local scope_log_dir
-        scope_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-scope-XXXXXX")"
-        local js_log="${scope_log_dir}/js.log"
-        local rust_log="${scope_log_dir}/rust.log"
-        local js_pid="" rust_pid=""
-        cleanup_scoped_parallel() {
-            kill_process_tree "${js_pid:-}"
-            kill_process_tree "${rust_pid:-}"
-            if [[ -n "${scope_log_dir:-}" && -d "$scope_log_dir" ]]; then
-                rm -rf "$scope_log_dir"
-            fi
-        }
-        on_scoped_parallel_signal() {
-            local exit_code="$1"
-            trap - EXIT INT TERM
-            cleanup_scoped_parallel
-            exit "$exit_code"
-        }
-        trap cleanup_scoped_parallel EXIT
-        trap 'on_scoped_parallel_signal 130' INT
-        trap 'on_scoped_parallel_signal 143' TERM
+    run_single_rust_scoped_track() {
+        local track_title="$1"
+        local track_fn="$2"
+        if [[ "$QUIET_MODE" != "true" ]]; then
+            "$track_fn"
+            return $?
+        fi
+        local single_log_dir
+        single_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-scope-rust-XXXXXX")"
+        local single_log="${single_log_dir}/rust.log"
+        local single_rc=0
         (
             set -euo pipefail
-            run_scoped_js_rules_track
-        ) >"$js_log" 2>&1 &
-        js_pid=$!
-        (
-            set -euo pipefail
-            run_scoped_rust_track
-        ) >"$rust_log" 2>&1 &
-        rust_pid=$!
+            "$track_fn"
+        ) >"$single_log" 2>&1 || single_rc=$?
+        if ((single_rc != 0)); then
+            echo "=== FAILED SCOPED ${track_title} TRACK (exit ${single_rc}) ===" >&2
+            print_rust_failure_log "$single_log"
+            rm -rf "$single_log_dir"
+            return "$single_rc"
+        fi
+        print_rust_pass_log "$single_log" '^(\[scope\]|WARNING:|NOTE:)'
+        rm -rf "$single_log_dir"
+        return 0
+    }
 
-        local js_rc=0 rust_rc=0
-        wait "$js_pid" || js_rc=$?
-        js_pid=""
-        wait "$rust_pid" || rust_rc=$?
-        rust_pid=""
-
-        if ((js_rc != 0)); then
-            echo "=== FAILED SCOPED JS/RULES TRACK (exit ${js_rc}) ===" >&2
-            if [[ -f "$js_log" ]]; then
-                cat "$js_log" >&2
-            else
-                echo "(scoped JS/Rules log unavailable: ${js_log})" >&2
-            fi
-        elif [[ -f "$js_log" ]]; then
-            cat "$js_log"
-        fi
-        if ((rust_rc != 0)); then
-            echo "=== FAILED SCOPED RUST TRACK (exit ${rust_rc}) ===" >&2
-            if [[ -f "$rust_log" ]]; then
-                cat "$rust_log" >&2
-            else
-                echo "(scoped Rust log unavailable: ${rust_log})" >&2
-            fi
-        elif [[ -f "$rust_log" ]]; then
-            if [[ "$QUIET_MODE" != "true" ]]; then
-                cat "$rust_log"
-            else
-                grep -E '^(\[scope\]|WARNING:|NOTE:|test result:)' "$rust_log" || true
-            fi
-        fi
-        trap - EXIT INT TERM
-        rm -rf "$scope_log_dir"
-        if ((js_rc != 0 || rust_rc != 0)); then
-            echo "Scoped verification failed in $((SECONDS - start_sec))s (JS/Rules exit=${js_rc}, Rust exit=${rust_rc})." >&2
-            return 1
-        fi
-    elif [[ "$has_js_track" == "true" && "$has_rust_track" == "false" && "$has_static_js" == "true" && "$has_dynamic_js" == "true" && "$SERIAL_MODE" != "true" && "$IS_WINDOWS_HOST" != "true" ]]; then
-        local scope_log_dir
-        scope_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-scope-js-XXXXXX")"
-        local static_log="${scope_log_dir}/static.log"
-        local dynamic_log="${scope_log_dir}/dynamic.log"
-        local static_pid="" dynamic_pid=""
-        cleanup_scoped_js_parallel() {
-            kill_process_tree "${static_pid:-}"
-            kill_process_tree "${dynamic_pid:-}"
-            if [[ -n "${scope_log_dir:-}" && -d "$scope_log_dir" ]]; then
-                rm -rf "$scope_log_dir"
-            fi
-        }
-        on_scoped_js_signal() {
-            local exit_code="$1"
-            trap - EXIT INT TERM
-            cleanup_scoped_js_parallel
-            exit "$exit_code"
-        }
-        trap cleanup_scoped_js_parallel EXIT
-        trap 'on_scoped_js_signal 130' INT
-        trap 'on_scoped_js_signal 143' TERM
-        (
-            set -euo pipefail
-            run_scoped_static_checks
-        ) >"$static_log" 2>&1 &
-        static_pid=$!
-        (
-            set -euo pipefail
-            run_scoped_dynamic_js_tests
-        ) >"$dynamic_log" 2>&1 &
-        dynamic_pid=$!
-
-        local static_rc=0 dynamic_rc=0
-        wait "$static_pid" || static_rc=$?
-        static_pid=""
-        wait "$dynamic_pid" || dynamic_rc=$?
-        dynamic_pid=""
-
-        if ((static_rc != 0)); then
-            echo "=== FAILED SCOPED STATIC/RULES TRACK (exit ${static_rc}) ===" >&2
-            [[ -f "$static_log" ]] && cat "$static_log" >&2
-        elif [[ -f "$static_log" ]]; then
-            cat "$static_log"
-        fi
-        if ((dynamic_rc != 0)); then
-            echo "=== FAILED SCOPED JS/SCRIPT TESTS TRACK (exit ${dynamic_rc}) ===" >&2
-            [[ -f "$dynamic_log" ]] && cat "$dynamic_log" >&2
-        elif [[ -f "$dynamic_log" ]]; then
-            cat "$dynamic_log"
-        fi
-        trap - EXIT INT TERM
-        rm -rf "$scope_log_dir"
-        if ((static_rc != 0 || dynamic_rc != 0)); then
-            echo "Scoped verification failed in $((SECONDS - start_sec))s (Static exit=${static_rc}, Tests exit=${dynamic_rc})." >&2
-            return 1
-        fi
+    local track_names=()
+    local track_fns=()
+    local track_kinds=()
+    if [[ "$SERIAL_MODE" == "true" ]]; then
+        [[ "$has_static_track" == "true" ]] && run_scoped_static_checks
+        [[ "$has_script_track" == "true" ]] && run_scoped_script_tests
+        [[ "$has_frontend_track" == "true" ]] && run_scoped_frontend_tests
+        [[ "$has_workspace_rust_track" == "true" ]] && run_single_rust_scoped_track "RUST" run_scoped_workspace_rust_track
+        [[ "$has_wasm_track" == "true" ]] && run_single_rust_scoped_track "WASM" run_scoped_wasm_track
     else
-        if [[ "$has_js_track" == "true" ]]; then
-            run_scoped_js_rules_track
+        if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
+            if [[ "$has_js_track" == "true" ]]; then
+                track_names+=("JS/Rules")
+                track_fns+=("run_scoped_js_rules_track")
+                track_kinds+=("js")
+            fi
+        else
+            if [[ "$has_static_track" == "true" ]]; then
+                track_names+=("Static")
+                track_fns+=("run_scoped_static_checks")
+                track_kinds+=("js")
+            fi
+            if [[ "$has_script_track" == "true" ]]; then
+                track_names+=("Scripts")
+                track_fns+=("run_scoped_script_tests")
+                track_kinds+=("js")
+            fi
+            if [[ "$has_frontend_track" == "true" ]]; then
+                track_names+=("Frontend")
+                track_fns+=("run_scoped_frontend_tests")
+                track_kinds+=("js")
+            fi
         fi
-        if [[ "$has_rust_track" == "true" ]]; then
-            run_scoped_rust_track
+        if [[ "$has_workspace_rust_track" == "true" ]]; then
+            track_names+=("Rust")
+            track_fns+=("run_scoped_workspace_rust_track")
+            track_kinds+=("rust")
+        fi
+        if [[ "$has_wasm_track" == "true" ]]; then
+            track_names+=("WASM")
+            track_fns+=("run_scoped_wasm_track")
+            track_kinds+=("rust")
+        fi
+
+        if ((${#track_names[@]} == 1)); then
+            if [[ "${track_kinds[0]}" == "rust" ]]; then
+                local upper_name="${track_names[0]^^}"
+                run_single_rust_scoped_track "$upper_name" "${track_fns[0]}"
+            else
+                "${track_fns[0]}"
+            fi
+        elif ((${#track_names[@]} >= 2)); then
+            local scope_log_dir
+            scope_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-scope-XXXXXX")"
+            local scope_pids=()
+            local scope_logs=()
+            local scope_rcs=()
+            cleanup_scoped_parallel() {
+                local pid
+                for pid in "${scope_pids[@]:-}"; do
+                    [[ -n "$pid" ]] && kill_process_tree "$pid"
+                done
+                if [[ -n "${scope_log_dir:-}" && -d "$scope_log_dir" ]]; then
+                    rm -rf "$scope_log_dir"
+                fi
+            }
+            on_scoped_parallel_signal() {
+                local exit_code="$1"
+                trap - EXIT INT TERM
+                cleanup_scoped_parallel
+                exit "$exit_code"
+            }
+            trap cleanup_scoped_parallel EXIT
+            trap 'on_scoped_parallel_signal 130' INT
+            trap 'on_scoped_parallel_signal 143' TERM
+
+            local track_index log_path
+            for ((track_index = 0; track_index < ${#track_names[@]}; track_index++)); do
+                log_path="${scope_log_dir}/track_${track_index}.log"
+                scope_logs+=("$log_path")
+                (
+                    set -euo pipefail
+                    "${track_fns[$track_index]}"
+                ) >"$log_path" 2>&1 &
+                scope_pids+=("$!")
+                scope_rcs+=(0)
+            done
+
+            local any_failed=false
+            local summary_parts=()
+            for ((track_index = 0; track_index < ${#track_names[@]}; track_index++)); do
+                local rc=0
+                wait "${scope_pids[$track_index]}" || rc=$?
+                scope_pids[$track_index]=""
+                scope_rcs[$track_index]="$rc"
+                summary_parts+=("${track_names[$track_index]} exit=${rc}")
+                if ((rc != 0)); then
+                    any_failed=true
+                fi
+            done
+
+            for ((track_index = 0; track_index < ${#track_names[@]}; track_index++)); do
+                local rc="${scope_rcs[$track_index]}"
+                local name="${track_names[$track_index]}"
+                local kind="${track_kinds[$track_index]}"
+                local track_log="${scope_logs[$track_index]}"
+                if ((rc != 0)); then
+                    echo "=== FAILED SCOPED ${name^^} TRACK (exit ${rc}) ===" >&2
+                    if [[ "$kind" == "rust" ]]; then
+                        print_rust_failure_log "$track_log"
+                    elif [[ -f "$track_log" ]]; then
+                        cat "$track_log" >&2
+                    else
+                        echo "(scoped ${name} log unavailable: ${track_log})" >&2
+                    fi
+                elif [[ -f "$track_log" ]]; then
+                    if [[ "$kind" == "rust" ]]; then
+                        print_rust_pass_log "$track_log" '^(\[scope\]|WARNING:|NOTE:)'
+                    else
+                        cat "$track_log"
+                    fi
+                fi
+            done
+
+            trap - EXIT INT TERM
+            rm -rf "$scope_log_dir"
+            if [[ "$any_failed" == "true" ]]; then
+                local joined_summary=""
+                joined_summary="$(printf '%s, ' "${summary_parts[@]}")"
+                joined_summary="${joined_summary%, }"
+                echo "Scoped verification failed in $((SECONDS - start_sec))s (${joined_summary})." >&2
+                return 1
+            fi
         fi
     fi
 
@@ -1839,13 +2037,166 @@ run_step() {
     echo "  -> OK (${elapsed}s)"
 }
 
+print_rust_pass_log() {
+    local log_file="$1"
+    local keep_re="$2"
+    if [[ ! -f "$log_file" ]]; then
+        return 0
+    fi
+    if [[ "$QUIET_MODE" != "true" ]]; then
+        cat "$log_file"
+        return 0
+    fi
+    KEEP_RE="$keep_re" awk '
+        /^test result: ok\./ {
+            suites += 1
+            for (i = 1; i < NF; i++) {
+                if ($(i + 1) ~ /^passed;?$/) passed += $i + 0
+                else if ($(i + 1) ~ /^failed;?$/) failed += $i + 0
+                else if ($(i + 1) ~ /^ignored;?$/) ignored += $i + 0
+                else if ($(i + 1) ~ /^filtered$/) filtered += $i + 0
+            }
+            next
+        }
+        $0 ~ ENVIRON["KEEP_RE"] { print }
+        END {
+            if (suites > 0) {
+                printf "test result: ok. %d passed; %d failed; %d ignored; %d filtered out (%d suite(s))\n", passed, failed, ignored, filtered, suites
+            }
+        }
+    ' "$log_file"
+}
+
+print_rust_failure_log() {
+    local log_file="$1"
+    if [[ ! -f "$log_file" ]]; then
+        echo "(Rust track log unavailable: ${log_file})" >&2
+        return 0
+    fi
+    if [[ "$QUIET_MODE" != "true" ]]; then
+        cat "$log_file" >&2
+        return 0
+    fi
+    resolve_python_cmd
+    "${PYTHON_CMD[@]}" - "$log_file" >&2 <<'PY'
+import pathlib, re, sys
+
+log_path = pathlib.Path(sys.argv[1])
+raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+if not raw_lines:
+    raise SystemExit(0)
+
+header_re = re.compile(r"^\[(?:Rust|WASM|scope)\b")
+diag_start_re = re.compile(
+    r"^(?:error(?:\[[^\]]+\])?:|warning(?:\[[^\]]+\])?:|fatal:|ERROR:|Caused by:|"
+    r"thread '.*' panicked|test .+ \.\.\. FAILED$|test result: FAILED\.|"
+    r"Target .+ is required|Cross target .+ is not installed|"
+    r"Active rustc |Failed to parse |No requested crates |WARNING:|NOTE:)"
+)
+noise_re = re.compile(
+    r"^(?:running \d+ test|test result: ok\.|Compiling |Checking |Finished |Fresh |Documenting |Blocking )"
+)
+dots_re = re.compile(r"^[.i]+$")
+
+sections = []
+current = []
+for line in raw_lines:
+    if header_re.match(line) and current:
+        sections.append(current)
+        current = [line]
+    else:
+        current.append(line)
+if current:
+    sections.append(current)
+
+def section_passed(lines):
+    for item in reversed(lines):
+        stripped = item.strip()
+        if not stripped:
+            continue
+        return stripped.startswith("-> OK (")
+    return False
+
+failing_sections = [sec for sec in sections if not section_passed(sec)]
+if not failing_sections:
+    failing_sections = [sections[-1]]
+
+emitted = []
+for sec in failing_sections:
+    body_start = 0
+    if sec and header_re.match(sec[0]):
+        emitted.append(sec[0])
+        body_start = 1
+    sec_diag = []
+    in_failures = False
+    in_diag = False
+    in_diff = False
+    for line in sec[body_start:]:
+        stripped = line.strip()
+        if stripped == "failures:":
+            in_failures = True
+            in_diag = False
+            in_diff = False
+            sec_diag.append(line)
+            continue
+        if in_failures:
+            sec_diag.append(line)
+            if stripped.startswith("test result:"):
+                in_failures = False
+            continue
+        if stripped.startswith("Diff in "):
+            in_diff = True
+            in_diag = False
+            sec_diag.append(line)
+            continue
+        if in_diff:
+            if noise_re.match(stripped):
+                in_diff = False
+            else:
+                sec_diag.append(line)
+                continue
+        if diag_start_re.match(stripped):
+            sec_diag.append(line)
+            in_diag = not stripped.startswith(("WARNING:", "NOTE:", "test result: FAILED"))
+            continue
+        if in_diag:
+            if not stripped or noise_re.match(stripped):
+                in_diag = False
+                continue
+            if (
+                line.startswith((" ", "\t"))
+                or stripped.startswith(("-->", "|", "=", "...", "note:", "help:"))
+                or re.match(r"^\d+\s*\|", stripped)
+            ):
+                sec_diag.append(line)
+            else:
+                in_diag = False
+    if sec_diag:
+        emitted.extend(sec_diag)
+    else:
+        fallback = [
+            line for line in sec[body_start:]
+            if line.strip() and not dots_re.fullmatch(line.strip())
+        ]
+        emitted.extend(fallback[-80:])
+
+for line in emitted:
+    print(line)
+if len(emitted) < len(raw_lines):
+    print("(quiet failure summary; rerun with --verbose for full raw log)")
+PY
+}
+
 print_track_summary() {
     local title="$1"
     local rc="$2"
     local log_file="$3"
+    local kind="${4:-js}"
     if ((rc != 0)); then
         echo "=== FAILED TRACK: ${title} (exit ${rc}) ===" >&2
-        if [[ -f "$log_file" ]]; then
+        if [[ "$kind" == "rust" ]]; then
+            print_rust_failure_log "$log_file"
+        elif [[ -f "$log_file" ]]; then
             cat "$log_file" >&2
         else
             echo "(track log unavailable: ${log_file})" >&2
@@ -1859,7 +2210,11 @@ print_track_summary() {
         cat "$log_file"
         return 0
     fi
-    grep -E '^(\[(JS/Rules|Rust|Fast)|  -> OK|Track |Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:|Skipping static JS type check)' "$log_file" || true
+    if [[ "$kind" == "rust" ]]; then
+        print_rust_pass_log "$log_file" '^(\[(Rust|WASM|scope)|  -> OK|Track |WARNING:|NOTE:)'
+        return 0
+    fi
+    grep -E '^(\[(JS/Rules|Static|Scripts|Frontend|Rust|WASM|Fast|scope)|  -> OK|Track |Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:|Skipping static JS type check)' "$log_file" || true
 }
 
 run_fast_parallel() {
@@ -2051,36 +2406,47 @@ if [[ "$SERIAL_MODE" == "true" ]]; then
     exit 0
 fi
 
-# Parallel final verification: run JS/Rules track concurrently with Rust track.
-LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-verify-XXXXXX")"
-JS_PID=""
-RUST_PID=""
-cleanup_parallel_verify() {
-    kill_process_tree "${JS_PID:-}"
-    kill_process_tree "${RUST_PID:-}"
-    if [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]]; then
-        rm -rf "$LOG_DIR"
-    fi
-}
-on_parallel_verify_signal() {
-    local exit_code="$1"
-    trap - EXIT INT TERM
-    cleanup_parallel_verify
-    exit "$exit_code"
-}
-trap cleanup_parallel_verify EXIT
-trap 'on_parallel_verify_signal 130' INT
-trap 'on_parallel_verify_signal 143' TERM
-JS_LOG="${LOG_DIR}/js_rules.log"
-RUST_LOG="${LOG_DIR}/rust.log"
+run_full_static_track() {
+    local t0=$SECONDS
+    local s=$SECONDS
+    echo "[Static 1/3] Repository rules and hygiene..."
+    run_python_rules_check
+    echo "  -> OK ($((SECONDS - s))s)"
 
-echo "Running full verification (parallel tracks: JS/Rules + Rust)..."
-
-(
-    set -euo pipefail
-    t0=$SECONDS
-    echo "[JS/Rules 1/3] Repository rules, hygiene, and shell syntax..."
+    echo "[Static 2/3] Shell syntax..."
     s=$SECONDS
+    run_shell_syntax_check
+    echo "  -> OK ($((SECONDS - s))s)"
+
+    echo "[Static 3/3] Static JS type check (standard + strict)..."
+    s=$SECONDS
+    run_js_typecheck
+    echo "  -> OK ($((SECONDS - s))s)"
+    echo "Track Static passed in $((SECONDS - t0))s."
+}
+
+run_full_scripts_track() {
+    local t0=$SECONDS
+    echo "[Scripts 1/1] Python script tests..."
+    local s=$SECONDS
+    run_python_script_tests
+    echo "  -> OK ($((SECONDS - s))s)"
+    echo "Track Scripts passed in $((SECONDS - t0))s."
+}
+
+run_full_frontend_track() {
+    local t0=$SECONDS
+    echo "[Frontend 1/1] Frontend test suites..."
+    local s=$SECONDS
+    run_frontend_tests
+    echo "  -> OK ($((SECONDS - s))s)"
+    echo "Track Frontend passed in $((SECONDS - t0))s."
+}
+
+run_full_js_rules_track() {
+    local t0=$SECONDS
+    echo "[JS/Rules 1/3] Repository rules, hygiene, and shell syntax..."
+    local s=$SECONDS
     run_rules_and_shell_checks
     echo "  -> OK ($((SECONDS - s))s)"
 
@@ -2094,15 +2460,14 @@ echo "Running full verification (parallel tracks: JS/Rules + Rust)..."
     run_frontend_tests
     echo "  -> OK ($((SECONDS - s))s)"
     echo "Track JS/Rules passed in $((SECONDS - t0))s."
-) >"$JS_LOG" 2>&1 &
-JS_PID=$!
+}
 
-(
-    set -euo pipefail
-    t0=$SECONDS
-    rust_total=4
+run_full_rust_track() {
+    local t0=$SECONDS
+    local rust_total=4
     [[ "$SHOULD_RUN_CROSS" == "true" ]] && rust_total=5
-    step=0
+    local step=0
+    local s=0
 
     step=$((step + 1))
     echo "[Rust ${step}/${rust_total}] Rust formatting..."
@@ -2111,7 +2476,11 @@ JS_PID=$!
     echo "  -> OK ($((SECONDS - s))s)"
 
     step=$((step + 1))
-    echo "[Rust ${step}/${rust_total}] Clippy across workspace, feature sets, and plugin WASM..."
+    if [[ "${SKIP_WASM_IN_WORKSPACE_STEPS:-false}" == "true" ]]; then
+        echo "[Rust ${step}/${rust_total}] Clippy across workspace and feature sets..."
+    else
+        echo "[Rust ${step}/${rust_total}] Clippy across workspace, feature sets, and plugin WASM..."
+    fi
     s=$SECONDS
     run_clippy_checks
     echo "  -> OK ($((SECONDS - s))s)"
@@ -2131,23 +2500,116 @@ JS_PID=$!
     echo "  -> OK ($((SECONDS - s))s)"
 
     step=$((step + 1))
-    echo "[Rust ${step}/${rust_total}] Rust workspace and plugin WASM tests..."
+    if [[ "${SKIP_WASM_IN_WORKSPACE_STEPS:-false}" == "true" ]]; then
+        echo "[Rust ${step}/${rust_total}] Rust workspace tests..."
+    else
+        echo "[Rust ${step}/${rust_total}] Rust workspace and plugin WASM tests..."
+    fi
     s=$SECONDS
     run_rust_tests
     echo "  -> OK ($((SECONDS - s))s)"
     echo "Track Rust passed in $((SECONDS - t0))s."
-) >"$RUST_LOG" 2>&1 &
-RUST_PID=$!
+}
 
-JS_RC=0
-RUST_RC=0
-wait "$JS_PID" || JS_RC=$?
-JS_PID=""
-wait "$RUST_PID" || RUST_RC=$?
-RUST_PID=""
+run_full_wasm_track() {
+    local t0=$SECONDS
+    echo "[WASM 1/1] Plugin WASM fmt, Clippy, docs, and tests..."
+    local s=$SECONDS
+    check_pinned_rust_toolchain
+    run_scoped_wasm_checks true
+    echo "  -> OK ($((SECONDS - s))s)"
+    echo "Track WASM passed in $((SECONDS - t0))s."
+}
 
-print_track_summary "JS/Rules" "$JS_RC" "$JS_LOG"
-print_track_summary "Rust" "$RUST_RC" "$RUST_LOG"
+# Parallel final verification: run independent Static/Scripts/Frontend (POSIX) or JS/Rules (Windows)
+# concurrently with workspace Rust and isolated plugin WASM tracks.
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-verify-XXXXXX")"
+PARALLEL_PIDS=()
+FULL_TRACK_NAMES=()
+FULL_TRACK_FNS=()
+FULL_TRACK_KINDS=()
+FULL_TRACK_LOGS=()
+FULL_TRACK_RCS=()
+HAS_CONCURRENT_WASM=false
+if ((${#PLUGIN_WASM_MANIFESTS[@]} > 0)); then
+    HAS_CONCURRENT_WASM=true
+fi
+
+if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
+    FULL_TRACK_NAMES+=("JS/Rules")
+    FULL_TRACK_FNS+=("run_full_js_rules_track")
+    FULL_TRACK_KINDS+=("js")
+else
+    FULL_TRACK_NAMES+=("Static" "Scripts" "Frontend")
+    FULL_TRACK_FNS+=("run_full_static_track" "run_full_scripts_track" "run_full_frontend_track")
+    FULL_TRACK_KINDS+=("js" "js" "js")
+fi
+FULL_TRACK_NAMES+=("Rust")
+FULL_TRACK_FNS+=("run_full_rust_track")
+FULL_TRACK_KINDS+=("rust")
+if [[ "$HAS_CONCURRENT_WASM" == "true" ]]; then
+    FULL_TRACK_NAMES+=("WASM")
+    FULL_TRACK_FNS+=("run_full_wasm_track")
+    FULL_TRACK_KINDS+=("rust")
+fi
+
+cleanup_parallel_verify() {
+    local pid
+    for pid in "${PARALLEL_PIDS[@]:-}"; do
+        [[ -n "$pid" ]] && kill_process_tree "$pid"
+    done
+    if [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]]; then
+        rm -rf "$LOG_DIR"
+    fi
+}
+on_parallel_verify_signal() {
+    local exit_code="$1"
+    trap - EXIT INT TERM
+    cleanup_parallel_verify
+    exit "$exit_code"
+}
+trap cleanup_parallel_verify EXIT
+trap 'on_parallel_verify_signal 130' INT
+trap 'on_parallel_verify_signal 143' TERM
+
+TRACK_BANNER="$(printf '%s + ' "${FULL_TRACK_NAMES[@]}")"
+TRACK_BANNER="${TRACK_BANNER% + }"
+echo "Running full verification (parallel tracks: ${TRACK_BANNER})..."
+
+for ((TRACK_INDEX = 0; TRACK_INDEX < ${#FULL_TRACK_NAMES[@]}; TRACK_INDEX++)); do
+    TRACK_LOG="${LOG_DIR}/track_${TRACK_INDEX}.log"
+    FULL_TRACK_LOGS+=("$TRACK_LOG")
+    (
+        set -euo pipefail
+        if [[ "${FULL_TRACK_NAMES[$TRACK_INDEX]}" == "Rust" && "$HAS_CONCURRENT_WASM" == "true" ]]; then
+            SKIP_WASM_IN_WORKSPACE_STEPS=true
+        fi
+        "${FULL_TRACK_FNS[$TRACK_INDEX]}"
+    ) >"$TRACK_LOG" 2>&1 &
+    PARALLEL_PIDS+=("$!")
+    FULL_TRACK_RCS+=(0)
+done
+
+ANY_FULL_FAILED=false
+FULL_SUMMARY_PARTS=()
+for ((TRACK_INDEX = 0; TRACK_INDEX < ${#FULL_TRACK_NAMES[@]}; TRACK_INDEX++)); do
+    TRACK_RC=0
+    wait "${PARALLEL_PIDS[$TRACK_INDEX]}" || TRACK_RC=$?
+    PARALLEL_PIDS[$TRACK_INDEX]=""
+    FULL_TRACK_RCS[$TRACK_INDEX]="$TRACK_RC"
+    FULL_SUMMARY_PARTS+=("${FULL_TRACK_NAMES[$TRACK_INDEX]} exit=${TRACK_RC}")
+    if ((TRACK_RC != 0)); then
+        ANY_FULL_FAILED=true
+    fi
+done
+
+for ((TRACK_INDEX = 0; TRACK_INDEX < ${#FULL_TRACK_NAMES[@]}; TRACK_INDEX++)); do
+    print_track_summary \
+        "${FULL_TRACK_NAMES[$TRACK_INDEX]}" \
+        "${FULL_TRACK_RCS[$TRACK_INDEX]}" \
+        "${FULL_TRACK_LOGS[$TRACK_INDEX]}" \
+        "${FULL_TRACK_KINDS[$TRACK_INDEX]}"
+done
 
 trap - EXIT INT TERM
 if [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]]; then
@@ -2155,8 +2617,10 @@ if [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]]; then
 fi
 LOG_DIR=""
 
-if ((JS_RC != 0 || RUST_RC != 0)); then
-    echo "Verification failed in $((SECONDS - TOTAL_START))s (JS/Rules exit=${JS_RC}, Rust exit=${RUST_RC})." >&2
+if [[ "$ANY_FULL_FAILED" == "true" ]]; then
+    FAILED_SUMMARY="$(printf '%s, ' "${FULL_SUMMARY_PARTS[@]}")"
+    FAILED_SUMMARY="${FAILED_SUMMARY%, }"
+    echo "Verification failed in $((SECONDS - TOTAL_START))s (${FAILED_SUMMARY})." >&2
     exit 1
 fi
 

@@ -3,7 +3,7 @@
 
 /**
  * Managed streaming `<video>` source loader and `trimPluginMemory` lifecycle registry for
- * `app-images` (multi-window viewer, embedded fallback, and `.nom` `app-images::video` blocks).
+ * `app-media` (multi-window viewer, embedded fallback, and `.nom` `app-media::video` blocks).
  *
  * Resolves direct byte-range URLs (`stratomicon-plugin://` or `/api/files/raw/`) first so large
  * videos stream safely in bounded chunks without Base64 memory spikes, falling back to bounded
@@ -13,8 +13,9 @@
 import {
     MAX_VIDEO_BLOB_FALLBACK_BYTES,
     decodeBase64ToBytes,
-    mimeTypeForImagePath,
-} from "./image_model.js";
+    extractLowercaseExtension,
+    mimeTypeForMediaPath,
+} from "./media_model.js";
 
 /**
  * @typedef {"lazy" | "workspace"} VideoLoaderScope
@@ -50,6 +51,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  *   canRestore?: (() => boolean) | null,
  *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
+ *   log?: Readonly<PluginLogApi> | null,
  *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onError?: (message: string) => void,
  *   onLoaded?: (metrics: { durationSeconds: number, naturalHeight: number, naturalWidth: number }) => void,
@@ -62,6 +64,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
 export function createManagedVideoLoader(options) {
     const canRestore = typeof options.canRestore === "function" ? options.canRestore : null;
     const globalObject = options.globalObject ?? globalThis;
+    const log = options.log ?? null;
     const videoElement = options.videoElement;
     const ownerDocument = videoElement.ownerDocument ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
@@ -144,15 +147,28 @@ export function createManagedVideoLoader(options) {
         return currentAttr === expectedSrc || videoElement.src === expectedSrc;
     };
 
+    const describeSourceMetadata = (source) => {
+        const pathCandidate =
+            source?.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source?.relativePath || "";
+        const extension = extractLowercaseExtension(pathCandidate) || ".video";
+        const mimeType = source !== null ? resolveBinaryMimeType(null, source) : "application/octet-stream";
+        return { extension, mimeType, sourceKind: source?.kind ?? "unknown" };
+    };
+
     const formatLoadErrorMessage = (source, errorCode) => {
+        const { extension, mimeType } = describeSourceMetadata(source);
         if (errorCode === 3 || errorCode === 4) {
+            const detail =
+                errorCode === 3 ? "decode error" : "unsupported codec or container";
             return source?.kind === "system"
-                ? "Could not play this system video format or codec in the built-in viewer."
-                : "Could not play this video format or codec in the built-in viewer. Use Open externally to play it in your system player.";
+                ? `Could not play ${extension} (${mimeType}) in the built-in viewer (${detail}, code ${errorCode}).`
+                : `Could not play ${extension} (${mimeType}) in the built-in viewer (${detail}, code ${errorCode}). Use Open externally to play it in your system player.`;
         }
         return source?.kind === "system"
-            ? "Could not load this system video."
-            : "Could not load this video from the vault.";
+            ? `Could not load system video (${extension}, ${mimeType}).`
+            : `Could not load vault video (${extension}, ${mimeType}).`;
     };
 
     const canAttemptBoundedBlobFallback = (source, errorCode) => {
@@ -162,11 +178,25 @@ export function createManagedVideoLoader(options) {
         if (errorCode === 3) {
             return false;
         }
+        const { extension, mimeType } = describeSourceMetadata(source);
+        if (
+            errorCode === 4 &&
+            usedDirectUrl &&
+            typeof videoElement.canPlayType === "function" &&
+            videoElement.canPlayType(mimeType) === ""
+        ) {
+            return false;
+        }
         const knownSize =
             typeof source.sizeBytes === "number" && Number.isFinite(source.sizeBytes)
                 ? source.sizeBytes
                 : 0;
         if (knownSize > MAX_VIDEO_BLOB_FALLBACK_BYTES) {
+            void log?.warn?.("media.video_fallback_limit", {
+                extension,
+                mimeType,
+                sizeBytes: knownSize,
+            });
             return false;
         }
         return true;
@@ -282,11 +312,25 @@ export function createManagedVideoLoader(options) {
                     : loadFromBase64Fallback(source, loadGeneration);
             void fallbackPromise.catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
+                    const meta = describeSourceMetadata(source);
+                    void log?.warn?.("media.video_playback_error", {
+                        code: errorCode,
+                        extension: meta.extension,
+                        mimeType: meta.mimeType,
+                        sourceKind: meta.sourceKind,
+                    });
                     options.onError?.(formatLoadErrorMessage(source, errorCode));
                 }
             });
             return;
         }
+        const meta = describeSourceMetadata(source);
+        void log?.warn?.("media.video_playback_error", {
+            code: errorCode,
+            extension: meta.extension,
+            mimeType: meta.mimeType,
+            sourceKind: meta.sourceKind,
+        });
         options.onError?.(formatLoadErrorMessage(source, errorCode));
     };
 
@@ -298,7 +342,22 @@ export function createManagedVideoLoader(options) {
             return;
         }
         const normalizedSource = normalizeManagedVideoSource(sourceInput);
+        if (
+            normalizedSource !== null &&
+            !(typeof normalizedSource.sizeBytes === "number" && normalizedSource.sizeBytes > 0) &&
+            typeof loadOptions?.sizeBytes === "number" &&
+            Number.isFinite(loadOptions.sizeBytes) &&
+            loadOptions.sizeBytes > 0
+        ) {
+            normalizedSource.sizeBytes = loadOptions.sizeBytes;
+        }
         const isRestoringSameSource = Boolean(loadOptions?.restoreTime);
+        const explicitInitialSeek =
+            typeof loadOptions?.initialSeekSeconds === "number" &&
+            Number.isFinite(loadOptions.initialSeekSeconds) &&
+            loadOptions.initialSeekSeconds > 0
+                ? loadOptions.initialSeekSeconds
+                : 0;
         currentSource = normalizedSource;
         lastCacheBustToken = loadOptions?.cacheBustToken ?? null;
         trimmed = false;
@@ -307,8 +366,8 @@ export function createManagedVideoLoader(options) {
         if (isRestoringSameSource) {
             pendingSeekSeconds = savedTimeSeconds;
         } else {
-            pendingSeekSeconds = 0;
-            savedTimeSeconds = 0;
+            pendingSeekSeconds = explicitInitialSeek;
+            savedTimeSeconds = explicitInitialSeek;
         }
         const loadGeneration = ++generation;
         releaseActiveMediaHandle();
@@ -330,26 +389,46 @@ export function createManagedVideoLoader(options) {
             return;
         }
 
-        if (mediaPool !== null) {
-            void acquireFromMediaPool(normalizedSource, loadGeneration, false).catch(() => {
-                if (!disposed && !trimmed && loadGeneration === generation) {
-                    options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
-                }
-            });
-            return;
-        }
-
         if (normalizedSource.sizeBytes > MAX_VIDEO_BLOB_FALLBACK_BYTES) {
             clearVideoSrc();
+            const meta = describeSourceMetadata(normalizedSource);
+            void log?.warn?.("media.video_fallback_limit", {
+                extension: meta.extension,
+                mimeType: meta.mimeType,
+                sizeBytes: normalizedSource.sizeBytes,
+            });
             options.onError?.(
                 "This video exceeds the 32 MiB fallback limit when direct streaming is unavailable."
             );
             return;
         }
 
+        if (mediaPool !== null) {
+            void acquireFromMediaPool(normalizedSource, loadGeneration, false).catch(() => {
+                if (!disposed && !trimmed && loadGeneration === generation) {
+                    const meta = describeSourceMetadata(normalizedSource);
+                    void log?.warn?.("media.video_playback_error", {
+                        code: 0,
+                        extension: meta.extension,
+                        mimeType: meta.mimeType,
+                        sourceKind: meta.sourceKind,
+                    });
+                    options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
+                }
+            });
+            return;
+        }
+
         fallbackAttempted = true;
         void loadFromBase64Fallback(normalizedSource, loadGeneration).catch(() => {
             if (!disposed && !trimmed && loadGeneration === generation) {
+                const meta = describeSourceMetadata(normalizedSource);
+                void log?.warn?.("media.video_playback_error", {
+                    code: 0,
+                    extension: meta.extension,
+                    mimeType: meta.mimeType,
+                    sourceKind: meta.sourceKind,
+                });
                 options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
             }
         });
@@ -360,7 +439,7 @@ export function createManagedVideoLoader(options) {
             return;
         }
         const currentTime = Number(videoElement.currentTime ?? 0);
-        if (Number.isFinite(currentTime) && currentTime > 0) {
+        if (Number.isFinite(currentTime) && currentTime >= 0) {
             savedTimeSeconds = currentTime;
         }
         trimmed = true;
@@ -478,7 +557,9 @@ function loadMediaSafely(videoElement) {
 function normalizeManagedVideoSource(rawSource) {
     if (typeof rawSource === "string") {
         const trimmedPath = rawSource.trim();
-        return trimmedPath.length > 0 ? { kind: "vault", relativePath: trimmedPath } : null;
+        return trimmedPath.length > 0
+            ? { kind: "vault", relativePath: trimmedPath, sizeBytes: 0 }
+            : null;
     }
     if (rawSource && typeof rawSource === "object" && rawSource.kind === "vault") {
         const trimmedPath =
@@ -566,9 +647,9 @@ function resolveBinaryMimeType(binaryFile, source) {
         return binaryFile.mimeType.trim();
     }
     if (source.kind === "system") {
-        return source.mimeType || mimeTypeForImagePath(source.fileName || source.displayPath || "");
+        return source.mimeType || mimeTypeForMediaPath(source.fileName || source.displayPath || "");
     }
-    return mimeTypeForImagePath(source.relativePath);
+    return mimeTypeForMediaPath(source.relativePath);
 }
 
 /**

@@ -1196,7 +1196,9 @@ test("rapid host-permission checkbox toggles compute from live state without ove
         },
     });
     await controller.refreshPluginsList();
-    settingsContainer.querySelector('[data-plugin-id="host-explorer"]').click();
+    settingsContainer
+        .querySelector('[data-plugin-id="host-explorer"] [data-action="toggle-plugin-details"]')
+        .click();
 
     const sBoxes = settingsContainer.querySelectorAll('input[data-action="toggle-host-permission"]');
     const sRead = sBoxes.find((node) => node.getAttribute("data-permission") === "system_fs:read");
@@ -1614,7 +1616,16 @@ test("plugins overview separates auditability from technical isolation and label
     });
 
     const jsUiCard = container.querySelector('[data-plugin-id="ext-js-ui"]');
-    assert.ok(jsUiCard.querySelector('[data-role="isolation-hint"]'), "external JS UI summary must show sandboxed iframe badge");
+    assert.equal(
+        jsUiCard.querySelector('[data-role="isolation-hint"]') !== null,
+        true,
+        "external JS UI summary must show sandboxed iframe badge"
+    );
+    assert.equal(
+        jsUiCard.querySelector('[data-role="isolation-badge"]') === null,
+        true,
+        "expanded external JS UI details must not duplicate the summary Sandboxed iframe badge"
+    );
     assert.ok(jsUiCard.textContent.includes("Sandboxed iframe"));
     assert.ok(jsUiCard.textContent.includes("Medium (Sandboxed UI)"));
     assert.ok(jsUiCard.textContent.includes("Isolated iframe context"));
@@ -1625,25 +1636,38 @@ test("plugins overview separates auditability from technical isolation and label
     assert.ok(jsUiNotice.textContent.includes("plugin-bridge/1"));
     assert.ok(jsUiNotice.textContent.includes("misuse of granted"));
     assert.ok(jsUiNotice.textContent.includes("UI spoofing"));
-    assert.equal(
-        jsUiCard.querySelector('[data-role="isolation-badge"]').textContent,
-        "Isolation: Sandboxed iframe"
-    );
 
     const wasmCard = container.querySelector('[data-plugin-id="ext-wasm"]');
     assert.equal(wasmCard.querySelector('[data-role="isolation-hint"]'), null);
+    assert.equal(
+        wasmCard.querySelector('[data-role="isolation-badge"]')?.textContent,
+        "Isolation: WASM sandbox"
+    );
     assert.ok(wasmCard.textContent.includes("High (WASM sandbox)"));
     assert.ok(wasmCard.textContent.includes("Opaque WASM binary"));
     assert.ok(wasmCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("isolated WASM sandbox"));
 
     const declCard = container.querySelector('[data-plugin-id="ext-schema"]');
     assert.equal(declCard.querySelector('[data-role="isolation-hint"]'), null);
+    assert.equal(
+        declCard.querySelector('[data-role="isolation-badge"]')?.textContent,
+        "Isolation: Data only"
+    );
     assert.ok(declCard.textContent.includes("Declarative only"));
     assert.ok(declCard.textContent.includes("Data model (No executable code)"));
     assert.ok(declCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("No executable script or binary code runs"));
 
     const hybridCard = container.querySelector('[data-plugin-id="ext-ui-wasm"]');
-    assert.ok(hybridCard.querySelector('[data-role="isolation-hint"]'), "hybrid JS UI + WASM must show sandboxed iframe badge");
+    assert.equal(
+        hybridCard.querySelector('[data-role="isolation-hint"]') !== null,
+        true,
+        "hybrid JS UI + WASM must show sandboxed iframe badge in summary"
+    );
+    assert.equal(
+        hybridCard.querySelector('[data-role="isolation-badge"]') === null,
+        true,
+        "hybrid JS UI + WASM must not duplicate Sandboxed iframe badge in expanded details"
+    );
     assert.ok(hybridCard.textContent.includes("High (Sandboxed UI + WASM)"));
     assert.ok(hybridCard.textContent.includes("Plain-text UI + opaque WASM"));
     assert.ok(hybridCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("sandboxed iframe"));
@@ -1651,8 +1675,117 @@ test("plugins overview separates auditability from technical isolation and label
 
     const coreCard = container.querySelector('[data-plugin-id="app-base"]');
     assert.equal(coreCard.querySelector('[data-role="isolation-hint"]'), null);
+    assert.equal(
+        coreCard.querySelectorAll(".plugin-badge-required").length,
+        1,
+        "required core plugin must render Required badge only once across summary and expanded details"
+    );
     assert.ok(coreCard.textContent.includes("Core integrated"));
     assert.ok(coreCard.textContent.includes("None (Built-in core)"));
+});
+
+test("plugins and file handling views deduplicate DEV/Required/Sandboxed iframe badges, render consistent scope badges, and adopt stratomicon-ui", () => {
+    const doc = createMockDocument();
+    const pluginsContainer = doc.createElement("div");
+    doc.body.appendChild(pluginsContainer);
+
+    const devExternalPlugin = {
+        active: true,
+        description: "Dev sandboxed plugin",
+        devMode: true,
+        devTrustActive: true,
+        enabled: true,
+        executionModel: "isolated_iframe_context",
+        id: "ext-dev-ui",
+        isolationLevel: "iframe_sandbox",
+        name: "Dev UI",
+        origin: "external",
+        required: false,
+        riskLevel: "medium",
+        status: "active",
+        ui: { entry: "ui/index.js", styles: null, tagName: null },
+        uiSlots: [{ id: "main", region: "window", title: "Main" }],
+        version: "0.1.0",
+        wasmMode: "none",
+    };
+
+    renderPluginsOverview(pluginsContainer, [devExternalPlugin], {
+        allowExternalPlugins: true,
+        expandedPluginIds: new Set(["ext-dev-ui"]),
+        globalWasmEnabled: true,
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+
+    // Policy rows render consistent device scope badges and stratomicon-ui cards/toggles.
+    const policyBadges = pluginsContainer.querySelectorAll(".plugins-policy-list .settings-scope-badge");
+    assert.equal(policyBadges.length, 2, "both plugin policy rows must render device scope badges");
+    for (const badge of policyBadges) {
+        assert.equal(badge.getAttribute("data-settings-scope-badge"), "device");
+        assert.equal(badge.textContent, "This device");
+    }
+    assert.equal(
+        pluginsContainer.querySelector(".plugins-policy-list")?.classList.contains("skit-card"),
+        true
+    );
+    assert.equal(
+        pluginsContainer.querySelector(".plugins-panel")?.classList.contains("skit-card"),
+        true
+    );
+    assert.equal(
+        pluginsContainer.querySelector('[data-action="toggle-allow-external"]')?.classList.contains("skit-toggle"),
+        true
+    );
+
+    // Expanded dev external UI card renders DEV and Sandboxed iframe once (zero duplicate badges).
+    const devCard = pluginsContainer.querySelector('[data-plugin-id="ext-dev-ui"]');
+    assert.equal(devCard !== null, true);
+    assert.equal(
+        devCard.querySelectorAll('[data-role="plugin-dev-badge"]').length,
+        1,
+        "DEV badge must not duplicate between summary and expanded details"
+    );
+    assert.equal(
+        devCard.querySelectorAll('[data-role="isolation-hint"]').length,
+        1,
+        "Sandboxed iframe badge must appear once in summary"
+    );
+    assert.equal(
+        devCard.querySelectorAll('[data-role="isolation-badge"]').length,
+        0,
+        "Isolation: Sandboxed iframe must not duplicate summary Sandboxed iframe badge"
+    );
+
+    // File handling renders consistent device scope badges on Link handling and Vault file extensions.
+    const filesContainer = doc.createElement("div");
+    doc.body.appendChild(filesContainer);
+    renderFileHandlingOverview(filesContainer, [], {
+        linkHandlers: [
+            {
+                availablePlugins: [],
+                configuredHandler: null,
+                defaultPluginId: null,
+                effectiveHandler: "external",
+                target: "url",
+            },
+        ],
+    });
+    const linkScopeBadge = filesContainer.querySelector(
+        '[data-section="link-handling"] .settings-scope-badge'
+    );
+    const fileExtScopeBadge = filesContainer.querySelector(
+        '[data-section="file-handling"] .settings-scope-badge'
+    );
+    assert.equal(linkScopeBadge?.getAttribute("data-settings-scope-badge"), "device");
+    assert.equal(fileExtScopeBadge?.getAttribute("data-settings-scope-badge"), "device");
+    assert.equal(
+        filesContainer.querySelector('[data-section="file-handling"] .file-handling-panel')?.classList.contains("skit-card"),
+        true
+    );
+    assert.equal(
+        filesContainer.querySelector('[data-section="file-handling"] .skit-empty-state-compact') !== null,
+        true
+    );
 });
 
 test("mountPluginHostView preserves foreign container children on dispose/stale failure, avoids double disconnect, and preserves live shared runtimes", async () => {

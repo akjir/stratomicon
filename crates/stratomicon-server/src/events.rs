@@ -11,8 +11,10 @@ use std::task::{Context, Poll};
 
 use axum::response::sse::Event;
 use futures_core::Stream;
-use stratomicon_core::{CoreApi, CoreEventEnvelope, EventReplay, EventSubscriptionId};
-use stratomicon_protocol::{CoreEventDto, CoreEventEnvelopeDto};
+use stratomicon_core::{
+    CoreApi, CoreEventEnvelope, EventReplay, EventSubscriptionId, LogLevel, LogSubsystem,
+};
+use stratomicon_protocol::{CoreBridge, CoreEventDto, CoreEventEnvelopeDto};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -21,6 +23,8 @@ const SSE_CLIENT_CHANNEL_CAPACITY: usize = 128;
 
 /// Initial state collected atomically before spawning an HTTP client's SSE bridge task.
 pub(crate) struct EventStreamSetup {
+    /// Optional core bridge used to emit lazy `server.sse.lagged` diagnostics on broadcast lag.
+    pub bridge: Option<CoreBridge>,
     /// Live broadcast receiver registered before inspecting the core replay buffer.
     pub broadcast_receiver: broadcast::Receiver<Arc<PreparedSseEvent>>,
     /// Latest committed event sequence number at subscribe time.
@@ -147,6 +151,7 @@ impl Stream for SseEventStream {
 
 /// Mutable cursor state maintained by one active SSE bridge task.
 struct SseBridgeCursor {
+    bridge: Option<CoreBridge>,
     last_sent_sequence: u64,
     last_vault_epoch: u64,
     latest_sequence: Arc<AtomicU64>,
@@ -221,7 +226,7 @@ async fn handle_broadcast_outcome(
             cursor.last_vault_epoch = prepared.vault_epoch;
             send_frame_or_shutdown(sender, shutdown_receiver, prepared.to_sse_event()).await
         }
-        Err(RecvError::Lagged(_)) => {
+        Err(RecvError::Lagged(skipped)) => {
             let current_sequence = cursor
                 .latest_sequence
                 .load(Ordering::Acquire)
@@ -232,6 +237,19 @@ async fn handle_broadcast_outcome(
                 .max(cursor.last_vault_epoch);
             cursor.last_sent_sequence = current_sequence;
             cursor.last_vault_epoch = current_epoch;
+            if let Some(bridge) = cursor.bridge.as_ref() {
+                let _ = bridge.log_event_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Transport,
+                    "server.sse.lagged",
+                    None,
+                    |fields| {
+                        fields.insert("current_seq".to_owned(), current_sequence.to_string());
+                        fields.insert("skipped".to_owned(), skipped.to_string());
+                        fields.insert("vault_epoch".to_owned(), current_epoch.to_string());
+                    },
+                );
+            }
             let Some(frame) =
                 format_resync_sse_event(current_sequence, current_epoch, "stream_lagged")
             else {
@@ -288,6 +306,7 @@ async fn run_sse_bridge(setup: EventStreamSetup, sender: mpsc::Sender<Event>) {
     let mut broadcast_receiver = setup.broadcast_receiver;
     let mut shutdown_receiver = setup.shutdown_receiver;
     let mut cursor = SseBridgeCursor {
+        bridge: setup.bridge,
         last_sent_sequence: setup.current_sequence,
         last_vault_epoch: setup.vault_epoch,
         latest_sequence: setup.latest_sequence,
@@ -357,6 +376,7 @@ mod tests {
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
         let active_connections = Arc::new(AtomicUsize::new(1));
         let setup = EventStreamSetup {
+            bridge: None,
             broadcast_receiver,
             current_sequence: 0,
             latest_sequence: Arc::new(AtomicU64::new(0)),
@@ -388,6 +408,89 @@ mod tests {
             "SSE bridge task leaked receivers after idle client disconnect (broadcast={}, shutdown={})",
             broadcast_sender.receiver_count(),
             shutdown_sender.receiver_count()
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_bridge_logs_transport_warn_when_broadcast_channel_lags() {
+        use std::future::poll_fn;
+
+        use serde_json::Value as JsonValue;
+        use stratomicon_core::{MutationSource, RuntimeMode};
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Api);
+        let logging_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = bridge
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: JsonValue::Bool(true),
+            })
+            .expect("enable logging");
+        let _ = bridge
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope,
+                value: JsonValue::String("warn".to_owned()),
+            })
+            .expect("set warn log level");
+
+        let (broadcast_sender, broadcast_receiver) = broadcast::channel(2);
+        let (_shutdown_sender, shutdown_receiver) = watch::channel(false);
+        let active_connections = Arc::new(AtomicUsize::new(1));
+        let latest_sequence = Arc::new(AtomicU64::new(5));
+        let latest_vault_epoch = Arc::new(AtomicU64::new(2));
+
+        // Overflow the 2-slot broadcast buffer before spawning the consumer so recv() returns Lagged.
+        for sequence in 1..=5_u64 {
+            let _ = broadcast_sender.send(Arc::new(PreparedSseEvent {
+                data: Arc::from("{}"),
+                event_type: "entity_updated",
+                sequence,
+                vault_epoch: 2,
+            }));
+        }
+
+        let mut stream = SseEventStream::spawn(
+            EventStreamSetup {
+                bridge: Some(bridge.clone()),
+                broadcast_receiver,
+                current_sequence: 0,
+                latest_sequence,
+                latest_vault_epoch,
+                replay: None,
+                shutdown_receiver,
+                vault_epoch: 2,
+            },
+            SseConnectionGuard::new(active_connections),
+        );
+
+        let first_frame = tokio::time::timeout(
+            Duration::from_secs(1),
+            poll_fn(|context| Pin::new(&mut stream).poll_next(context)),
+        )
+        .await
+        .expect("SSE lagged frame must arrive promptly");
+        assert!(
+            first_frame.is_some(),
+            "lagged stream must emit resync frame"
+        );
+
+        let logs = bridge.get_logs().expect("read logs");
+        assert!(
+            logs.lines.iter().any(|entry| {
+                entry.event.as_deref() == Some("server.sse.lagged") && entry.level == Some("warn")
+            }),
+            "lagged SSE stream must log warn server.sse.lagged: {:?}",
+            logs.lines
         );
     }
 }

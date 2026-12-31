@@ -426,3 +426,49 @@ test("sandboxed external plugin iframes isolate secrets per plugin and ignore sp
     );
     assert.equal(alphaWriteCalls.length, 1, "only ext-alpha itself wrote under ext-alpha");
 });
+
+test("createScopedPluginSecretsApi fails closed with plugin_disabled when getLiveDescriptor returns null or undefined", async () => {
+    let liveDescriptor = {
+        active: true,
+        approvedHostPermissions: ["secrets:read", "secrets:write"],
+        enabled: true,
+        id: "ext-fail-closed-secret",
+        origin: "external",
+        permissions: ["secrets:read", "secrets:write"],
+        status: "active",
+    };
+    let transportCalls = 0;
+    const rawTransport = {
+        kind: "tauri",
+        async pluginGetSecret() {
+            transportCalls += 1;
+            return "secret-val";
+        },
+        async pluginSetSecret() {
+            transportCalls += 1;
+            return { backend: "keyring", persistent: true };
+        },
+    };
+    const secretsApi = createScopedPluginSecretsApi(
+        rawTransport,
+        liveDescriptor,
+        () => liveDescriptor
+    );
+    assert.equal(await secretsApi.get("api_key"), "secret-val");
+    assert.equal(transportCalls, 1);
+
+    // Returning null must fail closed instead of falling back to the initial descriptor.
+    liveDescriptor = null;
+    await assert.rejects(
+        () => secretsApi.get("api_key"),
+        (error) => error?.code === "plugin_disabled",
+        "null live descriptor must fail closed on secrets.get"
+    );
+    liveDescriptor = undefined;
+    await assert.rejects(
+        () => secretsApi.set("api_key", "updated"),
+        (error) => error?.code === "plugin_disabled",
+        "undefined live descriptor must fail closed on secrets.set"
+    );
+    assert.equal(transportCalls, 1, "no backend secret IPC may run after descriptor removal");
+});

@@ -174,7 +174,11 @@ export function createEmptyState(documentObject, options) {
     const safeOptions = options ?? { title: "" };
     const root = createElement(documentObject, "div", {
         attrs: filterStringAttrs(safeOptions.attrs),
-        className: composeClasses("skit-empty-state", safeOptions.className),
+        className: composeClasses(
+            "skit-empty-state",
+            safeOptions.compact === true ? "skit-empty-state-compact" : "",
+            safeOptions.className
+        ),
     });
     if (safeOptions.icon && typeof safeOptions.icon === "object" && "nodeType" in safeOptions.icon) {
         const iconWrap = createElement(documentObject, "div", { className: "skit-empty-icon" });
@@ -704,7 +708,11 @@ export function createToolbar(documentObject, options = {}) {
     const requiredAttrs = { role: "toolbar" };
     const root = createElement(documentObject, "div", {
         attrs: { ...filterStringAttrs(safeOptions.attrs, requiredAttrs), ...requiredAttrs },
-        className: composeClasses("skit-toolbar", safeOptions.className),
+        className: composeClasses(
+            "skit-toolbar",
+            safeOptions.compact === true ? "skit-toolbar-compact" : "",
+            safeOptions.className
+        ),
     });
     if (safeOptions.left !== undefined && safeOptions.left !== null) {
         const leftGroup = createElement(documentObject, "div", {

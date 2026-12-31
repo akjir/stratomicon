@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_os = "android"))]
 use std::thread;
 #[cfg(not(target_os = "android"))]
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{
@@ -38,6 +38,10 @@ use stratomicon_protocol::ConditionalBinaryResponse;
 
 use crate::dto::PluginDescriptorDto;
 use crate::error::IpcError;
+#[cfg(not(target_os = "android"))]
+use crate::http_conditional::{
+    format_http_imf_fixdate, matches_http_date_if_range, RawIfRangeHeader,
+};
 
 use super::dto::SystemFileBinaryDto;
 #[cfg(not(target_os = "android"))]
@@ -64,6 +68,16 @@ const MAX_TOKEN_GENERATION_ATTEMPTS: usize = 8;
 
 /// Exact Base62 character length for unguessable system-file capability tokens (~262 bits entropy).
 pub(crate) const SYSTEM_FILE_GRANT_TOKEN_LEN: usize = 44;
+
+/// Conditional read/HEAD outcome for a verified system-file grant paired with its optional
+/// RFC 9110 `IMF-fixdate` `Last-Modified` header value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ConditionalGrantResponse {
+    /// Optional RFC 9110 `IMF-fixdate` `Last-Modified` timestamp derived from the opened file.
+    pub(crate) last_modified: Option<String>,
+    /// Underlying conditional binary payload or metadata response.
+    pub(crate) response: ConditionalBinaryResponse,
+}
 
 /// Verified metadata and sniff sample read from an out-of-vault regular non-symlink file.
 #[cfg(not(target_os = "android"))]
@@ -719,7 +733,7 @@ pub(crate) fn verify_non_symlink_directory(path: &Path) -> Result<PathBuf, IpcEr
 }
 
 /// Evaluates conditional `HEAD` headers (`304`, `206`, `416`, `200`) for one verified grant
-/// without reading body bytes.
+/// without reading body bytes, emitting `Last-Modified` and honoring HTTP-date `If-Range`.
 ///
 /// # Errors
 ///
@@ -728,37 +742,54 @@ pub(crate) fn verify_non_symlink_directory(path: &Path) -> Result<PathBuf, IpcEr
 pub(crate) fn head_grant_conditional(
     grant: &SystemFileGrant,
     if_none_match: Option<&str>,
+    if_range: &RawIfRangeHeader<'_>,
     range_header: Option<&str>,
-) -> Result<ConditionalBinaryResponse, IpcError> {
+) -> Result<ConditionalGrantResponse, IpcError> {
     let (_file, metadata) = open_verified_grant_file(grant)?;
     let total_size = metadata.len();
     let etag = format_weak_etag(&metadata);
+    let modified = metadata.modified().ok();
+    let last_modified = modified.and_then(format_http_imf_fixdate);
     if if_none_match_matches(if_none_match, &etag) {
-        return Ok(ConditionalBinaryResponse::NotModified { etag });
+        return Ok(ConditionalGrantResponse {
+            last_modified,
+            response: ConditionalBinaryResponse::NotModified { etag },
+        });
     }
-    if let Some(raw_range) = range_header {
+    let effective_range =
+        resolve_grant_effective_range(if_range, range_header, modified, last_modified.as_deref());
+    if let Some(raw_range) = effective_range {
         let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
         match parse_single_byte_range(raw_range, total_size, max_chunk) {
             ByteRangeResult::Ignore => {}
             ByteRangeResult::Unsatisfiable => {
-                return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
+                return Ok(ConditionalGrantResponse {
+                    last_modified: None,
+                    response: ConditionalBinaryResponse::RangeNotSatisfiable { total_size },
+                });
             }
             ByteRangeResult::Satisfied { end, start } => {
-                return Ok(ConditionalBinaryResponse::PartialHead {
-                    content_type: grant.content_type,
-                    end,
-                    etag,
-                    start,
-                    total_size,
+                return Ok(ConditionalGrantResponse {
+                    last_modified,
+                    response: ConditionalBinaryResponse::PartialHead {
+                        content_type: grant.content_type,
+                        end,
+                        etag,
+                        start,
+                        total_size,
+                    },
                 });
             }
         }
     }
-    Ok(ConditionalBinaryResponse::Head {
-        content_type: grant.content_type,
-        etag,
-        supports_ranges: true,
-        total_size,
+    Ok(ConditionalGrantResponse {
+        last_modified,
+        response: ConditionalBinaryResponse::Head {
+            content_type: grant.content_type,
+            etag,
+            supports_ranges: true,
+            total_size,
+        },
     })
 }
 
@@ -780,7 +811,8 @@ pub(crate) fn read_grant_base64(grant: &SystemFileGrant) -> Result<SystemFileBin
     })
 }
 
-/// Reads conditional `GET` bytes (`304`, `206`, `416`, `200`) from one verified grant.
+/// Reads conditional `GET` bytes (`304`, `206`, `416`, `200`) from one verified grant, emitting
+/// `Last-Modified`, honoring HTTP-date `If-Range`, and tolerating short/empty range reads.
 ///
 /// # Errors
 ///
@@ -789,44 +821,54 @@ pub(crate) fn read_grant_base64(grant: &SystemFileGrant) -> Result<SystemFileBin
 pub(crate) fn read_grant_conditional(
     grant: &SystemFileGrant,
     if_none_match: Option<&str>,
+    if_range: &RawIfRangeHeader<'_>,
     range_header: Option<&str>,
-) -> Result<ConditionalBinaryResponse, IpcError> {
+) -> Result<ConditionalGrantResponse, IpcError> {
     let (mut file, metadata) = open_verified_grant_file(grant)?;
     let total_size = metadata.len();
     let etag = format_weak_etag(&metadata);
+    let modified = metadata.modified().ok();
+    let last_modified = modified.and_then(format_http_imf_fixdate);
     if if_none_match_matches(if_none_match, &etag) {
-        return Ok(ConditionalBinaryResponse::NotModified { etag });
+        return Ok(ConditionalGrantResponse {
+            last_modified,
+            response: ConditionalBinaryResponse::NotModified { etag },
+        });
     }
-    if let Some(raw_range) = range_header {
+    let effective_range =
+        resolve_grant_effective_range(if_range, range_header, modified, last_modified.as_deref());
+    if let Some(raw_range) = effective_range {
         let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
         match parse_single_byte_range(raw_range, total_size, max_chunk) {
             ByteRangeResult::Ignore => {}
             ByteRangeResult::Unsatisfiable => {
-                return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
+                return Ok(ConditionalGrantResponse {
+                    last_modified: None,
+                    response: ConditionalBinaryResponse::RangeNotSatisfiable { total_size },
+                });
             }
             ByteRangeResult::Satisfied { end, start } => {
-                let slice_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
-                    .map_err(|_| IpcError::SystemFsOperationFailed)?;
-                file.seek(SeekFrom::Start(start)).map_sysfs_io()?;
-                let mut body = vec![0_u8; slice_len];
-                file.read_exact(&mut body).map_sysfs_io()?;
-                return Ok(ConditionalBinaryResponse::Partial {
-                    body,
-                    content_type: grant.content_type,
-                    end,
-                    etag,
+                return read_opened_grant_range_response(
+                    &mut file,
                     start,
+                    end,
                     total_size,
-                });
+                    grant.content_type,
+                    etag,
+                    last_modified,
+                );
             }
         }
     }
     let body = read_bounded_grant_bytes(file, &metadata)?;
-    Ok(ConditionalBinaryResponse::Full {
-        body,
-        content_type: grant.content_type,
-        etag,
-        supports_ranges: true,
+    Ok(ConditionalGrantResponse {
+        last_modified,
+        response: ConditionalBinaryResponse::Full {
+            body,
+            content_type: grant.content_type,
+            etag,
+            supports_ranges: true,
+        },
     })
 }
 
@@ -836,7 +878,7 @@ pub(crate) fn read_grant_conditional(
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
 #[cfg(target_os = "android")]
-pub(crate) fn android_unavailable_conditional() -> Result<ConditionalBinaryResponse, IpcError> {
+pub(crate) fn android_unavailable_conditional() -> Result<ConditionalGrantResponse, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
@@ -1008,6 +1050,72 @@ fn open_verified_grant_file(grant: &SystemFileGrant) -> Result<(File, Metadata),
     Ok((file, metadata))
 }
 
+/// Reads a bounded byte range from an opened grant file without failing on concurrent truncation,
+/// returning `RangeNotSatisfiable` on empty reads and clamping `actual_end` on short reads.
+#[cfg(not(target_os = "android"))]
+fn read_opened_grant_range_response(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    total_size: u64,
+    content_type: &'static str,
+    etag: String,
+    last_modified: Option<String>,
+) -> Result<ConditionalGrantResponse, IpcError> {
+    let slice_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+        .map_err(|_| IpcError::SystemFsOperationFailed)?;
+    file.seek(SeekFrom::Start(start)).map_sysfs_io()?;
+    let mut body = Vec::with_capacity(slice_len);
+    let read_limit = u64::try_from(slice_len).unwrap_or(u64::MAX);
+    file.by_ref()
+        .take(read_limit)
+        .read_to_end(&mut body)
+        .map_sysfs_io()?;
+    if body.is_empty() {
+        let actual_size = file.metadata().map_or(total_size, |meta| meta.len());
+        return Ok(ConditionalGrantResponse {
+            last_modified: None,
+            response: ConditionalBinaryResponse::RangeNotSatisfiable {
+                total_size: actual_size,
+            },
+        });
+    }
+    let actual_end = start.saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
+    Ok(ConditionalGrantResponse {
+        last_modified,
+        response: ConditionalBinaryResponse::Partial {
+            body,
+            content_type,
+            end: actual_end,
+            etag,
+            start,
+            total_size,
+        },
+    })
+}
+
+/// Evaluates an incoming `If-Range` header against a grant's `Last-Modified` date per RFC 9110
+/// Section 13.1.5, returning `range_header` only when `If-Range` is absent or matches an aged date.
+#[cfg(not(target_os = "android"))]
+fn resolve_grant_effective_range<'a>(
+    if_range: &RawIfRangeHeader<'_>,
+    range_header: Option<&'a str>,
+    modified: Option<SystemTime>,
+    last_modified: Option<&str>,
+) -> Option<&'a str> {
+    match if_range {
+        RawIfRangeHeader::Absent => range_header,
+        RawIfRangeHeader::Invalid => None,
+        RawIfRangeHeader::Present(candidate) => {
+            if matches_http_date_if_range(candidate, modified, last_modified, SystemTime::now()) {
+                range_header
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Reads an opened grant file into memory enforcing [`MAX_VAULT_BINARY_BYTES`].
 #[cfg(not(target_os = "android"))]
 fn read_bounded_grant_bytes(file: File, metadata: &Metadata) -> Result<Vec<u8>, IpcError> {
@@ -1065,7 +1173,7 @@ mod tests {
         let first = registry
             .mint(sample_grant(
                 "ext-files",
-                "app-images",
+                "app-media",
                 Path::new("/tmp/0.webp"),
             ))
             .expect("mint first");
@@ -1073,7 +1181,7 @@ mod tests {
         let second = registry
             .mint(sample_grant(
                 "ext-files",
-                "app-images",
+                "app-media",
                 Path::new("/tmp/1.webp"),
             ))
             .expect("mint second");
@@ -1084,7 +1192,7 @@ mod tests {
         for index in 2..MAX_SYSTEM_FILE_GRANTS {
             let path = PathBuf::from(format!("/tmp/{index}.webp"));
             assert!(registry
-                .mint(sample_grant("ext-files", "app-images", &path))
+                .mint(sample_grant("ext-files", "app-media", &path))
                 .is_ok());
         }
         assert_eq!(registry.len(), MAX_SYSTEM_FILE_GRANTS);
@@ -1093,7 +1201,7 @@ mod tests {
         let overflow = registry
             .mint(sample_grant(
                 "ext-files",
-                "app-images",
+                "app-media",
                 Path::new("/tmp/overflow.webp"),
             ))
             .expect("mint overflow");
@@ -1108,7 +1216,150 @@ mod tests {
         // Explicit token revoke and plugin revoke clear targeted grants.
         assert!(registry.revoke_token(&overflow).expect("revoke"));
         assert!(!registry.revoke_token(&overflow).expect("revoke again"));
-        registry.revoke_for_plugin("app-images");
+        registry.revoke_for_plugin("app-media");
         assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn grant_range_read_handles_short_reads_empty_reads_and_large_video_if_range() {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        static GRANT_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let seq = GRANT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "stratomicon-grant-range-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        // 1. Short read when file shrinks mid-request clamps actual_end instead of failing UnexpectedEof.
+        let shrink_path = temp_dir.join("shrink.bin");
+        fs::write(&shrink_path, vec![b'A'; 100]).expect("write 100 bytes");
+        let mut shrink_file = File::open(&shrink_path).expect("open shrink.bin");
+        OpenOptions::new()
+            .write(true)
+            .open(&shrink_path)
+            .expect("open for truncate")
+            .set_len(60)
+            .expect("truncate to 60 bytes");
+        let short_outcome = read_opened_grant_range_response(
+            &mut shrink_file,
+            50,
+            99,
+            100,
+            "application/octet-stream",
+            "W/\"100-1\"".to_owned(),
+            Some("Wed, 21 Oct 2026 07:28:00 GMT".to_owned()),
+        )
+        .expect("short read must return Partial rather than UnexpectedEof");
+        match short_outcome.response {
+            ConditionalBinaryResponse::Partial {
+                body,
+                end,
+                start,
+                total_size,
+                ..
+            } => {
+                assert_eq!(body.len(), 10);
+                assert_eq!(start, 50);
+                assert_eq!(end, 59);
+                assert_eq!(total_size, 100);
+            }
+            other => assert_eq!(format!("{other:?}"), "Partial"),
+        }
+
+        // 2. Empty read when file truncated below start returns RangeNotSatisfiable with actual size.
+        OpenOptions::new()
+            .write(true)
+            .open(&shrink_path)
+            .expect("open for second truncate")
+            .set_len(20)
+            .expect("truncate to 20 bytes");
+        let empty_outcome = read_opened_grant_range_response(
+            &mut shrink_file,
+            50,
+            99,
+            100,
+            "application/octet-stream",
+            "W/\"100-1\"".to_owned(),
+            None,
+        )
+        .expect("empty read must return RangeNotSatisfiable");
+        assert_eq!(
+            empty_outcome.response,
+            ConditionalBinaryResponse::RangeNotSatisfiable { total_size: 20 }
+        );
+
+        // 3. Large >32 MiB sparse video with aged mtime emits Last-Modified and returns 206 on HTTP-date If-Range.
+        let large_size = u64::try_from(MAX_VAULT_BINARY_BYTES).expect("fits") + 1024 * 1024;
+        let video_path = temp_dir.join("large-video.mp4");
+        {
+            let mut file = File::create(&video_path).expect("create sparse video");
+            file.set_len(large_size).expect("set sparse length");
+            file.seek(SeekFrom::Start(large_size - 8))
+                .expect("seek tail");
+            file.write_all(b"SYSVIDEO").expect("write tail");
+            file.set_modified(SystemTime::now() - Duration::from_secs(10))
+                .expect("age mtime >= 1s");
+        }
+        let meta = open_and_sample_system_file(&video_path).expect("sample large video");
+        let grant = SystemFileGrant {
+            caller_plugin_id: "ext-files".to_owned(),
+            canonical_path: meta.canonical_path,
+            content_type: "video/mp4",
+            #[cfg(unix)]
+            device: meta.device,
+            explicit_siblings: None,
+            file_name: meta.file_name,
+            #[cfg(unix)]
+            inode: meta.inode,
+            target_plugin_id: "app-media".to_owned(),
+            vault_epoch: 1,
+            window_slot: "viewer".to_owned(),
+        };
+
+        let head = head_grant_conditional(&grant, None, &RawIfRangeHeader::Absent, None)
+            .expect("HEAD large grant");
+        let last_modified = head
+            .last_modified
+            .expect("HEAD must emit Last-Modified IMF-fixdate");
+        assert!(last_modified.ends_with(" GMT"));
+
+        let range_spec = format!("bytes={}-{}", large_size - 8, large_size - 1);
+        let partial = read_grant_conditional(
+            &grant,
+            None,
+            &RawIfRangeHeader::Present(&last_modified),
+            Some(&range_spec),
+        )
+        .expect("matching HTTP-date If-Range must return Partial 206");
+        assert_eq!(
+            partial.last_modified.as_deref(),
+            Some(last_modified.as_str())
+        );
+        match partial.response {
+            ConditionalBinaryResponse::Partial {
+                body,
+                end,
+                start,
+                total_size,
+                ..
+            } => {
+                assert_eq!(body.as_slice(), b"SYSVIDEO");
+                assert_eq!(start, large_size - 8);
+                assert_eq!(end, large_size - 1);
+                assert_eq!(total_size, large_size);
+            }
+            other => assert_eq!(format!("{other:?}"), "Partial"),
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

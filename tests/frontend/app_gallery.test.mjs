@@ -3,7 +3,7 @@
 
 /**
  * Comprehensive unit and integration tests for Stratomicon's optional Core `app-gallery` (`0.1.0`):
- * - Pure model helpers (filtering, sorting, unique import paths, base64 codecs, `app-images::image`
+ * - Pure model helpers (filtering, sorting, unique import paths, base64 codecs, `app-media::image`
  *   `.nom` snippet builder, filename sanitization, and gallery preference normalization)
  * - Single-window `app-gallery:gallery` registration (`windowMode: "single"`, Ribbon `placement: "top"`,
  *   `icon: "gallery"`) with zero internal lightbox
@@ -25,7 +25,7 @@ import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
     APP_GALLERY_SETTINGS_SECTION_ID,
     APP_GALLERY_WINDOW_TYPE_ID,
-    APP_IMAGES_BLOCK_DIRECTIVE,
+    APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
     activate as activateAppGallery,
     disposePluginRuntime,
     trimPluginMemory,
@@ -35,7 +35,12 @@ import {
     getActiveGalleryLoaderCount,
 } from "../../plugins/core/app-gallery/ui/gallery_source_loader.js";
 import { createGalleryWorkspaceController } from "../../plugins/core/app-gallery/ui/gallery_view.js";
-import { handleExternalOsDrop, pasteIntoGallery } from "../../plugins/core/app-gallery/ui/gallery_actions.js";
+import {
+    handleExternalOsDrop,
+    importViaNativePickerIfAvailable,
+    pasteIntoGallery,
+    runBatchMediaMutationAction,
+} from "../../plugins/core/app-gallery/ui/gallery_actions.js";
 import {
     buildNomImageBlockSnippet,
     buildPastedImageFileName,
@@ -504,7 +509,7 @@ function createFakeGalleryShellHarness(initialFiles) {
     };
 }
 
-test("gallery_model hardens filename sanitization, strict Base64, chunked encoding, and app-images::image .nom snippets", () => {
+test("gallery_model hardens filename sanitization, strict Base64, chunked encoding, and app-media::image .nom snippets", () => {
     for (let i = 0; i < 4; i += 1) {
         assert.equal(normalizeImportFolder("bad:folder"), "assets/images");
         assert.equal(normalizeImportFolder("media/screenshots"), "media/screenshots");
@@ -557,7 +562,7 @@ test("gallery_model hardens filename sanitization, strict Base64, chunked encodi
     const secondSnippet = buildNomImageBlockSnippet("assets/hero.png", "Hero");
     assert.match(
         snippet,
-        new RegExp(`^${APP_IMAGES_BLOCK_DIRECTIVE} [0-9A-Za-z]{10} \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z \\{`)
+        new RegExp(`^${APP_MEDIA_IMAGE_BLOCK_DIRECTIVE} [0-9A-Za-z]{10} \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z \\{`)
     );
     assert.notEqual(
         snippet.split(" ")[1],
@@ -683,7 +688,7 @@ test("app-gallery registers single-window workspace, routes opens via shell.open
         detailsDrawer.querySelector('[data-action="copy-nom-block"]').click();
         await flushMicrotasks();
         assert.equal(harness.copiedTexts[0], "assets/hero.png");
-        assert.ok(harness.copiedTexts[1].startsWith("app-images::image "));
+        assert.ok(harness.copiedTexts[1].startsWith("app-media::image "));
         assert.ok(harness.copiedTexts[1].includes('src "assets/hero.png"'));
 
         detailsDrawer.querySelector('[data-action="copy-image"]').click();
@@ -698,7 +703,7 @@ test("app-gallery registers single-window workspace, routes opens via shell.open
             metaKey: false,
             type: "dblclick",
         });
-        assert.equal(windowContainer.querySelector(".image-viewer-shell"), null);
+        assert.equal(windowContainer.querySelector(".media-viewer-shell") === null, true);
         assert.equal(harness.openedVaultFiles.at(-1).relativePath, "assets/hero.png");
         assert.equal(harness.openedVaultFiles.at(-1).options.newWindow, false);
 
@@ -1066,6 +1071,7 @@ test("gallery_view trims hidden workspace tiles after grace delay and restores t
     });
 
     const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
     const winShell = harness.createWindowShell();
     const unmount = controller.mount({
         container,
@@ -1144,6 +1150,7 @@ test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes 
     });
 
     const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
     const winShell = harness.createWindowShell();
     const unmount = controller.mount({
         container,
@@ -1322,6 +1329,7 @@ test("gallery_source_loader separates off-screen unload from trimMemory and gate
     });
 
     const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
     const winShell = harness.createWindowShell();
     const unmount = controller.mount({
         container,
@@ -1686,7 +1694,7 @@ test("app-gallery writes import_folder to vault_shared when vault is open, devic
 
     const cardInfoLabel = labelRows[1].querySelector(".settings-label");
     const cardInfoBadge = labelRows[1].querySelector(".settings-scope-badge");
-    assert.equal(cardInfoLabel?.textContent, "Show image info on cards");
+    assert.equal(cardInfoLabel?.textContent, "Show media info on cards");
     assert.equal(cardInfoBadge?.getAttribute("data-settings-scope-badge"), "device");
     assert.equal(cardInfoBadge?.textContent, "This device");
 
@@ -1770,12 +1778,12 @@ test("app-gallery toggles card info and toolbar in place without thumbnail reloa
     const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
     t.after(() => unmountSettings());
 
-    const showCardInfoCheckbox = settingsContainer.querySelector("#settings-gallery-show-card-info");
-    const showToolbarCheckbox = settingsContainer.querySelector("#settings-gallery-show-toolbar");
-    assert.ok(showCardInfoCheckbox !== null, "Settings -> Gallery must render show-card-info checkbox");
-    assert.ok(showToolbarCheckbox !== null, "Settings -> Gallery must render show-toolbar checkbox");
-    assert.equal(showCardInfoCheckbox.checked, true);
-    assert.equal(showToolbarCheckbox.checked, true);
+    const showCardInfoSwitch = settingsContainer.querySelector("#settings-gallery-show-card-info");
+    const showToolbarSwitch = settingsContainer.querySelector("#settings-gallery-show-toolbar");
+    assert.equal(showCardInfoSwitch !== null, true, "Settings -> Gallery must render show-card-info switch");
+    assert.equal(showToolbarSwitch !== null, true, "Settings -> Gallery must render show-toolbar switch");
+    assert.equal(showCardInfoSwitch.getAttribute("aria-checked"), "true");
+    assert.equal(showToolbarSwitch.getAttribute("aria-checked"), "true");
 
     const windowContainer = harness.doc.createElement("div");
     const winShell = harness.createWindowShell();
@@ -1851,7 +1859,7 @@ test("app-gallery toggles card info and toolbar in place without thumbnail reloa
         "toggling card info must not re-request thumbnails"
     );
     assert.equal(harness.deviceConfigStore.show_card_info, false, "card info toggle must persist in device settings");
-    assert.equal(showCardInfoCheckbox.checked, false, "Settings -> Gallery must sync with GUI toggle");
+    assert.equal(showCardInfoSwitch.getAttribute("aria-checked"), "false", "Settings -> Gallery must sync with GUI toggle");
     assert.equal(
         harness.notifications.length,
         0,
@@ -1887,18 +1895,16 @@ test("app-gallery toggles card info and toolbar in place without thumbnail reloa
         "toggling gallery toolbar must not re-request thumbnails"
     );
     assert.equal(harness.deviceConfigStore.show_toolbar, false, "toolbar toggle must persist in device settings");
-    assert.equal(showToolbarCheckbox.checked, false, "Settings -> Gallery must sync toolbar checkbox");
+    assert.equal(showToolbarSwitch.getAttribute("aria-checked"), "false", "Settings -> Gallery must sync toolbar switch");
 
     // Workspace state captures and restores both flags.
     const captured = harness.getRegisteredStateProvider().capture();
     assert.equal(captured.windows["win-gallery-clean"].showCardInfo, false);
     assert.equal(captured.windows["win-gallery-clean"].showToolbar, false);
 
-    // Changing checkboxes in Settings -> Gallery updates the open Gallery window immediately.
-    showCardInfoCheckbox.checked = true;
-    showCardInfoCheckbox.dispatchEvent({ type: "change" });
-    showToolbarCheckbox.checked = true;
-    showToolbarCheckbox.dispatchEvent({ type: "change" });
+    // Clicking switches in Settings -> Gallery updates the open Gallery window immediately.
+    showCardInfoSwitch.click();
+    showToolbarSwitch.click();
     await flushMicrotasks();
 
     assert.equal(harness.deviceConfigStore.show_card_info, true);
@@ -2192,6 +2198,7 @@ test("app-gallery virtualizes large libraries with createVirtualGrid, bounds act
     });
 
     const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
     const winShell = harness.createWindowShell();
     const unmount = controller.mount({
         container,
@@ -2367,6 +2374,7 @@ test("app-gallery skips background vault/tag fetches while closed and reclaims s
 
     // Opening Gallery window loads vault files and tags once.
     const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
     const winShell = harness.createWindowShell();
     const unmount = harness.getRegisteredWindowType().mount({
         container,
@@ -2420,5 +2428,389 @@ test("app-gallery skips background vault/tag fetches while closed and reclaims s
         "edits arriving while gallery was closed must invalidate thumbnail cache tokens on reopen"
     );
     unmountReopen();
+});
+
+test("app-gallery unifies images and videos with segmented tabs, video poster fallback, multi-select clipboard/batch CRUD, keyboard nav, native streaming import, and persistent Details input", async (t) => {
+    const entries = [
+        makeImageEntry("assets/alpha.png", 2048, 3000),
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "beta.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "clips/beta.mp4",
+            sizeBytes: 120_000,
+        },
+        {
+            createdAtMs: 1000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "gamma.webm",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/webm",
+            modifiedAtMs: 1000,
+            relativePath: "clips/gamma.webm",
+            sizeBytes: 90_000,
+        },
+    ];
+    const harness = createFakeGalleryShellHarness(entries);
+    harness.context.ui = STRATOMICON_UI;
+    const logs = [];
+    harness.context.log = {
+        warn(event, fields) {
+            logs.push({ event, fields });
+        },
+    };
+    const origThumbRequest = harness.context.thumbnails.request;
+    harness.context.thumbnails.request = async (reqOptions) => {
+        if (String(reqOptions?.target?.relativePath ?? "").endsWith(".mp4")) {
+            const err = new Error("video thumbnailer unavailable");
+            err.code = "thumbnail_unsupported";
+            throw err;
+        }
+        return origThumbRequest(reqOptions);
+    };
+    let nativePickedCount = 0;
+    harness.context.transport.pickFiles = async () => {
+        nativePickedCount += 1;
+        return ["/external/big-clip.mp4"];
+    };
+    const importedExternal = [];
+    harness.context.files.importVaultFile = async (sourcePath, targetPath) => {
+        importedExternal.push({ sourcePath, targetPath });
+        entries.push({
+            createdAtMs: 4000,
+            entityDirective: null,
+            entityId: null,
+            fileName: targetPath.split("/").pop(),
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 4000,
+            relativePath: targetPath,
+            sizeBytes: 50_000_000,
+        });
+        return { relativePath: targetPath };
+    };
+    const deletedPaths = [];
+    harness.context.files.deleteVaultFile = async (relativePath) => {
+        deletedPaths.push(relativePath);
+    };
+    harness.context.shell.showConfirm = async () => true;
+
+    const handle = await activateAppGallery(harness.context);
+    t.after(() => {
+        handle.dispose();
+        disposePluginRuntime();
+    });
+
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const winShell = harness.createWindowShell();
+    let registeredClipboardTarget = null;
+    winShell.api.registerClipboardTarget = (target) => {
+        registeredClipboardTarget = target;
+        return () => {};
+    };
+    const unmount = harness.getRegisteredWindowType().mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-unified",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    // All 3 items (1 image + 2 videos) render with smart mixed header badge.
+    assert.equal(winShell.meta.badge, "3 items");
+    const videoCard = container.querySelector('[data-relative-path="clips/beta.mp4"]');
+    assert.equal(videoCard !== null, true);
+    assert.equal(videoCard.getAttribute("data-media-kind"), "video");
+    assert.equal(videoCard.querySelector("[data-video-badge]") !== null, true);
+    assert.equal(
+        videoCard.getAttribute("data-video-poster-fallback"),
+        "true",
+        "unsupported video thumbnail must show crisp monochrome poster fallback"
+    );
+    assert.equal(
+        videoCard.getAttribute("data-thumbnail-error"),
+        null,
+        "video poster fallback must never paint a red thumbnail error box"
+    );
+
+    // Segmented media-type filter switches cleanly between Videos, Images, and All.
+    const videosTab = container.querySelector('[data-tab-id="videos"]');
+    assert.equal(videosTab !== null, true);
+    videosTab.click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.badge, "2 videos");
+    assert.equal(container.querySelectorAll(".app-gallery-card").length, 2);
+
+    // Details drawer copies canonical app-media::video block and preserves tag input DOM node!
+    const betaCard = container.querySelector('[data-relative-path="clips/beta.mp4"]');
+    betaCard.click();
+    const detailsDrawer = winShell.drawers.get("details").container;
+    const tagInputBefore = detailsDrawer.querySelector('[data-action="image-tag-input"]');
+    assert.equal(tagInputBefore !== null, true);
+    tagInputBefore.value = "EditingInProgress";
+    detailsDrawer.querySelector('[data-action="copy-nom-block"]').click();
+    await flushMicrotasks();
+    assert.equal(
+        harness.copiedTexts.some((text) => text.includes("app-media::video")),
+        true,
+        "Copy .nom block on a video must generate app-media::video snippet"
+    );
+    // Re-trigger selection/clipboard update -> live tag input DOM element stays identical!
+    const tagInputAfter = detailsDrawer.querySelector('[data-action="image-tag-input"]');
+    assert.equal(tagInputBefore === tagInputAfter, true);
+    assert.equal(tagInputAfter.value, "EditingInProgress");
+
+    // Keyboard navigation: Ctrl+A selects all visible videos, clipboard serializes ALL selected!
+    container.dispatchEvent({
+        ctrlKey: true,
+        key: "a",
+        preventDefault() {},
+        target: container,
+        type: "keydown",
+    });
+    const copiedPayload = registeredClipboardTarget.onCopy();
+    assert.equal(copiedPayload.dataByType["stratomicon/vault-files"].entries.length, 2);
+
+    // Escape clears multi-select; ArrowRight moves selection cleanly.
+    container.dispatchEvent({ key: "Escape", preventDefault() {}, target: container, type: "keydown" });
+    container.dispatchEvent({ key: "ArrowRight", preventDefault() {}, target: container, type: "keydown" });
+    assert.equal(
+        container.querySelector('[data-relative-path="clips/gamma.webm"]')?.classList.contains("is-selected"),
+        true
+    );
+
+    // Native streaming import button invokes transport.pickFiles -> files.importVaultFile (>32 MiB video).
+    container.querySelector('[data-action="import-images"]').click();
+    await flushMicrotasks();
+    assert.equal(nativePickedCount, 1);
+    assert.equal(importedExternal.length, 1);
+
+    // Detached gallery image loader must never restore on visibilitychange.
+    const detachedDoc = createMockDocument();
+    const detachedImg = detachedDoc.createElement("img");
+    let detachedRequests = 0;
+    const detachedLoader = createManagedGalleryLoader({
+        globalObject: { document: detachedDoc },
+        imageElement: detachedImg,
+        thumbnails: {
+            async request() {
+                detachedRequests += 1;
+                return { animated: false, height: 64, release() {}, sourceHeight: 64, sourceWidth: 64, url: "blob:x", width: 64 };
+            },
+        },
+    });
+    t.after(() => detachedLoader.dispose());
+    detachedLoader.load("assets/alpha.png");
+    await flushMicrotasks();
+    assert.equal(detachedRequests, 1);
+    detachedLoader.trimMemory();
+    detachedDoc.visibilityState = "visible";
+    detachedDoc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.equal(detachedRequests, 1, "detached gallery card must not restore on visibilitychange");
+
+    // Batch Delete via Delete key on multi-selected items deletes all selected entries.
+    container.dispatchEvent({ ctrlKey: true, key: "a", preventDefault() {}, target: container, type: "keydown" });
+    container.dispatchEvent({ key: "Delete", preventDefault() {}, target: container, type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(deletedPaths.length >= 2, true);
+});
+
+test("gallery_actions enforces HTTP picker fallback, native picker epoch/disposal guards, paste selectedPaths sync, and all-failed batch notifications", async () => {
+    // 1. HTTP transport never suppresses <input type="file"> fallback even if pickFiles is present.
+    let httpPickerCalls = 0;
+    const httpDeps = {
+        dimensionsByPath: new Map(),
+        filesApi: {
+            async importVaultFile() {
+                throw new Error("should not import in HTTP mode");
+            },
+        },
+        getAllVaultPaths: () => new Set(),
+        getPreferences: () => ({ importFolder: "assets/images" }),
+        isDisposed: () => false,
+        isPaneOpen: () => true,
+        onOpenVaultImage() {},
+        onStateChanged() {},
+        async refreshVaultImages() {},
+        shell: {
+            getVaultEpoch: () => 1,
+            notify() {},
+        },
+        syncWindowView() {},
+        transport: {
+            kind: "http",
+            async pickFiles() {
+                httpPickerCalls += 1;
+                return ["/tmp/ignored.png"];
+            },
+        },
+    };
+    const httpHandled = await importViaNativePickerIfAvailable(httpDeps, {
+        activeFolder: null,
+        selectedPath: null,
+        selectedPaths: new Set(),
+        windowId: "w-http",
+    });
+    assert.equal(httpHandled, false, "HTTP transport must fall back to browser <input type='file'>");
+    assert.equal(httpPickerCalls, 0);
+
+    // 2. Native desktop picker aborts cleanly when vaultEpoch changes while the OS dialog is open.
+    let currentEpoch = 1;
+    let importedDuringStaleEpoch = 0;
+    let resolvePicker = null;
+    const epochDeps = {
+        dimensionsByPath: new Map(),
+        filesApi: {
+            async importVaultFile() {
+                importedDuringStaleEpoch += 1;
+                return { relativePath: "assets/images/stale.mp4" };
+            },
+        },
+        getAllVaultPaths: () => new Set(),
+        getPreferences: () => ({ importFolder: "assets/images" }),
+        isDisposed: () => false,
+        isPaneOpen: () => true,
+        onOpenVaultImage() {},
+        onStateChanged() {},
+        async refreshVaultImages() {},
+        shell: {
+            getVaultEpoch: () => currentEpoch,
+            getVaultSnapshot: () => ({ vaultPath: "/vault" }),
+            notify() {},
+        },
+        syncWindowView() {},
+        transport: {
+            kind: "tauri",
+            pickFiles() {
+                return new Promise((resolve) => {
+                    resolvePicker = resolve;
+                });
+            },
+        },
+    };
+    const pickerPromise = importViaNativePickerIfAvailable(epochDeps, {
+        activeFolder: null,
+        selectedPath: null,
+        selectedPaths: new Set(),
+        windowId: "w-epoch",
+    });
+    currentEpoch = 2;
+    resolvePicker(["/external/clip.mp4"]);
+    assert.equal(await pickerPromise, true);
+    assert.equal(
+        importedDuringStaleEpoch,
+        0,
+        "vault switch while native picker is open must abort before importing"
+    );
+
+    // 3. pasteIntoGallery synchronizes pane.selectedPaths alongside pane.selectedPath.
+    const pastePane = {
+        activeFolder: "assets/dest",
+        selectedPath: "assets/old-a.png",
+        selectedPaths: new Set(["assets/old-a.png", "assets/old-b.png"]),
+        windowId: "w-paste",
+    };
+    const pasteNotifications = [];
+    const pasteResult = await pasteIntoGallery(
+        {
+            dimensionsByPath: new Map(),
+            filesApi: {
+                async copyVaultFile(_source, targetPath) {
+                    return { relativePath: targetPath };
+                },
+            },
+            getAllVaultPaths: () => new Set(["assets/src/hero.png"]),
+            getPreferences: () => ({ importFolder: "assets/images" }),
+            isDisposed: () => false,
+            isPaneOpen: () => true,
+            onOpenVaultImage() {},
+            onStateChanged() {},
+            async refreshVaultImages() {},
+            shell: {
+                getVaultEpoch: () => 1,
+                notify(message, tone) {
+                    pasteNotifications.push({ message, tone });
+                },
+            },
+            syncWindowView() {},
+        },
+        pastePane,
+        {
+            dataByType: {
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, relativePath: "assets/src/hero.png" }],
+                },
+            },
+            effect: "copy",
+            id: "clip-paste-sync",
+            types: ["stratomicon/vault-files"],
+        }
+    );
+    assert.equal(pasteResult.accepted, true);
+    assert.equal(pastePane.selectedPath, "assets/dest/hero.png");
+    assert.deepEqual([...pastePane.selectedPaths], ["assets/dest/hero.png"]);
+    assert.equal(pasteNotifications.length, 1);
+
+    // 4. runBatchMediaMutationAction surfaces clear error notifications when every item fails.
+    const batchNotifications = [];
+    const batchEntries = [
+        makeImageEntry("assets/fail-1.png"),
+        makeImageEntry("assets/fail-2.png"),
+    ];
+    const batchDeps = {
+        dimensionsByPath: new Map(),
+        filesApi: {
+            async deleteVaultFile() {
+                throw new Error("disk locked");
+            },
+            async moveVaultFile() {
+                throw new Error("destination denied");
+            },
+        },
+        getAllVaultPaths: () => new Set(["assets/fail-1.png", "assets/fail-2.png"]),
+        getPreferences: () => ({ importFolder: "assets/images" }),
+        isDisposed: () => false,
+        isPaneOpen: () => true,
+        onOpenVaultImage() {},
+        onStateChanged() {},
+        async refreshVaultImages() {},
+        shell: {
+            getVaultEpoch: () => 1,
+            notify(message, tone) {
+                batchNotifications.push({ message, tone });
+            },
+            showConfirm: async () => true,
+            showPrompt: async () => "archive",
+        },
+        syncWindowView() {},
+    };
+    const batchPane = {
+        activeFolder: null,
+        selectedPath: "assets/fail-1.png",
+        selectedPaths: new Set(["assets/fail-1.png", "assets/fail-2.png"]),
+        windowId: "w-batch-fail",
+    };
+    await runBatchMediaMutationAction(batchDeps, batchPane, "move", batchEntries);
+    await runBatchMediaMutationAction(batchDeps, batchPane, "delete", batchEntries);
+    assert.equal(batchNotifications.length, 2);
+    assert.equal(batchNotifications[0].tone, "error");
+    assert.equal(batchNotifications[0].message.includes("move 2 items"), true);
+    assert.equal(batchNotifications[1].tone, "error");
+    assert.equal(batchNotifications[1].message.includes("delete 2 items"), true);
 });
 

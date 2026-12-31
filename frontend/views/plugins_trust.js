@@ -6,6 +6,8 @@
  * origin/isolation/risk/status badge builders shared by the unified Plugins settings cards.
  */
 
+import { createBadge, createBanner } from "../stratomicon-ui/components.js";
+
 export const CODE_AUDITABILITY_LABELS = new Map([
     ["declarative_data", "Declarative data"],
     ["inspectable_script", "Plain-text script"],
@@ -30,11 +32,11 @@ export const HOST_PERMISSION_LABELS = new Map([
     ["system_fs:trash", "Move to and manage OS Trash (system_fs:trash)"],
     ["system_fs:write", "Modify host filesystem (system_fs:write)"],
 ]);
-const ISOLATION_BADGE_CLASSES = new Map([
-    ["data_model_only", "plugin-badge plugin-badge-risk-low"],
-    ["iframe_sandbox", "plugin-badge plugin-badge-iframe-sandbox"],
-    ["none", "plugin-badge plugin-badge-status"],
-    ["wasm_sandbox", "plugin-badge plugin-badge-wasm"],
+const ISOLATION_BADGE_SPECS = new Map([
+    ["data_model_only", { className: "plugin-badge plugin-badge-risk-low", tone: "success" }],
+    ["iframe_sandbox", { className: "plugin-badge plugin-badge-iframe-sandbox", tone: "accent" }],
+    ["none", { className: "plugin-badge plugin-badge-status", tone: "neutral" }],
+    ["wasm_sandbox", { className: "plugin-badge plugin-badge-wasm", tone: "accent" }],
 ]);
 const ISOLATION_BADGE_LABELS = new Map([
     ["data_model_only", "Isolation: Data only"],
@@ -48,19 +50,22 @@ export const ISOLATION_LEVEL_LABELS = new Map([
     ["none", "None (Built-in core)"],
     ["wasm_sandbox", "High (WASM sandbox)"],
 ]);
-const RISK_BADGE_CLASSES = new Map([
-    ["high", "plugin-badge plugin-badge-risk-high"],
-    ["low", "plugin-badge plugin-badge-risk-low"],
-    ["medium", "plugin-badge plugin-badge-risk-medium"],
+const RISK_BADGE_SPECS = new Map([
+    ["high", { className: "plugin-badge plugin-badge-risk-high", tone: "danger" }],
+    ["low", { className: "plugin-badge plugin-badge-risk-low", tone: "success" }],
+    ["medium", { className: "plugin-badge plugin-badge-risk-medium", tone: "warn" }],
 ]);
-const STATUS_BADGE_CLASSES = new Map([
-    ["active", "plugin-badge plugin-badge-status"],
-    ["active_without_wasm", "plugin-badge plugin-badge-status"],
-    ["disabled", "plugin-badge plugin-badge-muted"],
-    ["disabled_by_dependency", "plugin-badge plugin-badge-muted"],
-    ["disabled_by_external_policy", "plugin-badge plugin-badge-muted"],
-    ["disabled_by_wasm", "plugin-badge plugin-badge-muted"],
-    ["pending_wasm_approval", "plugin-badge plugin-badge-pending"],
+const STATUS_BADGE_SPECS = new Map([
+    ["active", { className: "plugin-badge plugin-badge-status", tone: "neutral" }],
+    ["active_without_wasm", { className: "plugin-badge plugin-badge-status", tone: "neutral" }],
+    ["disabled", { className: "plugin-badge plugin-badge-muted", tone: "neutral" }],
+    ["disabled_by_dependency", { className: "plugin-badge plugin-badge-muted", tone: "neutral" }],
+    [
+        "disabled_by_external_policy",
+        { className: "plugin-badge plugin-badge-muted", tone: "neutral" },
+    ],
+    ["disabled_by_wasm", { className: "plugin-badge plugin-badge-muted", tone: "neutral" }],
+    ["pending_wasm_approval", { className: "plugin-badge plugin-badge-pending", tone: "warn" }],
 ]);
 export const STATUS_LABELS = new Map([
     ["active", "Active"],
@@ -103,30 +108,61 @@ export const WASM_MODE_LABELS = new Map([
  */
 export function appendSummaryStatusBadges(documentObject, titleLine, plugin, trustProfile) {
     if (plugin.devMode === true) {
-        const devBadge = createStyledSpan(documentObject, "plugin-badge plugin-dev-badge", "DEV");
-        devBadge.setAttribute("data-role", "plugin-dev-badge");
-        devBadge.title =
-            "Development mode: in-memory dev session trust survives live code reloads without modifying saved settings.";
-        titleLine.appendChild(devBadge);
+        titleLine.appendChild(
+            createBadge(documentObject, {
+                attrs: { "data-role": "plugin-dev-badge" },
+                className: "plugin-badge plugin-dev-badge",
+                label: "DEV",
+                title: "Development mode: in-memory dev session trust survives live code reloads without modifying saved settings.",
+                tone: "warn",
+            })
+        );
     }
     const summaryHintLabel = SUMMARY_HINT_LABELS.get(plugin.status);
     if (plugin.required) {
-        titleLine.appendChild(createStyledSpan(documentObject, "plugin-badge plugin-badge-required", "Required"));
+        titleLine.appendChild(
+            createBadge(documentObject, {
+                className: "plugin-badge plugin-badge-required",
+                label: "Required",
+                tone: "success",
+            })
+        );
     } else if (summaryHintLabel !== undefined) {
-        const badgeClass = STATUS_BADGE_CLASSES.get(plugin.status) ?? "plugin-badge plugin-badge-muted";
-        titleLine.appendChild(createStyledSpan(documentObject, badgeClass, summaryHintLabel));
+        const badgeSpec = STATUS_BADGE_SPECS.get(plugin.status) ?? {
+            className: "plugin-badge plugin-badge-muted",
+            tone: "neutral",
+        };
+        titleLine.appendChild(
+            createBadge(documentObject, {
+                className: badgeSpec.className,
+                label: summaryHintLabel,
+                tone: /** @type {"neutral" | "warn"} */ (badgeSpec.tone),
+            })
+        );
     } else if (hasPendingHostPermissions(plugin)) {
-        titleLine.appendChild(createStyledSpan(documentObject, "plugin-badge plugin-badge-pending", "Pending host approval"));
+        titleLine.appendChild(
+            createBadge(documentObject, {
+                className: "plugin-badge plugin-badge-pending",
+                label: "Pending host approval",
+                tone: "warn",
+            })
+        );
     }
-    if (plugin.origin === "external" && trustProfile.executionModel === "isolated_iframe_context") {
-        const sandboxBadge = createStyledSpan(documentObject, "plugin-badge plugin-badge-iframe-sandbox", "Sandboxed iframe");
-        sandboxBadge.setAttribute("data-role", "isolation-hint");
-        titleLine.appendChild(sandboxBadge);
+    if (hasSummarySandboxBadge(plugin, trustProfile)) {
+        titleLine.appendChild(
+            createBadge(documentObject, {
+                attrs: { "data-role": "isolation-hint" },
+                className: "plugin-badge plugin-badge-iframe-sandbox",
+                label: "Sandboxed iframe",
+                tone: "accent",
+            })
+        );
     }
 }
 
 /**
- * Builds the badges strip displayed at the top of an expanded plugin details section.
+ * Builds the badges strip displayed at the top of an expanded plugin details section without
+ * repeating `DEV`, `Required`, or `Sandboxed iframe` badges already visible on the summary line.
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {"none" | "optional" | "required"} wasmModeKey Normalized WASM mode key.
@@ -138,34 +174,65 @@ export function buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustP
     badges.className = "plugin-badge-row";
     const isCore = plugin.origin === "core";
     badges.appendChild(
-        createStyledSpan(
-            documentObject,
-            isCore ? "plugin-badge plugin-badge-core" : "plugin-badge plugin-badge-external",
-            isCore ? "Core" : "External"
-        )
+        createBadge(documentObject, {
+            className: isCore
+                ? "plugin-badge plugin-badge-core"
+                : "plugin-badge plugin-badge-external",
+            label: isCore ? "Core" : "External",
+            tone: isCore ? "accent" : "template",
+        })
     );
-    if (plugin.required) {
-        badges.appendChild(createStyledSpan(documentObject, "plugin-badge plugin-badge-required", "Required"));
-    }
-    if (plugin.devMode === true) {
-        const devBadge = createStyledSpan(documentObject, "plugin-badge plugin-dev-badge", "DEV");
-        devBadge.setAttribute("data-role", "plugin-dev-badge");
-        devBadge.title =
-            "Development mode: in-memory dev session trust survives live code reloads without modifying saved settings.";
-        badges.appendChild(devBadge);
-    }
-    const isolationBadge = createStyledSpan(
-        documentObject,
-        ISOLATION_BADGE_CLASSES.get(trustProfile.isolationLevel) ?? "plugin-badge plugin-badge-status",
-        ISOLATION_BADGE_LABELS.get(trustProfile.isolationLevel) ?? trustProfile.isolationLevel
+
+    const riskSpec = RISK_BADGE_SPECS.get(plugin.riskLevel) ?? {
+        className: "plugin-badge plugin-badge-risk-low",
+        tone: "success",
+    };
+    badges.appendChild(
+        createBadge(documentObject, {
+            className: riskSpec.className,
+            label: formatRiskLabel(plugin, trustProfile),
+            tone: /** @type {"danger" | "success" | "warn"} */ (riskSpec.tone),
+        })
     );
-    isolationBadge.setAttribute("data-role", "isolation-badge");
-    const wasmClass = wasmModeKey === "required" ? "plugin-badge plugin-badge-wasm" : "plugin-badge plugin-badge-status";
-    badges.append(
-        createStyledSpan(documentObject, RISK_BADGE_CLASSES.get(plugin.riskLevel) ?? "plugin-badge plugin-badge-risk-low", formatRiskLabel(plugin, trustProfile)),
-        isolationBadge,
-        createStyledSpan(documentObject, STATUS_BADGE_CLASSES.get(plugin.status) ?? "plugin-badge plugin-badge-status", STATUS_LABELS.get(plugin.status) ?? plugin.status),
-        createStyledSpan(documentObject, wasmClass, WASM_MODE_LABELS.get(wasmModeKey) ?? "WASM: None")
+
+    if (!hasSummarySandboxBadge(plugin, trustProfile)) {
+        const isolationSpec = ISOLATION_BADGE_SPECS.get(trustProfile.isolationLevel) ?? {
+            className: "plugin-badge plugin-badge-status",
+            tone: "neutral",
+        };
+        badges.appendChild(
+            createBadge(documentObject, {
+                attrs: { "data-role": "isolation-badge" },
+                className: isolationSpec.className,
+                label:
+                    ISOLATION_BADGE_LABELS.get(trustProfile.isolationLevel) ??
+                    trustProfile.isolationLevel,
+                tone: /** @type {"accent" | "neutral" | "success"} */ (isolationSpec.tone),
+            })
+        );
+    }
+
+    const statusSpec = STATUS_BADGE_SPECS.get(plugin.status) ?? {
+        className: "plugin-badge plugin-badge-status",
+        tone: "neutral",
+    };
+    badges.appendChild(
+        createBadge(documentObject, {
+            className: statusSpec.className,
+            label: STATUS_LABELS.get(plugin.status) ?? plugin.status,
+            tone: /** @type {"neutral" | "warn"} */ (statusSpec.tone),
+        })
+    );
+
+    badges.appendChild(
+        createBadge(documentObject, {
+            className:
+                wasmModeKey === "required"
+                    ? "plugin-badge plugin-badge-wasm"
+                    : "plugin-badge plugin-badge-status",
+            label: WASM_MODE_LABELS.get(wasmModeKey) ?? "WASM: None",
+            tone: wasmModeKey === "required" ? "accent" : "neutral",
+        })
     );
     return badges;
 }
@@ -175,20 +242,21 @@ export function buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustP
  * live code reloads without modifying saved settings. Returns `null` when `plugin.devMode` is false.
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
- * @returns {HTMLParagraphElement | null}
+ * @returns {HTMLElement | null}
  */
 export function buildPluginDevModeNotice(documentObject, plugin) {
     if (plugin.devMode !== true) {
         return null;
     }
-    const notice = documentObject.createElement("p");
-    notice.className = "plugin-trust-notice plugin-trust-notice-warn";
-    notice.setAttribute("data-role", "plugin-dev-notice");
-    notice.textContent =
-        plugin.devTrustActive === true
-            ? "Development mode: dev session trust is active in memory only and survives live code reloads without modifying saved settings."
-            : "Development mode: dev session trust is in-memory only and survives live code reloads without modifying saved settings.";
-    return notice;
+    return createBanner(documentObject, {
+        attrs: { "data-role": "plugin-dev-notice" },
+        className: "plugin-trust-notice plugin-trust-notice-warn",
+        message:
+            plugin.devTrustActive === true
+                ? "Development mode: dev session trust is active in memory only and survives live code reloads without modifying saved settings."
+                : "Development mode: dev session trust is in-memory only and survives live code reloads without modifying saved settings.",
+        tone: "warn",
+    });
 }
 
 /**
@@ -196,40 +264,53 @@ export function buildPluginDevModeNotice(documentObject, plugin) {
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {{ codeAuditability: string, executionModel: string, isolationLevel: string, trustRequirement: string }} trustProfile Resolved trust and isolation metadata.
- * @returns {HTMLParagraphElement}
+ * @returns {HTMLElement}
  */
 export function buildPluginTrustNotice(documentObject, plugin, trustProfile) {
-    const notice = documentObject.createElement("p");
-    notice.setAttribute("data-role", "plugin-trust-notice");
-    notice.setAttribute("data-execution-model", trustProfile.executionModel);
-    notice.setAttribute("data-isolation-level", trustProfile.isolationLevel);
+    const attrs = {
+        "data-execution-model": trustProfile.executionModel,
+        "data-isolation-level": trustProfile.isolationLevel,
+        "data-role": "plugin-trust-notice",
+    };
 
     if (trustProfile.executionModel === "isolated_iframe_context") {
         const hasWasm = Boolean(plugin.wasmDeclared) || formatWasmMode(plugin) !== "none";
-        notice.className = hasWasm
-            ? "plugin-trust-notice plugin-trust-notice-warn"
-            : "plugin-trust-notice plugin-trust-notice-info";
-        notice.textContent = hasWasm
-            ? "Runs JavaScript inside a sandboxed iframe over permission-checked plugin-bridge/1 RPC (no host DOM, session tokens, or direct Tauri IPC access) and includes an opaque WASM module executed in an isolated WASM sandbox after approval. Remaining risks: misuse of granted permissions and UI spoofing inside its own panel. Only enable from trusted sources."
-            : "Runs JavaScript inside a sandboxed iframe (no host DOM, session tokens, or direct Tauri IPC access) communicating exclusively over permission-checked plugin-bridge/1 RPC. Remaining risks: misuse of granted plugin permissions and UI spoofing inside its own panel. Only enable from trusted sources.";
-        return notice;
+        return createBanner(documentObject, {
+            attrs,
+            className: hasWasm
+                ? "plugin-trust-notice plugin-trust-notice-warn"
+                : "plugin-trust-notice plugin-trust-notice-info",
+            message: hasWasm
+                ? "Runs JavaScript inside a sandboxed iframe over permission-checked plugin-bridge/1 RPC (no host DOM, session tokens, or direct Tauri IPC access) and includes an opaque WASM module executed in an isolated WASM sandbox after approval. Remaining risks: misuse of granted permissions and UI spoofing inside its own panel. Only enable from trusted sources."
+                : "Runs JavaScript inside a sandboxed iframe (no host DOM, session tokens, or direct Tauri IPC access) communicating exclusively over permission-checked plugin-bridge/1 RPC. Remaining risks: misuse of granted plugin permissions and UI spoofing inside its own panel. Only enable from trusted sources.",
+            tone: hasWasm ? "warn" : "info",
+        });
     }
     if (trustProfile.executionModel === "wasm_sandbox") {
-        notice.className = "plugin-trust-notice plugin-trust-notice-info";
-        notice.textContent =
-            "Runs compiled WebAssembly inside an isolated WASM sandbox with controlled host functions. Binary code is not directly plain-text inspectable and requires explicit hash-pinned approval.";
-        return notice;
+        return createBanner(documentObject, {
+            attrs,
+            className: "plugin-trust-notice plugin-trust-notice-info",
+            message:
+                "Runs compiled WebAssembly inside an isolated WASM sandbox with controlled host functions. Binary code is not directly plain-text inspectable and requires explicit hash-pinned approval.",
+            tone: "info",
+        });
     }
     if (trustProfile.executionModel === "declarative_only") {
-        notice.className = "plugin-trust-notice plugin-trust-notice-safe";
-        notice.textContent =
-            "Declarative data, rulesets, schemas, and views only. No executable script or binary code runs.";
-        return notice;
+        return createBanner(documentObject, {
+            attrs,
+            className: "plugin-trust-notice plugin-trust-notice-safe",
+            message:
+                "Declarative data, rulesets, schemas, and views only. No executable script or binary code runs.",
+            tone: "success",
+        });
     }
-    notice.className = "plugin-trust-notice plugin-trust-notice-core";
-    notice.textContent =
-        "Verified first-party Core plugin integrated directly into the application shell (SHA-256 whitelisted).";
-    return notice;
+    return createBanner(documentObject, {
+        attrs,
+        className: "plugin-trust-notice plugin-trust-notice-core",
+        message:
+            "Verified first-party Core plugin integrated directly into the application shell (SHA-256 whitelisted).",
+        tone: "info",
+    });
 }
 
 /**
@@ -283,7 +364,11 @@ export function createStyledSpan(documentObject, className, text) {
  * @returns {"none" | "optional" | "required"}
  */
 export function formatWasmMode(plugin) {
-    if (plugin.wasmMode === "required" || plugin.wasmMode === "optional" || plugin.wasmMode === "none") {
+    if (
+        plugin.wasmMode === "required" ||
+        plugin.wasmMode === "optional" ||
+        plugin.wasmMode === "none"
+    ) {
         return plugin.wasmMode;
     }
     return plugin.wasmDeclared ? "optional" : "none";
@@ -416,4 +501,14 @@ function hasPendingHostPermissions(plugin) {
         Array.isArray(plugin.approvedHostPermissions) ? plugin.approvedHostPermissions : []
     );
     return declared.some((permission) => !approved.has(permission));
+}
+
+/**
+ * Returns true when the summary title line already displays the `Sandboxed iframe` badge.
+ * @param {PluginDescriptor} plugin Plugin descriptor DTO.
+ * @param {{ executionModel: string }} trustProfile Resolved trust profile.
+ * @returns {boolean}
+ */
+function hasSummarySandboxBadge(plugin, trustProfile) {
+    return plugin.origin === "external" && trustProfile.executionModel === "isolated_iframe_context";
 }

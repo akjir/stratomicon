@@ -20,6 +20,7 @@ const ANCHOR_VIEWPORT_MARGIN_PX = 16;
 const COMMAND_PREFIX_PATTERN = /^\s*>+\s*/;
 const MOBILE_SHEET_MAX_WIDTH_PX = 719;
 const SCOPE_ORDER = Object.freeze(["workspace", "all", "launch", "commands"]);
+const SWITCHER_INSTANCE_COUNTER = { nextId: 0 };
 
 /**
  * Creates the Fast Switcher and Command Palette controller.
@@ -67,6 +68,10 @@ export function createFastSwitcher(options) {
     const header = documentObject.createElement("div");
     header.className = "tile-switcher-header";
 
+    SWITCHER_INSTANCE_COUNTER.nextId += 1;
+    const switcherInstanceId = SWITCHER_INSTANCE_COUNTER.nextId;
+    const listId = `tile-switcher-list-${switcherInstanceId}`;
+
     const searchIcon = createShellIcon(
         documentObject,
         "search",
@@ -76,6 +81,10 @@ export function createFastSwitcher(options) {
     searchInput.type = "search";
     searchInput.className = "tile-switcher-input";
     searchInput.placeholder = "Switch window, launch plugin, or type > for commands...";
+    searchInput.setAttribute("role", "combobox");
+    searchInput.setAttribute("aria-autocomplete", "list");
+    searchInput.setAttribute("aria-controls", listId);
+    searchInput.setAttribute("aria-expanded", "false");
     searchInput.setAttribute("aria-label", "Filter windows, plugins, and commands");
 
     const closeBtn = documentObject.createElement("button");
@@ -95,6 +104,7 @@ export function createFastSwitcher(options) {
     scopeBar.append(workspaceScopeBtn, allScopeBtn, launchScopeBtn, commandsScopeBtn);
 
     const listHost = documentObject.createElement("div");
+    listHost.id = listId;
     listHost.className = "tile-switcher-list";
     listHost.setAttribute("role", "listbox");
 
@@ -210,12 +220,34 @@ export function createFastSwitcher(options) {
         clearAnchorStyles();
     };
 
+    const syncActiveDescendant = () => {
+        const activeRow =
+            selectedIndex >= 0 && selectedIndex < renderedRows.length
+                ? renderedRows[selectedIndex]
+                : null;
+        if (isOpen && activeRow && typeof activeRow.id === "string" && activeRow.id.length > 0) {
+            searchInput.setAttribute("aria-activedescendant", activeRow.id);
+        } else {
+            searchInput.removeAttribute("aria-activedescendant");
+        }
+    };
+
+    const syncScopeButtons = () => {
+        const effectiveScope = searchInput.value.trim().startsWith(">") ? "commands" : scope;
+        workspaceScopeBtn.setAttribute("aria-pressed", String(effectiveScope === "workspace"));
+        allScopeBtn.setAttribute("aria-pressed", String(effectiveScope === "all"));
+        launchScopeBtn.setAttribute("aria-pressed", String(effectiveScope === "launch"));
+        commandsScopeBtn.setAttribute("aria-pressed", String(effectiveScope === "commands"));
+    };
+
     const closeInternal = (restoreFocus) => {
         if (!isOpen) {
             return;
         }
         isOpen = false;
         backdrop.hidden = true;
+        searchInput.setAttribute("aria-expanded", "false");
+        searchInput.removeAttribute("aria-activedescendant");
         clearAnchorState();
         documentObject.removeEventListener("keydown", handleDocumentKeyDown, true);
         onOpenStateChange?.(false);
@@ -232,11 +264,13 @@ export function createFastSwitcher(options) {
         if (renderedRows.length === 0) {
             selectedIndex = 0;
             previousSelectedIndex = -1;
+            syncActiveDescendant();
             return;
         }
         const clampedIndex = Math.max(0, Math.min(nextIndex, renderedRows.length - 1));
         selectedIndex = clampedIndex;
         if (previousSelectedIndex === clampedIndex) {
+            syncActiveDescendant();
             return;
         }
         if (previousSelectedIndex >= 0 && previousSelectedIndex < renderedRows.length) {
@@ -253,6 +287,7 @@ export function createFastSwitcher(options) {
             }
         }
         previousSelectedIndex = clampedIndex;
+        syncActiveDescendant();
     };
 
     const setScope = (nextScope) => {
@@ -263,10 +298,7 @@ export function createFastSwitcher(options) {
                 searchInput.value = strippedQuery;
             }
         }
-        workspaceScopeBtn.setAttribute("aria-pressed", String(scope === "workspace"));
-        allScopeBtn.setAttribute("aria-pressed", String(scope === "all"));
-        launchScopeBtn.setAttribute("aria-pressed", String(scope === "launch"));
-        commandsScopeBtn.setAttribute("aria-pressed", String(scope === "commands"));
+        syncScopeButtons();
         selectedIndex = 0;
         renderList();
         if (isOpen) {
@@ -408,6 +440,7 @@ export function createFastSwitcher(options) {
     };
 
     const renderList = () => {
+        syncScopeButtons();
         renderedEntries = buildCandidates();
         if (renderedEntries.length === 0) {
             renderedRows = [];
@@ -422,6 +455,7 @@ export function createFastSwitcher(options) {
                   ? "No open windows in this workspace. Switch to Launch plugin or click a Ribbon icon."
                   : "No matching windows or plugins.";
             listHost.replaceChildren(empty);
+            syncActiveDescendant();
             return;
         }
         selectedIndex = Math.max(0, Math.min(selectedIndex, renderedEntries.length - 1));
@@ -430,6 +464,7 @@ export function createFastSwitcher(options) {
 
         renderedEntries.forEach((entry, index) => {
             const row = documentObject.createElement("div");
+            row.id = `tile-switcher-option-${switcherInstanceId}-${index}`;
             row.className = "tile-switcher-row";
             row.setAttribute("role", "option");
             row.setAttribute("aria-selected", String(index === selectedIndex));
@@ -539,6 +574,7 @@ export function createFastSwitcher(options) {
 
         previousSelectedIndex = selectedIndex;
         listHost.replaceChildren(fragment);
+        syncActiveDescendant();
     };
 
     const unsubscribeStore =
@@ -564,6 +600,7 @@ export function createFastSwitcher(options) {
 
     searchInput.addEventListener("input", () => {
         selectedIndex = 0;
+        syncScopeButtons();
         renderList();
     });
 
@@ -625,6 +662,8 @@ export function createFastSwitcher(options) {
             clearAnchorState();
             const wasOpen = isOpen;
             isOpen = false;
+            searchInput.setAttribute("aria-expanded", "false");
+            searchInput.removeAttribute("aria-activedescendant");
             previousFocusElement = null;
             renderedEntries = [];
             renderedRows = [];
@@ -649,6 +688,7 @@ export function createFastSwitcher(options) {
             }
             isOpen = true;
             backdrop.hidden = false;
+            searchInput.setAttribute("aria-expanded", "true");
             const rawAnchor = openOptions?.anchor ?? null;
             const anchorElement =
                 rawAnchor !== null && typeof rawAnchor.getBoundingClientRect === "function"

@@ -19,7 +19,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use stratomicon_core::MAX_VAULT_BINARY_BYTES;
+use stratomicon_core::{LogLevel, LogSubsystem, MAX_VAULT_BINARY_BYTES};
 use tokio::sync::watch;
 
 use crate::config::LOG_LEVEL_ENV_VAR;
@@ -140,21 +140,48 @@ pub(super) async fn security_middleware(
     request: Request,
     next: Next,
 ) -> Response {
+    let method = request.method().clone();
+    let route_group = classify_http_route_group(request.uri().path());
+
     if let Err(error) = validate_request_host(request.uri(), request.headers()) {
+        let _ = state.core().log_event_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Transport,
+            "server.http.host_denied",
+            None,
+            |fields| {
+                fields.insert("method".to_owned(), method.as_str().to_owned());
+                fields.insert("route".to_owned(), route_group.to_owned());
+                fields.insert("status".to_owned(), "421".to_owned());
+            },
+        );
         return error.into_response();
     }
     let validated_origin = match validate_request_origin(request.headers()) {
         Ok(origin) => origin,
-        Err(error) => return error.into_response(),
+        Err(error) => {
+            let _ = state.core().log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Transport,
+                "server.http.origin_denied",
+                None,
+                |fields| {
+                    fields.insert("method".to_owned(), method.as_str().to_owned());
+                    fields.insert("route".to_owned(), route_group.to_owned());
+                    fields.insert("status".to_owned(), "403".to_owned());
+                },
+            );
+            return error.into_response();
+        }
     };
 
-    if request.method() == Method::OPTIONS {
+    if method == Method::OPTIONS {
         let mut preflight = StatusCode::NO_CONTENT.into_response();
         let headers = preflight.headers_mut();
         apply_loopback_cors_headers(headers, validated_origin.as_deref());
         headers.insert(
             ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, OPTIONS"),
+            HeaderValue::from_static("GET, HEAD, POST, OPTIONS"),
         );
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
@@ -167,16 +194,39 @@ pub(super) async fn security_middleware(
 
     let bearer_token = match extract_single_bearer_token(request.headers()) {
         Ok(token) => token,
-        Err(error) => return build_unauthorized_response(error, validated_origin.as_deref()),
+        Err(error) => {
+            log_auth_denied(&state, &method, route_group, "duplicate_authorization");
+            return build_unauthorized_response(error, validated_origin.as_deref());
+        }
     };
     if state.requires_auth()
         && is_auth_protected_path(request.uri().path())
         && !state.verify_auth_token(bearer_token)
     {
+        let reason = if bearer_token.is_none() {
+            "missing_bearer_token"
+        } else {
+            "invalid_bearer_token"
+        };
+        log_auth_denied(&state, &method, route_group, reason);
         return build_unauthorized_response(ServerError::AuthRequired, validated_origin.as_deref());
     }
 
     let mut response = next.run(request).await;
+    if response.status().is_server_error() {
+        let status_code = response.status().as_u16();
+        let _ = state.core().log_event_lazy(
+            LogLevel::Error,
+            LogSubsystem::Transport,
+            "server.http.server_error",
+            None,
+            |fields| {
+                fields.insert("method".to_owned(), method.as_str().to_owned());
+                fields.insert("route".to_owned(), route_group.to_owned());
+                fields.insert("status".to_owned(), status_code.to_string());
+            },
+        );
+    }
     apply_loopback_cors_headers(response.headers_mut(), validated_origin.as_deref());
     response
 }
@@ -234,6 +284,38 @@ fn classify_body_read_error(error: &axum::Error) -> ServerError {
     }
 }
 
+/// Classifies a request URI path into a static coarse route label without logging private vault
+/// filenames, query parameters, or raw tokens.
+fn classify_http_route_group(path: &str) -> &'static str {
+    if path == "/mcp" {
+        "/mcp"
+    } else if path == "/health" {
+        "/health"
+    } else if path == "/api/events" {
+        "/api/events"
+    } else if path.starts_with("/api/files/raw/") {
+        "/api/files/raw"
+    } else if path.starts_with("/api/files") {
+        "/api/files"
+    } else if path.starts_with("/api/plugins") {
+        "/api/plugins"
+    } else if path.starts_with("/api/entities") {
+        "/api/entities"
+    } else if path.starts_with("/api/vault") || path.starts_with("/api/runtime") {
+        "/api/vault"
+    } else if path.starts_with("/api/settings") || path.starts_with("/api/logs") {
+        "/api/settings"
+    } else if path.starts_with("/api/sync") {
+        "/api/sync"
+    } else if path.starts_with("/api/thumbnails") {
+        "/api/thumbnails"
+    } else if path.starts_with("/api/") {
+        "/api"
+    } else {
+        "/static"
+    }
+}
+
 /// Extracts at most one bearer token from `headers`, rejecting duplicate `Authorization` headers.
 fn extract_single_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, ServerError> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
@@ -249,6 +331,27 @@ fn extract_single_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, Serv
 /// Returns true when the requested URI path requires bearer authentication if configured.
 fn is_auth_protected_path(path: &str) -> bool {
     path == "/mcp" || path == "/api" || path.starts_with("/api/")
+}
+
+/// Records a sanitized `Warn` diagnostic entry when HTTP bearer authentication is denied.
+fn log_auth_denied(
+    state: &ServerState,
+    method: &Method,
+    route_group: &'static str,
+    reason: &'static str,
+) {
+    let _ = state.core().log_event_lazy(
+        LogLevel::Warn,
+        LogSubsystem::Transport,
+        "server.http.auth_denied",
+        None,
+        |fields| {
+            fields.insert("method".to_owned(), method.as_str().to_owned());
+            fields.insert("reason".to_owned(), reason.to_owned());
+            fields.insert("route".to_owned(), route_group.to_owned());
+            fields.insert("status".to_owned(), "401".to_owned());
+        },
+    );
 }
 
 /// Reads at most [`MAX_HTTP_BODY_BYTES`] bytes from `request` under `timeout` and shutdown watch.
@@ -400,5 +503,39 @@ mod tests {
         .await
         .expect_err("shutdown must cancel stalled body read");
         assert!(matches!(error, ServerError::StateUnavailable));
+    }
+
+    #[tokio::test]
+    async fn options_preflight_allows_head_alongside_get_post_and_options() {
+        use axum::routing::get;
+        use axum::Router;
+        use stratomicon_core::RuntimeMode;
+        use tower::ServiceExt;
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let router = Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                security_middleware,
+            ))
+            .with_state(state);
+
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/files/raw/demo.mp4")
+            .header(HOST, "127.0.0.1:3847")
+            .header(ORIGIN, "http://127.0.0.1:3847")
+            .body(Body::empty())
+            .expect("build OPTIONS preflight");
+        let response = router.oneshot(request).await.expect("middleware response");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|value| value.to_str().ok()),
+            Some("GET, HEAD, POST, OPTIONS")
+        );
     }
 }

@@ -459,6 +459,19 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
     viewport.viewHeaderEmptyTitle.textContent = activeFile.relativePath;
     viewport.viewHeaderDocMeta.hidden = true;
     viewport.viewHeaderActions.hidden = true;
+    if (viewport.workspaceActions) {
+        viewport.workspaceActions.hidden = true;
+    }
+    if (viewport.deleteConfirmGroup) {
+        viewport.deleteConfirmGroup.hidden = true;
+    }
+    if (viewport.docMoreButton) {
+        viewport.docMoreButton.hidden = true;
+        viewport.docMoreButton.setAttribute("aria-expanded", "false");
+    }
+    if (viewport.docMorePopover) {
+        viewport.docMorePopover.hidden = true;
+    }
     viewport.moveFileForm.hidden = true;
     syncPaneWordCount(runtime, pane);
 
@@ -771,6 +784,19 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
 
     if (!hasEntity) {
         viewport.moveFileForm.hidden = true;
+        if (viewport.workspaceActions) {
+            viewport.workspaceActions.hidden = true;
+        }
+        if (viewport.deleteConfirmGroup) {
+            viewport.deleteConfirmGroup.hidden = true;
+        }
+        if (viewport.docMoreButton) {
+            viewport.docMoreButton.hidden = true;
+            viewport.docMoreButton.setAttribute("aria-expanded", "false");
+        }
+        if (viewport.docMorePopover) {
+            viewport.docMorePopover.hidden = true;
+        }
         syncPaneWordCount(runtime, pane);
         if (!options.skipShellMetaSync) {
             controllers.navigation.syncWindowShellMeta(pane.paneId);
@@ -787,12 +813,20 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
             effectiveDirective === "template" ? "pill pill-template" : "pill";
         viewport.docPathButton.textContent = detail.relativePath;
         viewport.docPathButton.disabled = !pane.editMode;
+        if (viewport.renameDocButton) {
+            viewport.renameDocButton.disabled = !pane.editMode;
+        }
         viewport.docPathButton.classList.toggle("path-chip-readonly", !pane.editMode);
         viewport.docPathButton.title = pane.editMode
             ? "Move or rename .nom file"
             : detail.relativePath;
         viewport.movePathInput.value = detail.relativePath;
-        viewport.workspaceActions.hidden = false;
+        if (viewport.workspaceActions) {
+            viewport.workspaceActions.hidden = Boolean(viewport.deleteConfirmGroup?.hidden ?? true);
+        }
+        if (viewport.docMoreButton) {
+            viewport.docMoreButton.hidden = false;
+        }
         if (!pane.editMode) {
             viewport.moveFileForm.hidden = true;
         }
@@ -813,10 +847,25 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
         viewport.docKindBadge.className = "pill pill-error";
         viewport.docPathButton.textContent = invalidNom.relativePath;
         viewport.docPathButton.disabled = true;
+        if (viewport.renameDocButton) {
+            viewport.renameDocButton.disabled = true;
+        }
         viewport.docPathButton.classList.add("path-chip-readonly");
         viewport.docPathButton.title = invalidNom.relativePath;
         viewport.moveFileForm.hidden = true;
-        viewport.workspaceActions.hidden = true;
+        if (viewport.workspaceActions) {
+            viewport.workspaceActions.hidden = true;
+        }
+        if (viewport.deleteConfirmGroup) {
+            viewport.deleteConfirmGroup.hidden = true;
+        }
+        if (viewport.docMoreButton) {
+            viewport.docMoreButton.hidden = true;
+            viewport.docMoreButton.setAttribute("aria-expanded", "false");
+        }
+        if (viewport.docMorePopover) {
+            viewport.docMorePopover.hidden = true;
+        }
         if (syncRawText) {
             viewport.rawNomEditor.value = invalidNom.rawNom;
             pane.lastSavedRawSource = invalidNom.rawNom;
@@ -919,6 +968,9 @@ function syncInPlaceDisplayModeChrome(runtime, controllers, pane, viewport, deta
     viewport.displayPane.dataset.mode = pane.editMode ? "edit" : "display";
     viewport.rawPane.dataset.mode = pane.editMode ? "edit" : "display";
     viewport.docPathButton.disabled = !pane.editMode;
+    if (viewport.renameDocButton) {
+        viewport.renameDocButton.disabled = !pane.editMode;
+    }
     viewport.docPathButton.classList.toggle("path-chip-readonly", !pane.editMode);
     viewport.docPathButton.title = pane.editMode
         ? "Move or rename .nom file"

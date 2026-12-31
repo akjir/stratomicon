@@ -1683,9 +1683,15 @@ interface NomHandlerViewContext {
     [key: string]: unknown;
 }
 
+/** Ambient augmentation exposing Core-only desktop `pickFiles` forwarding on `ScopedPluginTransport`. */
+interface ScopedPluginTransport {
+    pickFiles?: (options?: FilePickerOptions) => Promise<string[]>;
+}
+
 /** Frozen context object delivered to a mounted `.nom` `entity_handler` or `block_handler` element. */
 interface NomPluginContext {
     clipboard?: Readonly<Partial<ShellClipboardApi>> | null;
+    files?: Readonly<PluginFilesApi> | null;
     handler: Readonly<EntityHandlerSpec | BlockHandlerSpec>;
     log: Readonly<PluginLogApi>;
     nom: Readonly<NomHandlerViewContext>;
@@ -1730,7 +1736,9 @@ interface MountNomPluginElementOptions {
     handshakeTimeoutMs?: number;
     importModule?: (url: string) => Promise<unknown>;
     isCurrentEpoch?: () => boolean;
+    isModalOpen?: () => boolean;
     isPluginActive?: (pluginId: string) => boolean;
+    onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null;
     onFocusFromSandbox?: () => void;
     onIframeMounted?: (info: {
         frameDocument: Readonly<{
@@ -1963,6 +1971,7 @@ interface MountSandboxedPluginIframeOptions {
     onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null;
     onCustomShellEvent?: (eventName: string, payload: unknown) => void;
     onFocusFromSandbox?: () => void;
+    stateSaveDebounceMs?: number;
     onIframeMounted?: (info: {
         frameDocument: Readonly<{
             csp: string;

@@ -11,13 +11,34 @@ import { createDocumentStore } from "./document_store.js";
 import { DEFAULT_EDITOR_CONFIG } from "./raw_editor_editing.js";
 import { createWorkspaceState } from "./workspace_model.js";
 
+const ALLOWED_DIAGNOSTIC_META_KEYS = new Set([
+    "action",
+    "code",
+    "entityId",
+    "folderPath",
+    "kind",
+    "mode",
+    "newRelativePath",
+    "oldRelativePath",
+    "paneId",
+    "phase",
+    "relativePath",
+    "source",
+    "status",
+    "templateId",
+]);
 const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
 export const DEFAULT_HISTORY_CONFIG = Object.freeze({
     enabled: true,
-    maxAgeDays: 90,
+    maxAgeDays: 30,
     maxEntriesPerDocument: 50,
-    maxTotalBytes: 268_435_456,
+    maxTotalBytes: 64 * 1024 * 1024,
 });
+const DIAGNOSTIC_CONTROL_CHARS_PATTERN = /[\r\n\u0000-\u001f\u007f]+/g;
+const DIAGNOSTIC_SECRET_PATTERN =
+    /\b(?:authorization\s*[:=]\s*\S+(?:\s+\S+)?|bearer\s+\S+|password\s*[:=]\s*\S+|token\s*[:=]\s*\S+)/gi;
+const MAX_DIAGNOSTIC_FIELD_CHARS = 240;
+export const MAX_REMOTE_ENTITY_BLOCKS_CACHE = 64;
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -25,6 +46,30 @@ export const DEFAULT_HISTORY_CONFIG = Object.freeze({
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  * @typedef {import("./workspace_types.js").AppBaseState} AppBaseState
  */
+
+/**
+ * Cancels a timer created via `scheduleRuntimeTimer` using `runtime.globalObject.clearTimeout` when present.
+ * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
+ * @param {ReturnType<typeof setTimeout> | null | undefined} timerId Scheduled timer handle.
+ */
+export function cancelRuntimeTimer(runtime, timerId) {
+    if (timerId === null || timerId === undefined) {
+        return;
+    }
+    if (typeof runtime?.globalObject?.clearTimeout === "function") {
+        runtime.globalObject.clearTimeout(timerId);
+        return;
+    }
+    clearTimeout(timerId);
+}
+
+/**
+ * Clears all cached remote entity block lists used for cross-entity autocomplete lookups.
+ * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
+ */
+export function clearRemoteEntityBlocksCache(runtime) {
+    runtime?.remoteEntityBlocksCache?.clear();
+}
 
 /**
  * Initializes the monomorphic shared runtime object for one `app-base` activation.
@@ -124,6 +169,10 @@ export function createWorkspaceRuntime(context) {
                 // Diagnostic logging is best-effort and must never throw inside state transitions.
             }
         },
+        timers: {
+            clearTimeout: (timerId) => cancelRuntimeTimer(runtime, timerId),
+            setTimeout: (callback, delayMs) => scheduleRuntimeTimer(runtime, callback, delayMs),
+        },
     });
 
     const elements = {
@@ -201,18 +250,23 @@ export function createWorkspaceRuntime(context) {
                 activeEntityId: focusedPane?.activeDetail?.file.entity.id ?? null,
                 entities: state.allEntities,
                 getEntityBlocks: async (entityId) => {
-                    if (remoteEntityBlocksCache.has(entityId)) {
-                        return remoteEntityBlocksCache.get(entityId) ?? [];
+                    const cachedBlocks = getCachedRemoteEntityBlocks(remoteEntityBlocksCache, entityId);
+                    if (cachedBlocks !== null) {
+                        return cachedBlocks;
                     }
                     if (typeof context.transport?.getEntity !== "function") {
                         return [];
                     }
+                    const capturedGeneration = state.vaultGeneration;
                     try {
                         const detail = await context.transport.getEntity(entityId);
+                        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                            return [];
+                        }
                         const blocks = Array.isArray(detail?.file?.entity?.blocks)
                             ? detail.file.entity.blocks
                             : [];
-                        remoteEntityBlocksCache.set(entityId, blocks);
+                        setCachedRemoteEntityBlocks(remoteEntityBlocksCache, entityId, blocks);
                         return blocks;
                     } catch {
                         return [];
@@ -226,7 +280,7 @@ export function createWorkspaceRuntime(context) {
             typeof createStubLinkHandler === "function" ? createStubLinkHandler(target) : null,
     });
 
-    return {
+    const runtime = {
         autoSaveDebounceMs,
         autocomplete,
         bookmarkDialogHandle: null,
@@ -265,10 +319,12 @@ export function createWorkspaceRuntime(context) {
         state,
         stateApi: context.state ?? null,
         templateDialogHandle: null,
+        thumbnails: context.thumbnails ?? null,
         transport: context.transport,
         ui: context.ui ?? null,
         windows,
     };
+    return runtime;
 }
 
 /**
@@ -299,7 +355,7 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     controllers.renderer?.disposeActivePluginHost("all");
     for (const pane of runtime.windows.values()) {
         if (pane.searchTimerId !== null && pane.searchTimerId !== undefined) {
-            clearTimeout(pane.searchTimerId);
+            cancelRuntimeTimer(runtime, pane.searchTimerId);
             pane.searchTimerId = null;
         }
         if (pane.documentUnsubscribe !== null) {
@@ -328,13 +384,160 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     runtime.setCreateStubLinkHandler?.(null);
     runtime.autocomplete.dispose();
     if (runtime.state.searchTimerId !== null && runtime.state.searchTimerId !== undefined) {
-        clearTimeout(runtime.state.searchTimerId);
+        cancelRuntimeTimer(runtime, runtime.state.searchTimerId);
         runtime.state.searchTimerId = null;
     }
     for (const disposeItem of disposers) {
         disposeItem();
     }
     disposers.length = 0;
+}
+
+/**
+ * Evicts a single entity ID from `runtime.remoteEntityBlocksCache`.
+ * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
+ * @param {string | null | undefined} entityId Entity ID whose cached blocks became stale.
+ */
+export function evictRemoteEntityBlocksCache(runtime, entityId) {
+    if (typeof entityId !== "string" || entityId.length === 0) {
+        return;
+    }
+    runtime?.remoteEntityBlocksCache?.delete(entityId);
+}
+
+/**
+ * Reads a cached remote entity block list and promotes the entry to most-recently-used.
+ * @param {Map<string, Array<NomBlock>> | null | undefined} cache Remote blocks LRU map.
+ * @param {string} entityId Target entity ID.
+ * @returns {Array<NomBlock> | null}
+ */
+export function getCachedRemoteEntityBlocks(cache, entityId) {
+    if (!(cache instanceof Map) || typeof entityId !== "string" || entityId.length === 0) {
+        return null;
+    }
+    if (!cache.has(entityId)) {
+        return null;
+    }
+    const blocks = cache.get(entityId) ?? [];
+    cache.delete(entityId);
+    cache.set(entityId, blocks);
+    return blocks;
+}
+
+/**
+ * Emits a bounded, secret-free structured diagnostic entry through `runtime.log`.
+ * Strictly filters metadata keys via an allowlist and never logs raw document body content or secrets.
+ * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
+ * @param {"debug" | "error" | "info" | "warn"} level Log severity level.
+ * @param {string} event Canonical `docs.*` event name.
+ * @param {unknown} [error] Optional caught error whose sanitized code/message is recorded.
+ * @param {Record<string, unknown> | null} [meta] Optional allowlisted non-sensitive metadata fields.
+ */
+export function logDocsDiagnostic(runtime, level, event, error = null, meta = null) {
+    const logger = runtime?.log ?? null;
+    if (!logger || typeof event !== "string" || event.length === 0) {
+        return;
+    }
+    const methodName =
+        level === "error" || level === "warn" || level === "info" || level === "debug"
+            ? level
+            : "warn";
+    const logFn = logger[methodName];
+    if (typeof logFn !== "function") {
+        return;
+    }
+    /** @type {Record<string, unknown>} */
+    const fields = Object.create(null);
+    if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+        for (const [key, value] of Object.entries(meta)) {
+            if (!ALLOWED_DIAGNOSTIC_META_KEYS.has(key)) {
+                continue;
+            }
+            if (typeof value === "string" && value.length > 0) {
+                fields[key] = sanitizeDiagnosticScalar(value);
+            } else if (typeof value === "number" && Number.isFinite(value)) {
+                fields[key] = value;
+            } else if (typeof value === "boolean") {
+                fields[key] = value;
+            }
+        }
+    }
+    const errorCode =
+        error &&
+        typeof error === "object" &&
+        typeof /** @type {{ code?: unknown }} */ (error).code === "string"
+            ? sanitizeDiagnosticScalar(/** @type {{ code: string }} */ (error).code)
+            : "";
+    if (errorCode.length > 0 && fields.code === undefined) {
+        fields.code = errorCode;
+    }
+    const rawReason =
+        error instanceof Error
+            ? error.message
+            : error &&
+                typeof error === "object" &&
+                typeof /** @type {{ message?: unknown }} */ (error).message === "string"
+              ? /** @type {{ message: string }} */ (error).message
+              : typeof error === "string"
+                ? error
+                : "";
+    const reason = sanitizeDiagnosticScalar(rawReason);
+    if (reason.length > 0) {
+        fields.reason = reason;
+    }
+    try {
+        const pending = logFn.call(logger, event, fields, reason.length > 0 ? reason : null);
+        if (pending && typeof pending.catch === "function") {
+            pending.catch(() => {});
+        }
+    } catch {
+        // Diagnostic logging is best-effort and must never interrupt user flows.
+    }
+}
+
+/**
+ * Schedules a timeout using `runtime.globalObject.setTimeout` when provided, falling back to `globalThis.setTimeout`.
+ * @param {AppBaseRuntime | null | undefined} runtime Shared workspace runtime.
+ * @param {() => void} callback Timer callback.
+ * @param {number} delayMs Delay in milliseconds.
+ * @returns {ReturnType<typeof setTimeout>}
+ */
+export function scheduleRuntimeTimer(runtime, callback, delayMs) {
+    if (typeof runtime?.globalObject?.setTimeout === "function") {
+        return runtime.globalObject.setTimeout(callback, delayMs);
+    }
+    return setTimeout(callback, delayMs);
+}
+
+/**
+ * Inserts or updates a remote entity block list in the bounded LRU cache (`MAX_REMOTE_ENTITY_BLOCKS_CACHE`).
+ * @param {Map<string, Array<NomBlock>> | null | undefined} cache Remote blocks LRU map.
+ * @param {string} entityId Target entity ID.
+ * @param {Array<NomBlock>} blocks Entity block list.
+ * @param {number} [maxEntries] Optional capacity override (defaults to `MAX_REMOTE_ENTITY_BLOCKS_CACHE`).
+ */
+export function setCachedRemoteEntityBlocks(
+    cache,
+    entityId,
+    blocks,
+    maxEntries = MAX_REMOTE_ENTITY_BLOCKS_CACHE
+) {
+    if (!(cache instanceof Map) || typeof entityId !== "string" || entityId.length === 0) {
+        return;
+    }
+    const capacity =
+        Number.isSafeInteger(maxEntries) && maxEntries > 0
+            ? maxEntries
+            : MAX_REMOTE_ENTITY_BLOCKS_CACHE;
+    cache.delete(entityId);
+    cache.set(entityId, Array.isArray(blocks) ? blocks : []);
+    while (cache.size > capacity) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) {
+            break;
+        }
+        cache.delete(oldestKey);
+    }
 }
 
 /**
@@ -352,4 +555,20 @@ function isNodeWithinElement(container, targetNode) {
         (typeof container.contains === "function" &&
             container.contains(/** @type {Node} */ (targetNode)))
     );
+}
+
+/**
+ * Strips control characters, redacts accidental credential fragments, and bounds diagnostic strings.
+ * @param {string} rawValue Candidate diagnostic string.
+ * @returns {string}
+ */
+function sanitizeDiagnosticScalar(rawValue) {
+    const flattened = String(rawValue ?? "")
+        .replace(DIAGNOSTIC_CONTROL_CHARS_PATTERN, " ")
+        .replace(DIAGNOSTIC_SECRET_PATTERN, "[redacted]")
+        .trim();
+    if (flattened.length <= MAX_DIAGNOSTIC_FIELD_CHARS) {
+        return flattened;
+    }
+    return `${flattened.slice(0, MAX_DIAGNOSTIC_FIELD_CHARS - 3).trimEnd()}...`;
 }

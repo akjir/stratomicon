@@ -9,16 +9,27 @@
 //! webdav_remote}` modules (never `sync::engine`, `sync::orchestrator`, or `sync::mod`) to keep
 //! `stratomicon-core`'s internal module DAG strictly acyclic.
 
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
+
+use stratomicon_library::NomUtcTimestamp;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, MutationSource};
+use crate::fs_util::{ensure_dir_not_symlinked, is_symlink_or_reparse_point};
 use crate::logging::LogLevel;
 use crate::services::EventLogSink;
 use crate::settings::{SettingsScope, WEBDAV_SYNC_CONFIG_KEYS};
 use crate::sync::conflict::SyncStatusSnapshot;
-use crate::sync::credentials::{SecretString, WebDavAuth};
+use crate::sync::credentials::{
+    CredentialStorageStatus, SecretString, SyncCredentialProvider, WebDavAuth,
+};
 use crate::sync::error::SyncError;
 use crate::sync::webdav_config::{
     normalize_webdav_base_path, sanitize_webdav_error_text, validate_sync_interval,
@@ -27,6 +38,207 @@ use crate::sync::webdav_config::{
     WebDavConnectionTestResult, WebDavSyncConfigSnapshot,
 };
 use crate::sync::webdav_remote::{WebDavRemote, WebDavRetryDiagnostic};
+
+/// Prepared off-lock read handle for resolving `WebDAV` credential availability and storage
+/// status without holding the global [`CoreApi`] mutex.
+pub struct PreparedWebDavConfigRead {
+    config: WebDavConfig,
+    sync_credentials: Arc<dyn SyncCredentialProvider>,
+    vault_key: String,
+}
+
+impl PreparedWebDavConfigRead {
+    /// Probes `WebDAV` credential availability and backend metadata off the core mutex and
+    /// returns the sanitized [`WebDavSyncConfigSnapshot`].
+    #[must_use]
+    pub fn execute_off_lock(self) -> WebDavSyncConfigSnapshot {
+        let configured = !self.config.endpoint_url.trim().is_empty();
+        let has_credentials = self
+            .sync_credentials
+            .has_credentials_with_probe(&self.vault_key, configured)
+            .unwrap_or(false);
+        let credential_storage = self.sync_credentials.storage_status(&self.vault_key);
+        build_webdav_sync_config_snapshot(self.config, has_credentials, credential_storage)
+    }
+}
+
+impl Debug for PreparedWebDavConfigRead {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("PreparedWebDavConfigRead")
+            .field("configured", &!self.config.endpoint_url.trim().is_empty())
+            .field("vault_key", &self.vault_key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Prepared off-lock `WebDAV` connection test handle carrying validated endpoint settings and
+/// credential provider access so OS keyring resolution executes outside the [`CoreApi`] mutex.
+pub struct PreparedWebDavConnectionTest {
+    can_reuse_saved_credentials: bool,
+    effective_config: WebDavConfig,
+    explicit_auth: Option<WebDavAuth>,
+    sync_credentials: Arc<dyn SyncCredentialProvider>,
+    vault_epoch: u64,
+    vault_key: String,
+}
+
+impl PreparedWebDavConnectionTest {
+    /// Resolves any saved credentials from the OS keyring off-lock and builds a validated
+    /// [`WebDavRemote`] client ready for final registration on [`CoreApi`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when resolving saved credentials or constructing [`WebDavRemote`] fails.
+    pub fn execute_off_lock(self) -> Result<ResolvedWebDavConnectionTest, CoreError> {
+        let (auth, fallback_storage) = match self.explicit_auth {
+            Some(candidate) => (candidate, None),
+            None if self.can_reuse_saved_credentials => {
+                let resolved = self
+                    .sync_credentials
+                    .resolve(&self.vault_key, self.effective_config.username.as_deref())
+                    .map_err(SyncError::into_core_error)?
+                    .unwrap_or(WebDavAuth::None);
+                let storage = self.sync_credentials.storage_status(&self.vault_key);
+                (resolved, Some(storage))
+            }
+            None => (WebDavAuth::None, None),
+        };
+        let redaction_tokens = auth.redaction_tokens();
+        let remote = WebDavRemote::new(self.effective_config, auth)
+            .map_err(|error| SyncError::Remote(error).into_core_error())?;
+        Ok(ResolvedWebDavConnectionTest {
+            fallback_storage,
+            redaction_tokens,
+            remote,
+            vault_epoch: self.vault_epoch,
+        })
+    }
+}
+
+impl Debug for PreparedWebDavConnectionTest {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("PreparedWebDavConnectionTest")
+            .field(
+                "can_reuse_saved_credentials",
+                &self.can_reuse_saved_credentials,
+            )
+            .field("has_explicit_auth", &self.explicit_auth.is_some())
+            .field("vault_epoch", &self.vault_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Prepared off-lock `WebDAV` credential update handle holding an exclusive RAII configure lease
+/// so slow OS keyring writes/clears execute without holding the global [`CoreApi`] mutex while
+/// blocking concurrent syncs, connection probes, or conflicting config updates.
+pub struct PreparedWebDavSyncConfigure {
+    action: WebDavCredentialAction,
+    generation: u64,
+    lease: WebDavConfigureLease,
+    now: NomUtcTimestamp,
+    sync_credentials: Arc<dyn SyncCredentialProvider>,
+    validated_config: WebDavConfig,
+    vault_epoch: u64,
+    vault_key: String,
+}
+
+impl PreparedWebDavSyncConfigure {
+    /// Executes the pending OS keyring credential mutation and post-update availability probe
+    /// off the [`CoreApi`] mutex while transferring the RAII configure lease to the outcome.
+    #[must_use]
+    pub fn execute_off_lock(self) -> WebDavSyncConfigureOutcome {
+        let credential_result = match self.action {
+            WebDavCredentialAction::Clear => {
+                self.sync_credentials.clear(&self.vault_key).map(|_| ())
+            }
+            WebDavCredentialAction::None => Ok(()),
+            WebDavCredentialAction::Store(auth) => {
+                self.sync_credentials.store(&self.vault_key, auth)
+            }
+        };
+        let snapshot = if credential_result.is_ok() {
+            let configured = !self.validated_config.endpoint_url.trim().is_empty();
+            let has_credentials = self
+                .sync_credentials
+                .has_credentials_with_probe(&self.vault_key, configured)
+                .unwrap_or(false);
+            let credential_storage = self.sync_credentials.storage_status(&self.vault_key);
+            Some(build_webdav_sync_config_snapshot(
+                self.validated_config.clone(),
+                has_credentials,
+                credential_storage,
+            ))
+        } else {
+            None
+        };
+        WebDavSyncConfigureOutcome {
+            credential_result,
+            generation: self.generation,
+            lease: self.lease,
+            now: self.now,
+            snapshot,
+            validated_config: self.validated_config,
+            vault_epoch: self.vault_epoch,
+        }
+    }
+}
+
+impl Debug for PreparedWebDavSyncConfigure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("PreparedWebDavSyncConfigure")
+            .field("action", &self.action)
+            .field("generation", &self.generation)
+            .field("vault_epoch", &self.vault_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Off-lock resolved connection test bundle ready to register redaction tokens and diagnostics on
+/// [`CoreApi`] after re-verifying `vault_epoch`.
+pub struct ResolvedWebDavConnectionTest {
+    fallback_storage: Option<CredentialStorageStatus>,
+    redaction_tokens: Vec<String>,
+    remote: WebDavRemote,
+    vault_epoch: u64,
+}
+
+impl Debug for ResolvedWebDavConnectionTest {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("ResolvedWebDavConnectionTest")
+            .field("redaction_token_count", &self.redaction_tokens.len())
+            .field("remote", &self.remote)
+            .field("vault_epoch", &self.vault_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Off-lock outcome of a `WebDAV` credential mutation ready to persist validated settings under
+/// [`CoreApi::finish_configure_webdav_sync`] while holding the RAII configure lease until commit
+/// or drop.
+pub struct WebDavSyncConfigureOutcome {
+    credential_result: Result<(), SyncError>,
+    generation: u64,
+    lease: WebDavConfigureLease,
+    now: NomUtcTimestamp,
+    snapshot: Option<WebDavSyncConfigSnapshot>,
+    validated_config: WebDavConfig,
+    vault_epoch: u64,
+}
+
+impl Debug for WebDavSyncConfigureOutcome {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("WebDavSyncConfigureOutcome")
+            .field("credential_ok", &self.credential_result.is_ok())
+            .field("generation", &self.generation)
+            .field("vault_epoch", &self.vault_epoch)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Summary metrics forwarded from `sync::orchestrator` to emit [`CoreEvent::SyncCompleted`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +255,47 @@ pub(crate) struct SyncCompletedNotice {
     pub(crate) pushed_count: usize,
 }
 
+/// RAII lease ensuring an in-flight off-lock `WebDAV` configuration update blocks concurrent
+/// configures, sync runs, and connection probes and automatically releases on drop.
+struct WebDavConfigureLease {
+    active: Arc<AtomicBool>,
+}
+
+impl WebDavConfigureLease {
+    /// Attempts to acquire the exclusive in-flight `WebDAV` configure lease.
+    fn try_acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for WebDavConfigureLease {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+/// Deferred credential mutation executed off-lock during `WebDAV` configuration updates.
+enum WebDavCredentialAction {
+    Clear,
+    None,
+    Store(WebDavAuth),
+}
+
+impl Debug for WebDavCredentialAction {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Clear => formatter.write_str("Clear"),
+            Self::None => formatter.write_str("None"),
+            Self::Store(_) => formatter.write_str("Store([REDACTED])"),
+        }
+    }
+}
+
 impl CoreApi {
     /// Updates vault-local `WebDAV` sync settings in `vault_local` `config.nom` and stores or
     /// clears credentials strictly inside the runtime [`crate::SyncCredentialProvider`] (never in
@@ -57,7 +310,142 @@ impl CoreApi {
         &mut self,
         request: &ConfigureWebDavSyncRequest,
     ) -> Result<WebDavSyncConfigSnapshot, CoreError> {
+        let prepared = self.prepare_configure_webdav_sync(request)?;
+        let outcome = prepared.execute_off_lock();
+        self.finish_configure_webdav_sync(outcome)
+    }
+
+    /// Commits a `WebDAV` configuration update whose OS keyring mutation completed off-lock,
+    /// re-checking `vault_epoch`, configuration generation, and credential success before
+    /// persisting the validated settings to disk and releasing the RAII configure lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] when the vault closed, switched, or observed an
+    /// intervening origin change mid-update, or the underlying credential/persistence [`CoreError`].
+    pub fn finish_configure_webdav_sync(
+        &mut self,
+        outcome: WebDavSyncConfigureOutcome,
+    ) -> Result<WebDavSyncConfigSnapshot, CoreError> {
+        let WebDavSyncConfigureOutcome {
+            credential_result,
+            generation,
+            lease: _lease,
+            now,
+            snapshot,
+            validated_config,
+            vault_epoch: expected_vault_epoch,
+        } = outcome;
+        let vault_epoch = self.vault_session.vault_epoch();
+        if vault_epoch != expected_vault_epoch || self.webdav_config_generation != generation {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        if let Err(sync_error) = credential_result {
+            return Err(sync_error.into_core_error());
+        }
+        let Some(snapshot) = snapshot else {
+            return Err(CoreError::SyncConfigInvalid {
+                detail: "WebDAV configuration outcome snapshot was unavailable.".to_owned(),
+            });
+        };
+
+        let written_bucket = self
+            .settings
+            .persist_webdav_sync_config_quiet(&validated_config, now)?;
+
+        let active_source = self.active_source;
+        {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                active_source,
+            );
+            sink.emit(CoreEvent::SettingsChanged {
+                bucket: written_bucket,
+                keys: WEBDAV_SYNC_CONFIG_KEYS
+                    .iter()
+                    .map(|key| (*key).to_owned())
+                    .collect(),
+                scope: SettingsScope::Global("sync".to_owned()),
+            });
+        }
+
+        self.log_credential_fallback_if_active(&snapshot.credential_storage, "configure");
+        self.record_sync_log_lazy(LogLevel::Info, "sync.webdav.configured", None, |fields| {
+            fields.insert("configured".to_owned(), snapshot.configured.to_string());
+            fields.insert(
+                "credential_backend".to_owned(),
+                snapshot.credential_storage.backend.as_str().to_owned(),
+            );
+            fields.insert(
+                "credential_fallback".to_owned(),
+                snapshot.credential_storage.fallback_active.to_string(),
+            );
+            fields.insert("enabled".to_owned(), snapshot.enabled.to_string());
+            fields.insert(
+                "has_credentials".to_owned(),
+                snapshot.has_credentials.to_string(),
+            );
+            fields.insert(
+                "sync_mode".to_owned(),
+                snapshot.sync_mode.as_str().to_owned(),
+            );
+            fields.insert(
+                "sync_interval_seconds".to_owned(),
+                snapshot.sync_interval_seconds.to_string(),
+            );
+        });
+        Ok(snapshot)
+    }
+
+    /// Finalizes an off-lock `WebDAV` connection test preparation after re-verifying `vault_epoch`,
+    /// registering secret redaction tokens and logging any OS keyring fallback warning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] when the open vault changed while resolving credentials.
+    pub fn finish_webdav_connection_test_prepare(
+        &mut self,
+        resolved: ResolvedWebDavConnectionTest,
+    ) -> Result<WebDavRemote, CoreError> {
+        if self.vault_session.vault_epoch() != resolved.vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        if let Some(ref storage) = resolved.fallback_storage {
+            self.log_credential_fallback_if_active(storage, "connection_test");
+        }
+        self.register_sync_redaction_tokens(&resolved.redaction_tokens);
+        Ok(resolved.remote)
+    }
+
+    /// Returns the sanitized vault-local `WebDAV` sync configuration (never exposing secrets).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open.
+    pub fn get_webdav_sync_config(&self) -> Result<WebDavSyncConfigSnapshot, CoreError> {
+        self.prepare_get_webdav_sync_config()
+            .map(PreparedWebDavConfigRead::execute_off_lock)
+    }
+
+    /// Validates `request`, preflights settings writability, acquires an exclusive RAII configure
+    /// lease, registers secret redaction tokens, and returns an off-lock credential update handle
+    /// without mutating live `WebDAV` settings until [`Self::finish_configure_webdav_sync`] commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`], [`CoreError::SyncInProgress`],
+    /// [`CoreError::SyncConfigInvalid`], or settings preflight errors.
+    pub fn prepare_configure_webdav_sync(
+        &mut self,
+        request: &ConfigureWebDavSyncRequest,
+    ) -> Result<PreparedWebDavSyncConfigure, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
+        if self.sync_in_progress || self.is_webdav_configure_in_progress() {
+            return Err(CoreError::SyncInProgress);
+        }
+        let vault_epoch = self.vault_session.vault_epoch();
         let previous_config = self.settings.webdav_sync_config();
 
         let trimmed_url = request.url.trim();
@@ -101,6 +489,15 @@ impl CoreApi {
         let should_clear_credentials = request.clear_credentials
             || (new_auth.is_none() && (trimmed_url.is_empty() || origin_changed));
 
+        // Verify the target settings.json path is writable without mutating live settings before
+        // off-lock credential clearing/storing succeeds.
+        self.preflight_webdav_settings_writable()?;
+
+        let lease = WebDavConfigureLease::try_acquire(&self.webdav_config_in_progress)
+            .ok_or(CoreError::SyncInProgress)?;
+        self.webdav_config_generation = self.webdav_config_generation.wrapping_add(1);
+        let generation = self.webdav_config_generation;
+
         if let Some(ref auth) = new_auth {
             self.register_sync_redaction_tokens(&auth.redaction_tokens());
         }
@@ -116,100 +513,40 @@ impl CoreApi {
             ..WebDavConfig::default()
         };
 
-        // Persist settings FIRST so persistence failures never wipe or desynchronize stored
-        // runtime credentials. Roll back settings if updating credentials subsequently fails.
         let now = self.now_utc();
-        let written_bucket = self
-            .settings
-            .persist_webdav_sync_config_quiet(&validated_config, now)?;
-
-        let credential_update = if should_clear_credentials {
-            self.sync_credentials.clear(&vault_key).map(|_| ())
+        let action = if should_clear_credentials {
+            WebDavCredentialAction::Clear
         } else if let Some(auth) = new_auth {
-            self.sync_credentials.store(&vault_key, auth)
+            WebDavCredentialAction::Store(auth)
         } else {
-            Ok(())
+            WebDavCredentialAction::None
         };
-        if let Err(sync_error) = credential_update {
-            let _ = self
-                .settings
-                .persist_webdav_sync_config_quiet(&previous_config, now);
-            return Err(sync_error.into_core_error());
-        }
 
-        let vault_epoch = self.vault_session.vault_epoch();
-        let active_source = self.active_source;
-        {
-            let mut sink = EventLogSink::new(
-                &mut self.events,
-                self.logging.store_mut(),
-                vault_epoch,
-                active_source,
-            );
-            sink.emit(CoreEvent::SettingsChanged {
-                bucket: written_bucket,
-                keys: WEBDAV_SYNC_CONFIG_KEYS
-                    .iter()
-                    .map(|key| (*key).to_owned())
-                    .collect(),
-                scope: SettingsScope::Global("sync".to_owned()),
-            });
-        }
-
-        let snapshot = self.get_webdav_sync_config()?;
-        self.log_credential_fallback_if_active(&snapshot.credential_storage, "configure");
-        self.record_sync_log_lazy(LogLevel::Info, "sync.webdav.configured", None, |fields| {
-            fields.insert("configured".to_owned(), snapshot.configured.to_string());
-            fields.insert(
-                "credential_backend".to_owned(),
-                snapshot.credential_storage.backend.as_str().to_owned(),
-            );
-            fields.insert(
-                "credential_fallback".to_owned(),
-                snapshot.credential_storage.fallback_active.to_string(),
-            );
-            fields.insert("enabled".to_owned(), snapshot.enabled.to_string());
-            fields.insert(
-                "has_credentials".to_owned(),
-                snapshot.has_credentials.to_string(),
-            );
-            fields.insert(
-                "sync_mode".to_owned(),
-                snapshot.sync_mode.as_str().to_owned(),
-            );
-            fields.insert(
-                "sync_interval_seconds".to_owned(),
-                snapshot.sync_interval_seconds.to_string(),
-            );
-        });
-        Ok(snapshot)
+        Ok(PreparedWebDavSyncConfigure {
+            action,
+            generation,
+            lease,
+            now,
+            sync_credentials: Arc::clone(&self.sync_credentials),
+            validated_config,
+            vault_epoch,
+            vault_key,
+        })
     }
 
-    /// Returns the sanitized vault-local `WebDAV` sync configuration (never exposing secrets).
+    /// Captures vault-local `WebDAV` settings and a cloned credential provider handle so
+    /// transport bridges can probe OS keyring availability completely off the core mutex.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::VaultNotOpen`] when no vault is open.
-    pub fn get_webdav_sync_config(&self) -> Result<WebDavSyncConfigSnapshot, CoreError> {
+    pub fn prepare_get_webdav_sync_config(&self) -> Result<PreparedWebDavConfigRead, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
         let config = self.settings.webdav_sync_config();
-        let configured = !config.endpoint_url.trim().is_empty();
-        let has_credentials = self
-            .sync_credentials
-            .has_credentials_with_probe(&vault_key, configured)
-            .unwrap_or(false);
-        let credential_storage = self.sync_credentials.storage_status(&vault_key);
-        Ok(WebDavSyncConfigSnapshot {
-            allow_insecure_local_http: config.allow_insecure_local_http,
-            base_path: config.base_path,
-            configured,
-            credential_storage,
-            enabled: config.enabled,
-            has_credentials,
-            sync_interval_seconds: config.sync_interval_seconds,
-            sync_mode: config.sync_mode,
-            url: config.endpoint_url,
-            username: config.username.unwrap_or_default(),
+        Ok(PreparedWebDavConfigRead {
+            config,
+            sync_credentials: Arc::clone(&self.sync_credentials),
+            vault_key,
         })
     }
 
@@ -225,7 +562,27 @@ impl CoreApi {
         &mut self,
         request: &TestWebDavConnectionRequest,
     ) -> Result<WebDavRemote, CoreError> {
+        let prepared = self.prepare_webdav_connection_test_off_lock(request)?;
+        let resolved = prepared.execute_off_lock()?;
+        self.finish_webdav_connection_test_prepare(resolved)
+    }
+
+    /// Captures validated `WebDAV` connection probe settings and credential provider access so
+    /// OS keyring resolution and [`WebDavRemote`] construction execute off the core mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`], [`CoreError::SyncNotConfigured`], or
+    /// [`CoreError::SyncConfigInvalid`] before touching the OS keyring or network.
+    pub fn prepare_webdav_connection_test_off_lock(
+        &self,
+        request: &TestWebDavConnectionRequest,
+    ) -> Result<PreparedWebDavConnectionTest, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
+        if self.is_webdav_configure_in_progress() {
+            return Err(CoreError::SyncInProgress);
+        }
+        let vault_epoch = self.vault_session.vault_epoch();
         let saved = self.settings.webdav_sync_config();
 
         let effective_url = request
@@ -271,21 +628,6 @@ impl CoreApi {
                 &effective_url,
                 effective_allow_insecure,
             );
-        let auth = match explicit_auth {
-            Some(candidate) => candidate,
-            None if can_reuse_saved_credentials => {
-                let resolved = self
-                    .sync_credentials
-                    .resolve(&vault_key, effective_username.as_deref())
-                    .map_err(SyncError::into_core_error)?
-                    .unwrap_or(WebDavAuth::None);
-                let storage = self.sync_credentials.storage_status(&vault_key);
-                self.log_credential_fallback_if_active(&storage, "connection_test");
-                resolved
-            }
-            None => WebDavAuth::None,
-        };
-        self.register_sync_redaction_tokens(&auth.redaction_tokens());
 
         let effective_config = WebDavConfig {
             allow_insecure_local_http: effective_allow_insecure,
@@ -294,8 +636,14 @@ impl CoreApi {
             username: effective_username,
             ..saved
         };
-        WebDavRemote::new(effective_config, auth)
-            .map_err(|error| SyncError::Remote(error).into_core_error())
+        Ok(PreparedWebDavConnectionTest {
+            can_reuse_saved_credentials,
+            effective_config,
+            explicit_auth,
+            sync_credentials: Arc::clone(&self.sync_credentials),
+            vault_epoch,
+            vault_key,
+        })
     }
 
     /// Executes a non-mutating `WebDAV` connectivity, TLS, and authentication probe against either
@@ -353,7 +701,7 @@ impl CoreApi {
     /// rejecting concurrent re-entry.
     pub(crate) fn begin_sync_run(&mut self, trigger: &str) -> Result<u64, CoreError> {
         let _ = self.vault_session.open_vault_ref()?;
-        if self.sync_in_progress {
+        if self.sync_in_progress || self.is_webdav_configure_in_progress() {
             return Err(CoreError::SyncInProgress);
         }
         self.sync_run_seq = self.sync_run_seq.wrapping_add(1);
@@ -386,6 +734,9 @@ impl CoreApi {
     /// redaction tokens with [`crate::logging::LogStore`].
     pub(crate) fn build_configured_webdav_remote(&mut self) -> Result<WebDavRemote, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
+        if self.is_webdav_configure_in_progress() {
+            return Err(CoreError::SyncInProgress);
+        }
         let config = self.settings.webdav_sync_config();
         if !config.enabled || config.endpoint_url.trim().is_empty() {
             return Err(CoreError::SyncNotConfigured);
@@ -432,6 +783,7 @@ impl CoreApi {
                 next_config.allow_insecure_local_http,
             );
         if origin_changed {
+            self.webdav_config_generation = self.webdav_config_generation.wrapping_add(1);
             let mut purged_any = false;
             match self.sync_credentials.clear(&previous_key) {
                 Ok(cleared) => {
@@ -511,6 +863,12 @@ impl CoreApi {
         Ok(status)
     }
 
+    /// Returns `true` when an off-lock `WebDAV` configuration update holds the active lease.
+    #[must_use]
+    fn is_webdav_configure_in_progress(&self) -> bool {
+        self.webdav_config_in_progress.load(Ordering::Acquire)
+    }
+
     /// Emits a sanitized warning log entry when OS keyring storage degraded to RAM session fallback.
     fn log_credential_fallback_if_active(
         &mut self,
@@ -530,6 +888,34 @@ impl CoreApi {
                 fields.insert("persistent".to_owned(), status.persistent.to_string());
             },
         );
+    }
+
+    /// Read-only preflight verifying the target `settings.json` file and parent directory are not
+    /// blocked by a symlink, reparse point, or directory before mutating runtime credentials.
+    fn preflight_webdav_settings_writable(&self) -> Result<(), CoreError> {
+        let target_path = match self.settings.vault_local_id() {
+            Some(vault_id) => self.settings.resolve_vault_local_settings_path(vault_id),
+            None => self.settings.device_path().map(Path::to_path_buf),
+        };
+        let Some(path) = target_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            ensure_dir_not_symlinked(
+                parent,
+                "Settings parent directory must not be a symbolic link.",
+            )?;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                    return Err(CoreError::InvalidVaultPathSegment);
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(CoreError::Io(error)),
+        }
     }
 
     /// Finalizes a failed sync run, persists the sanitized last error, logs it, and emits
@@ -689,6 +1075,27 @@ impl CoreApi {
         for token in tokens {
             store.register_secret(token);
         }
+    }
+}
+
+/// Projects a validated [`WebDavConfig`] and off-lock credential probe into a sanitized snapshot.
+fn build_webdav_sync_config_snapshot(
+    config: WebDavConfig,
+    has_credentials: bool,
+    credential_storage: CredentialStorageStatus,
+) -> WebDavSyncConfigSnapshot {
+    let configured = !config.endpoint_url.trim().is_empty();
+    WebDavSyncConfigSnapshot {
+        allow_insecure_local_http: config.allow_insecure_local_http,
+        base_path: config.base_path,
+        configured,
+        credential_storage,
+        enabled: config.enabled,
+        has_credentials,
+        sync_interval_seconds: config.sync_interval_seconds,
+        sync_mode: config.sync_mode,
+        url: config.endpoint_url,
+        username: config.username.unwrap_or_default(),
     }
 }
 
@@ -913,6 +1320,336 @@ mod tests {
             .build_configured_webdav_remote()
             .expect("build remote after settings_set");
         assert_eq!(remote_after_config_change.redaction_tokens(), empty_tokens);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn off_lock_webdav_prepare_finish_rejects_stale_vault_epoch_and_redacts_debug() {
+        let root = unique_temp_dir("off-lock-stale-epoch");
+        let vault_a = root.join("vault-a");
+        let vault_b = root.join("vault-b");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&vault_a).expect("create vault-a");
+        fs::create_dir_all(&vault_b).expect("create vault-b");
+        fs::create_dir_all(&app_dir).expect("create app");
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings");
+        let _ = core
+            .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
+            .expect("open vault-a");
+
+        let secret = "SuperSecretOffLockToken!42";
+        let prepared_test = core
+            .prepare_webdav_connection_test_off_lock(&TestWebDavConnectionRequest {
+                allow_insecure_local_http: Some(false),
+                base_path: Some("vault".to_owned()),
+                bearer_token: Some(secret.to_owned()),
+                password: None,
+                url: Some("https://cloud.example/dav".to_owned()),
+                username: None,
+            })
+            .expect("prepare connection test");
+        assert!(
+            !format!("{prepared_test:?}").contains(secret),
+            "PreparedWebDavConnectionTest Debug must redact credentials"
+        );
+        let resolved_test = prepared_test
+            .execute_off_lock()
+            .expect("resolve connection test off-lock");
+        assert!(
+            !format!("{resolved_test:?}").contains(secret),
+            "ResolvedWebDavConnectionTest Debug must redact credentials"
+        );
+
+        let prepared_cfg = core
+            .prepare_configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: "vault".to_owned(),
+                bearer_token: Some(secret.to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://cloud.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("prepare configure");
+        assert!(
+            !format!("{prepared_cfg:?}").contains(secret),
+            "PreparedWebDavSyncConfigure Debug must redact credentials"
+        );
+        let cfg_outcome = prepared_cfg.execute_off_lock();
+        assert!(!format!("{cfg_outcome:?}").contains(secret));
+
+        // Switch vaults before commit -> both finish calls must fail closed with StaleVaultEpoch.
+        let _ = core
+            .open_vault(vault_b.to_str().expect("utf8 vault-b"), false)
+            .expect("switch to vault-b");
+        assert!(matches!(
+            core.finish_configure_webdav_sync(cfg_outcome),
+            Err(CoreError::StaleVaultEpoch)
+        ));
+        assert!(matches!(
+            core.finish_webdav_connection_test_prepare(resolved_test),
+            Err(CoreError::StaleVaultEpoch)
+        ));
+        assert!(
+            !core
+                .get_webdav_sync_config()
+                .expect("vault-b config")
+                .configured,
+            "stale finish must not leak config into vault-b"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_flight_webdav_configure_rejects_concurrent_ops_and_releases_lease_on_drop() {
+        let root = unique_temp_dir("off-lock-configure-lease");
+        let vault_dir = root.join("vault");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&vault_dir).expect("create vault");
+        fs::create_dir_all(&app_dir).expect("create app");
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: "origin-a".to_owned(),
+                bearer_token: Some("origin-a-secret".to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://origin-a.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("initial configure");
+
+        let switch_request = ConfigureWebDavSyncRequest {
+            allow_insecure_local_http: false,
+            base_path: "origin-b".to_owned(),
+            bearer_token: None,
+            clear_credentials: false,
+            enabled: true,
+            password: None,
+            sync_interval_seconds: 120,
+            sync_mode: WebDavSyncMode::Interval,
+            url: "https://origin-b.example/dav".to_owned(),
+            username: String::new(),
+        };
+        let test_request = TestWebDavConnectionRequest {
+            allow_insecure_local_http: None,
+            base_path: None,
+            bearer_token: None,
+            password: None,
+            url: None,
+            username: None,
+        };
+
+        // Hold prepared handle without executing off-lock -> live settings stay on origin-a,
+        // and concurrent configure / connection test / sync run all reject with SyncInProgress.
+        let prepared = core
+            .prepare_configure_webdav_sync(&switch_request)
+            .expect("prepare origin switch");
+        assert_eq!(
+            core.get_webdav_sync_config()
+                .expect("live config during prepare")
+                .url,
+            "https://origin-a.example/dav",
+            "prepare must not mutate live endpoint_url before off-lock credential work completes"
+        );
+        assert!(matches!(
+            core.prepare_webdav_connection_test_off_lock(&test_request),
+            Err(CoreError::SyncInProgress)
+        ));
+        assert!(matches!(
+            core.prepare_configure_webdav_sync(&switch_request),
+            Err(CoreError::SyncInProgress)
+        ));
+        assert!(matches!(
+            core.prepare_sync_run("manual"),
+            Err(CoreError::SyncInProgress)
+        ));
+
+        // Dropping PreparedWebDavSyncConfigure releases the RAII lease automatically.
+        drop(prepared);
+        assert!(
+            core.prepare_webdav_connection_test_off_lock(&test_request)
+                .is_ok(),
+            "dropping PreparedWebDavSyncConfigure must release the configure lease"
+        );
+
+        // Execute off-lock and hold WebDavSyncConfigureOutcome -> still blocks concurrent ops,
+        // and dropping outcome without calling finish releases the lease cleanly.
+        let prepared_again = core
+            .prepare_configure_webdav_sync(&switch_request)
+            .expect("prepare second origin switch");
+        let outcome = prepared_again.execute_off_lock();
+        assert!(matches!(
+            core.prepare_webdav_connection_test_off_lock(&test_request),
+            Err(CoreError::SyncInProgress)
+        ));
+        assert!(matches!(
+            core.prepare_sync_run("manual"),
+            Err(CoreError::SyncInProgress)
+        ));
+        drop(outcome);
+        assert!(
+            core.prepare_webdav_connection_test_off_lock(&test_request)
+                .is_ok(),
+            "dropping WebDavSyncConfigureOutcome must release the configure lease"
+        );
+        assert_eq!(
+            core.get_webdav_sync_config()
+                .expect("config after abandoned configure")
+                .url,
+            "https://origin-a.example/dav"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_credential_write_and_stale_vault_epoch_leave_prior_settings_untouched() {
+        struct AlwaysFailWriteProvider;
+
+        impl SyncCredentialProvider for AlwaysFailWriteProvider {
+            fn clear(&self, _vault_key: &str) -> Result<bool, SyncError> {
+                Err(SyncError::Io(std::io::Error::other(
+                    "simulated keyring clear failure",
+                )))
+            }
+
+            fn has_credentials(&self, _vault_key: &str) -> Result<bool, SyncError> {
+                Ok(true)
+            }
+
+            fn resolve(
+                &self,
+                _vault_key: &str,
+                _configured_username: Option<&str>,
+            ) -> Result<Option<WebDavAuth>, SyncError> {
+                Ok(None)
+            }
+
+            fn store(&self, _vault_key: &str, _auth: WebDavAuth) -> Result<(), SyncError> {
+                Err(SyncError::Io(std::io::Error::other(
+                    "simulated keyring store failure",
+                )))
+            }
+        }
+
+        let root = unique_temp_dir("off-lock-settings-intact");
+        let vault_a = root.join("vault-a");
+        let vault_b = root.join("vault-b");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&vault_a).expect("create vault-a");
+        fs::create_dir_all(&vault_b).expect("create vault-b");
+        fs::create_dir_all(&app_dir).expect("create app");
+        let settings_path = app_dir.join(LOCAL_SETTINGS_FILE_NAME);
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .configure_settings_path(&settings_path)
+            .expect("configure settings");
+        let _ = core
+            .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
+            .expect("open vault-a");
+
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: "keep-a".to_owned(),
+                bearer_token: Some("initial-token".to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://origin-a.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure vault-a initial");
+
+        // 1. Failing credential store leaves live and persisted vault-a settings completely untouched.
+        core.set_sync_credential_provider(Arc::new(AlwaysFailWriteProvider));
+        let failed = core.configure_webdav_sync(&ConfigureWebDavSyncRequest {
+            allow_insecure_local_http: false,
+            base_path: "mutated-fail".to_owned(),
+            bearer_token: Some("failing-token".to_owned()),
+            clear_credentials: false,
+            enabled: true,
+            password: None,
+            sync_interval_seconds: 60,
+            sync_mode: WebDavSyncMode::Interval,
+            url: "https://origin-fail.example/dav".to_owned(),
+            username: String::new(),
+        });
+        assert!(failed.is_err(), "failed credential store must return error");
+        let live_after_fail = core
+            .get_webdav_sync_config()
+            .expect("live config after fail");
+        assert_eq!(live_after_fail.url, "https://origin-a.example/dav");
+        assert_eq!(live_after_fail.base_path, "keep-a");
+        assert_eq!(live_after_fail.sync_interval_seconds, 300);
+
+        // 2. StaleVaultEpoch during off-lock configure leaves prior vault-a settings untouched.
+        core.set_sync_credential_provider(Arc::new(DefaultSyncCredentialProvider::new()));
+        let prepared = core
+            .prepare_configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: "stale-discard".to_owned(),
+                bearer_token: Some("stale-token".to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 90,
+                sync_mode: WebDavSyncMode::Interval,
+                url: "https://origin-stale.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("prepare stale update");
+        let outcome = prepared.execute_off_lock();
+
+        let _ = core
+            .open_vault(vault_b.to_str().expect("utf8 vault-b"), false)
+            .expect("switch to vault-b");
+        assert!(matches!(
+            core.finish_configure_webdav_sync(outcome),
+            Err(CoreError::StaleVaultEpoch)
+        ));
+        assert!(
+            !core
+                .get_webdav_sync_config()
+                .expect("vault-b config")
+                .configured
+        );
+
+        // Reopen vault-a and verify prior vault-a settings were never overwritten on disk.
+        let _ = core
+            .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
+            .expect("reopen vault-a");
+        let reopened_a = core
+            .get_webdav_sync_config()
+            .expect("reopened vault-a config");
+        assert_eq!(reopened_a.url, "https://origin-a.example/dav");
+        assert_eq!(reopened_a.base_path, "keep-a");
+        assert_eq!(reopened_a.sync_interval_seconds, 300);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -28,9 +28,21 @@ impl CoreApi {
     /// [`CoreError::HistoryEntryNotFound`], [`CoreError::HistorySnapshotCorrupt`], or [`CoreError::Io`].
     pub fn get_history_snapshot(&self, entry_id: &str) -> Result<HistorySnapshot, CoreError> {
         let open_vault = self.vault_session.open_vault_ref()?;
-        open_vault
+        let result = open_vault
             .history()
-            .get_snapshot_with_exclusions(entry_id, open_vault.files().exclusions())
+            .get_snapshot_with_exclusions(entry_id, open_vault.files().exclusions());
+        if matches!(result, Err(CoreError::HistorySnapshotCorrupt)) {
+            let _ = self.logging.record_readonly_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Core,
+                "history.snapshot_corrupt",
+                Some("Local version history snapshot failed integrity verification."),
+                |fields| {
+                    fields.insert("entry_id".to_owned(), entry_id.to_owned());
+                },
+            );
+        }
+        result
     }
 
     /// Lists local version history entries matching optional `entity_id`, `relative_path`, and

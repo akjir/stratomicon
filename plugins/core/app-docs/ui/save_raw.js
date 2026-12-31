@@ -6,6 +6,7 @@
  * and active-target staleness guards for `app-base`.
  */
 
+import { evictRemoteEntityBlocksCache } from "./app_docs_runtime.js";
 import {
     applyEntityDetailCatalogDelta,
     applyInvalidNomCatalogDelta,
@@ -157,6 +158,10 @@ function applyInvalidRawSave(
     };
     if (paneOwnsTarget) {
         controllers.renderer.disposeActiveDisplayView(pane.paneId);
+    }
+    const previousEntityId = pane.activeDetail?.file?.entity?.id ?? null;
+    if (previousEntityId !== null) {
+        evictRemoteEntityBlocksCache(runtime, previousEntityId);
     }
     const textareaValue = paneOwnsTarget ? (pane.viewport?.rawNomEditor?.value ?? submittedSource) : submittedSource;
     const userTypedDuringSave =

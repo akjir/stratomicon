@@ -7,6 +7,7 @@
  */
 
 import { TransportError } from "../transport/errors.js";
+import { isPluginActive } from "./helpers.js";
 import {
     buildRpcMethodTable,
     clampString,
@@ -71,9 +72,17 @@ const MAX_RPC_METHOD_LENGTH = 96;
 export const MAX_RPC_PAYLOAD_BYTES = 1_048_576;
 export const MAX_RPC_PAYLOAD_NODES = 16_384;
 export const MAX_RPC_REQUESTS_PER_SECOND = 120;
+const MAX_SECURITY_WARN_LOGS_PER_SECOND = 10;
 const MAX_UNMOUNT_STATE_SAVES = 4;
 const PUBLIC_EXTERNAL_GLOBAL_DOMAINS = new Set(["editor", "global"]);
 const RATE_WINDOW_MS = 1_000;
+const SECURITY_WARN_ERROR_CODES = new Set([
+    "invalid_protocol",
+    "payload_too_large",
+    "permission_denied",
+    "rate_limit_exceeded",
+    "too_many_requests",
+]);
 
 /**
  * Creates a host-side `plugin-bridge/1` RPC dispatcher bound to one verified external plugin's
@@ -173,8 +182,43 @@ export function createPluginBridgeRpcDispatcher(options) {
         RATE_WINDOW_MS,
         nowFunction
     );
+    const securityLogRateLimiter = createSlidingWindowRateLimiter(
+        MAX_SECURITY_WARN_LOGS_PER_SECOND,
+        RATE_WINDOW_MS,
+        nowFunction
+    );
+
+    const emitSecurityDenialWarning = (errorCode, method, reason) => {
+        if (
+            typeof errorCode !== "string" ||
+            !SECURITY_WARN_ERROR_CODES.has(errorCode) ||
+            !securityLogRateLimiter.allow() ||
+            typeof options.scopedLog?.warn !== "function"
+        ) {
+            return;
+        }
+        const safeMethod = clampString(String(method || "unknown"), MAX_RPC_METHOD_LENGTH);
+        const safeReason = clampString(String(reason || errorCode), MAX_LABEL_CHARS);
+        try {
+            void Promise.resolve(
+                options.scopedLog.warn(
+                    "plugin_bridge.rpc_denied",
+                    {
+                        code: errorCode,
+                        method: safeMethod,
+                        reason: safeReason,
+                        surface,
+                    },
+                    `Rejected plugin bridge RPC ${safeMethod} (${errorCode}).`
+                )
+            ).catch(() => {});
+        } catch {
+            // Isolate structured security log failures from RPC responses.
+        }
+    };
 
     const reportRpcDiagnostic = (record) => {
+        emitSecurityDenialWarning(record.errorCode ?? null, record.method, record.reason ?? null);
         if (diagnosticSink === null) {
             return;
         }
@@ -457,6 +501,11 @@ export function createPluginBridgeRpcDispatcher(options) {
             return policyError;
         }
         if (unmountStateSaveCount >= MAX_UNMOUNT_STATE_SAVES || !rateLimiter.allow()) {
+            emitSecurityDenialWarning(
+                "rate_limit_exceeded",
+                "state.save",
+                "unmount_state_flush_limit"
+            );
             return buildErrorResponse(
                 topLevelId,
                 "rate_limit_exceeded",
@@ -465,6 +514,11 @@ export function createPluginBridgeRpcDispatcher(options) {
         }
         const validated = validatePluginBridgeRequest(rawMessage, maxPayloadBytes);
         if (!validated.ok) {
+            emitSecurityDenialWarning(
+                validated.code ?? "invalid_request",
+                "state.save",
+                validated.code ?? "invalid_request"
+            );
             return buildErrorResponse(
                 validated.id,
                 validated.code ?? "invalid_request",
@@ -509,6 +563,7 @@ export function createPluginBridgeRpcDispatcher(options) {
             disposed = true;
             unmounting = true;
             rateLimiter.reset();
+            securityLogRateLimiter.reset();
             abortInflightAndModals();
         },
         handleRequest,
@@ -591,7 +646,14 @@ export function extractValidRequestId(rawId) {
  * @returns {{ envelope: CoreEventEnvelope, topic: string, vaultEpoch: number } | null}
  */
 export function filterCoreEventForPlugin(envelope, plugin) {
-    if (!envelope || typeof envelope !== "object" || typeof envelope.event?.type !== "string") {
+    if (
+        !envelope ||
+        typeof envelope !== "object" ||
+        typeof envelope.event?.type !== "string" ||
+        !plugin ||
+        typeof plugin !== "object" ||
+        !isPluginActive(/** @type {PluginDescriptor} */ (plugin))
+    ) {
         return null;
     }
     const eventType = envelope.event.type;

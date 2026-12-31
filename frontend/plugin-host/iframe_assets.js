@@ -462,6 +462,12 @@ export async function initializeSandboxSession(context) {
                 width: Number.isFinite(container.clientWidth) ? container.clientWidth : 0,
             },
             slotId,
+            stateSaveDebounceMs:
+                typeof options.stateSaveDebounceMs === "number" &&
+                Number.isFinite(options.stateSaveDebounceMs) &&
+                options.stateSaveDebounceMs >= 0
+                    ? options.stateSaveDebounceMs
+                    : null,
             stylesSource,
             surface,
             systemFsMethods,

@@ -197,8 +197,8 @@ export function createVirtualList(documentObject, options) {
         reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebuild);
     };
 
-    const onScroll = () => {
-        if (disposed || items.length === 0) {
+    const scheduleRender = () => {
+        if (disposed) {
             return;
         }
         if (typeof animationFrameHost?.requestAnimationFrame !== "function") {
@@ -219,6 +219,13 @@ export function createVirtualList(documentObject, options) {
         if (!ranSynchronously && scrollFrameScheduled) {
             pendingScrollFrameId = frameId ?? null;
         }
+    };
+
+    const onScroll = () => {
+        if (disposed || items.length === 0) {
+            return;
+        }
+        scheduleRender();
     };
 
     const dispose = () => {
@@ -257,7 +264,7 @@ export function createVirtualList(documentObject, options) {
             signal: localController.signal,
         });
         resizeObserver = attachOptionalResizeObserver(documentObject, root, () => {
-            renderWindow(false);
+            scheduleRender();
         });
         renderWindow(true);
     }

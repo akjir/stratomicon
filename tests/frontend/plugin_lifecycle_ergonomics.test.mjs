@@ -881,3 +881,78 @@ test("registerNomComponents receives ui (with ui.dom.defineNomElement) in nom_vi
         "file:assets/sample.bin"
     );
 });
+
+test("defineNomElement supports chrome default/framed/inline alias and switches to default in edit mode across mount and updateNomContext", () => {
+    const doc = createMockDocument();
+    const fakeGlobal = {
+        HTMLElement: doc.createElement("div").constructor,
+        customElements: doc.customElements,
+    };
+
+    defineNomElement(
+        "strat-chrome-framed",
+        {
+            chrome: "framed",
+            mount() {
+                return { update: () => true };
+            },
+        },
+        fakeGlobal
+    );
+    defineNomElement(
+        "strat-chrome-default",
+        {
+            chrome: "default",
+            mount() {},
+        },
+        fakeGlobal
+    );
+    defineNomElement(
+        "strat-chrome-inline",
+        {
+            chrome: "inline",
+            mount() {},
+        },
+        fakeGlobal
+    );
+
+    const FramedCtor = doc.customElements.get("strat-chrome-framed");
+    const framedEl = new FramedCtor("strat-chrome-framed", doc);
+    const framedCalls = [];
+    const registerFramed = (chrome) => framedCalls.push(chrome);
+    framedEl.setPluginContext({
+        nom: { mode: "display", onRegisterCardChrome: registerFramed },
+    });
+    assert.deepEqual(framedCalls, ["framed"]);
+
+    framedEl.updateNomContext({ mode: "edit", onRegisterCardChrome: registerFramed });
+    assert.deepEqual(framedCalls, ["framed", "default"]);
+
+    framedEl.updateNomContext({ mode: "display", onRegisterCardChrome: registerFramed });
+    assert.deepEqual(framedCalls, ["framed", "default", "framed"]);
+
+    // Initial mount directly in edit mode must also register "default".
+    const framedEditEl = new FramedCtor("strat-chrome-framed", doc);
+    const editMountCalls = [];
+    framedEditEl.setPluginContext({
+        nom: { mode: "edit", onRegisterCardChrome: (chrome) => editMountCalls.push(chrome) },
+    });
+    assert.deepEqual(editMountCalls, ["default"]);
+
+    // Both "default" and alias "inline" pass "default" to onRegisterCardChrome.
+    const DefaultCtor = doc.customElements.get("strat-chrome-default");
+    const defaultEl = new DefaultCtor("strat-chrome-default", doc);
+    const defaultCalls = [];
+    defaultEl.setPluginContext({
+        nom: { mode: "display", onRegisterCardChrome: (chrome) => defaultCalls.push(chrome) },
+    });
+    assert.deepEqual(defaultCalls, ["default"]);
+
+    const InlineCtor = doc.customElements.get("strat-chrome-inline");
+    const inlineEl = new InlineCtor("strat-chrome-inline", doc);
+    const inlineCalls = [];
+    inlineEl.setPluginContext({
+        nom: { mode: "display", onRegisterCardChrome: (chrome) => inlineCalls.push(chrome) },
+    });
+    assert.deepEqual(inlineCalls, ["default"]);
+});

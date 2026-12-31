@@ -410,7 +410,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         .expect("stratomicon_plugin_info must execute inside wasmi sandbox");
     assert_eq!(info.abi_version, WASM_ABI_VERSION);
     assert_eq!(info.plugin_id, "app-pdf");
-    assert_eq!(info.version, "0.12.0");
+    assert_eq!(info.version, "0.13.0");
     assert_eq!(info.commands, vec!["inspect_pdf", "plan_pdf_transform"]);
 
     let minimal_pdf = concat!(
@@ -781,7 +781,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     let loaded = registry
         .load_core_plugins_dir(&core_plugins_dir())
         .expect(
-            "core plugins dir with app-docs, app-gallery, app-images, app-log, app-pdf, app-sync must load",
+            "core plugins dir with app-docs, app-gallery, app-log, app-media, app-pdf, app-sync must load",
         );
     assert!(loaded >= 6, "expected all 6 bundled core plugins");
 
@@ -792,7 +792,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.49.0");
+    assert_eq!(app_docs.version, "0.50.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -875,7 +875,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-sync")
         .expect("bundled core app-sync plugin must be discovered");
     assert!(app_sync.required);
-    assert_eq!(app_sync.version, "0.8.0");
+    assert_eq!(app_sync.version, "0.9.0");
     assert_eq!(app_sync.global_write_domains, vec!["sync".to_owned()]);
     assert!(app_sync
         .global_read_domains
@@ -891,58 +891,63 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .iter()
         .any(|slot| slot.region == UiRegion::Settings && slot.id == "sync"));
 
-    let app_images = plugins
+    let app_media = plugins
         .iter()
-        .find(|entry| entry.id == "app-images")
-        .expect("bundled optional core app-images plugin must be discovered");
-    assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.29.0");
-    assert_eq!(app_images.origin, PluginOrigin::Core);
-    assert!(!app_images.required, "app-images must be optional Core");
-    assert!(!app_images.wasm_declared, "app-images must have zero WASM");
+        .find(|entry| entry.id == "app-media")
+        .expect("bundled optional core app-media plugin must be discovered");
+    assert_eq!(app_media.name, "Media");
+    assert_eq!(app_media.version, "0.30.0");
+    assert_eq!(app_media.origin, PluginOrigin::Core);
+    assert!(!app_media.required, "app-media must be optional Core");
+    assert!(!app_media.wasm_declared, "app-media must have zero WASM");
     assert!(
-        app_images
-            .permissions
-            .contains(&PluginPermission::FileWrite),
-        "app-images requires file:write for Inspector XMP image tag editing"
+        app_media.permissions.contains(&PluginPermission::FileWrite),
+        "app-media requires file:write for Inspector XMP media tag editing"
     );
-    assert!(app_images.ui_slots.iter().any(|slot| {
+    assert!(app_media.ui_slots.iter().any(|slot| {
         slot.region == UiRegion::Window
             && slot.id == "viewer"
             && slot.window_mode == Some(WindowMode::Multi)
             && slot.placement == Some(stratomicon_plugin::SlotPlacement::None)
     }));
-    assert!(app_images
+    assert!(app_media
         .ui_slots
         .iter()
-        .any(|slot| slot.region == UiRegion::Settings && slot.id == "images-settings"));
-    assert!(app_images.file_handlers.iter().any(|handler| {
+        .any(|slot| slot.region == UiRegion::Settings && slot.id == "media-settings"));
+    assert!(app_media.file_handlers.iter().any(|handler| {
         handler.window_slot.as_deref() == Some("viewer")
             && handler.extensions.iter().any(|ext| ext == ".jpg")
+            && handler.extensions.iter().any(|ext| ext == ".mp4")
     }));
-    assert!(app_images.block_handlers.iter().any(|handler| {
-        handler.directive == "app-images::image" && handler.tag_name == "stratomicon-image-block"
+    assert!(app_media.block_handlers.iter().any(|handler| {
+        handler.directive == "app-media::image" && handler.tag_name == "stratomicon-image-block"
+    }));
+    assert!(app_media.block_handlers.iter().any(|handler| {
+        handler.directive == "app-media::video" && handler.tag_name == "stratomicon-video-block"
     }));
     assert!(registry
         .resolve_file_handler("diagram.png", Some("image/png"))
         .is_some_and(|handler| {
-            handler.plugin_id == "app-images"
+            handler.plugin_id == "app-media"
                 && handler.handler.window_slot.as_deref() == Some("viewer")
         }));
     assert!(registry
         .resolve_file_handler("hero.avif", Some("image/avif"))
-        .is_some_and(|handler| handler.plugin_id == "app-images"));
+        .is_some_and(|handler| handler.plugin_id == "app-media"));
     assert!(registry
         .resolve_file_handler("icon.ico", Some("image/x-icon"))
-        .is_some_and(|handler| handler.plugin_id == "app-images"));
+        .is_some_and(|handler| handler.plugin_id == "app-media"));
+    assert!(registry
+        .resolve_file_handler("clip.mp4", Some("video/mp4"))
+        .is_some_and(|handler| handler.plugin_id == "app-media"));
     assert_eq!(
-        app_images
+        app_media
             .config_sections
             .iter()
             .find(|spec| spec.section == "config")
             .map(|spec| spec.storage_bucket),
         Some(stratomicon_plugin::SettingsSectionBucket::Device),
-        "app-images config section must use device storage bucket"
+        "app-media config section must use device storage bucket"
     );
 
     let app_gallery = plugins
@@ -950,10 +955,10 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.18.0");
+    assert_eq!(app_gallery.version, "0.19.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
-    assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
+    assert_eq!(app_gallery.requires, vec!["app-media".to_owned()]);
     assert_eq!(app_gallery.missing_dependencies, Vec::<String>::new());
     assert!(app_gallery.active);
     assert!(app_gallery
@@ -984,7 +989,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.20.0");
+    assert_eq!(app_pdf.version, "0.21.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);
@@ -1040,7 +1045,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-table")
         .expect("bundled optional core app-table plugin must be discovered");
     assert_eq!(app_table.name, "Tables");
-    assert_eq!(app_table.version, "0.5.0");
+    assert_eq!(app_table.version, "0.6.0");
     assert_eq!(app_table.origin, PluginOrigin::Core);
     assert!(!app_table.required, "app-table must be optional Core");
     assert!(app_table.active);
@@ -1182,7 +1187,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .expect("excluding @required must still load optional core plugins");
     assert!(
         loaded >= 5,
-        "expected optional core plugins (app-gallery, app-graph, app-images, app-pdf, app-table) to load"
+        "expected optional core plugins (app-gallery, app-graph, app-media, app-pdf, app-table) to load"
     );
 
     let plugins = registry.list_plugins();
@@ -1193,8 +1198,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     assert!(registry.is_known_core_plugin("app-docs"));
     assert!(registry.is_known_core_plugin("app-gallery"));
     assert!(registry.is_known_core_plugin("app-graph"));
-    assert!(registry.is_known_core_plugin("app-images"));
     assert!(registry.is_known_core_plugin("app-log"));
+    assert!(registry.is_known_core_plugin("app-media"));
     assert!(registry.is_known_core_plugin("app-pdf"));
     assert!(registry.is_known_core_plugin("app-sync"));
     assert!(registry.is_known_core_plugin("app-table"));
@@ -1205,7 +1210,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     for optional_id in [
         "app-gallery",
         "app-graph",
-        "app-images",
+        "app-media",
         "app-pdf",
         "app-table",
     ] {
@@ -1264,8 +1269,8 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
         "app-docs",
         "app-gallery",
         "app-graph",
-        "app-images",
         "app-log",
+        "app-media",
         "app-pdf",
         "app-sync",
         "app-table",
@@ -1289,7 +1294,7 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     ));
 
     // In contrast, @required excludes only required Core plugins while keeping optional Core
-    // app-* plugins (app-gallery, app-graph, app-images, app-pdf, app-table) active.
+    // app-* plugins (app-gallery, app-graph, app-media, app-pdf, app-table) active.
     let mut optional_only_registry = PluginRegistry::new(PluginTrustPolicy::new());
     let optional_loaded = optional_only_registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
@@ -1298,7 +1303,7 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     for optional_id in [
         "app-gallery",
         "app-graph",
-        "app-images",
+        "app-media",
         "app-pdf",
         "app-table",
     ] {
@@ -3594,21 +3599,21 @@ fn extension_to_config_key_rejects_extensions_over_32_bytes() {
 }
 
 #[test]
-fn disabling_app_images_automatically_deactivates_app_gallery_and_handles_chains_and_cycles() {
+fn disabling_app_media_automatically_deactivates_app_gallery_and_handles_chains_and_cycles() {
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     registry
         .load_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    assert!(registry.is_plugin_active("app-images"));
+    assert!(registry.is_plugin_active("app-media"));
     assert!(registry.is_plugin_active("app-gallery"));
 
-    // Disabling app-images automatically transitions app-gallery to DisabledByDependency.
-    let disabled_images = registry
-        .set_plugin_enabled("app-images", false)
-        .expect("optional app-images must disable cleanly");
-    assert_eq!(disabled_images.status, PluginStatus::Disabled);
-    assert!(!disabled_images.active);
+    // Disabling app-media automatically transitions app-gallery to DisabledByDependency.
+    let disabled_media = registry
+        .set_plugin_enabled("app-media", false)
+        .expect("optional app-media must disable cleanly");
+    assert_eq!(disabled_media.status, PluginStatus::Disabled);
+    assert!(!disabled_media.active);
     assert!(!registry.is_plugin_active("app-gallery"));
     assert!(!registry.has_permission("app-gallery", PluginPermission::FileWrite));
     assert!(matches!(
@@ -3619,7 +3624,7 @@ fn disabling_app_images_automatically_deactivates_app_gallery_and_handles_chains
         .resolve_file_handler("photo.jpg", Some("image/jpeg"))
         .is_none());
     assert!(registry
-        .resolve_block_handler("document", "app-images::image")
+        .resolve_block_handler("document", "app-media::image")
         .is_none());
 
     let gallery_after = registry
@@ -3635,14 +3640,14 @@ fn disabling_app_images_automatically_deactivates_app_gallery_and_handles_chains
     assert_eq!(gallery_after.status, PluginStatus::DisabledByDependency);
     assert_eq!(
         gallery_after.missing_dependencies,
-        vec!["app-images".to_owned()]
+        vec!["app-media".to_owned()]
     );
 
-    // Re-enabling app-images automatically reactivates app-gallery.
-    let reenabled_images = registry
-        .set_plugin_enabled("app-images", true)
-        .expect("re-enable app-images");
-    assert!(reenabled_images.active);
+    // Re-enabling app-media automatically reactivates app-gallery.
+    let reenabled_media = registry
+        .set_plugin_enabled("app-media", true)
+        .expect("re-enable app-media");
+    assert!(reenabled_media.active);
     assert!(registry.is_plugin_active("app-gallery"));
     let gallery_restored = registry
         .list_plugins()
@@ -3838,7 +3843,7 @@ fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
         .expect("bundled core app-graph plugin must be discovered");
 
     assert_eq!(app_graph.name, "Graph");
-    assert_eq!(app_graph.version, "0.16.0");
+    assert_eq!(app_graph.version, "0.17.0");
     assert_eq!(app_graph.origin, PluginOrigin::Core);
     assert!(
         !app_graph.required,

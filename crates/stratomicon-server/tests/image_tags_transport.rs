@@ -466,5 +466,30 @@ mod tests {
             get_video["result"]["structuredContent"]["tags"],
             json!(["Favorites", "Videos/Demos"])
         );
+
+        // Non-nullable schema keys must reject explicit JSON null on list_vault_file_tags and get_link_graph.
+        for null_payload in [
+            json!({ "folderPrefix": null }),
+            json!({ "tagPrefix": null }),
+            json!({ "includeUntagged": null }),
+        ] {
+            let null_response = call_mcp_tool(&state, "list_vault_file_tags", null_payload.clone());
+            assert_eq!(
+                null_response["result"]["isError"],
+                json!(true),
+                "list_vault_file_tags must reject null payload `{null_payload}`"
+            );
+            assert_eq!(
+                null_response["result"]["structuredContent"]["code"],
+                json!("invalid_tool_arguments")
+            );
+        }
+
+        let null_graph = call_mcp_tool(&state, "get_link_graph", json!({ "includeOrphans": null }));
+        assert_eq!(null_graph["result"]["isError"], json!(true));
+        assert_eq!(
+            null_graph["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
     }
 }

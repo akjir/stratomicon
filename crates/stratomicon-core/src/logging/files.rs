@@ -19,7 +19,7 @@ use crate::fs_util::{
 };
 use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 
-use super::sanitize::parse_log_line_entry;
+use super::parse::parse_log_line_entry;
 use super::types::{
     count_parsed_entry, is_header_line, LogFileContent, LogFileSummary, LogLineEntry,
     LOG_FILE_PREFIX, LOG_FILE_SUFFIX, MAX_LOG_FILES_LISTED, MAX_LOG_FILE_BYTES, MAX_LOG_LINES,

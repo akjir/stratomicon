@@ -53,9 +53,9 @@ function createSampleBlockRules() {
             anyField: null,
             appliesTo: { directives: [], kind: "wildcard" },
             description: "Embedded vault image block.",
-            directive: "app-images::image",
+            directive: "app-media::image",
             fields: [],
-            namespace: "app-images",
+            namespace: "app-media",
             origin: "external",
             subBlockRefs: [],
             subBlocksMode: "closed",
@@ -140,9 +140,9 @@ test("buildBlockInsertPickerEntries and filterBlockInsertPickerEntries handle de
     assert.equal(textEntry?.namespaceBadge, null, "Core unprefixed blocks must omit plugin namespace badge");
     assert.equal(textEntry?.description, "Rich-text paragraph building block.");
 
-    const imageEntry = entries.find((entry) => entry.directive === "app-images::image");
+    const imageEntry = entries.find((entry) => entry.directive === "app-media::image");
     assert.equal(imageEntry?.label, "Image");
-    assert.equal(imageEntry?.namespaceBadge, "app-images");
+    assert.equal(imageEntry?.namespaceBadge, "app-media");
 
     const acmeChart = entries.find((entry) => entry.directive === "acme-diagrams::chart");
     const betaChart = entries.find((entry) => entry.directive === "beta-charts::chart");
@@ -158,7 +158,7 @@ test("buildBlockInsertPickerEntries and filterBlockInsertPickerEntries handle de
     );
     assert.deepEqual(
         filterBlockInsertPickerEntries(entries, "vault image").map((entry) => entry.directive),
-        ["app-images::image"],
+        ["app-media::image"],
         "Multi-term query must match description and directive"
     );
     assert.deepEqual(
@@ -210,7 +210,7 @@ test("buildInlineBlockPickerCard renders all rules with filter, keyboard navigat
     const initialOptions = card.querySelectorAll(".block-insert-picker-option");
     assert.equal(initialOptions.length, 5);
     assert.ok(
-        card.querySelector(".block-insert-picker-option-badge")?.textContent === "app-images",
+        card.querySelector(".block-insert-picker-option-badge")?.textContent === "app-media",
         "Plugin block option must display namespace badge"
     );
     assert.ok(
@@ -290,7 +290,7 @@ test("app-docs right-side plus handle inserts blocks above by default via epheme
         anyField: null,
         appliesTo: { directives: [], kind: "wildcard" },
         description: "Embedded vault image block.",
-        directive: "app-images::image",
+        directive: "app-media::image",
         fields: [
             {
                 description: "Vault-relative image path.",
@@ -317,7 +317,7 @@ test("app-docs right-side plus handle inserts blocks above by default via epheme
             },
         ],
         maxStmts: 16,
-        namespace: "app-images",
+        namespace: "app-media",
         origin: "external",
         ruleId: "iMg1",
         rulesetId: "iMgRulE001",
@@ -380,7 +380,7 @@ test("app-docs right-side plus handle inserts blocks above by default via epheme
         "Picker must expose core Text block"
     );
     assert.ok(
-        picker.querySelector('[data-insert-block-directive="app-images::image"]'),
+        picker.querySelector('[data-insert-block-directive="app-media::image"]'),
         "Picker must expose enabled plugin blocks from ActiveSchema"
     );
 

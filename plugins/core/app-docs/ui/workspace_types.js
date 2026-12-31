@@ -105,11 +105,11 @@
 /**
  * @typedef {{
  *   activeDetail: EntityDetail | null,
- *   activeDisplayView: { dispose: () => void, rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateReadOnly?: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme?: (nextTheme: string) => void } | null,
+ *   activeDisplayView: { dispose: () => void, rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, trimMemory?: () => void, updateReadOnly?: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme?: (nextTheme: string) => void } | null,
  *   activeInvalidNom: OpenedInvalidNomFile | null,
  *   activeLayer2Validation: ValidationReport | null,
  *   activeNomDiagnostic: NomDiagnostic | null,
- *   activePluginHost: { dispose: () => void } | null,
+ *   activePluginHost: { dispose: () => void, element?: HTMLElement | null, trimMemory?: () => void } | null,
  *   activeRulesetErrors: Array<CompileError>,
  *   activeVaultFile: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null,
  *   autoSaveTimerId: ReturnType<typeof setTimeout> | null,
@@ -154,6 +154,7 @@
  *   externalChangeConflict: AppBaseExternalConflict | null,
  *   fileDragController: AppBaseFileDragController | null,
  *   filterDirective: string,
+ *   headerActionsPromoted?: boolean,
  *   highlightedBlockId: string | null,
  *   historyRequestSeq?: number,
  *   inlineAutoSaved: boolean,
@@ -172,6 +173,7 @@
  *   isCommittingInline: boolean,
  *   isPreservingDisplayScroll?: boolean,
  *   isPrimaryDom: boolean,
+ *   isTileHidden?: boolean,
  *   lastSavedRawSource: string,
  *   lastShellDirty: boolean | null,
  *   lastShellIcon?: string | null,
@@ -182,6 +184,8 @@
  *   outlineFilter: string,
  *   outlineHeadingsOnly?: boolean,
  *   paneId: string,
+ *   pendingHiddenLinksRefresh?: boolean,
+ *   pendingHiddenRightPanelRefresh?: boolean,
  *   pluginHostRenderSeq: number,
  *   rawLineNumbersCache: {
  *     activeLine: number,
@@ -445,6 +449,7 @@
  *   state: AppBaseState,
  *   stateApi: Readonly<PluginStateApi> | null,
  *   templateDialogHandle?: { close: () => void } | null,
+ *   thumbnails?: Readonly<PluginThumbnailsApi> | null,
  *   transport: Readonly<ScopedPluginTransport>,
  *   ui: StratomiconUiApi | null,
  *   windows: Map<string, AppBasePaneRuntime>,
@@ -562,6 +567,7 @@
  *   clearReactiveRefreshTimer: () => void,
  *   hideExternalChangeBanner: (paneId?: string | "all") => void,
  *   openDefaultInitialView: () => Promise<void>,
+ *   refreshActiveEntityLinks?: (paneId?: string | null) => Promise<void>,
  *   registerCoreEventHandlers: (disposers: Array<() => void>) => void,
  *   reloadActiveEntityFromDisk: (reloadOptions?: { force?: boolean, paneId?: string }) => Promise<void>,
  *   reloadActiveVaultFileFromDisk: (reloadOptions?: { force?: boolean, paneId?: string }) => Promise<void>,
@@ -687,7 +693,9 @@
  *   close: () => void,
  *   dispose: () => void,
  *   invalidateEntity: (entityId: string, options?: { closeIfShowing?: boolean }) => void,
+ *   invalidateMediaFile?: (relativePath: string, options?: { closeIfShowing?: boolean }) => void,
  *   isOpen: () => boolean,
+ *   trimMemory?: () => void,
  * }} AppBaseHoverPreviewController
  */
 

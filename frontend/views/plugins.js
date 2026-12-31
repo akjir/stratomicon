@@ -8,6 +8,14 @@
 
 import { createShellIcon } from "../shared/icons.js";
 import {
+    createBadge,
+    createBanner,
+    createButton,
+    createCard,
+    createEmptyState,
+    createInput,
+} from "../stratomicon-ui/components.js";
+import {
     CODE_AUDITABILITY_LABELS,
     EXECUTION_MODEL_LABELS,
     ISOLATION_LEVEL_LABELS,
@@ -186,50 +194,55 @@ export function renderPluginsOverview(container, plugins, options) {
     const fragment = documentObject.createDocumentFragment();
     const initialQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
 
-    const policyList = documentObject.createElement("div");
-    policyList.className = "plugins-policy-list";
+    const policyList = createCard(documentObject, {
+        className: "plugins-policy-list",
+        padding: "none",
+    });
     renderPolicyRows(documentObject, policyList, policyState);
     fragment.appendChild(policyList);
 
-    const loadErrorsPanel = documentObject.createElement("div");
-    loadErrorsPanel.className = "plugins-load-errors";
-    loadErrorsPanel.setAttribute("role", "alert");
-    loadErrorsPanel.setAttribute("data-role", "external-plugin-load-errors");
+    const loadErrorsPanel = createBanner(documentObject, {
+        attrs: { "data-role": "external-plugin-load-errors" },
+        className: "plugins-load-errors",
+        tone: "danger",
+    });
     renderExternalPluginErrorsPanel(documentObject, loadErrorsPanel, externalPluginErrors);
     fragment.appendChild(loadErrorsPanel);
 
-    const panel = documentObject.createElement("div");
-    panel.className = "plugins-panel";
-
     const searchRow = documentObject.createElement("div");
-    searchRow.className = "plugins-search-row";
+    searchRow.className = "settings-search-row plugins-search-row";
     searchRow.appendChild(
-        createShellIcon(documentObject, "search", "ui-icon-xs plugins-search-icon")
+        createShellIcon(documentObject, "search", "ui-icon-xs settings-search-icon plugins-search-icon")
     );
 
-    const searchInput = documentObject.createElement("input");
-    searchInput.type = "search";
-    searchInput.className = "plugins-search-input";
-    searchInput.value = initialQuery;
-    searchInput.setAttribute("placeholder", "Search plugins...");
-    searchInput.setAttribute("aria-label", "Search plugins");
-    searchInput.setAttribute("data-action", "search-plugins");
+    const searchInput = createInput(documentObject, {
+        ariaLabel: "Search plugins",
+        attrs: { "data-action": "search-plugins" },
+        className: "settings-search-input plugins-search-input",
+        placeholder: "Search plugins...",
+        type: "search",
+        value: initialQuery,
+    });
     searchRow.appendChild(searchInput);
 
-    const reloadButton = documentObject.createElement("button");
-    reloadButton.type = "button";
-    reloadButton.className = "btn btn-xs";
-    reloadButton.setAttribute("data-action", "reload-plugins");
-    reloadButton.setAttribute("aria-label", "Reload plugins");
-    reloadButton.textContent = "Reload plugins";
-    reloadButton.disabled = typeof options.onReloadPlugins !== "function";
+    const reloadButton = createButton(documentObject, {
+        ariaLabel: "Reload plugins",
+        attrs: { "data-action": "reload-plugins" },
+        className: "btn btn-xs",
+        disabled: typeof options.onReloadPlugins !== "function",
+        label: "Reload plugins",
+        size: "xs",
+    });
     searchRow.appendChild(reloadButton);
-
-    panel.appendChild(searchRow);
 
     const rowList = documentObject.createElement("div");
     rowList.className = "plugins-row-list";
-    panel.appendChild(rowList);
+
+    const panel = createCard(documentObject, {
+        children: [searchRow, rowList],
+        className: "plugins-panel",
+        padding: "none",
+    });
 
     const mountState = {
         currentPlugins: sortedPlugins,
@@ -278,12 +291,15 @@ export function renderPluginsOverview(container, plugins, options) {
  * @param {string} errorMessage Runtime load or activation diagnostic message.
  */
 function appendRuntimeErrorBanner(documentObject, card, errorMessage) {
-    const banner = documentObject.createElement("div");
-    banner.className = "error-banner plugin-runtime-error";
-    banner.setAttribute("role", "alert");
-    banner.setAttribute("data-role", "plugin-runtime-error");
-    banner.setAttribute("data-no-expand", "true");
-    banner.textContent = `Runtime error: ${errorMessage}`;
+    const banner = createBanner(documentObject, {
+        attrs: {
+            "data-no-expand": "true",
+            "data-role": "plugin-runtime-error",
+        },
+        className: "error-banner plugin-runtime-error",
+        message: `Runtime error: ${errorMessage}`,
+        tone: "danger",
+    });
 
     const detailsNode = card.querySelector?.(".plugin-row-details") ?? null;
     if (detailsNode && detailsNode.parentNode === card) {
@@ -301,7 +317,7 @@ function appendRuntimeErrorBanner(documentObject, card, errorMessage) {
 /**
  * Builds one top-level policy switch row above the unified plugin list.
  * @param {Document} documentObject DOM document factory.
- * @param {{ action: string, checked: boolean, description: string, onToggle: () => void, pathFallbackText?: string, pathLabel?: string, pathRole?: string, pathValue?: string | null, title: string }} rowSpec Row specification.
+ * @param {{ action: string, checked: boolean, description: string, onToggle: () => void, pathFallbackText?: string, pathLabel?: string, pathRole?: string, pathValue?: string | null, scopeBucket?: "device" | "vault_local" | "vault_shared", title: string }} rowSpec Row specification.
  * @returns {HTMLElement}
  */
 function buildPolicyToggleRow(documentObject, rowSpec) {
@@ -311,10 +327,30 @@ function buildPolicyToggleRow(documentObject, rowSpec) {
     const info = documentObject.createElement("div");
     info.className = "plugins-policy-info";
 
+    const titleRow = documentObject.createElement("div");
+    titleRow.className = "settings-label-row";
+
     const title = documentObject.createElement("div");
     title.className = "plugins-policy-title";
     title.textContent = rowSpec.title;
-    info.appendChild(title);
+    titleRow.appendChild(title);
+
+    if (rowSpec.scopeBucket) {
+        titleRow.appendChild(
+            createBadge(documentObject, {
+                attrs: { "data-settings-scope-badge": rowSpec.scopeBucket },
+                className: "settings-scope-badge",
+                label:
+                    rowSpec.scopeBucket === "vault_shared"
+                        ? "Synced with vault"
+                        : rowSpec.scopeBucket === "vault_local"
+                          ? "This vault (local)"
+                          : "This device",
+                tone: rowSpec.scopeBucket === "vault_shared" ? "accent" : "neutral",
+            })
+        );
+    }
+    info.appendChild(titleRow);
 
     const description = documentObject.createElement("p");
     description.className = "muted-note plugins-policy-desc";
@@ -398,9 +434,10 @@ function matchesPluginSearch(plugin, normalizedQuery) {
  * @param {Array<ExternalPluginLoadError>} loadErrors Normalized failed external packages.
  */
 function renderExternalPluginErrorsPanel(documentObject, panel, loadErrors) {
+    const contentHost = panel.querySelector?.(".skit-banner-content") ?? panel;
     if (!Array.isArray(loadErrors) || loadErrors.length === 0) {
         panel.hidden = true;
-        panel.replaceChildren();
+        contentHost.replaceChildren();
         return;
     }
     panel.hidden = false;
@@ -445,7 +482,7 @@ function renderExternalPluginErrorsPanel(documentObject, panel, loadErrors) {
         list.appendChild(item);
     }
     fragment.appendChild(list);
-    panel.replaceChildren(fragment);
+    contentHost.replaceChildren(fragment);
 }
 
 /**
@@ -458,10 +495,13 @@ function renderExternalPluginErrorsPanel(documentObject, panel, loadErrors) {
 function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
     const documentObject = rowList.ownerDocument;
     if (sortedPlugins.length === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note plugins-empty-note";
-        empty.textContent = "No plugins loaded.";
-        rowList.replaceChildren(empty);
+        rowList.replaceChildren(
+            createEmptyState(documentObject, {
+                className: "skit-empty-state-compact plugins-empty-note",
+                description: "No plugins loaded.",
+                title: "",
+            })
+        );
         return;
     }
 
@@ -470,10 +510,13 @@ function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
         matchesPluginSearch(plugin, normalizedQuery)
     );
     if (visiblePlugins.length === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note plugins-empty-note";
-        empty.textContent = "No matching plugins.";
-        rowList.replaceChildren(empty);
+        rowList.replaceChildren(
+            createEmptyState(documentObject, {
+                className: "skit-empty-state-compact plugins-empty-note",
+                description: "No matching plugins.",
+                title: "",
+            })
+        );
         return;
     }
 
@@ -523,6 +566,7 @@ function renderPolicyRows(documentObject, policyList, policyState) {
             pathLabel: "Folder:",
             pathRole: "external-plugins-path",
             pathValue: policyState.externalPluginsPath,
+            scopeBucket: "device",
             title: "Allow external plugins",
         })
     );
@@ -535,6 +579,7 @@ function renderPolicyRows(documentObject, policyList, policyState) {
             onToggle: () => {
                 policyState.onToggleGlobalWasm(!policyState.globalWasmEnabled);
             },
+            scopeBucket: "device",
             title: "Allow WASM execution",
         })
     );

@@ -823,7 +823,12 @@ async function loadSingleUiPlugin(
                     "UI plugin module does not export an activate(context) function."
                 );
             } else {
-                const scopedTransport = createScopedPluginTransport(state.transport, plugin);
+                const getLivePluginDescriptor = () => state.pluginDescriptors.get(plugin.id) ?? null;
+                const scopedTransport = createScopedPluginTransport(
+                    state.transport,
+                    plugin,
+                    getLivePluginDescriptor
+                );
                 let stateRevoked = false;
                 const revokeStateCapability = () => {
                     stateRevoked = true;
@@ -849,11 +854,15 @@ async function loadSingleUiPlugin(
                     importPluginModule,
                     log: createPluginLogApi(scopedTransport, plugin.id),
                     plugin: cloneFrozenPluginSnapshot(plugin),
-                    previews: createScopedPluginPreviewsApi(state.transport, plugin),
+                    previews: createScopedPluginPreviewsApi(
+                        state.transport,
+                        plugin,
+                        getLivePluginDescriptor
+                    ),
                     secrets: createScopedPluginSecretsApi(
                         state.transport,
                         plugin,
-                        () => state.pluginDescriptors.get(plugin.id) ?? null
+                        getLivePluginDescriptor
                     ),
                     settings: createScopedPluginSettingsApi(scopedTransport, plugin, {
                         getVaultEpoch: () => state.activeVaultEpoch,

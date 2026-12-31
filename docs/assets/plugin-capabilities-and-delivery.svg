@@ -243,13 +243,13 @@
     <text x="12" y="36" class="mono-green">context.ui (stratomicon-ui v1.0.0)</text>
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="60" class="label-md">7 Frozen Namespaces (Core &amp; Ext):</text>
-    <text x="12" y="76" class="mono-green">components (19 .skit-* factories):</text>
-    <text x="12" y="91" class="label-muted">  Button, IconBtn, Input, Textarea, Select,</text>
-    <text x="12" y="105" class="label-muted">  Toggle, Field, Badge, Banner, Card,</text>
-    <text x="12" y="119" class="label-muted">  FramedCard, Section, Surface, Toolbar,</text>
-    <text x="12" y="133" class="label-muted">  ListRow, EmptyState, Tabs, Progress, VList</text>
-    <text x="12" y="152" class="mono-green">theme (28 Tier 2 tokens, StyleScope)</text>
-    <text x="12" y="168" class="mono-green">dom (10 safe DOM/SVG builders)</text>
+    <text x="12" y="76" class="mono-green">components (25 .skit-* factories):</text>
+    <text x="12" y="91" class="label-muted">  Button, IconBtn, Input, Search, Select,</text>
+    <text x="12" y="105" class="label-muted">  Textarea, Toggle, Field, ConfigForm,</text>
+    <text x="12" y="119" class="label-muted">  Badge, StatusPill, Banner, Card, Framed,</text>
+    <text x="12" y="133" class="label-muted">  KV, Chips, Tabs, Progress, VGrid/VList</text>
+    <text x="12" y="152" class="mono-green">theme (30 Tier 2 tokens, StyleScope)</text>
+    <text x="12" y="168" class="mono-green">dom (16 safe DOM/lifecycle/SVG helpers)</text>
     <text x="12" y="184" class="mono-green">overlays (confirm, prompt, choose, pop)</text>
     <text x="12" y="200" class="mono-green">selection (11 range/marquee ops)</text>
     <text x="12" y="216" class="mono-green">shortcuts (Shadow-DOM-safe manager)</text>

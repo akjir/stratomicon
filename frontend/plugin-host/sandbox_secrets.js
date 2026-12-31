@@ -34,7 +34,7 @@ export function createScopedPluginSecretsApi(rawTransport, plugin, getLiveDescri
 
     const resolveLivePlugin = () => {
         if (typeof getLiveDescriptor === "function") {
-            return getLiveDescriptor() ?? plugin;
+            return getLiveDescriptor() ?? null;
         }
         return plugin;
     };

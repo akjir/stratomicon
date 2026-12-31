@@ -914,6 +914,11 @@ fn core_api_log_event_lazy_skips_closure_when_filtered_and_redacts_when_enabled(
             device_options,
         )
         .expect("set info level");
+    assert!(
+        log_updates.load(Ordering::SeqCst) >= 1,
+        "enabling logging and updating level must notify LogsUpdated listeners"
+    );
+    log_updates.store(0, Ordering::SeqCst);
 
     let filtered_debug = core.log_event_lazy(
         LogLevel::Debug,
@@ -953,6 +958,7 @@ fn core_api_log_event_lazy_skips_closure_when_filtered_and_redacts_when_enabled(
             device_options,
         )
         .expect("set error level");
+    assert_eq!(log_updates.load(Ordering::SeqCst), 2);
     let crash_recorded = core.log_event_lazy(
         LogLevel::Crash,
         LogSubsystem::Core,
@@ -965,7 +971,7 @@ fn core_api_log_event_lazy_skips_closure_when_filtered_and_redacts_when_enabled(
     );
     assert!(crash_recorded);
     assert_eq!(closure_calls, 2);
-    assert_eq!(log_updates.load(Ordering::SeqCst), 2);
+    assert_eq!(log_updates.load(Ordering::SeqCst), 3);
 
     let snapshot = core.get_log_snapshot();
     assert!(snapshot

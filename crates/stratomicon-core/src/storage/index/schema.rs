@@ -4,6 +4,7 @@
 //! Universal `SQLite` v7 index schema (`FTS5` trigram search, typed field values, revision,
 //! Layer 2 validation diagnostics), DDL, filter/record types, and `.nom` directory discovery helpers.
 
+use std::collections::HashMap;
 use std::fs::{self, DirEntry, FileType, Metadata};
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -15,7 +16,10 @@ use std::path::{Component, Path, PathBuf};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, Statement, Transaction};
-use stratomicon_library::{is_valid_relative_path_segment, PathExclusionSet};
+use stratomicon_library::{
+    fallback_xmp_sidecar_path, is_taggable_media_path, is_valid_relative_path_segment,
+    is_xmp_sidecar_path, preferred_xmp_sidecar_path, PathExclusionSet,
+};
 
 use crate::error::CoreError;
 #[cfg(unix)]
@@ -714,12 +718,18 @@ pub(crate) struct PreparedEntityRows {
     pub(super) validation_warning_count: i64,
 }
 
-/// Discovers all non-hidden, non-excluded regular `.nom` files inside `vault_root` sorted by relative path.
-pub(super) fn discover_nom_files(
-    vault_root: &Path,
-    exclusions: &PathExclusionSet,
-) -> Result<Vec<DiscoveredNomFile>, CoreError> {
-    discover_nom_files_under(vault_root, vault_root, exclusions)
+/// Discovered regular vault media file paired with its optional active companion `.xmp` sidecar.
+pub(super) struct DiscoveredImageEntry {
+    pub(super) image_abs: PathBuf,
+    pub(super) image_rel: String,
+    pub(super) image_stat: FileStatSignature,
+    pub(super) sidecar: Option<(PathBuf, String, FileStatSignature)>,
+}
+
+/// Combined single-pass vault discovery result holding both `.nom` files and taggable media entries.
+pub(super) struct DiscoveredVaultEntries {
+    pub(super) images: Vec<DiscoveredImageEntry>,
+    pub(super) nom_files: Vec<DiscoveredNomFile>,
 }
 
 /// Discovers all non-hidden, non-excluded regular `.nom` files under `start_directory` relative to
@@ -729,6 +739,27 @@ pub(super) fn discover_nom_files_under(
     start_directory: &Path,
     exclusions: &PathExclusionSet,
 ) -> Result<Vec<DiscoveredNomFile>, CoreError> {
+    let entries = discover_vault_entries_under(vault_root, start_directory, exclusions, false)?;
+    Ok(entries.nom_files)
+}
+
+/// Discovers all non-hidden, non-excluded `.nom` files, taggable media files, and companion `.xmp`
+/// sidecars under `vault_root` in one shared bounded directory walk.
+pub(super) fn discover_vault_entries(
+    vault_root: &Path,
+    exclusions: &PathExclusionSet,
+) -> Result<DiscoveredVaultEntries, CoreError> {
+    discover_vault_entries_under(vault_root, vault_root, exclusions, true)
+}
+
+/// Discovers `.nom` files and (when `collect_media` is `true`) taggable media + `.xmp` sidecars
+/// beneath `start_directory` in one shared bounded directory walk.
+pub(super) fn discover_vault_entries_under(
+    vault_root: &Path,
+    start_directory: &Path,
+    exclusions: &PathExclusionSet,
+    collect_media: bool,
+) -> Result<DiscoveredVaultEntries, CoreError> {
     let canonical_root = fs::canonicalize(vault_root)?;
     let validated_start =
         verify_contained_start_directory(&canonical_root, vault_root, start_directory)?;
@@ -737,7 +768,10 @@ pub(super) fn discover_nom_files_under(
             if let Some(relative_str) = relative.to_str() {
                 if let Ok(validated_folder) = RelativeFolderPath::parse(relative_str) {
                     if exclusions.is_dir_excluded(validated_folder.as_str()) {
-                        return Ok(Vec::new());
+                        return Ok(DiscoveredVaultEntries {
+                            images: Vec::new(),
+                            nom_files: Vec::new(),
+                        });
                     }
                 }
             }
@@ -745,24 +779,40 @@ pub(super) fn discover_nom_files_under(
     }
 
     let mut pending = vec![validated_start];
-    let mut discovered = Vec::new();
+    let mut nom_files = Vec::new();
+    let mut raw_images: Vec<(PathBuf, String, FileStatSignature)> = Vec::new();
+    let mut sidecars: HashMap<String, (PathBuf, FileStatSignature)> = HashMap::new();
+    let mut accumulator = VaultScanAccumulator {
+        collect_media,
+        nom_files: &mut nom_files,
+        raw_images: &mut raw_images,
+        sidecars: &mut sidecars,
+    };
     while let Some(directory) = pending.pop() {
-        scan_dir_for_nom_files(
+        scan_dir_for_vault_entries(
             vault_root,
             &canonical_root,
             exclusions,
             &directory,
             &mut pending,
-            &mut discovered,
+            &mut accumulator,
         )?;
     }
-    discovered.sort_unstable_by(|left, right| {
+
+    nom_files.sort_unstable_by(|left, right| {
         left.relative_path
             .as_str()
             .cmp(right.relative_path.as_str())
     });
-    discovered.dedup_by(|right, left| left.relative_path == right.relative_path);
-    Ok(discovered)
+    nom_files.dedup_by(|right, left| left.relative_path == right.relative_path);
+
+    let images = if collect_media {
+        pair_discovered_images_with_sidecars(raw_images, &sidecars)
+    } else {
+        Vec::new()
+    };
+
+    Ok(DiscoveredVaultEntries { images, nom_files })
 }
 
 /// Verifies that a per-vault runtime state directory (such as `<app_local_data_dir>/vaults/<vault_id>`
@@ -1207,15 +1257,63 @@ fn resolve_unix_segment_casing_in_directory(
     case_match.unwrap_or_else(|| segment.to_owned())
 }
 
-/// Scans one verified contained directory for non-hidden `.nom` files and subdirectories while
-/// enforcing [`MAX_VAULT_FILES`] and re-checking non-root directories against TOCTOU symlink swaps.
-fn scan_dir_for_nom_files(
+/// Mutable accumulators collected during one shared single-pass vault directory walk.
+struct VaultScanAccumulator<'a> {
+    collect_media: bool,
+    nom_files: &'a mut Vec<DiscoveredNomFile>,
+    raw_images: &'a mut Vec<(PathBuf, String, FileStatSignature)>,
+    sidecars: &'a mut HashMap<String, (PathBuf, FileStatSignature)>,
+}
+
+/// Associates discovered taggable media files with preferred `<image>.<ext>.xmp` or unambiguous
+/// fallback `<stem>.xmp` sidecars in deterministic path order.
+fn pair_discovered_images_with_sidecars(
+    mut images: Vec<(PathBuf, String, FileStatSignature)>,
+    sidecars: &HashMap<String, (PathBuf, FileStatSignature)>,
+) -> Vec<DiscoveredImageEntry> {
+    let mut stem_counts: HashMap<String, usize> = HashMap::new();
+    for (_, image_rel, _) in &images {
+        if let Some(fallback_rel) = fallback_xmp_sidecar_path(image_rel) {
+            *stem_counts.entry(fallback_rel).or_insert(0) += 1;
+        }
+    }
+
+    images.sort_unstable_by(|left, right| left.1.cmp(&right.1));
+    let mut resolved = Vec::with_capacity(images.len());
+    for (image_abs, image_rel, image_stat) in images {
+        let preferred_rel = preferred_xmp_sidecar_path(&image_rel);
+        let sidecar = if let Some((abs, stat)) = sidecars.get(&preferred_rel) {
+            Some((abs.clone(), preferred_rel, *stat))
+        } else if let Some(fallback_rel) = fallback_xmp_sidecar_path(&image_rel) {
+            if stem_counts.get(&fallback_rel).copied().unwrap_or(0) == 1 {
+                sidecars
+                    .get(&fallback_rel)
+                    .map(|(abs, stat)| (abs.clone(), fallback_rel, *stat))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        resolved.push(DiscoveredImageEntry {
+            image_abs,
+            image_rel,
+            image_stat,
+            sidecar,
+        });
+    }
+    resolved
+}
+
+/// Scans one verified contained directory for non-hidden `.nom` files, taggable media/sidecar
+/// files, and subdirectories while enforcing [`MAX_VAULT_FILES`] and TOCTOU containment checks.
+fn scan_dir_for_vault_entries(
     vault_root: &Path,
     canonical_root: &Path,
     exclusions: &PathExclusionSet,
     directory: &Path,
     pending: &mut Vec<PathBuf>,
-    discovered: &mut Vec<DiscoveredNomFile>,
+    accumulator: &mut VaultScanAccumulator<'_>,
 ) -> Result<(), CoreError> {
     if directory != vault_root {
         let Ok(directory_metadata) = fs::symlink_metadata(directory) else {
@@ -1261,8 +1359,72 @@ fn scan_dir_for_nom_files(
                 }
             }
             pending.push(path);
-        } else if file_type.is_file() && strip_nom_extension(name_str).is_some() {
-            record_nom_file_candidate(vault_root, exclusions, &entry, path, discovered)?;
+        } else if file_type.is_file() {
+            if strip_nom_extension(name_str).is_some() {
+                record_nom_file_candidate(
+                    vault_root,
+                    exclusions,
+                    &entry,
+                    path,
+                    accumulator.nom_files,
+                )?;
+            } else if accumulator.collect_media {
+                record_media_or_sidecar_candidate(
+                    vault_root,
+                    exclusions,
+                    &entry,
+                    path,
+                    accumulator.raw_images,
+                    accumulator.sidecars,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Records one regular non-symlink taggable media or `.xmp` sidecar entry during a shared walk.
+fn record_media_or_sidecar_candidate(
+    vault_root: &Path,
+    exclusions: &PathExclusionSet,
+    entry: &DirEntry,
+    path: PathBuf,
+    raw_images: &mut Vec<(PathBuf, String, FileStatSignature)>,
+    sidecars: &mut HashMap<String, (PathBuf, FileStatSignature)>,
+) -> Result<(), CoreError> {
+    let Ok(relative) = path.strip_prefix(vault_root) else {
+        return Ok(());
+    };
+    let Some(relative_str) = relative.to_str() else {
+        return Ok(());
+    };
+    let normalized = relative_str.replace('\\', "/");
+    if is_taggable_media_path(&normalized) {
+        if exclusions.is_file_excluded(&normalized) {
+            return Ok(());
+        }
+        if raw_images.len() >= MAX_VAULT_FILES {
+            return Err(CoreError::VaultFileLimitExceeded {
+                max_files: MAX_VAULT_FILES,
+            });
+        }
+        if let Ok(metadata) = entry.metadata() {
+            if !is_symlink_or_reparse_point(&metadata) && metadata.file_type().is_file() {
+                raw_images.push((
+                    path,
+                    normalized,
+                    FileStatSignature::from_metadata(&metadata),
+                ));
+            }
+        }
+    } else if is_xmp_sidecar_path(&normalized) && !exclusions.is_file_excluded(&normalized) {
+        if let Ok(metadata) = entry.metadata() {
+            if !is_symlink_or_reparse_point(&metadata) && metadata.file_type().is_file() {
+                sidecars.insert(
+                    normalized,
+                    (path, FileStatSignature::from_metadata(&metadata)),
+                );
+            }
         }
     }
     Ok(())
@@ -1340,6 +1502,26 @@ fn verify_contained_start_directory(
     Ok(current)
 }
 
+/// Executes `work` on a 4-thread capped `rayon` pool on Android to bound mobile RSS and CPU spikes.
+#[cfg(target_os = "android")]
+pub(super) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    use std::sync::OnceLock;
+
+    static ANDROID_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool =
+        ANDROID_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok());
+    match pool {
+        Some(bounded) => bounded.install(work),
+        None => work(),
+    }
+}
+
+/// Executes `work` on `rayon`'s global work-stealing thread pool on desktop platforms.
+#[cfg(not(target_os = "android"))]
+pub(super) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    work()
+}
+
 #[cfg(test)]
 mod tests {
     use std::process;
@@ -1380,7 +1562,8 @@ mod tests {
         }
 
         let empty = PathExclusionSet::empty();
-        let discovered = discover_nom_files(&vault_root, &empty).expect("discover nom files");
+        let discovered =
+            discover_nom_files_under(&vault_root, &vault_root, &empty).expect("discover nom files");
         let paths: Vec<&str> = discovered
             .iter()
             .map(|item| item.relative_path.as_str())

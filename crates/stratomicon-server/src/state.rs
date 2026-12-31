@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
-    CoreApi, CoreError, EventSubscriptionId, MutationSource, RuntimeMode, SettingsScope,
+    CoreApi, CoreError, EventSubscriptionId, LogLevel, LogSubsystem, MutationSource, RuntimeMode,
+    SettingsScope,
 };
 use stratomicon_library::constant_time_eq_bytes;
 use stratomicon_protocol::{
@@ -598,6 +599,7 @@ impl ServerState {
             .store(vault_epoch, Ordering::Release);
         let replay = since.map(|last_sequence| core.events_since(last_sequence));
         Ok(EventStreamSetup {
+            bridge: Some(self.bridge.clone()),
             broadcast_receiver,
             current_sequence,
             latest_sequence: Arc::clone(&self.inner.latest_event_sequence),
@@ -637,6 +639,18 @@ impl ServerState {
             (current < MAX_SSE_CONNECTIONS).then_some(current + 1)
         });
         if updated.is_err() {
+            let _ = self.bridge.log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Transport,
+                "server.sse.limit_exceeded",
+                None,
+                |fields| {
+                    fields.insert(
+                        "max_connections".to_owned(),
+                        MAX_SSE_CONNECTIONS.to_string(),
+                    );
+                },
+            );
             return Err(ServerError::SseConnectionLimitExceeded);
         }
         Ok(SseConnectionGuard::new(Arc::clone(counter)))

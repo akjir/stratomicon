@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Optional Core `app-gallery` (`0.1.0`) plugin entry point for Stratomicon (`requires app-images`).
+ * Optional Core `app-gallery` (`0.1.0`) plugin entry point for Stratomicon (`requires app-media`).
  *
  * Provides:
  * - Single-window `Gallery` Tile Window (`app-gallery:gallery`, `window_mode single`, Ribbon `placement top`)
@@ -16,9 +16,12 @@ import {
     APP_GALLERY_PLUGIN_ID,
     APP_GALLERY_SETTINGS_SECTION_ID,
     APP_GALLERY_WINDOW_TYPE_ID,
-    APP_IMAGES_BLOCK_DIRECTIVE,
+    APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+    APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
     DEFAULT_GALLERY_PREFERENCES,
     IMAGE_EXTENSIONS,
+    MEDIA_EXTENSIONS,
+    VIDEO_EXTENSIONS,
     formatByteSize,
     normalizeGalleryPreferences,
     readGalleryPreferences,
@@ -33,7 +36,11 @@ export {
     APP_GALLERY_PLUGIN_ID,
     APP_GALLERY_SETTINGS_SECTION_ID,
     APP_GALLERY_WINDOW_TYPE_ID,
-    APP_IMAGES_BLOCK_DIRECTIVE,
+    APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+    APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
+    IMAGE_EXTENSIONS,
+    MEDIA_EXTENSIONS,
+    VIDEO_EXTENSIONS,
     formatByteSize,
 };
 
@@ -254,7 +261,7 @@ export async function activate(context) {
             shell.watchVault(
                 {
                     debounceMs: 0,
-                    extensions: [...IMAGE_EXTENSIONS],
+                    extensions: [...MEDIA_EXTENSIONS],
                     signal: scope.signal,
                 },
                 (batch) => {

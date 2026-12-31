@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 
 use axum::extract::State;
-use axum::http::header::IF_RANGE;
 use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -745,8 +744,9 @@ async fn handle_plugin_save_raw_text(
     Ok(Json(saved).into_response())
 }
 
-/// Handles `GET` and `HEAD /api/files/raw/{*relative_path}` with zero-read `304`/`HEAD` and
-/// bounded `Range` `206`/`416`.
+/// Handles `GET` and `HEAD /api/files/raw/{*relative_path}` with `Last-Modified`, HTTP-date
+/// `If-Range`, zero-read `304`/`HEAD`, and bounded-chunk streaming `200`/`206`/`416` without
+/// buffering full media files in RAM.
 async fn handle_raw_vault_file(
     State(state): State<ServerState>,
     method: Method,
@@ -759,32 +759,26 @@ async fn handle_raw_vault_file(
         .ok_or(ServerError::InvalidPathSegment)?;
     let relative_path = security::percent_decode_relative_path(raw_relative)?;
     let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
-    // Vault files emit only weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110 Sections
-    // 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range` must be ignored.
-    let range_header = if headers.contains_key(IF_RANGE) {
-        None
-    } else {
-        binary::extract_single_range_header(&headers).map(str::to_owned)
-    };
+    let if_range = binary::extract_raw_if_range_header(&headers);
+    let range_header = binary::extract_single_range_header(&headers).map(str::to_owned);
     let is_head = method == Method::HEAD;
-    let outcome = run_blocking(move || {
-        if is_head {
-            Ok(state.core().head_vault_file_conditional(
-                &relative_path,
-                if_none_match.as_deref(),
-                range_header.as_deref(),
-            )?)
-        } else {
-            Ok(state.core().read_vault_file_conditional(
-                &relative_path,
-                if_none_match.as_deref(),
-                range_header.as_deref(),
-            )?)
-        }
+    let prepared = run_blocking(move || {
+        let handle = state.core().resolve_vault_file_handle(&relative_path)?;
+        let content_type = handle.content_type();
+        let (file, metadata) = handle.open_verified_file()?;
+        binary::prepare_vault_file_stream_response(
+            file,
+            &metadata,
+            content_type,
+            is_head,
+            if_none_match.as_deref(),
+            &if_range,
+            range_header.as_deref(),
+        )
     })
     .await?;
     middleware::log_debug("transport", "Handled GET /api/files/raw.");
-    Ok(binary::build_conditional_binary_response(outcome))
+    Ok(binary::build_streaming_vault_file_response(prepared))
 }
 
 /// Handles `POST /api/files/read-base64`.

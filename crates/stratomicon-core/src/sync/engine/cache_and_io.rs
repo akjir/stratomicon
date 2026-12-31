@@ -758,6 +758,25 @@ pub(super) fn persist_cycle_conflicts(
             .collect();
         core.emit_sync_conflicts_changed(conflict_ids);
     }
+
+    if !summary.conflicts.is_empty() {
+        let cycle_count = summary.conflicts.len();
+        let total_unresolved = next.len();
+        core.record_sync_log_lazy(LogLevel::Warn, "sync.conflict.summary", None, |fields| {
+            let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+            for report in &summary.conflicts {
+                *by_kind.entry(report.kind.as_str()).or_insert(0) += 1;
+            }
+            fields.insert("cycle_count".to_owned(), cycle_count.to_string());
+            fields.insert("total_unresolved".to_owned(), total_unresolved.to_string());
+            for (kind, count) in by_kind {
+                let mut key = String::with_capacity(5 + kind.len());
+                key.push_str("kind_");
+                key.push_str(kind);
+                fields.insert(key, count.to_string());
+            }
+        });
+    }
     Ok(())
 }
 

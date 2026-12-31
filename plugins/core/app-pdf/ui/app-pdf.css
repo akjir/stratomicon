@@ -17,16 +17,18 @@
 }
 
 .app-pdf-toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 8px 10px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
     flex-shrink: 0;
+}
+
+.app-pdf-status-host {
+    flex-shrink: 0;
+}
+
+.app-pdf-status-host[hidden] {
+    display: none;
 }
 
 .app-pdf-toolbar-group {
@@ -50,43 +52,6 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-}
-
-.app-pdf-chip {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    border: 1px solid transparent;
-}
-
-.app-pdf-chip-accent {
-    background: var(--accent-soft);
-    color: var(--accent);
-}
-
-.app-pdf-chip-success {
-    background: var(--success-soft);
-    color: var(--success);
-}
-
-.app-pdf-chip-warn {
-    background: var(--warn-soft);
-    color: var(--warn);
-}
-
-.app-pdf-chip-danger {
-    background: var(--danger-soft);
-    color: var(--danger);
-}
-
-.app-pdf-chip-neutral {
-    background: var(--surface-alt);
-    border-color: var(--border-subtle);
-    color: var(--text-muted);
 }
 
 .app-pdf-content-split {
@@ -294,38 +259,10 @@
 }
 
 .app-pdf-tabs {
-    display: flex;
     flex-wrap: wrap;
-    gap: 4px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
 }
 
-.app-pdf-tab-btn {
-    padding: 4px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-alt);
-    color: var(--text-muted);
-    font-family: inherit;
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-}
-
-.app-pdf-tab-btn:hover:not(:disabled) {
-    background: var(--surface-hover);
-    color: var(--text);
-}
-
-.app-pdf-tab-btn.is-active {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-}
-
-.app-pdf-tab-btn:focus-visible,
 .app-pdf-page-chip:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;

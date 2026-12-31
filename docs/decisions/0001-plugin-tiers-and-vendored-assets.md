@@ -23,7 +23,7 @@ Every Stratomicon plugin belongs to exactly one of three tiers:
 | **Tier 2: Optional Core** | `origin core`, `required false` | Yes (Settings -> Plugins) | Excluded from mandatory `STRAT-DOC` core blocks; documented in `plugins/core/<id>/README.md` and `docs/guides/plugins.md` | Permitted with explicit user approval and `vendor/` manifest |
 | **Tier 3: External** | `origin external` | Yes (opt-in trust policy) | Self-contained outside Stratomicon core specs | Permitted (`vendor/` convention recommended) |
 
-Optional Core plugins (`app-images`, `app-gallery`, `app-pdf`, and future first-party integrations such as a table plugin) MUST NOT add domain entities or blocks to `STRAT-DOC`'s mandatory core set or `plugins/core/app-docs/`. Under this tier model, `app-images` operates as an Optional Core plugin owning the prefixed `app-images::image` block (`plugins/core/app-images/rulesets/image.nom` under `namespace app-images`) with strict external-plugin parity, while `app-gallery` operates as an Optional Core plugin declaring `requires app-images`. Mermaid diagrams were extracted under this tier model into the standalone Tier 3 external plugin repository `stratomicon-mermaid`.
+Optional Core plugins (`app-media`, `app-gallery`, `app-pdf`, and first-party integrations such as `app-table`) MUST NOT add domain entities or blocks to `STRAT-DOC`'s mandatory core set or `plugins/core/app-docs/`. Under this tier model, `app-media` operates as an Optional Core plugin owning the prefixed `app-media::image` and `app-media::video` blocks (`plugins/core/app-media/rulesets/media.nom` under `namespace app-media`) with strict external-plugin parity, while `app-gallery` operates as an Optional Core plugin declaring `requires app-media`. Mermaid diagrams were extracted under this tier model into the standalone Tier 3 external plugin repository `stratomicon-mermaid`.
 
 ### 1.1 Separation of Code Auditability and Technical Runtime Isolation
 
@@ -41,7 +41,7 @@ All external JavaScript UI plugins execute inside isolated `<iframe sandbox="all
 
 ### 2. Directive Naming Blueprint (`<plugin_id>::<noun>`)
 
-All Optional Core plugins (`origin == Core && !required`) and External plugins defining `.nom` entities or Top-Level Blocks MUST name directives using `<plugin_id>::<noun>` (for example `app-images::image`, `stratomicon-mermaid::diagram`, `acme::card`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and compiled by `stratomicon-core` under `(RulesetOrigin::External, plugin_id)`:
+All Optional Core plugins (`origin == Core && !required`) and External plugins defining `.nom` entities or Top-Level Blocks MUST name directives using `<plugin_id>::<noun>` (for example `app-media::image`, `app-media::video`, `stratomicon-mermaid::diagram`, `acme::card`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and compiled by `stratomicon-core` under `(RulesetOrigin::External, plugin_id)`:
 
 - Visually distinguishes optional or third-party blocks from universal `STRAT-DOC` blocks.
 - Preserves lossless portability between Tier 2 (Optional Core) and Tier 3 (External) without vault migration under `STRAT-RULESET-010`.

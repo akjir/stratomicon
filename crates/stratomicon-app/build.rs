@@ -11,15 +11,16 @@
 
 use std::env;
 use std::fmt::Write as _;
-use std::fs::{self, DirEntry};
-use std::io::{Error as IoError, Write as _};
+use std::fs::{self, DirEntry, File};
+use std::io::{Error as IoError, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::UNIX_EPOCH;
 
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use stratomicon_library::{
-    CanonicalDigestHasher, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
+    CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
 };
 
 /// Static allowlist of first-party Core plugin identifiers authorized to run with Core privileges.
@@ -27,8 +28,8 @@ const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &[
     "app-docs",
     "app-gallery",
     "app-graph",
-    "app-images",
     "app-log",
+    "app-media",
     "app-pdf",
     "app-sync",
     "app-table",
@@ -39,6 +40,26 @@ const CORE_PLUGINS_DIRECTORY: &str = "../../plugins/core";
 
 /// Relative path from this crate root to the vanilla frontend directory.
 const FRONTEND_DIRECTORY: &str = "../../frontend";
+
+/// Schema version prefix for the non-release metadata fast-path stamp.
+const META_STAMP_VERSION: &str = "v1";
+
+/// Fixed streaming read chunk size (32 KiB) for hashing and compressing Core plugin assets.
+const STREAM_BUFFER_BYTES: usize = 32 * 1024;
+
+/// One discovered Core plugin directory and its sorted runtime files.
+struct CollectedCorePlugin {
+    files: Vec<CollectedRuntimeFile>,
+    plugin_id: &'static str,
+}
+
+/// One discovered Core plugin runtime file and its filesystem metadata stamp.
+struct CollectedRuntimeFile {
+    absolute_path: PathBuf,
+    byte_len: u64,
+    mtime_ns: u128,
+    relative_path: String,
+}
 
 /// Appends one embedded Core plugin file metadata entry to the generated Rust manifest array.
 fn append_embedded_file_entry(
@@ -59,6 +80,26 @@ fn append_embedded_file_entry(
     let _ = writeln!(generated, "        relative_path: \"{relative_path}\",");
     let _ = writeln!(generated, "    }},");
     Ok(())
+}
+
+/// Builds the deterministic `(plugin_id, relative_path, len, mtime_ns)` stamp for dev fast-path checks.
+fn build_metadata_stamp(plugins: &[CollectedCorePlugin], compression_tag: &str) -> String {
+    let mut stamp = String::new();
+    let _ = writeln!(
+        stamp,
+        "{META_STAMP_VERSION}:{compression_tag}:{PLUGIN_PACKAGE_HASH_DOMAIN}"
+    );
+    for plugin in plugins {
+        let _ = writeln!(stamp, "plugin\t{}", plugin.plugin_id);
+        for file in &plugin.files {
+            let _ = writeln!(
+                stamp,
+                "{}\t{}\t{}\t{}",
+                plugin.plugin_id, file.relative_path, file.byte_len, file.mtime_ns
+            );
+        }
+    }
+    stamp
 }
 
 /// Inspects direct children of `directory`, emitting watch directives for files and queueing subdirectories.
@@ -83,7 +124,7 @@ fn collect_directory_entries(directory: &Path, pending: &mut Vec<PathBuf>) {
 /// Collects all runtime regular files inside a Core plugin directory sorted by normalized relative path.
 fn collect_sorted_runtime_plugin_files(
     plugin_root: &Path,
-) -> Result<Vec<(String, PathBuf)>, IoError> {
+) -> Result<Vec<CollectedRuntimeFile>, IoError> {
     let mut pending = vec![(String::new(), plugin_root.to_path_buf())];
     let mut collected = Vec::new();
 
@@ -92,14 +133,46 @@ fn collect_sorted_runtime_plugin_files(
         scan_runtime_plugin_level(&prefix, &current_directory, &mut pending, &mut collected)?;
     }
 
-    collected.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    collected.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    for file in &collected {
+        println!("cargo:rerun-if-changed={}", file.absolute_path.display());
+    }
     Ok(collected)
 }
 
-/// Compresses pre-read Core plugin bundle bytes into one raw deflate stream.
-fn compress_bundle_bytes(raw_bundle: &[u8], compression: Compression) -> Result<Vec<u8>, IoError> {
+/// Streams all Core plugin runtime files directly into one raw deflate stream without full-bundle buffering.
+fn compress_plugins_streaming(
+    plugins: &[CollectedCorePlugin],
+    compression: Compression,
+    expected_total_bytes: usize,
+    stream_buffer: &mut [u8],
+) -> Result<Vec<u8>, IoError> {
     let mut deflate_encoder = DeflateEncoder::new(Vec::new(), compression);
-    deflate_encoder.write_all(raw_bundle)?;
+    let mut written_bytes: usize = 0;
+
+    for plugin in plugins {
+        for file in &plugin.files {
+            let mut reader = File::open(&file.absolute_path)?;
+            loop {
+                let bytes_read = reader.read(stream_buffer)?;
+                if bytes_read == 0 {
+                    break;
+                }
+                if let Some(chunk) = stream_buffer.get(..bytes_read) {
+                    deflate_encoder.write_all(chunk)?;
+                }
+                written_bytes = written_bytes
+                    .checked_add(bytes_read)
+                    .ok_or_else(|| IoError::other("Embedded Core plugin bundle size overflow"))?;
+            }
+        }
+    }
+
+    if written_bytes != expected_total_bytes {
+        return Err(IoError::other(format!(
+            "Core plugin bundle size changed during build (expected {expected_total_bytes}, compressed {written_bytes})"
+        )));
+    }
     deflate_encoder.finish()
 }
 
@@ -123,6 +196,33 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
     let core_root = Path::new(CORE_PLUGINS_DIRECTORY);
     println!("cargo:rerun-if-changed={}", core_root.display());
 
+    let mut plugins = Vec::with_capacity(ALLOWED_CORE_PLUGIN_IDS.len());
+    for &plugin_id in ALLOWED_CORE_PLUGIN_IDS {
+        let plugin_directory = core_root.join(plugin_id);
+        let files = collect_sorted_runtime_plugin_files(&plugin_directory)?;
+        plugins.push(CollectedCorePlugin { files, plugin_id });
+    }
+
+    let is_release_profile = is_release_or_dist_profile();
+    let (compression_tag, compression) = select_bundle_compression(is_release_profile);
+    let output_path = Path::new(&output_directory);
+    let deflate_path = output_path.join("embedded_core_plugins.deflate");
+    let stamp_path = output_path.join("embedded_core_plugins.digest");
+    let meta_stamp_path = output_path.join("embedded_core_plugins.meta");
+    let whitelist_path = output_path.join("core_plugin_whitelist.rs");
+    let embedded_path = output_path.join("embedded_core_plugins.rs");
+    let meta_stamp = build_metadata_stamp(&plugins, compression_tag);
+
+    if !is_release_profile
+        && deflate_path.is_file()
+        && stamp_path.is_file()
+        && whitelist_path.is_file()
+        && embedded_path.is_file()
+        && fs::read_to_string(&meta_stamp_path).is_ok_and(|existing| existing == meta_stamp)
+    {
+        return Ok(());
+    }
+
     let mut whitelist_code =
         String::from("/// Compile-time allowlisted first-party Core plugin identifiers.\n");
     whitelist_code.push_str("#[cfg(test)]\n");
@@ -138,34 +238,37 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
 
     let mut embedded_entries = String::new();
     let mut bundle_hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
-    let mut raw_bundle_bytes = Vec::new();
     let mut uncompressed_bytes: usize = 0;
+    let mut stream_buffer = vec![0_u8; STREAM_BUFFER_BYTES];
 
-    for plugin_id in ALLOWED_CORE_PLUGIN_IDS {
-        let plugin_directory = core_root.join(plugin_id);
-        let files = collect_sorted_runtime_plugin_files(&plugin_directory)?;
-        let sha256 = hash_runtime_plugin_files(
-            plugin_id,
-            &files,
+    for plugin in &plugins {
+        let sha256 = hash_runtime_plugin_files_streaming(
+            plugin.plugin_id,
+            &plugin.files,
             &mut embedded_entries,
-            &mut raw_bundle_bytes,
             &mut uncompressed_bytes,
+            &mut stream_buffer,
         )?;
-        bundle_hasher.add_entry(plugin_id, sha256.as_bytes());
-        let _ = writeln!(whitelist_code, "    (\"{plugin_id}\", \"{sha256}\"),");
+        bundle_hasher.add_entry(plugin.plugin_id, sha256.as_bytes());
+        let _ = writeln!(
+            whitelist_code,
+            "    (\"{}\", \"{sha256}\"),",
+            plugin.plugin_id
+        );
     }
     whitelist_code.push_str("];\n");
 
     let bundle_digest = bundle_hasher.finalize_hex();
-    let (compression_tag, compression) = select_bundle_compression();
-    let output_path = Path::new(&output_directory);
-    let deflate_path = output_path.join("embedded_core_plugins.deflate");
-    let stamp_path = output_path.join("embedded_core_plugins.digest");
     let expected_stamp = format!("{bundle_digest}:{compression_tag}\n");
     let cache_valid = deflate_path.is_file()
         && fs::read_to_string(&stamp_path).is_ok_and(|existing| existing == expected_stamp);
     if !cache_valid {
-        let compressed_bundle = compress_bundle_bytes(&raw_bundle_bytes, compression)?;
+        let compressed_bundle = compress_plugins_streaming(
+            &plugins,
+            compression,
+            uncompressed_bytes,
+            &mut stream_buffer,
+        )?;
         write_bytes_if_changed(&deflate_path, &compressed_bundle)?;
         write_bytes_if_changed(&stamp_path, expected_stamp.as_bytes())?;
     }
@@ -198,14 +301,9 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
     embedded_code.push_str(&embedded_entries);
     embedded_code.push_str("];\n");
 
-    write_bytes_if_changed(
-        &output_path.join("core_plugin_whitelist.rs"),
-        whitelist_code.as_bytes(),
-    )?;
-    write_bytes_if_changed(
-        &output_path.join("embedded_core_plugins.rs"),
-        embedded_code.as_bytes(),
-    )
+    write_bytes_if_changed(&whitelist_path, whitelist_code.as_bytes())?;
+    write_bytes_if_changed(&embedded_path, embedded_code.as_bytes())?;
+    write_bytes_if_changed(&meta_stamp_path, meta_stamp.as_bytes())
 }
 
 /// Returns true when `file_name` ends with `.nomp` (case-insensitive) and has a non-empty stem.
@@ -217,26 +315,37 @@ fn has_nomp_extension(file_name: &str) -> bool {
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".nomp"))
 }
 
-/// Hashes pre-collected runtime plugin files in one pass and accumulates bytes for bundle compression.
-fn hash_runtime_plugin_files(
+/// Stream-hashes pre-collected runtime plugin files with canonical framing and zero full-bundle RAM buffer.
+fn hash_runtime_plugin_files_streaming(
     plugin_id: &str,
-    files: &[(String, PathBuf)],
+    files: &[CollectedRuntimeFile],
     embedded_entries: &mut String,
-    raw_bundle_bytes: &mut Vec<u8>,
     uncompressed_bytes: &mut usize,
+    stream_buffer: &mut [u8],
 ) -> Result<String, IoError> {
-    let mut hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
-    for (relative_path, absolute_path) in files {
-        println!("cargo:rerun-if-changed={}", absolute_path.display());
-        let bytes = fs::read(absolute_path)?;
-        hasher.add_entry(relative_path, &bytes);
-        raw_bundle_bytes.extend_from_slice(&bytes);
+    let mut hasher = Sha256::new();
+    hasher.update(PLUGIN_PACKAGE_HASH_DOMAIN.as_bytes());
+    hasher.update(b"\n");
+
+    for file in files {
+        let byte_len = stream_file_into_canonical_hasher(
+            &file.relative_path,
+            &file.absolute_path,
+            &mut hasher,
+            stream_buffer,
+        )?;
         *uncompressed_bytes = uncompressed_bytes
-            .checked_add(bytes.len())
+            .checked_add(byte_len)
             .ok_or_else(|| IoError::other("Embedded Core plugin bundle size overflow"))?;
-        append_embedded_file_entry(embedded_entries, plugin_id, relative_path, bytes.len())?;
+        append_embedded_file_entry(embedded_entries, plugin_id, &file.relative_path, byte_len)?;
     }
+
     Ok(hasher.finalize_hex())
+}
+
+/// Returns true when the active Cargo profile requires unconditional release-grade hashing and compression.
+fn is_release_or_dist_profile() -> bool {
+    matches!(env::var("PROFILE").as_deref(), Ok("release" | "dist"))
 }
 
 /// Returns true when `relative_path` is safe to interpolate into a generated Rust string literal.
@@ -267,7 +376,7 @@ fn process_runtime_plugin_entry(
     entry: &DirEntry,
     prefix: &str,
     pending: &mut Vec<(String, PathBuf)>,
-    collected: &mut Vec<(String, PathBuf)>,
+    collected: &mut Vec<CollectedRuntimeFile>,
 ) -> Result<(), IoError> {
     let file_type = entry.file_type()?;
     if file_type.is_symlink() {
@@ -291,7 +400,19 @@ fn process_runtime_plugin_entry(
     if file_type.is_dir() {
         pending.push((relative, entry.path()));
     } else if file_type.is_file() && !has_nomp_extension(entry_name) {
-        collected.push((relative, entry.path()));
+        let absolute_path = entry.path();
+        let metadata = entry.metadata()?;
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|timestamp| timestamp.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos());
+        collected.push(CollectedRuntimeFile {
+            absolute_path,
+            byte_len: metadata.len(),
+            mtime_ns,
+            relative_path: relative,
+        });
     }
     Ok(())
 }
@@ -301,7 +422,7 @@ fn scan_runtime_plugin_level(
     prefix: &str,
     directory: &Path,
     pending: &mut Vec<(String, PathBuf)>,
-    collected: &mut Vec<(String, PathBuf)>,
+    collected: &mut Vec<CollectedRuntimeFile>,
 ) -> Result<(), IoError> {
     for entry_result in fs::read_dir(directory)? {
         let entry = entry_result?;
@@ -311,12 +432,48 @@ fn scan_runtime_plugin_level(
 }
 
 /// Selects `Compression::best()` for release/dist artifacts and `Compression::fast()` for dev/test builds.
-fn select_bundle_compression() -> (&'static str, Compression) {
-    if matches!(env::var("PROFILE").as_deref(), Ok("release" | "dist")) {
+fn select_bundle_compression(is_release_profile: bool) -> (&'static str, Compression) {
+    if is_release_profile {
         ("best", Compression::best())
     } else {
         ("fast", Compression::fast())
     }
+}
+
+/// Streams one regular file into `hasher` using exact `CanonicalDigestHasher` length-prefixed framing.
+fn stream_file_into_canonical_hasher(
+    relative_path: &str,
+    absolute_path: &Path,
+    hasher: &mut Sha256,
+    stream_buffer: &mut [u8],
+) -> Result<usize, IoError> {
+    let mut reader = File::open(absolute_path)?;
+    let expected_len = reader.metadata()?.len();
+    hasher.update(relative_path.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&expected_len.to_be_bytes());
+
+    let mut total_read: u64 = 0;
+    loop {
+        let bytes_read = reader.read(stream_buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        if let Some(chunk) = stream_buffer.get(..bytes_read) {
+            hasher.update(chunk);
+        }
+        total_read = total_read
+            .checked_add(u64::try_from(bytes_read).unwrap_or(u64::MAX))
+            .ok_or_else(|| IoError::other("Core plugin file byte counter overflow"))?;
+    }
+
+    if total_read != expected_len {
+        return Err(IoError::other(format!(
+            "Core plugin file `{relative_path}` size changed while hashing (expected {expected_len}, read {total_read})"
+        )));
+    }
+    usize::try_from(total_read)
+        .map_err(|_| IoError::other("Core plugin file exceeds addressable usize length"))
 }
 
 /// Emits `cargo:rerun-if-changed` directives for a directory tree using an explicit stack.

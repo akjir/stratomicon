@@ -13,7 +13,11 @@ import {
     registerEditorSettings,
     registerWorkspaceWindowType,
 } from "./app_docs_registrations.js";
-import { createWorkspaceRuntime, disposeWorkspaceRuntime } from "./app_docs_runtime.js";
+import {
+    clearRemoteEntityBlocksCache,
+    createWorkspaceRuntime,
+    disposeWorkspaceRuntime,
+} from "./app_docs_runtime.js";
 import { registerCoreNomComponents } from "./block_components.js";
 import { createBookmarksTagsController } from "./bookmarks_tags_controller.js";
 import { createConflictController } from "./conflict_controller.js";
@@ -38,11 +42,11 @@ import {
  * Activates the core `app-docs` UI plugin inside the Stratomicon Tile App Shell.
  * Honors `context.signal` both when already aborted and on live unload abort.
  * @param {ShellPluginContext} context Host-supplied plugin context (`shell`, `transport`, `signal`, `documentObject`, `globalObject`).
- * @returns {{ dispose: () => void }}
+ * @returns {{ dispose: () => void, trimMemory: () => void }}
  */
 export function activate(context) {
     if (context?.signal?.aborted) {
-        return { dispose() {} };
+        return { dispose() {}, trimMemory() {} };
     }
 
     const runtime = createWorkspaceRuntime(context);
@@ -111,6 +115,39 @@ export function activate(context) {
         context.signal.addEventListener("abort", dispose, { once: true });
     }
 
+    const trimMemory = () => {
+        if (isDisposed || runtime.disposed) {
+            return;
+        }
+        controllers.hoverPreview?.trimMemory?.();
+        if (typeof controllers.hoverPreview?.trimMemory !== "function") {
+            controllers.hoverPreview?.close?.();
+            controllers.hoverPreview?.clearCache?.();
+        }
+        clearRemoteEntityBlocksCache(runtime);
+        runtime.thumbnails?.trimMemory?.();
+        for (const pane of runtime.getVisiblePanes()) {
+            pane.activeDisplayView?.trimMemory?.();
+            if (typeof pane.activePluginHost?.trimMemory === "function") {
+                try {
+                    pane.activePluginHost.trimMemory();
+                } catch {
+                    // Isolate plugin host trim errors.
+                }
+            }
+            const hostElement = /** @type {(HTMLElement & { trimMemory?: () => void }) | null} */ (
+                pane.activePluginHost?.element ?? null
+            );
+            if (hostElement !== null && typeof hostElement.trimMemory === "function") {
+                try {
+                    hostElement.trimMemory();
+                } catch {
+                    // Isolate mounted file-handler custom element trim errors.
+                }
+            }
+        }
+    };
+
     void controllers.save.refreshEditorConfig();
     void controllers.save.refreshHistoryConfig?.();
     const initialVault = runtime.shell.getVaultSnapshot();
@@ -120,7 +157,7 @@ export function activate(context) {
         void controllers.save.refreshActiveSchema();
     }
 
-    return { dispose };
+    return { dispose, trimMemory };
 }
 
 /**

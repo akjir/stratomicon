@@ -165,10 +165,49 @@ impl PluginService {
         settings: &SettingsService,
         files: Option<&FileStore>,
     ) -> Result<PreparedCorePluginCommand, CoreError> {
-        let invocation = self.registry().prepare_command(plugin_id, command)?;
+        let invocation = match self.registry().prepare_command(plugin_id, command) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let core_error = CoreError::from(error);
+                if let Some(queue) = self.deferred_logs() {
+                    let _ = queue.record_lazy(
+                        LogLevel::Warn,
+                        LogSubsystem::Plugin,
+                        "plugin.command.prepare_failed",
+                        Some(core_error.public_message()),
+                        |fields| {
+                            fields.insert("command".to_owned(), command.to_owned());
+                            fields.insert("error_code".to_owned(), core_error.code().to_owned());
+                            fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                            fields.insert("stage".to_owned(), "manifest_or_policy".to_owned());
+                        },
+                    );
+                }
+                return Err(core_error);
+            }
+        };
         let package_sha256 = invocation.package_sha256().map(str::to_owned);
         let (prepared_payload, file_input) =
-            self.prepare_plugin_command_inputs(plugin_id, payload, settings, files)?;
+            match self.prepare_plugin_command_inputs(plugin_id, payload, settings, files) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    if let Some(queue) = self.deferred_logs() {
+                        let _ = queue.record_lazy(
+                            LogLevel::Warn,
+                            LogSubsystem::Plugin,
+                            "plugin.command.prepare_failed",
+                            Some(error.public_message()),
+                            |fields| {
+                                fields.insert("command".to_owned(), command.to_owned());
+                                fields.insert("error_code".to_owned(), error.code().to_owned());
+                                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                                fields.insert("stage".to_owned(), "inputs".to_owned());
+                            },
+                        );
+                    }
+                    return Err(error);
+                }
+            };
         Ok(PreparedCorePluginCommand {
             command: command.to_owned(),
             file_input,

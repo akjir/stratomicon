@@ -9,6 +9,7 @@
  *   serialized OCC-safe save + optional `default_folder` move pipeline preserving ID and backlinks
  */
 
+import { logDocsDiagnostic } from "./app_docs_runtime.js";
 import { moveActiveEntityInPane } from "./explorer_tree_controller.js";
 import { computeFixedBlockPolicy } from "./fixed_blocks_model.js";
 import {
@@ -115,6 +116,12 @@ export async function applyTemplateQuickById(runtime, controllers, templateId, p
         }
     } catch (error) {
         if (!runtime.disposed && runtime.state.vaultGeneration === capturedGeneration) {
+            logDocsDiagnostic(runtime, "error", "docs.template_apply_failed", error, {
+                action: "quick_apply",
+                entityId: targetEntityId,
+                paneId: pane.paneId,
+                templateId,
+            });
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
     } finally {
@@ -237,9 +244,9 @@ export async function executeApplyTemplateToActiveEntity(
         );
 
         const templateLabel = templateDetail.title || templateDetail.file.entity.id;
-        changeGroupId = await beginApplyChangeGroup(runtime.transport, templateLabel);
+        changeGroupId = await beginApplyChangeGroup(runtime, templateLabel);
         if (!isStillValid()) {
-            await finalizeApplyChangeGroup(runtime.transport, changeGroupId, false, "aborted");
+            await finalizeApplyChangeGroup(runtime, changeGroupId, false, "aborted");
             changeGroupId = null;
             return { errorMessage: null, moved: false, saved: false };
         }
@@ -251,7 +258,7 @@ export async function executeApplyTemplateToActiveEntity(
             pane.paneId,
             { changeGroupId }
         );
-        await finalizeApplyChangeGroup(runtime.transport, changeGroupId, saved, "save_failed");
+        await finalizeApplyChangeGroup(runtime, changeGroupId, saved, "save_failed");
         changeGroupId = null;
         if (!saved) {
             return { errorMessage: null, moved: false, saved: false };
@@ -275,8 +282,14 @@ export async function executeApplyTemplateToActiveEntity(
 
         return { errorMessage: null, moved, saved: true };
     } catch (error) {
+        logDocsDiagnostic(runtime, "error", "docs.template_apply_failed", error, {
+            action: "apply_template",
+            entityId: targetEntityId,
+            paneId: pane.paneId,
+            templateId: templateDetail?.file?.entity?.id,
+        });
         if (changeGroupId !== null) {
-            await finalizeApplyChangeGroup(runtime.transport, changeGroupId, false, "apply_failed");
+            await finalizeApplyChangeGroup(runtime, changeGroupId, false, "apply_failed");
         }
         return { errorMessage: formatErrorMessage(error), moved: false, saved: false };
     } finally {
@@ -348,11 +361,12 @@ export function syncStubTemplateBar(runtime, controllers, pane) {
 
 /**
  * Starts an optional Core ChangeGroup for applying `templateLabel`.
- * @param {Readonly<ScopedPluginTransport>} transport Scoped plugin transport.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string} templateLabel Template display title.
  * @returns {Promise<string | null>}
  */
-async function beginApplyChangeGroup(transport, templateLabel) {
+async function beginApplyChangeGroup(runtime, templateLabel) {
+    const transport = runtime.transport;
     if (
         typeof transport.beginChangeGroup !== "function" ||
         typeof transport.finishChangeGroup !== "function"
@@ -366,7 +380,10 @@ async function beginApplyChangeGroup(transport, templateLabel) {
             title: `Apply template "${templateLabel}"`,
         });
         return group?.changeGroupId ?? null;
-    } catch {
+    } catch (error) {
+        logDocsDiagnostic(runtime, "warn", "docs.template_apply_failed", error, {
+            action: "begin_change_group",
+        });
         return null;
     }
 }
@@ -409,24 +426,27 @@ function buildQuickTemplateChipButton(documentObject, summary, disabled, onClick
 
 /**
  * Finishes or cancels an optional Core ChangeGroup best-effort.
- * @param {Readonly<ScopedPluginTransport>} transport Scoped plugin transport.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string | null} changeGroupId Active change group ID.
  * @param {boolean} succeeded Whether the save succeeded.
  * @param {string} cancelReason Cancellation reason when `succeeded` is false.
  * @returns {Promise<void>}
  */
-async function finalizeApplyChangeGroup(transport, changeGroupId, succeeded, cancelReason) {
+async function finalizeApplyChangeGroup(runtime, changeGroupId, succeeded, cancelReason) {
     if (changeGroupId === null) {
         return;
     }
+    const transport = runtime.transport;
     try {
         if (succeeded) {
             await transport.finishChangeGroup?.(changeGroupId);
         } else {
             await transport.cancelChangeGroup?.(changeGroupId, cancelReason);
         }
-    } catch {
-        // Best-effort change group finalization.
+    } catch (error) {
+        logDocsDiagnostic(runtime, "warn", "docs.template_apply_failed", error, {
+            action: "finalize_change_group",
+        });
     }
 }
 

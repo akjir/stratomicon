@@ -113,7 +113,11 @@ export function buildFileDocumentKey(relativePath) {
  * @param {{
  *   getVaultGeneration?: () => number,
  *   onInvalidTransition?: (result: DocumentTransitionResult, event: DocumentTransitionEvent, instance: DocumentInstance) => void,
- * }} [options] Optional vault-generation provider and invalid-transition logger hook.
+ *   timers?: {
+ *     clearTimeout?: (timerId: ReturnType<typeof setTimeout>) => void,
+ *     setTimeout?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>,
+ *   } | null,
+ * }} [options] Optional vault-generation provider, timer overrides, and invalid-transition logger hook.
  * @returns {DocumentStore}
  */
 export function createDocumentStore(options = {}) {
@@ -124,6 +128,12 @@ export function createDocumentStore(options = {}) {
             : () => fallbackVaultGeneration;
     const onInvalidTransition =
         typeof options.onInvalidTransition === "function" ? options.onInvalidTransition : null;
+    const scheduleTimer =
+        typeof options.timers?.setTimeout === "function" ? options.timers.setTimeout : setTimeout;
+    const cancelTimer =
+        typeof options.timers?.clearTimeout === "function"
+            ? options.timers.clearTimeout
+            : clearTimeout;
 
     /** @type {Map<string, DocumentInstance>} */
     const instancesByKey = new Map();
@@ -224,7 +234,7 @@ export function createDocumentStore(options = {}) {
 
         const clearAutoSaveTimer = () => {
             if (autoSaveTimerId !== null) {
-                clearTimeout(autoSaveTimerId);
+                cancelTimer(autoSaveTimerId);
                 autoSaveTimerId = null;
             }
         };
@@ -321,7 +331,7 @@ export function createDocumentStore(options = {}) {
                     return false;
                 }
                 const safeDelay = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 0;
-                autoSaveTimerId = setTimeout(() => {
+                autoSaveTimerId = scheduleTimer(() => {
                     autoSaveTimerId = null;
                     if (
                         machine.getState().status === DOCUMENT_STATES.CLOSED ||

@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { renderVaultFileTree } from "../../plugins/core/app-docs/ui/file_tree_view.js";
 import {
     HOVER_CLOSE_DELAY_MS,
     HOVER_OPEN_DELAY_MS,
@@ -24,6 +25,8 @@ import {
     MAX_HOVER_PREVIEW_TAGS,
     buildBrokenLinkPreviewModel,
     buildHoverPreviewModel,
+    buildMediaFileHoverPreviewModel,
+    classifyVaultMediaPath,
     computeHoverPreviewPosition,
     createPreviewEntityCache,
     findBlockByPath,
@@ -40,12 +43,51 @@ import {
     createMockDocumentFromIndexHtml,
     createMockGlobalObject,
     flushMicrotasks,
-    waitMs,
 } from "./helpers/mock_dom.mjs";
-import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
 
 const LORE_ENTITY_ID = "1aLkArA001";
 const TARGET_ENTITY_ID = "2cItAdE002";
+
+function createVirtualClock() {
+    let nowMs = 0;
+    let nextId = 1;
+    /** @type {Map<number, { callback: () => void, dueMs: number }>} */
+    const entries = new Map();
+    return {
+        advance(deltaMs) {
+            nowMs += Math.max(0, Number(deltaMs) || 0);
+            while (true) {
+                let earliestId = null;
+                let earliestDue = Number.POSITIVE_INFINITY;
+                for (const [id, entry] of entries.entries()) {
+                    if (entry.dueMs <= nowMs && entry.dueMs < earliestDue) {
+                        earliestDue = entry.dueMs;
+                        earliestId = id;
+                    }
+                }
+                if (earliestId === null) {
+                    break;
+                }
+                const entry = entries.get(earliestId);
+                entries.delete(earliestId);
+                entry?.callback();
+            }
+        },
+        clearTimeout(id) {
+            entries.delete(id);
+        },
+        dispose() {
+            entries.clear();
+        },
+        setTimeout(callback, delayMs = 0) {
+            const id = nextId;
+            nextId += 1;
+            const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+            entries.set(id, { callback, dueMs: nowMs + safeDelay });
+            return /** @type {any} */ (id);
+        },
+    };
+}
 
 /**
  * Builds a rich lore document detail fixture covering tags, aliases, properties, headings,
@@ -248,7 +290,7 @@ function buildRichLoreDetail() {
                                 modified: "2026-12-27T00:00:00Z",
                             },
                         ],
-                        directive: "app-images::image",
+                        directive: "app-media::image",
                         id: "iMg1",
                         modified: "2026-12-27T00:00:00Z",
                     },
@@ -625,7 +667,7 @@ test("renderHoverPreviewCard renders XSS payloads inertly as text nodes without 
 });
 
 test("createHoverPreviewController honors delays, hover bridge, touch/modal suppression, title stash, Escape, scroll, and clean disposal", async (testContext) => {
-    const timers = createSafeTestTimers(testContext);
+    const timers = createVirtualClock();
     const documentObject = createMockDocument();
     const globalObject = createMockGlobalObject({
         document: documentObject,
@@ -721,21 +763,21 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 1. Touch pointerover is ignored completely.
     chip.dispatchEvent({ bubbles: true, pointerType: "touch", type: "pointerover" });
-    await waitMs(18);
+    timers.advance(18);
     assert.equal(preview.isOpen(), false, "touch hover must not open preview");
     assert.equal(getEntityCalls, 0);
 
     // 2. Modal open suppresses hover preview.
     modalOpen = true;
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(18);
+    timers.advance(18);
     assert.equal(preview.isOpen(), false, "open modal must suppress hover preview");
     modalOpen = false;
 
     // 3. Mouse hover stashes native title, opens card after delay, and renders entity content.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
     assert.equal(chip.title, "", "native title must be temporarily suppressed while hovering chip");
-    await waitMs(18);
+    timers.advance(18);
     await flushMicrotasks();
     assert.equal(preview.isOpen(), true);
     assert.equal(getEntityCalls, 1);
@@ -751,7 +793,7 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
     const innerChip = card.querySelector(".nom-link");
     assert.ok(innerChip, "preview card must render inner interlink chips");
     innerChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(18);
+    timers.advance(18);
     assert.equal(
         documentObject.body.querySelectorAll("[data-hover-preview-card=\"true\"]").length,
         1,
@@ -761,9 +803,9 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 4. Hover bridge: leaving chip and entering card keeps preview open.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", relatedTarget: null, type: "pointerout" });
-    await waitMs(5);
+    timers.advance(5);
     card.dispatchEvent({ bubbles: true, pointerType: "mouse", relatedTarget: chip, type: "pointerover" });
-    await waitMs(18);
+    timers.advance(18);
     assert.equal(preview.isOpen(), true, "pointer moving onto card must cancel hide timer");
 
     // 5. Scrolling inside card keeps card open; scrolling outside card closes it.
@@ -784,7 +826,7 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 6. Re-hovering uses cached detail (zero extra getEntity calls) and Escape closes immediately.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(18);
+    timers.advance(18);
     assert.equal(preview.isOpen(), true);
     assert.equal(getEntityCalls, 1, "second hover must hit LRU cache");
 
@@ -794,7 +836,7 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 7. External scroll closes open preview.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(18);
+    timers.advance(18);
     assert.equal(preview.isOpen(), true);
     container.dispatchEvent({ bubbles: true, type: "scroll" });
     assert.equal(preview.isOpen(), false, "scrolling workspace outside preview must close card");
@@ -810,7 +852,7 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 });
 
 test("createHoverPreviewController handles stale async getEntity race across vault switch and chip switch", async (testContext) => {
-    const timers = createSafeTestTimers(testContext);
+    const timers = createVirtualClock();
     const documentObject = createMockDocument();
     const globalObject = createMockGlobalObject({
         document: documentObject,
@@ -878,7 +920,7 @@ test("createHoverPreviewController handles stale async getEntity race across vau
     });
 
     chipA.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(20);
+    timers.advance(20);
     assert.equal(preview.isOpen(), true, "instant loading header should appear immediately");
     const loadingCard = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
     assert.ok(loadingCard?.textContent.includes("Loading preview..."));
@@ -894,12 +936,14 @@ test("createHoverPreviewController handles stale async getEntity race across vau
 });
 
 test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], template provenance, and broken links with live-draft fast path and CoreEvent invalidation", async (testContext) => {
-    const timers = createSafeTestTimers(testContext);
+    const clock = createVirtualClock();
     const documentObject = createMockDocumentFromIndexHtml();
     const globalObject = createMockGlobalObject({
+        clearTimeout: clock.clearTimeout,
         document: documentObject,
         innerHeight: 860,
         innerWidth: 1280,
+        setTimeout: clock.setTimeout,
     });
     const loreDetail = buildRichLoreDetail();
     const transport = createFakeTransport({
@@ -956,7 +1000,7 @@ test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], 
     assert.ok(templateChip, "template provenance chip must expose dataset.linkTargetId");
     templateChip.setBoundingRect({ bottom: 120, height: 20, left: 100, right: 200, top: 100, width: 100 });
     templateChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(HOVER_OPEN_DELAY_MS + 40);
+    clock.advance(HOVER_OPEN_DELAY_MS + 40);
     await flushMicrotasks();
 
     let card = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
@@ -972,7 +1016,7 @@ test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], 
     assert.ok(blockChip, "Welcome document must render [[LORE_ENTITY_ID:cAl1]] chip");
     blockChip.setBoundingRect({ bottom: 180, height: 22, left: 160, right: 300, top: 158, width: 140 });
     blockChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(HOVER_SWITCH_DELAY_MS + 40);
+    clock.advance(HOVER_SWITCH_DELAY_MS + 40);
     await flushMicrotasks();
 
     card = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
@@ -995,7 +1039,7 @@ test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], 
     );
     assert.ok(selfChip, "Welcome document must render self block link chip");
     selfChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(HOVER_SWITCH_DELAY_MS + 40);
+    clock.advance(HOVER_SWITCH_DELAY_MS + 40);
     await flushMicrotasks();
 
     card = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
@@ -1013,7 +1057,7 @@ test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], 
     );
     assert.ok(brokenChip, "Welcome document must render broken link chip");
     brokenChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(HOVER_SWITCH_DELAY_MS + 40);
+    clock.advance(HOVER_SWITCH_DELAY_MS + 40);
     await flushMicrotasks();
 
     card = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
@@ -1031,7 +1075,7 @@ test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], 
     );
     assert.ok(entityChip);
     entityChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(HOVER_SWITCH_DELAY_MS + 40);
+    clock.advance(HOVER_SWITCH_DELAY_MS + 40);
     await flushMicrotasks();
     assert.ok(documentObject.body.querySelector("[data-hover-preview-card=\"true\"]"));
 
@@ -1055,7 +1099,7 @@ test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], 
     await flushMicrotasks();
     documentObject.dispatchEvent({ bubbles: true, key: "Escape", type: "keydown" });
     entityChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(HOVER_OPEN_DELAY_MS + 40);
+    clock.advance(HOVER_OPEN_DELAY_MS + 40);
     await flushMicrotasks();
     card = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
     assert.ok(
@@ -1083,7 +1127,7 @@ test("app-docs integration: hovering inline [[entityId]], [[entityId:blockId]], 
         null,
         "deleting the previewed entity must close the floating preview card"
     );
-    timers.dispose();
+    clock.dispose();
     assert.ok(CORE_DESIGN_ENTITY_ID);
 });
 
@@ -1133,7 +1177,7 @@ test("hover preview audit regressions: close-timer switch race, multi-chip title
     ]);
 
     // 2. Close timer from chip A must NOT abort switching to chip B, and titles must restore per chip.
-    const timers = createSafeTestTimers(testContext);
+    const timers = createVirtualClock();
     const documentObject = createMockDocument();
     const globalObject = createMockGlobalObject({
         document: documentObject,
@@ -1251,7 +1295,7 @@ test("hover preview audit regressions: close-timer switch race, multi-chip title
 
     // Open chip A.
     chipA.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(25);
+    timers.advance(25);
     await flushMicrotasks();
     assert.equal(preview.isOpen(), true);
     assert.equal(chipA.title, "");
@@ -1259,9 +1303,9 @@ test("hover preview audit regressions: close-timer switch race, multi-chip title
     // Leave chip A (starts 30ms close timer), wait 15ms, then hover chip B (25ms switch timer).
     // Without cancelCloseTimer on chip B hover, A's 30ms timer would fire at t=30ms and kill B's 25ms switch (t=40ms)!
     chipA.dispatchEvent({ bubbles: true, pointerType: "mouse", relatedTarget: null, type: "pointerout" });
-    await waitMs(15);
+    timers.advance(15);
     chipB.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(40);
+    timers.advance(40);
     await flushMicrotasks();
 
     const card = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
@@ -1285,7 +1329,7 @@ test("hover preview audit regressions: close-timer switch race, multi-chip title
 
     // Clicking an inner .nom-link chip inside chip A's preview navigates to TARGET_ENTITY_ID and closes card.
     chipA.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(25);
+    timers.advance(25);
     await flushMicrotasks();
     const reopenedCard = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
     const innerChip = reopenedCard?.querySelector(".nom-link");
@@ -1298,4 +1342,360 @@ test("hover preview audit regressions: close-timer switch race, multi-chip title
         paneId: "win-1",
         targetId: TARGET_ENTITY_ID,
     });
+});
+
+test("entity-blind media block hover previews detect safe vault src fields, render bounded thumbnails with video pills, reject unsafe paths, and dispose handles", async (testContext) => {
+    assert.equal(classifyVaultMediaPath("assets/hero.png"), "image");
+    assert.equal(classifyVaultMediaPath("clips/demo.MP4"), "video");
+    assert.equal(classifyVaultMediaPath("../escape.png"), null);
+    assert.equal(classifyVaultMediaPath("https://evil.example/a.png"), null);
+    assert.equal(classifyVaultMediaPath("assets/%2fbad.png"), null);
+    assert.equal(classifyVaultMediaPath("notes/doc.nom"), null);
+
+    const mediaDetail = /** @type {any} */ ({
+        file: {
+            deleted: [],
+            entity: {
+                blocks: [
+                    {
+                        children: [
+                            { arguments: [{ kind: "quoted", value: "assets/banner.webp" }], kind: "field", name: "src" },
+                            { arguments: [{ kind: "quoted", value: "Harbor dusk" }], kind: "field", name: "caption" },
+                            { arguments: [{ kind: "bare", value: "center" }], kind: "field", name: "align" },
+                            { arguments: [{ kind: "bare", value: "75%" }], kind: "field", name: "width" },
+                            { arguments: [{ kind: "bare", value: "checkerboard" }], kind: "field", name: "backdrop" },
+                        ],
+                        directive: "custom-plugin::photo",
+                        id: "mEd1",
+                        modified: "2026-12-30T00:00:00Z",
+                    },
+                    {
+                        children: [
+                            { arguments: [{ kind: "quoted", value: "clips/tour.webm" }], kind: "field", name: "src" },
+                            { arguments: [{ kind: "quoted", value: "Walkthrough clip" }], kind: "field", name: "caption" },
+                            { arguments: [{ kind: "bare", value: "true" }], kind: "field", name: "loop" },
+                        ],
+                        directive: "custom-plugin::clip",
+                        id: "mEd2",
+                        modified: "2026-12-30T00:00:00Z",
+                    },
+                    {
+                        children: [
+                            { arguments: [{ kind: "quoted", value: "javascript:alert(1).png" }], kind: "field", name: "src" },
+                        ],
+                        directive: "custom-plugin::unsafe",
+                        id: "mEd3",
+                        modified: "2026-12-30T00:00:00Z",
+                    },
+                ],
+                directive: "document",
+                fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                id: LORE_ENTITY_ID,
+                modified: "2026-12-30T00:00:00Z",
+            },
+            nomVersion: "1.0.0",
+        },
+        relativePath: "lore/Media Notes.nom",
+        revision: "sha256:media1",
+        title: "Media Notes",
+        validation: null,
+    });
+
+    const imageModel = buildHoverPreviewModel({
+        blockPath: "mEd1",
+        detail: mediaDetail,
+        entityId: LORE_ENTITY_ID,
+    });
+    assert.equal(imageModel.blocks[0].kind, "media");
+    assert.equal(imageModel.blocks[0].mediaKind, "image");
+    assert.equal(imageModel.blocks[0].src, "assets/banner.webp");
+    assert.equal(imageModel.blocks[0].caption, "Harbor dusk");
+
+    const videoModel = buildHoverPreviewModel({
+        blockPath: "mEd2",
+        detail: mediaDetail,
+        entityId: LORE_ENTITY_ID,
+    });
+    assert.equal(videoModel.blocks[0].kind, "media");
+    assert.equal(videoModel.blocks[0].mediaKind, "video");
+    assert.equal(videoModel.blocks[0].src, "clips/tour.webm");
+
+    const unsafeModel = buildHoverPreviewModel({
+        blockPath: "mEd3",
+        detail: mediaDetail,
+        entityId: LORE_ENTITY_ID,
+    });
+    assert.equal(
+        unsafeModel.blocks[0].kind,
+        "generic",
+        "unsafe src schemes must never be classified as vault media previews"
+    );
+
+    // Render image and video preview cards with a fake thumbnails service and verify handle disposal.
+    const timers = createVirtualClock();
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({
+        document: documentObject,
+        innerHeight: 800,
+        innerWidth: 1200,
+    });
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    const imgChip = documentObject.createElement("span");
+    imgChip.className = "nom-link";
+    imgChip.dataset.linkTargetId = LORE_ENTITY_ID;
+    imgChip.dataset.linkBlockId = "mEd1";
+    container.appendChild(imgChip);
+
+    const vidChip = documentObject.createElement("span");
+    vidChip.className = "nom-link";
+    vidChip.dataset.linkTargetId = LORE_ENTITY_ID;
+    vidChip.dataset.linkBlockId = "mEd2";
+    container.appendChild(vidChip);
+
+    const boundPaths = [];
+    let disposedThumbHandles = 0;
+    const thumbnails = {
+        bindImage(_imgElement, options) {
+            boundPaths.push({
+                lazy: Boolean(options?.lazy),
+                relativePath: options?.target?.relativePath ?? null,
+                size: options?.size ?? null,
+            });
+            return {
+                dispose() {
+                    disposedThumbHandles += 1;
+                },
+            };
+        },
+        invalidateFile() {},
+    };
+
+    const runtime = /** @type {any} */ ({
+        autocomplete: { isOpen: () => false },
+        disposed: false,
+        documentObject,
+        getVisiblePanes: () => [],
+        globalObject,
+        ownedContainers: new Set([container]),
+        pointerState: { pointerDown: false, pointerDownTarget: null },
+        resolvePaneForNode: () => ({ paneId: "win-1" }),
+        shell: { createIcon: () => null, isModalOpen: () => false },
+        state: {
+            entityLookup: new Map([
+                [
+                    LORE_ENTITY_ID,
+                    {
+                        blockCount: 3,
+                        directive: "document",
+                        fields: [],
+                        id: LORE_ENTITY_ID,
+                        modified: "2026-12-30T00:00:00Z",
+                        relativePath: mediaDetail.relativePath,
+                        titlePlain: mediaDetail.title,
+                    },
+                ],
+            ]),
+            quickSwitcherOpen: false,
+            vaultGeneration: 1,
+        },
+        thumbnails,
+        transport: {
+            getEntity: async () => mediaDetail,
+        },
+    });
+    const preview = createHoverPreviewController(
+        runtime,
+        /** @type {any} */ ({ navigation: { handleNavigateLink: () => {} } }),
+        { closeDelayMs: 12, openDelayMs: 10, switchDelayMs: 5, timers }
+    );
+    const disposers = [];
+    preview.bindGlobalListeners(disposers);
+    testContext.after(() => {
+        preview.dispose();
+        for (const fn of disposers) {
+            fn();
+        }
+    });
+
+    // Hover image block chip: renders <img> thumbnail + caption, zero raw align/width/backdrop AST keys.
+    imgChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
+    timers.advance(12);
+    await flushMicrotasks();
+    const imgCard = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
+    assert.equal(imgCard !== null, true);
+    assert.equal((imgCard?.querySelector("img.hover-preview-media-thumb") ?? null) !== null, true);
+    assert.equal((imgCard?.querySelector(".hover-preview-video-pill") ?? null) === null, true);
+    assert.equal(imgCard?.textContent.includes("Harbor dusk"), true);
+    assert.equal(imgCard?.textContent.includes("checkerboard"), false, "must not dump raw backdrop AST row");
+    assert.equal(imgCard?.textContent.includes("align"), false, "must not dump raw align AST row");
+    assert.deepEqual(boundPaths[0], {
+        lazy: true,
+        relativePath: "assets/banner.webp",
+        size: "md",
+    });
+
+    // Switching to video block disposes prior image thumbnail binding and renders video play pill.
+    vidChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
+    timers.advance(10);
+    await flushMicrotasks();
+    assert.equal(disposedThumbHandles, 1, "switching preview card must dispose prior thumbnail handle");
+    const vidCard = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
+    assert.equal((vidCard?.querySelector(".hover-preview-video-pill") ?? null) !== null, true);
+    assert.equal(vidCard?.textContent.includes("Walkthrough clip"), true);
+    assert.equal(boundPaths[1]?.relativePath, "clips/tour.webm");
+
+    // Closing preview card disposes active thumbnail binding cleanly.
+    preview.close();
+    assert.equal(disposedThumbHandles, 2, "closing preview card must dispose active thumbnail handle");
+});
+
+test("file tree media rows expose data-vault-media-kind and hover previews render lazy thumbnails, open on click, and dispose cleanly on mouseout", async (testContext) => {
+    const mediaModel = buildMediaFileHoverPreviewModel("media/walkthrough.mp4");
+    assert.equal(mediaModel?.status, "media_file");
+    assert.equal(mediaModel?.mediaKind, "video");
+    assert.equal(mediaModel?.title, "walkthrough.mp4");
+    assert.equal(buildMediaFileHoverPreviewModel("notes/Doc.nom"), null);
+
+    const timers = createVirtualClock();
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({
+        document: documentObject,
+        innerHeight: 800,
+        innerWidth: 1200,
+    });
+    const drawerContainer = documentObject.createElement("div");
+    documentObject.body.appendChild(drawerContainer);
+
+    renderVaultFileTree(
+        drawerContainer,
+        /** @type {any} */ ({
+            files: [
+                {
+                    displayName: "diagram.png",
+                    entityId: null,
+                    isNom: false,
+                    isVaultFile: true,
+                    relativePath: "assets/diagram.png",
+                },
+                {
+                    displayName: "demo.webm",
+                    entityId: null,
+                    isNom: false,
+                    isVaultFile: true,
+                    relativePath: "clips/demo.webm",
+                },
+                {
+                    displayName: "notes.txt",
+                    entityId: null,
+                    isNom: false,
+                    isVaultFile: true,
+                    relativePath: "notes.txt",
+                },
+            ],
+            folders: [],
+        }),
+        {
+            activeEntityId: null,
+            collapsedFolders: new Set(),
+        },
+        {
+            onSelectEntity: () => {},
+            onToggleFolder: () => {},
+        }
+    );
+
+    const pngRow = drawerContainer.querySelector('[data-vault-file-path="assets/diagram.png"]');
+    const webmRow = drawerContainer.querySelector('[data-vault-file-path="clips/demo.webm"]');
+    const txtRow = drawerContainer.querySelector('[data-vault-file-path="notes.txt"]');
+    assert.equal(pngRow?.dataset.vaultMediaKind, "image");
+    assert.equal(webmRow?.dataset.vaultMediaKind, "video");
+    assert.equal(txtRow?.dataset.vaultMediaKind, undefined);
+
+    const openedFiles = [];
+    const boundPaths = [];
+    let disposedCount = 0;
+    const runtime = /** @type {any} */ ({
+        autocomplete: { isOpen: () => false },
+        disposed: false,
+        documentObject,
+        getVisiblePanes: () => [],
+        globalObject,
+        ownedContainers: new Set([drawerContainer]),
+        pointerState: { pointerDown: false, pointerDownTarget: null },
+        resolvePaneForNode: () => ({ paneId: "win-1" }),
+        shell: { createIcon: () => null, isModalOpen: () => false },
+        state: {
+            entityLookup: new Map(),
+            quickSwitcherOpen: false,
+            vaultGeneration: 1,
+        },
+        thumbnails: {
+            bindImage(_img, options) {
+                boundPaths.push(options?.target?.relativePath ?? null);
+                return {
+                    dispose() {
+                        disposedCount += 1;
+                    },
+                };
+            },
+            invalidateFile() {},
+        },
+        transport: {},
+    });
+    const preview = createHoverPreviewController(
+        runtime,
+        /** @type {any} */ ({
+            navigation: {
+                handleNavigateLink: () => {},
+                openVaultFileByPath: (relativePath, options) => {
+                    openedFiles.push({ options, relativePath });
+                },
+            },
+        }),
+        { closeDelayMs: 12, openDelayMs: 10, switchDelayMs: 5, timers }
+    );
+    const disposers = [];
+    preview.bindGlobalListeners(disposers);
+    testContext.after(() => {
+        preview.dispose();
+        for (const fn of disposers) {
+            fn();
+        }
+    });
+
+    // Non-media file row does NOT open a hover preview.
+    txtRow.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
+    timers.advance(20);
+    assert.equal(preview.isOpen(), false, "non-media .txt tree row must not open media hover preview");
+
+    // Hover video tree row -> opens card with video play pill and binds lazy thumbnail.
+    webmRow.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
+    timers.advance(15);
+    assert.equal(preview.isOpen(), true);
+    const card = documentObject.body.querySelector("[data-hover-preview-card=\"true\"]");
+    assert.equal(card?.dataset.mediaFilePath, "clips/demo.webm");
+    assert.equal((card?.querySelector(".hover-preview-video-pill") ?? null) !== null, true);
+    assert.deepEqual(boundPaths, ["clips/demo.webm"]);
+
+    // Clicking Open in new window routes through openVaultFileByPath.
+    card?.querySelector('[data-hover-preview-action="open-new-window"]')?.click();
+    assert.equal(preview.isOpen(), false);
+    assert.equal(disposedCount, 1, "opening file from media hover preview must dispose thumbnail handle");
+    assert.deepEqual(openedFiles, [
+        {
+            options: { inNewWindow: true, paneId: "win-1" },
+            relativePath: "clips/demo.webm",
+        },
+    ]);
+
+    // Hover image tree row then mouseout -> closes after closeDelayMs and disposes thumbnail handle.
+    pngRow.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
+    timers.advance(15);
+    assert.equal(preview.isOpen(), true);
+    pngRow.dispatchEvent({ bubbles: true, pointerType: "mouse", relatedTarget: null, type: "pointerout" });
+    timers.advance(15);
+    assert.equal(preview.isOpen(), false, "mouseout from tree media row must close preview after closeDelayMs");
+    assert.equal(disposedCount, 2, "mouseout close must dispose thumbnail handle cleanly");
 });

@@ -25,7 +25,7 @@ use stratomicon_ruleset::{
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::index_health::IndexHealthStatus;
-use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::logging::{DeferredLogQueue, LogLevel, LogSource, LogSubsystem};
 use crate::runtime::{EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY};
 use crate::settings::{
     SettingsBucket, SettingsScope, SettingsService, VaultLocalPluginPolicyRevocation,
@@ -61,6 +61,7 @@ struct DevSessionTrustEntry {
 
 /// Encapsulates plugin lifecycle, trust policy, active ruleset compilation, and WASM execution.
 pub(crate) struct PluginService {
+    deferred_logs: Option<DeferredLogQueue>,
     dev_auto_trust_host_permissions: bool,
     dev_plugin_dirs: Vec<PathBuf>,
     dev_session_trust: BTreeMap<String, DevSessionTrustEntry>,
@@ -77,6 +78,7 @@ impl PluginService {
         let rulesets = Arc::new(CompiledRegistry::empty());
         read_handle.publish_rulesets(Arc::clone(&rulesets));
         Self {
+            deferred_logs: None,
             dev_auto_trust_host_permissions: false,
             dev_plugin_dirs: Vec::new(),
             dev_session_trust: BTreeMap::new(),
@@ -85,6 +87,13 @@ impl PluginService {
             registry: PluginRegistry::new(PluginTrustPolicy::new()),
             rulesets,
         }
+    }
+
+    /// Attaches a lock-free-gated [`DeferredLogQueue`] for read-only command preparation logging.
+    #[must_use]
+    pub(crate) fn with_log_queue(mut self, queue: DeferredLogQueue) -> Self {
+        self.deferred_logs = Some(queue);
+        self
     }
 
     /// Creates an empty plugin service backed by an explicit [`WasmEngine`] implementation.
@@ -96,6 +105,7 @@ impl PluginService {
         let rulesets = Arc::new(CompiledRegistry::empty());
         read_handle.publish_rulesets(Arc::clone(&rulesets));
         Self {
+            deferred_logs: None,
             dev_auto_trust_host_permissions: false,
             dev_plugin_dirs: Vec::new(),
             dev_session_trust: BTreeMap::new(),
@@ -104,6 +114,11 @@ impl PluginService {
             registry: PluginRegistry::with_engine(PluginTrustPolicy::new(), wasm_engine),
             rulesets,
         }
+    }
+
+    /// Borrows the attached deferred diagnostic log queue when wired by [`crate::CoreApi`].
+    pub(super) fn deferred_logs(&self) -> Option<&DeferredLogQueue> {
+        self.deferred_logs.as_ref()
     }
 
     /// Performs an isolated authoring check on a raw `NOM 1.0.0` `ruleset` string without activating it.

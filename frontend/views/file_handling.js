@@ -9,6 +9,13 @@
 
 import { createShellIcon } from "../shared/icons.js";
 import {
+    createBadge,
+    createCard,
+    createEmptyState,
+    createInput,
+    createSelect,
+} from "../stratomicon-ui/components.js";
+import {
     createImageTagStorageSettingsSection,
     normalizeImageTagStorageMode,
 } from "./image_tag_storage_settings.js";
@@ -665,10 +672,18 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     linkSection.className = "file-handling-section link-handling-section";
     linkSection.setAttribute("data-section", "link-handling");
 
+    const linkHeaderRow = documentObject.createElement("div");
+    linkHeaderRow.className = "settings-label-row";
     const linkHeading = documentObject.createElement("h4");
     linkHeading.className = "file-handling-section-title";
     linkHeading.textContent = "External links and local paths";
-    linkSection.appendChild(linkHeading);
+    const linkScopeBadge = createBadge(documentObject, {
+        attrs: { "data-settings-scope-badge": "device" },
+        className: "settings-scope-badge",
+        label: "This device",
+    });
+    linkHeaderRow.append(linkHeading, linkScopeBadge);
+    linkSection.appendChild(linkHeaderRow);
 
     const linkIntro = documentObject.createElement("p");
     linkIntro.className = "muted-note file-handling-intro";
@@ -676,11 +691,13 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         "Choose how Stratomicon opens web URLs and local paths clicked in documents. Local paths reveal items in your OS file manager without executing files.";
     linkSection.appendChild(linkIntro);
 
-    const linkPanel = documentObject.createElement("div");
-    linkPanel.className = "file-handling-panel";
     const linkRowList = documentObject.createElement("div");
     linkRowList.className = "file-handling-row-list";
-    linkPanel.appendChild(linkRowList);
+    const linkPanel = createCard(documentObject, {
+        children: linkRowList,
+        className: "file-handling-panel",
+        padding: "none",
+    });
     linkSection.appendChild(linkPanel);
     fragment.appendChild(linkSection);
 
@@ -726,10 +743,18 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     fileSection.className = "file-handling-section";
     fileSection.setAttribute("data-section", "file-handling");
 
+    const fileHeaderRow = documentObject.createElement("div");
+    fileHeaderRow.className = "settings-label-row";
     const fileHeading = documentObject.createElement("h4");
     fileHeading.className = "file-handling-section-title";
     fileHeading.textContent = "Vault file extensions";
-    fileSection.appendChild(fileHeading);
+    const fileScopeBadge = createBadge(documentObject, {
+        attrs: { "data-settings-scope-badge": "device" },
+        className: "settings-scope-badge",
+        label: "This device",
+    });
+    fileHeaderRow.append(fileHeading, fileScopeBadge);
+    fileSection.appendChild(fileHeaderRow);
 
     const intro = documentObject.createElement("p");
     intro.className = "muted-note file-handling-intro";
@@ -737,28 +762,33 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         "Choose how Stratomicon opens known non-.nom file types locally. Registered plugins are selected automatically unless set to Open externally or None.";
     fileSection.appendChild(intro);
 
-    const panel = documentObject.createElement("div");
-    panel.className = "file-handling-panel";
-
     const searchRow = documentObject.createElement("div");
-    searchRow.className = "file-handling-search-row";
+    searchRow.className = "settings-search-row file-handling-search-row";
     searchRow.appendChild(
-        createShellIcon(documentObject, "search", "ui-icon-xs file-handling-search-icon")
+        createShellIcon(
+            documentObject,
+            "search",
+            "ui-icon-xs settings-search-icon file-handling-search-icon"
+        )
     );
 
-    const searchInput = documentObject.createElement("input");
-    searchInput.type = "search";
-    searchInput.className = "file-handling-search-input";
-    searchInput.value = initialQuery;
-    searchInput.setAttribute("placeholder", "Search file extensions...");
-    searchInput.setAttribute("aria-label", "Search file extensions");
-    searchInput.setAttribute("data-action", "search-file-handlers");
+    const searchInput = createInput(documentObject, {
+        ariaLabel: "Search file extensions",
+        attrs: { "data-action": "search-file-handlers" },
+        className: "settings-search-input file-handling-search-input",
+        placeholder: "Search file extensions...",
+        type: "search",
+        value: initialQuery,
+    });
     searchRow.appendChild(searchInput);
-    panel.appendChild(searchRow);
 
     const rowList = documentObject.createElement("div");
     rowList.className = "file-handling-row-list";
-    panel.appendChild(rowList);
+    const panel = createCard(documentObject, {
+        children: [searchRow, rowList],
+        className: "file-handling-panel",
+        padding: "none",
+    });
     fileSection.appendChild(panel);
     fragment.appendChild(fileSection);
 
@@ -844,24 +874,6 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
 }
 
 /**
- * Appends one `<option>` element to a `<select>` control.
- * @param {Document} documentObject DOM document factory.
- * @param {HTMLSelectElement} selectElement Target select control.
- * @param {string} value Option value string.
- * @param {string} label Visible Sentence-case option label.
- * @param {boolean} isSelected True when this option matches the effective handler.
- */
-function appendSelectOption(documentObject, selectElement, value, label, isSelected) {
-    const option = documentObject.createElement("option");
-    option.value = value;
-    option.textContent = label;
-    if (isSelected) {
-        option.selected = true;
-    }
-    selectElement.appendChild(option);
-}
-
-/**
  * Builds one compact extension row with its themed handler dropdown.
  * @param {Document} documentObject DOM document factory.
  * @param {FileHandlerPreference} entry Normalized `FileHandlerPreferenceDto`.
@@ -869,7 +881,7 @@ function appendSelectOption(documentObject, selectElement, value, label, isSelec
  */
 function buildFileHandlingRow(documentObject, entry) {
     const row = documentObject.createElement("div");
-    row.className = "file-handling-row";
+    row.className = "settings-panel-row file-handling-row";
     row.setAttribute("data-extension", entry.extension);
 
     const extensionLabel = documentObject.createElement("span");
@@ -877,39 +889,26 @@ function buildFileHandlingRow(documentObject, entry) {
     extensionLabel.textContent = entry.extension;
     row.appendChild(extensionLabel);
 
-    const selectElement = documentObject.createElement("select");
-    selectElement.className = "select-input file-handling-select";
-    selectElement.setAttribute("data-action", "select-file-handler");
-    selectElement.setAttribute("data-extension", entry.extension);
-    selectElement.setAttribute("aria-label", `Handler for ${entry.extension} files`);
-
     const effectiveValue = resolveEffectiveOptionValue(entry, HANDLER_NONE);
     const availablePlugins = Array.isArray(entry.availablePlugins) ? entry.availablePlugins : [];
-    for (const pluginOption of availablePlugins) {
-        const pluginLabel = pluginOption.pluginName || pluginOption.pluginId;
-        appendSelectOption(
-            documentObject,
-            selectElement,
-            pluginOption.handlerId,
-            pluginLabel,
-            effectiveValue === pluginOption.handlerId
-        );
-    }
-    appendSelectOption(
-        documentObject,
-        selectElement,
-        HANDLER_EXTERNAL,
-        "Open externally",
-        effectiveValue === HANDLER_EXTERNAL
-    );
-    appendSelectOption(
-        documentObject,
-        selectElement,
-        HANDLER_NONE,
-        "None",
-        effectiveValue === HANDLER_NONE
-    );
-    selectElement.value = effectiveValue;
+    const options = [
+        ...availablePlugins.map((pluginOption) => ({
+            label: pluginOption.pluginName || pluginOption.pluginId,
+            value: pluginOption.handlerId,
+        })),
+        { label: "Open externally", value: HANDLER_EXTERNAL },
+        { label: "None", value: HANDLER_NONE },
+    ];
+    const selectElement = createSelect(documentObject, {
+        ariaLabel: `Handler for ${entry.extension} files`,
+        attrs: {
+            "data-action": "select-file-handler",
+            "data-extension": entry.extension,
+        },
+        className: "select-input file-handling-select",
+        options,
+        value: effectiveValue,
+    });
 
     row.appendChild(selectElement);
     return row;
@@ -923,7 +922,7 @@ function buildFileHandlingRow(documentObject, entry) {
  */
 function buildLinkHandlingRow(documentObject, entry) {
     const row = documentObject.createElement("div");
-    row.className = "link-handling-row";
+    row.className = "settings-panel-row link-handling-row";
     row.setAttribute("data-target", entry.target);
 
     const isUrl = entry.target === "url";
@@ -932,42 +931,26 @@ function buildLinkHandlingRow(documentObject, entry) {
     targetLabel.textContent = isUrl ? "Web URLs (http, https)" : "Local paths";
     row.appendChild(targetLabel);
 
-    const selectElement = documentObject.createElement("select");
-    selectElement.className = "select-input file-handling-select link-handling-select";
-    selectElement.setAttribute("data-action", "select-link-handler");
-    selectElement.setAttribute("data-target", entry.target);
-    selectElement.setAttribute(
-        "aria-label",
-        isUrl ? "Handler for web URLs" : "Handler for local paths"
-    );
-
     const effectiveValue = resolveEffectiveOptionValue(entry, HANDLER_EXTERNAL);
     const availablePlugins = Array.isArray(entry.availablePlugins) ? entry.availablePlugins : [];
-    for (const pluginOption of availablePlugins) {
-        const pluginLabel = pluginOption.pluginName || pluginOption.pluginId;
-        appendSelectOption(
-            documentObject,
-            selectElement,
-            pluginOption.handlerId,
-            pluginLabel,
-            effectiveValue === pluginOption.handlerId
-        );
-    }
-    appendSelectOption(
-        documentObject,
-        selectElement,
-        HANDLER_EXTERNAL,
-        isUrl ? "OS browser" : "OS file manager",
-        effectiveValue === HANDLER_EXTERNAL
-    );
-    appendSelectOption(
-        documentObject,
-        selectElement,
-        HANDLER_NONE,
-        "None",
-        effectiveValue === HANDLER_NONE
-    );
-    selectElement.value = effectiveValue;
+    const options = [
+        ...availablePlugins.map((pluginOption) => ({
+            label: pluginOption.pluginName || pluginOption.pluginId,
+            value: pluginOption.handlerId,
+        })),
+        { label: isUrl ? "OS browser" : "OS file manager", value: HANDLER_EXTERNAL },
+        { label: "None", value: HANDLER_NONE },
+    ];
+    const selectElement = createSelect(documentObject, {
+        ariaLabel: isUrl ? "Handler for web URLs" : "Handler for local paths",
+        attrs: {
+            "data-action": "select-link-handler",
+            "data-target": entry.target,
+        },
+        className: "select-input file-handling-select link-handling-select",
+        options,
+        value: effectiveValue,
+    });
 
     row.appendChild(selectElement);
     return row;
@@ -1068,13 +1051,16 @@ function renderFileHandlingRows(rowList, entries, query) {
     }
 
     if (matchCount === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note file-handling-empty";
-        empty.textContent =
-            entries.length === 0
-                ? "No configurable file extensions available."
-                : "No matching file extensions.";
-        rowList.replaceChildren(empty);
+        rowList.replaceChildren(
+            createEmptyState(documentObject, {
+                className: "skit-empty-state-compact file-handling-empty",
+                description:
+                    entries.length === 0
+                        ? "No configurable file extensions available."
+                        : "No matching file extensions.",
+                title: "",
+            })
+        );
         return;
     }
 

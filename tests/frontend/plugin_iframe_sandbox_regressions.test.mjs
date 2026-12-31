@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { mountApp } from "../../frontend/app.js";
+import { createPluginBridgeDiagnosticsCollector } from "../../frontend/plugin-host/bridge_diagnostics.js";
 import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import { createPluginLogApi } from "../../frontend/plugin-host/helpers.js";
 import { initializeSandboxSession } from "../../frontend/plugin-host/iframe_assets.js";
@@ -26,7 +27,10 @@ import {
     inspectUntrustedPayloadBounds,
     validatePluginBridgeRequest,
 } from "../../frontend/plugin-host/iframe_rpc.js";
-import { canAcceptSandboxFocus } from "../../frontend/plugin-host/iframe_slots.js";
+import {
+    attachSandboxHostObservers,
+    canAcceptSandboxFocus,
+} from "../../frontend/plugin-host/iframe_slots.js";
 import { disposeAllLazyPluginRuntimes } from "../../frontend/plugin-host/lazy_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/plugin-host/nom_views.js";
 import {
@@ -4028,16 +4032,41 @@ test("sandbox_ui_overlays enforces modal aria-labelledby, Tab wrap, Escape focus
     overlay.dispose();
 });
 
-test("SANDBOX_BASE_STYLES uses tokenized scrim fallback and disables drawer resize transition under reduced motion", () => {
+test("SANDBOX_BASE_STYLES injects tokenized backdrop/scrim/danger and uses universal reduced-motion suppression", () => {
     assert.equal(
-        SANDBOX_BASE_STYLES.includes("background: var(--scrim, rgba(0, 0, 0, 0.36))"),
+        SANDBOX_BASE_STYLES.includes("background: var(--scrim);"),
         true,
-        "SANDBOX_BASE_STYLES must style .tile-sandbox-scrim via var(--scrim, rgba(0, 0, 0, 0.36))"
+        "SANDBOX_BASE_STYLES must style .tile-sandbox-scrim strictly via var(--scrim)"
     );
     assert.equal(
-        SANDBOX_BASE_STYLES.includes("background: rgba(0, 0, 0, 0.34)"),
+        SANDBOX_BASE_STYLES.includes("var(--scrim, rgba("),
         false,
-        "SANDBOX_BASE_STYLES must not retain hardcoded raw rgba scrim literal"
+        "SANDBOX_BASE_STYLES must not retain hardcoded dark-only scrim fallback"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("--backdrop: rgba(0, 0, 0, 0.54);"),
+        true,
+        "SANDBOX_BASE_STYLES must declare dark --backdrop token"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("--scrim: rgba(0, 0, 0, 0.34);"),
+        true,
+        "SANDBOX_BASE_STYLES must declare dark --scrim token"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("--backdrop: rgba(15, 23, 42, 0.32);"),
+        true,
+        "SANDBOX_BASE_STYLES must declare light --backdrop token"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("--scrim: rgba(15, 23, 42, 0.18);"),
+        true,
+        "SANDBOX_BASE_STYLES must declare light --scrim token"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("--danger: #b42c2c;"),
+        true,
+        "SANDBOX_BASE_STYLES must mirror WCAG AA light --danger #b42c2c"
     );
     assert.equal(
         SANDBOX_BASE_STYLES.includes("@media (prefers-reduced-motion: reduce)"),
@@ -4045,8 +4074,585 @@ test("SANDBOX_BASE_STYLES uses tokenized scrim fallback and disables drawer resi
         "SANDBOX_BASE_STYLES must include prefers-reduced-motion rule"
     );
     assert.equal(
-        SANDBOX_BASE_STYLES.includes('html[data-motion="reduce"] .tile-sandbox-drawer-resize { transition: none; }'),
+        SANDBOX_BASE_STYLES.includes('html[data-motion="reduce"] *,') &&
+            SANDBOX_BASE_STYLES.includes("transition: none !important;") &&
+            SANDBOX_BASE_STYLES.includes("animation-duration: 0.001ms !important;"),
         true,
-        "SANDBOX_BASE_STYLES must disable .tile-sandbox-drawer-resize transition under html[data-motion=\"reduce\"]"
+        "SANDBOX_BASE_STYLES must apply universal reduced-motion suppression matching tokens.css"
     );
+});
+
+test("iframe_host validates reverse-RPC results, throttles/validates transfer drag events, and emits rate-limited security warnings and denials", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const diag = createPluginBridgeDiagnosticsCollector();
+    let fakeNow = 10_000;
+    const warnLogs = [];
+    const transferMoves = [];
+    const transferEnds = [];
+    const transferCancels = [];
+    /** @type {MessagePort | null} */
+    let sandboxPort = null;
+
+    const listeners = new Map();
+    const fakeGlobal = {
+        MessageChannel,
+        addEventListener(type, fn) {
+            if (!listeners.has(type)) {
+                listeners.set(type, new Set());
+            }
+            listeners.get(type).add(fn);
+        },
+        dispatchEvent(ev) {
+            for (const fn of [...(listeners.get(ev.type) ?? [])]) {
+                fn(ev);
+            }
+        },
+        removeEventListener(type, fn) {
+            listeners.get(type)?.delete(fn);
+        },
+    };
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "export function activate() {}",
+        globalObject: fakeGlobal,
+        maxPayloadBytes: 512,
+        now: () => fakeNow,
+        onBridgeDiagnostic: diag,
+        onIframeMounted({ iframe, nonce }) {
+            const fakeFrameWindow = {
+                postMessage(msg, _origin, transfers) {
+                    if (msg?.type === "host:init" && transfers?.[0]) {
+                        sandboxPort = transfers[0];
+                        sandboxPort.start?.();
+                        sandboxPort.postMessage({
+                            protocol: PLUGIN_BRIDGE_PROTOCOL,
+                            type: "sandbox:mounted",
+                        });
+                    }
+                },
+            };
+            iframe.contentWindow = fakeFrameWindow;
+            queueMicrotask(() => {
+                fakeGlobal.dispatchEvent({
+                    data: { nonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:ready" },
+                    origin: "null",
+                    source: fakeFrameWindow,
+                    type: "message",
+                });
+            });
+        },
+        onTransferCancel: (payload) => transferCancels.push(payload),
+        onTransferEnd: (payload) => transferEnds.push(payload),
+        onTransferMove: (payload) => transferMoves.push(payload),
+        plugin: { id: "ext-rev-rpc", name: "Rev RPC", origin: "external", permissions: [] },
+        scopedLog: {
+            async batch() {
+                return { droppedCount: 0, recordedCount: 0 };
+            },
+            async error() {
+                return { recorded: true };
+            },
+            async event() {
+                return { recorded: true };
+            },
+            async info() {
+                return { recorded: true };
+            },
+            async warn(event, fields, message) {
+                warnLogs.push({ event, fields, message });
+                return { recorded: true };
+            },
+        },
+        surface: "window",
+    });
+    t.after(() => {
+        try {
+            sandboxPort?.close?.();
+        } catch {
+            // Ignore closed port cleanup.
+        }
+        handle.dispose({ immediate: true });
+    });
+
+    assert.equal(await handle.ready, true);
+    await settleSandboxMessages(15);
+    assert.equal(sandboxPort !== null, true);
+
+    // Build malicious payloads: prototype pollution, depth > 16, oversized > 512 bytes.
+    const protoPolluted = JSON.parse('{"accepted":true,"__proto__":{"polluted":true}}');
+    let deepNested = { accepted: true };
+    for (let d = 0; d < 20; d += 1) {
+        deepNested = { nested: deepNested };
+    }
+    const oversized = { accepted: true, message: "X".repeat(1024) };
+
+    const hostRequests = [];
+    sandboxPort.onmessage = (ev) => {
+        const msg = ev?.data;
+        hostRequests.push(msg);
+        if (msg?.type === "host:clipboard-action-run") {
+            sandboxPort.postMessage({
+                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                requestId: msg.requestId,
+                result: protoPolluted,
+                type: "sandbox:clipboard-action-result",
+            });
+        } else if (msg?.type === "host:clipboard-target-invoke") {
+            sandboxPort.postMessage({
+                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                requestId: msg.requestId,
+                result: deepNested,
+                type: "sandbox:clipboard-target-result",
+            });
+        } else if (msg?.type === "host:transfer-over") {
+            sandboxPort.postMessage({
+                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                requestId: msg.requestId,
+                result: oversized,
+                type: "sandbox:transfer-over-result",
+            });
+        } else if (msg?.type === "host:transfer-drop") {
+            sandboxPort.postMessage({
+                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                requestId: msg.requestId,
+                result: protoPolluted,
+                type: "sandbox:transfer-drop-result",
+            });
+        }
+    };
+
+    // 1. Reverse-RPC malformed results must resolve to safe fallbacks!
+    const clipActionRes = await handle.requestClipboardAction("ext:act", {}, {});
+    assert.deepEqual(clipActionRes, {
+        accepted: false,
+        consumeCut: false,
+        effect: "none",
+        message: null,
+    });
+    const clipTargetRes = await handle.requestClipboardTarget("paste", {});
+    assert.deepEqual(clipTargetRes, {
+        accepted: false,
+        consumeCut: false,
+        effect: "none",
+        message: null,
+    });
+    const transferOverRes = await handle.requestTransferOver(1, {});
+    assert.deepEqual(transferOverRes, { accepted: false, effect: "none", label: null });
+    const transferDropRes = await handle.requestTransferDrop(1, {});
+    assert.deepEqual(transferDropRes, { accepted: false, effect: "none" });
+
+    // 2. Transfer move/end/cancel validation (finite coords, safe positive sessionId, clean shape) & throttling.
+    sandboxPort.postMessage({
+        clientX: Number.NaN,
+        clientY: 10,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        sessionId: 1,
+        type: "sandbox:transfer-move",
+    });
+    sandboxPort.postMessage({
+        clientX: 10,
+        clientY: Number.POSITIVE_INFINITY,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        sessionId: 1,
+        type: "sandbox:transfer-end",
+    });
+    sandboxPort.postMessage({
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        sessionId: -5,
+        type: "sandbox:transfer-cancel",
+    });
+    sandboxPort.postMessage({
+        altKey: true,
+        clientX: 42,
+        clientY: 84,
+        extraSpoofedField: "must-be-stripped",
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        sessionId: 7,
+        type: "sandbox:transfer-move",
+    });
+    sandboxPort.postMessage({
+        clientX: 50,
+        clientY: 90,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        sessionId: 7,
+        type: "sandbox:transfer-end",
+    });
+    sandboxPort.postMessage({
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        sessionId: 7,
+        type: "sandbox:transfer-cancel",
+    });
+    await settleSandboxMessages(15);
+
+    assert.equal(transferMoves.length, 1);
+    assert.equal(transferMoves[0].clientX, 42);
+    assert.equal(transferMoves[0].clientY, 84);
+    assert.equal("extraSpoofedField" in transferMoves[0], false);
+    assert.equal(transferEnds.length, 1);
+    assert.equal(transferCancels.length, 1);
+
+    // Burst > 120 transfer-move events in same millisecond window must throttle cleanly.
+    for (let i = 0; i < 140; i += 1) {
+        sandboxPort.postMessage({
+            clientX: i,
+            clientY: i,
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            sessionId: 7,
+            type: "sandbox:transfer-move",
+        });
+    }
+    await settleSandboxMessages(20);
+    assert.equal(
+        transferMoves.length <= 120,
+        true,
+        `transfer-move burst must be throttled to <= 120/sec (got ${transferMoves.length})`
+    );
+
+    // 3. Rejected sandbox:focus and sandbox:shortcut record denials & emit rate-limited warns.
+    doc.activeElement = doc.createElement("button");
+    sandboxPort.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:focus" });
+    sandboxPort.postMessage({
+        ctrlKey: true,
+        key: "p",
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "sandbox:shortcut",
+    });
+    await settleSandboxMessages(15);
+
+    const snapshot = diag.getSnapshot();
+    assert.equal(
+        snapshot.entries.some((entry) => entry.method === "sandbox:focus" && entry.kind === "denial"),
+        true,
+        "rejected sandbox:focus must record a denial entry"
+    );
+    assert.equal(
+        snapshot.entries.some(
+            (entry) => entry.method === "sandbox:shortcut" && entry.kind === "denial"
+        ),
+        true,
+        "rejected sandbox:shortcut must record a denial entry"
+    );
+    assert.equal(
+        warnLogs.length > 0 && warnLogs.length <= 10,
+        true,
+        `security warning logs must be emitted and rate-limited <= 10/sec (got ${warnLogs.length})`
+    );
+});
+
+test("iframe_rpc emits rate-limited metadata-only scopedLog.warn on RPC denials and attachSandboxHostObservers fails closed on null descriptor", async () => {
+    let fakeNow = 50_000;
+    const rpcWarnings = [];
+    const dispatcher = createPluginBridgeRpcDispatcher({
+        isAlive: () => true,
+        maxPayloadBytes: 64,
+        maxRequestsPerSecond: 3,
+        now: () => fakeNow,
+        plugin: { id: "ext-log-rpc", origin: "external", permissions: [] },
+        scopedLog: {
+            async batch() {
+                return { droppedCount: 0, recordedCount: 0 };
+            },
+            async event() {
+                return { recorded: true };
+            },
+            async warn(event, fields, message) {
+                rpcWarnings.push({ event, fields, message });
+                return { recorded: true };
+            },
+        },
+        scopedTransport: /** @type {any} */ ({ kind: "tauri" }),
+        shellApi: /** @type {any} */ ({
+            copyText: async () => true,
+            emit() {},
+            getTheme: () => "dark",
+        }),
+    });
+
+    // 1. invalid_protocol
+    const badProto = await dispatcher.handleRequest({
+        id: 1,
+        method: "shell.getTheme",
+        params: { secret: "TOP_SECRET_VALUE" },
+        protocol: "wrong-proto/0",
+        type: "rpc:request",
+    });
+    assert.equal(badProto.error?.code, "invalid_protocol");
+
+    // 2. payload_too_large
+    const huge = await dispatcher.handleRequest({
+        id: 2,
+        method: "shell.getTheme",
+        params: { secret: "S".repeat(200) },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(huge.error?.code, "payload_too_large");
+
+    // 3. permission_denied
+    const denied = await dispatcher.handleRequest({
+        id: 3,
+        method: "shell.copyText",
+        params: { text: "SUPER_PRIVATE_CLIP" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(denied.error?.code, "permission_denied");
+
+    // 4. rate_limit_exceeded (4th call in same window > maxRequestsPerSecond=3)
+    const rateLimited = await dispatcher.handleRequest({
+        id: 4,
+        method: "shell.getTheme",
+        params: {},
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(rateLimited.error?.code, "rate_limit_exceeded");
+
+    const codes = rpcWarnings.map((w) => w.fields?.code);
+    assert.deepEqual(codes, [
+        "invalid_protocol",
+        "payload_too_large",
+        "permission_denied",
+        "rate_limit_exceeded",
+    ]);
+    const serializedWarns = JSON.stringify(rpcWarnings);
+    assert.equal(
+        serializedWarns.includes("TOP_SECRET_VALUE") ||
+            serializedWarns.includes("SUPER_PRIVATE_CLIP") ||
+            serializedWarns.includes("SSSSSS"),
+        false,
+        "security warning logs must remain strictly metadata-only and never leak RPC params"
+    );
+
+    // Rate limiting caps security warnings at 10/sec even under flooding.
+    for (let i = 0; i < 20; i += 1) {
+        await dispatcher.handleRequest({
+            id: 100 + i,
+            method: "shell.getTheme",
+            params: {},
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+    }
+    assert.equal(rpcWarnings.length, 10, "RPC denial warnings must be rate-limited to 10/sec");
+    dispatcher.dispose();
+
+    // attachSandboxHostObservers fails closed when getPluginDescriptor returns null.
+    const doc = createMockDocument();
+    const listeners = new Map();
+    const sentEvents = [];
+    const hostCleanups = [];
+    let liveDesc = {
+        active: true,
+        approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+        id: "ext-obs-null",
+        origin: "external",
+        permissions: ["file:read", "clipboard:read", "clipboard:write"],
+    };
+    attachSandboxHostObservers({
+        container: doc.createElement("div"),
+        documentObject: doc,
+        getPluginDescriptor: () => liveDesc,
+        globalObject: {},
+        hostCleanups,
+        onShellEvent: (topic, fn) => {
+            listeners.set(topic, fn);
+            return () => listeners.delete(topic);
+        },
+        plugin: liveDesc,
+        sendEvent: (name, payload) => {
+            sentEvents.push({ name, payload });
+            return true;
+        },
+        setLastSentTheme() {},
+        wrapper: doc.createElement("div"),
+    });
+    liveDesc = null;
+    listeners.get("core:event")?.({
+        event: { type: "vault_opened" },
+        seq: 1,
+        source: "core",
+        vaultEpoch: 1,
+    });
+    listeners.get("clipboard:changed")?.({ hasContent: true });
+    listeners.get("clipboard:consumed")?.({ sourcePluginId: "ext-obs-null" });
+    listeners.get("clipboard:cut-changed")?.({ active: true, sourcePluginId: "ext-obs-null" });
+    assert.equal(sentEvents.length, 0, "null live descriptor must block all forwarded host events");
+    for (const cleanup of hostCleanups) {
+        cleanup();
+    }
+});
+
+test("iframe_slots revokes tracked system file grants when onOpenVaultFile, onOpenEntity, or onOpenLink navigates the window", async (t) => {
+    const doc = createMockDocument();
+    const plugin = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read"],
+        enabled: true,
+        id: "ext-sysfile-revoke",
+        name: "System File Revoke",
+        origin: "external",
+        permissions: ["file:read", "system_fs:read"],
+        status: "active",
+        ui: { entry: "ui/main.js", styles: null, tagName: null },
+        uiSlots: [{ id: "viewer", region: "window", title: "Viewer", windowMode: "multi" }],
+    };
+    const receivedEvents = [];
+    let registeredWindowType = null;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-sysfile-revoke": {
+                activate(ctx) {
+                    ctx.shell.on("shell:open-system-file", (payload) =>
+                        receivedEvents.push({ event: "system", payload })
+                    );
+                    ctx.shell.on("shell:open-vault-file", (payload) =>
+                        receivedEvents.push({ event: "vault", payload })
+                    );
+                    ctx.shell.on("shell:open-entity", (payload) =>
+                        receivedEvents.push({ event: "entity", payload })
+                    );
+                    ctx.shell.on("shell:open-link", (payload) =>
+                        receivedEvents.push({ event: "link", payload })
+                    );
+                    ctx.shell.mountWindowSlot("viewer", () => {});
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const disposers = new Set();
+    const abortController = new AbortController();
+    const activation = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: async () => "mock-sysfile-revoke",
+            getFocusedPluginId: () => plugin.id,
+            getWindowShell: () => ({ setExternalDrawerMirror() {} }),
+            globalObject: harness.globalObject,
+            isModalOpen: () => false,
+            on: () => () => {},
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors: new Map([[plugin.id, plugin]]),
+                restoreWorkspaceState: true,
+                transport: {
+                    kind: "tauri",
+                    resolvePluginAssetUrl: (id, assetPath) => `mock-plugin://${id}/${assetPath}`,
+                },
+                vaultSnapshot: { vaultPath: "/vault" },
+            },
+            workspaceStore: {
+                getWindow: () => null,
+                updateWindowDrawerState: () => {},
+            },
+        },
+        plugin,
+        () => ({
+            isModalOpen: () => false,
+            mountWindowSlot() {
+                return () => {};
+            },
+        }),
+        disposers,
+        abortController,
+        () => true,
+        (spec) => {
+            registeredWindowType = spec;
+            return () => {
+                registeredWindowType = null;
+            };
+        }
+    );
+    assert.equal(registeredWindowType !== null, true, "window type must register");
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const unmountWindow = registeredWindowType.mount({
+        container,
+        windowId: "win-sysfile-nav",
+        windowShell: {
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 800 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            setDirty() {},
+            setHeaderActions() {},
+            setHeaderBadge() {},
+            setIcon() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+        workspaceId: 1,
+    });
+    try {
+        await settleSandboxMessages(25);
+
+        let revokedVault = 0;
+        registeredWindowType.onOpenSystemFile({
+            systemFile: {
+                displayPath: "/tmp/a.pdf",
+                fileName: "a.pdf",
+                revoke: () => {
+                    revokedVault += 1;
+                },
+            },
+            windowId: "win-sysfile-nav",
+        });
+        registeredWindowType.onOpenVaultFile({
+            relativePath: "docs/a.pdf",
+            windowId: "win-sysfile-nav",
+        });
+        assert.equal(revokedVault, 1, "onOpenVaultFile must revoke prior system file grant");
+
+        let revokedEntity = 0;
+        registeredWindowType.onOpenSystemFile({
+            systemFile: {
+                displayPath: "/tmp/b.pdf",
+                fileName: "b.pdf",
+                revoke: () => {
+                    revokedEntity += 1;
+                },
+            },
+            windowId: "win-sysfile-nav",
+        });
+        registeredWindowType.onOpenEntity({
+            entityId: "ent1234567",
+            windowId: "win-sysfile-nav",
+        });
+        assert.equal(revokedEntity, 1, "onOpenEntity must revoke prior system file grant");
+
+        let revokedLink = 0;
+        registeredWindowType.onOpenSystemFile({
+            systemFile: {
+                displayPath: "/tmp/c.pdf",
+                fileName: "c.pdf",
+                revoke: () => {
+                    revokedLink += 1;
+                },
+            },
+            windowId: "win-sysfile-nav",
+        });
+        registeredWindowType.onOpenLink({
+            target: "https://example.com",
+            windowId: "win-sysfile-nav",
+        });
+        assert.equal(revokedLink, 1, "onOpenLink must revoke prior system file grant");
+
+        await settleSandboxMessages(25);
+        assert.deepEqual(
+            receivedEvents.map((entry) => entry.event),
+            ["system", "vault", "system", "entity", "system", "link"]
+        );
+    } finally {
+        await unmountWindow();
+        activation.dispose();
+    }
 });

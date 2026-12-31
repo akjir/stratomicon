@@ -6,6 +6,7 @@
  * and toast notification reporting with generation-guarded Undo for `app-base`.
  */
 
+import { cancelRuntimeTimer } from "./app_docs_runtime.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import {
     cloneNomFile,
@@ -88,7 +89,7 @@ export function clearAutoSaveTimer(runtime, paneId) {
         for (const pane of runtime.getVisiblePanes()) {
             pane.document?.clearAutoSaveTimer();
             if (pane.autoSaveTimerId !== null) {
-                clearTimeout(pane.autoSaveTimerId);
+                cancelRuntimeTimer(runtime, pane.autoSaveTimerId);
                 pane.autoSaveTimerId = null;
             }
         }
@@ -99,7 +100,7 @@ export function clearAutoSaveTimer(runtime, paneId) {
         return;
     }
     if (pane.autoSaveTimerId !== null) {
-        clearTimeout(pane.autoSaveTimerId);
+        cancelRuntimeTimer(runtime, pane.autoSaveTimerId);
         pane.autoSaveTimerId = null;
     }
 }
@@ -113,7 +114,7 @@ export function clearRawValidationTimer(runtime, paneId) {
     if (paneId === "all") {
         for (const pane of runtime.getVisiblePanes()) {
             if (pane.rawValidationTimerId !== null) {
-                clearTimeout(pane.rawValidationTimerId);
+                cancelRuntimeTimer(runtime, pane.rawValidationTimerId);
                 pane.rawValidationTimerId = null;
             }
             pane.rawValidationSeq += 1;
@@ -125,7 +126,7 @@ export function clearRawValidationTimer(runtime, paneId) {
         return;
     }
     if (pane.rawValidationTimerId !== null) {
-        clearTimeout(pane.rawValidationTimerId);
+        cancelRuntimeTimer(runtime, pane.rawValidationTimerId);
         pane.rawValidationTimerId = null;
     }
     pane.rawValidationSeq += 1;

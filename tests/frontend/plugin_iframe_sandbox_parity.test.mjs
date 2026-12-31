@@ -1940,6 +1940,10 @@ test("sandbox crash-card Retry plugin button and handle.retry() recover in-place
 
     try {
         await handle.ready;
+        await waitForSandboxCondition(
+            () => container.querySelector('[data-role="plugin-sandbox-error"]') !== null,
+            { label: "fatal crash error card render", timeoutMs: 2000 }
+        );
         await settleSandboxMessages();
 
         // Attempt 1 crashed: error card with safe Retry plugin button rendered in-place.
@@ -1958,14 +1962,19 @@ test("sandbox crash-card Retry plugin button and handle.retry() recover in-place
         // Clicking Retry plugin tears down error card and mounts a fresh iframe in-place.
         retryButton.click();
         assert.equal(await handle.ready, true);
+        await waitForSandboxCondition(
+            () => container.querySelector('[data-role="plugin-sandbox-error"]') === null,
+            { label: "retry error card removal", timeoutMs: 2000 }
+        );
         await settleSandboxMessages();
 
         assert.equal(container.querySelector('[data-role="plugin-sandbox-error"]') === null, true);
         const recoveredIframe = container.querySelector("iframe");
         assert.ok(recoveredIframe, "retry must mount a fresh sandbox iframe in the same container");
-        assert.notEqual(recoveredIframe, initialIframe, "retry must create a fresh iframe element");
-        assert.equal(handle.element, recoveredIframe, "handle.element must reflect the new iframe");
-        assert.deepEqual(replacedIframes, [recoveredIframe]);
+        assert.equal(recoveredIframe !== initialIframe, true, "retry must create a fresh iframe element");
+        assert.equal(handle.element === recoveredIframe, true, "handle.element must reflect the new iframe");
+        assert.equal(replacedIframes.length, 1);
+        assert.equal(replacedIframes[0] === recoveredIframe, true);
         assert.equal(handle.isInitialized, true);
         assert.equal(activateCount, 2);
         assert.equal(harness.hostListenerCount("message"), 0, "retry must not leak handshake listeners");

@@ -1,6 +1,6 @@
 # Stratomicon UI Design Language Specification
 
-**Version:** 0.13.0
+**Version:** 0.14.0
 **Status:** Active (companion visual design specification to [UI Framework](strat-ui-framework-spec.md))
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 **Normative Rule Prefix:** `STRAT-UI-*`
@@ -33,6 +33,10 @@ This specification defines Stratomicon's independent visual design language (`ST
 - [9. Responsive Adaptation and Style Encapsulation](#9-responsive-adaptation-and-style-encapsulation)
   - [9.1 Breakpoints, Container Queries, Pointer Accessibility, and Safe Areas (`STRAT-UI-015`)](#91-breakpoints-container-queries-pointer-accessibility-and-safe-areas-strat-ui-015)
   - [9.2 Stylesheet Ownership, Shadow DOM, and Live Theme Sync (`STRAT-UI-016`)](#92-stylesheet-ownership-shadow-dom-and-live-theme-sync-strat-ui-016)
+- [10. Unified UX, Minimalism, Accessibility, and UI Kit Adoption](#10-unified-ux-minimalism-accessibility-and-ui-kit-adoption)
+  - [10.1 Control Height Alignment, Action Hierarchy, and Surface Minimalism (`STRAT-UI-017`)](#101-control-height-alignment-action-hierarchy-and-surface-minimalism-strat-ui-017)
+  - [10.2 Drawer, Inspector, Search, and Overlay UX Contract (`STRAT-UI-018`)](#102-drawer-inspector-search-and-overlay-ux-contract-strat-ui-018)
+  - [10.3 `stratomicon-ui` Adoption Mandate for Host Views and Plugins (`STRAT-UI-019`)](#103-stratomicon-ui-adoption-mandate-for-host-views-and-plugins-strat-ui-019)
 - [Appendix A: Normative Rule ID Index (`STRAT-UI-TRACE-001`)](#appendix-a-normative-rule-id-index-strat-ui-trace-001)
 - [Appendix B: Conformance Verification Checklist *(Informative)*](#appendix-b-conformance-verification-checklist-informative)
 
@@ -71,9 +75,9 @@ An implementation conforms to one or more roles below and MUST satisfy every nor
 
 | Role | Responsibility | Required Normative Sections |
 | :--- | :--- | :--- |
-| **Theme Host** | Declare all Tier 1 palette values and Tier 2 semantic CSS custom properties for Dark (`:root`) and Light (`html[data-theme="light"]`) in the modular Theme Host stylesheets (`frontend/styles/tokens.css` and companion `frontend/styles/*.css` sheets), own shared Shell primitives and host fallback surfaces, and enforce responsive drawer and safe-area geometry. | Sections 2, 3, 4, 5, 6, 7, 8.1, 9 |
-| **Core Workspace Surface** | Render document headers, resting and editing block cards, entity-blind `.block-card-framed` chrome, borderless prose and headings, accent-rail callouts, source frames, and fallback notices (baseline: `app-docs`) in compliance with token and zero-shift invariants. | Sections 2, 3, 4, 5, 6, 7, 8.2, 9 |
-| **Extension UI Surface** | Consume Tier 2 semantic tokens exclusively across Core or External UI plugins, adopt shared primitives and canonical block archetypes, keep selectors strictly plugin-prefixed, and synchronize cleanly on `theme:changed`. | Sections 2, 3, 4, 5, 7, 8, 9 |
+| **Theme Host** | Declare all Tier 1 palette values and Tier 2 semantic CSS custom properties for Dark (`:root`) and Light (`html[data-theme="light"]`) in the modular Theme Host stylesheets (`frontend/styles/tokens.css` and companion `frontend/styles/*.css` sheets), own shared Shell primitives and host views, and enforce responsive drawer, accessibility, and safe-area geometry. | Sections 2, 3, 4, 5, 6, 7, 8.1, 9, 10 |
+| **Core Workspace Surface** | Render document headers, resting and editing block cards, entity-blind `.block-card-framed` chrome, borderless prose and headings, accent-rail callouts, source frames, and fallback notices (baseline: `app-docs`) in compliance with token, zero-shift, and minimalism invariants. | Sections 2, 3, 4, 5, 6, 7, 8.2, 9, 10 |
+| **Extension UI Surface** | Consume Tier 2 semantic tokens exclusively across Core or External UI plugins, adopt `context.ui.components` and canonical block archetypes, keep selectors strictly plugin-prefixed, and synchronize cleanly on `theme:changed`. | Sections 2, 3, 4, 5, 7, 8, 9, 10 |
 | **Isolated Embedded Renderer** | Synchronize Shadow DOM or sandboxed `<iframe>` visual trees with active host polarity (`"dark"` or `"light"` via `context.nom.theme` / `theme:changed`) using matching polarity presets or live computed Tier 2 tokens, avoid single-polarity hardcoding, and encapsulate generated styles inside `ShadowRoot`. | Sections 3, 7.2, 8.2, 9.2 |
 
 ## 2. Three-Tier Design Token Architecture (`STRAT-UI-003`)
@@ -134,7 +138,7 @@ All foreground text, icons, and status communication resolve through two neutral
 | **Signal: Positive Tint** | `--success-soft` | `rgba(70, 190, 138, 0.14)` | `rgba(21, 115, 71, 0.11)` | Tinted container for positive status banners and confirmation actions. |
 | **Signal: Caution Ink** | `--warn` | `#e3aa4f` | `#8f5808` | Non-fatal warnings: unsaved raw badges, Layer 2 validation warnings, caution callout rails, warning log rows, and unsupported/disabled-plugin notices. |
 | **Signal: Caution Tint** | `--warn-soft` | `rgba(227, 170, 79, 0.15)` | `rgba(143, 88, 8, 0.12)` | Tinted container for warning banners, caution callouts, and fallback notice panels. |
-| **Signal: Critical Ink** | `--danger` | `#f27474` | `#c63939` | Destructive operations and hard errors: delete confirmations, broken interlinks, syntax/render failures, invalid input borders, and error/crash rows. |
+| **Signal: Critical Ink** | `--danger` | `#f27474` | `#b42c2c` | Destructive operations and hard errors: delete confirmations, broken interlinks, syntax/render failures, invalid input borders, and error/crash rows. |
 | **Signal: Critical Tint** | `--danger-soft` | `rgba(242, 116, 116, 0.15)` | `rgba(198, 57, 57, 0.11)` | Tinted container for error banners, invalid focus halos, error range highlights, and destructive hover fills. |
 | **Signal: Provenance Ink** | `--template` | `#ae89fa` | `#6942bf` | Distinct categorical identity reserved for `.nom` template entities and template provenance markers. |
 | **Signal: Provenance Tint** | `--template-soft` | `rgba(174, 137, 250, 0.15)` | `rgba(105, 66, 191, 0.11)` | Tinted container for template pills and provenance badges. |
@@ -157,13 +161,13 @@ All foreground-on-surface text pairings MUST satisfy WCAG 2.1 Level AA luminance
 | `--accent` | `6.91:1` | `6.42:1` | `5.87:1` | `5.23:1` | `5.38:1` | `5.94:1` | `5.63:1` | `5.28:1` |
 | `--success` | `7.98:1` | `7.41:1` | `6.77:1` | `6.03:1` | `5.32:1` | `5.87:1` | `5.57:1` | `5.23:1` |
 | `--warn` | `8.99:1` | `8.34:1` | `7.63:1` | `6.79:1` | `5.34:1` | `5.89:1` | `5.58:1` | `5.24:1` |
-| `--danger` | `6.68:1` | `6.20:1` | `5.67:1` | `5.05:1` | `4.71:1` | `5.19:1` | `4.92:1` | `4.62:1` |
+| `--danger` | `6.68:1` | `6.20:1` | `5.67:1` | `5.05:1` | `5.70:1` | `6.29:1` | `5.97:1` | `5.60:1` |
 | `--template` | `6.89:1` | `6.39:1` | `5.84:1` | `5.20:1` | `6.08:1` | `6.70:1` | `6.36:1` | `5.97:1` |
 
 > [!NOTE]
 > **WCAG 2.1 AA Compliance & Solid-Fill Buttons:**
-> 1. Every Tier 2 foreground and semantic signal token (`--text`, `--text-muted`, `--accent`, `--success`, `--warn`, `--danger`, `--template`) meets WCAG 2.1 Level AA (`>= 4.62:1`, and `>= 4.97:1` on all paired `-soft` tint backgrounds) across all four neutral surface planes in both Dark and Light polarities.
-> 2. Solid filled action buttons (`.btn-accent-solid`, `.shell-dialog-btn-primary`, `.shell-dialog-btn-danger`) bind their foreground to polarity-matched `--on-accent` / `--on-danger` (`#0f1318` over bright Dark accents/danger: `6.91:1` / `6.68:1`; `#ffffff` over deep Light accents/danger: `5.94:1` / `5.19:1`), preserving WCAG AA contrast in both polarities and across `:hover` states. Routine non-confirmation controls SHOULD still prefer tinted-container buttons (`.btn-primary`, `.btn-danger`).
+> 1. Every Tier 2 foreground and semantic signal token (`--text`, `--text-muted`, `--accent`, `--success`, `--warn`, `--danger`, `--template`) meets WCAG 2.1 Level AA (`>= 5.05:1` across all four neutral surface planes in both Dark and Light polarities, with Light `--danger` `#b42c2c` achieving `5.36:1` over `--surface` + `--danger-soft` and `>= 5.09:1` over `--surface-alt` + `--danger-soft`).
+> 2. Solid filled action buttons (`.btn-accent-solid`, `.shell-dialog-btn-primary`, `.shell-dialog-btn-danger`) bind their foreground to polarity-matched `--on-accent` / `--on-danger` (`#0f1318` over bright Dark accents/danger: `6.91:1` / `6.68:1`; `#ffffff` over deep Light accents/danger: `5.94:1` / `6.29:1`), preserving WCAG AA contrast in both polarities and across `:hover` states. Routine non-confirmation controls SHOULD still prefer tinted-container buttons (`.btn-primary`, `.btn-danger`).
 
 ## 4. Typographic System (`STRAT-UI-007`)
 
@@ -211,7 +215,7 @@ Corner radii follow a restrained, functional six-step scale suited to dense work
 
 1. **Resting Plane (Zero Shadow):** Resting panels, cards, inputs, toolbars, and framed blocks MUST NOT apply drop shadows. Structural hierarchy is established solely through surface plane transitions (`Plane 0` to `Plane 2`) and `1px` borders (`--border` / `--border-subtle`).
 2. **Floating Plane (`--shadow-popover`):** Floating context menus, popovers, dialogs, compact mobile slide-over drawers, and actively dragged cards MUST apply `box-shadow: var(--shadow-popover)` (`0 10px 28px rgba(0, 0, 0, 0.42)` in Dark; `0 10px 26px rgba(15, 23, 42, 0.14)` in Light).
-3. **Modal Backdrop & Window Scrim Plane (`--backdrop` / `--scrim`):** Full-viewport Shell modal overlays dim background surfaces with the polarity-aware `--backdrop` token (`rgba(0, 0, 0, 0.54)` in Dark; `rgba(15, 23, 42, 0.32)` in Light; `.shell-overlay-backdrop` pairs with `backdrop-filter: blur(2px)`), while window-scoped slide-over drawers (`.tile-drawer-scrim`) use the lighter polarity-aware `--scrim` token (`rgba(0, 0, 0, 0.34)` in Dark; `rgba(15, 23, 42, 0.18)` in Light).
+3. **Modal Backdrop & Window Scrim Plane (`--backdrop` / `--scrim`):** All full-viewport Shell modal overlays (`.shell-overlay-backdrop`, Settings, Vault manager, Fast Switcher, and confirmation dialogs) dim background surfaces with uniform fast `var(--backdrop)` (`rgba(0, 0, 0, 0.54)` in Dark; `rgba(15, 23, 42, 0.32)` in Light) with zero `backdrop-filter` GPU readback, while window-scoped slide-over drawers (`.tile-drawer-scrim`) use the lighter polarity-aware `var(--scrim)` token (`rgba(0, 0, 0, 0.34)` in Dark; `rgba(15, 23, 42, 0.18)` in Light).
 4. **Canonical Z-Index Stacking Tiers:** All positioned overlays MUST stay within their assigned stacking tier so Host menus and confirmation dialogs never render beneath workspace or plugin surfaces:
 
 | Stacking Tier | Z-Index Band | Owner | Canonical Surfaces |
@@ -261,7 +265,7 @@ Every interactive control MUST express distinct, predictable state transitions s
    - **Micro (`90ms ease`):** Context menu row hover and active highlight transitions.
    - **Interactive (`100ms` to `120ms ease`):** Buttons, icon buttons, tabs, filter pills, drag-handle reveals, inline-editable targets, and quiet add-block triggers.
    - **Container / State (`140ms ease`):** Block card border/background transitions, toggle-switch thumb travel, and stale live-preview dimming (`opacity: 0.45`).
-   - Routine interactive transitions SHOULD NOT exceed `160ms`. Both Theme Host stylesheets (`frontend/styles/tokens.css`) and built-in UI kit components (`.skit-*`), as well as any non-essential animated transitions introduced in new views, MUST respect both `@media (prefers-reduced-motion: reduce)` and explicit `html[data-motion="reduce"]` (`app.reduced_motion` in [STRAT-CONFIG](strat-config-spec.md)).
+   - Routine interactive transitions SHOULD NOT exceed `160ms`. Theme Host stylesheets (`frontend/styles/tokens.css`) enforce universal reduced-motion suppression across both `@media (prefers-reduced-motion: reduce)` (matching `html:not([data-motion="no-preference"]) *`, `*::before`, and `*::after`) and explicit `html[data-motion="reduce"]` (`app.reduced_motion` in [STRAT-CONFIG](strat-config-spec.md)), collapsing all transitions (`transition: none !important`) and animations (`animation-duration: 0.001ms !important; animation-iteration-count: 1 !important`). Built-in UI kit components (`.skit-*`) mirror both rules so Core views and sandboxed external iframes stay synchronized.
 2. **Monochrome Stroke Iconography:** All UI icons MUST be created via `shell.createIcon(name, extraClass)` (defined in `frontend/shared/icons.js`), `context.ui.dom.createSvgIcon`, or match their exact stroke geometry:
    - `viewBox="0 0 24 24"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.8"`, `stroke-linecap="round"`, `stroke-linejoin="round"` (dotted reorder grips MAY use `fill="currentColor"` with `stroke="none"`).
    - Standard optical sizes: `16px x 16px` (`.ui-icon` default toolbar, ribbon, and menu size), `14px x 14px` (`.ui-icon-xs` compact metadata and drag grips), and `13px x 13px` (framed block header action icons).
@@ -351,6 +355,54 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 2. **Shadow DOM Encapsulation for Generated Visuals:** Any plugin injecting third-party or generated SVG/HTML visual trees MUST mount that output inside a `ShadowRoot` so generated `<style>` rules, `@keyframes`, or element selectors cannot leak into the App Shell Light DOM.
 3. **Live Theme Synchronization (`theme:changed`):** Surfaces styled purely via Tier 2 CSS custom properties update automatically when `html[data-theme="light"]` toggles and SHOULD NOT destroy active DOM editors on polarity-only changes. Plugins whose embedded renderers require explicit theme parameters or computed colors (such as vector diagram engines or `<canvas>` renderers) MUST synchronize with active host polarity (`context.nom.theme` `"dark"` or `"light"` via matching polarity presets or live computed Tier 2 values from `document.documentElement`) on mount and re-render cleanly on `theme:changed` / `updateNomContext` while preserving active editor focus and caret state.
 
+## 10. Unified UX, Minimalism, Accessibility, and UI Kit Adoption
+
+### 10.1 Control Height Alignment, Action Hierarchy, and Surface Minimalism (`STRAT-UI-017`)
+
+Host views (`frontend/views/`) and all Core or External plugin interfaces MUST maintain consistent control sizing, restrained action hierarchy, and clean visual containment:
+
+1. **Two-Baseline Control Height System (Zero Mixed-Height Rows):**
+   - **Compact Toolbar Baseline (`28px`):** Controls placed inside window headers, view toolbars, filter bars, and compact drawer controls MUST align to a `28px` baseline using `.skit-input-sm`, `.skit-select-sm`, `.skit-search-input-sm`, `.skit-toolbar-compact`, and `.btn-xs` / `.skit-btn-xs`.
+   - **Standard Form Baseline (`34px`):** Controls inside Settings forms, dialogs, and full-width editors align to the `34px` form baseline (`.skit-input`, `.skit-select`, `.skit-btn`, `.text-input`, `.select-input`, `.btn`).
+   - Toolbars and settings rows MUST NOT mix `28px` and `34px` sibling controls on the same horizontal row.
+2. **Restrained Action Hierarchy:**
+   - Each view, toolbar, or dialog MUST display at most one primary/accent call-to-action (`.btn-primary` / `.skit-btn-primary` or `.btn-accent-solid` / `.skit-btn-solid`).
+   - Destructive actions (`Delete`, `Clear`, `Reset`) MUST live inside overflow `More` menus or require explicit confirmation (`shell.showConfirm` / `overlays.confirm`) rather than sitting permanently inline in red chrome.
+   - External open or reveal actions (`Open externally`, `Reveal in folder`) MUST stay secondary/neutral rather than competing with the primary workspace action.
+3. **Single-Seam Containment and Zero Duplicate Chrome:**
+   - Window-level actions (`Back`, `Forward`, `Refresh`, `Export`, `More`) MUST live in `WindowShell.setHeaderActions` rather than being duplicated in a second view toolbar below the header; canvas or media viewport controls live in a single compact toolbar or auto-hiding upright HUD.
+   - Collapsible cards, disclosures, and framed panels MUST NOT stack redundant borders or duplicate status badges across collapsed and expanded states.
+   - Scrollable Settings and Drawer panes MUST NOT create nested vertical scroll traps inside child cards or sections unless the nested surface is an explicitly bounded virtualized list/grid or verbatim source viewer.
+   - Focused Tile Windows MUST express active focus through a single `1px solid var(--accent)` contour without double outlines or stacked focus shadows.
+
+### 10.2 Drawer, Inspector, Search, and Overlay UX Contract (`STRAT-UI-018`)
+
+1. **Canonical Drawer, Inspector, and Search Patterns:**
+   - Drawers and inspectors containing interactive filter or tag text `<input>` controls MUST retain persistent incremental DOM handles across async refreshes and MUST NOT call `replaceChildren` over the active input container while the user is typing.
+   - Structured read-only metadata panes MUST render semantic `<dl>` key-value lists via `context.ui.components.createKeyValueList`.
+   - Interactive or removable tag collections MUST render via `context.ui.components.createChipList`.
+   - Search and filter boxes MUST render via `context.ui.components.createSearchInput` (providing consistent search iconography, hidden-when-empty clear button, and `Escape` clearing that stops propagation when non-empty).
+   - Drawer and narrow-panel empty states MUST use `context.ui.components.createEmptyState({ compact: true })`.
+2. **Mandatory Overlay, Disclosure, and Keyboard Accessibility:**
+   - Modal dialogs MUST bind `aria-labelledby` to their heading element (`role="dialog"` / `role="alertdialog"`).
+   - Prompt validation errors MUST mark the input with `.input-invalid` / `.skit-input-invalid`, announce the error inside a `role="alert"` container, and clear the invalid state on subsequent user input.
+   - Popovers MUST save prior focus before opening, restore focus cleanly to the triggering control on dismissal, and track ancestor scroll containers to reposition or dismiss cleanly.
+   - Search palettes and filter pickers with keyboard result navigation MUST implement WAI-ARIA combobox semantics (`role="combobox"`, `aria-controls`, `aria-expanded`, `aria-activedescendant`).
+   - Context menus MUST support `Home` and `End` keyboard jumps alongside `ArrowUp`/`ArrowDown`/`ArrowLeft`/`ArrowRight`/`Enter`/`Escape`.
+   - Drawer and split-gutter resize separators MUST expose `tabIndex = 0` (`role="separator"`) with `Arrow` incremental resizing and `Enter` reset to default size/ratio.
+   - Expandable disclosure cards MUST NOT nest interactive controls inside `<button aria-expanded>`; place the `<button aria-expanded>` toggle as a sibling alongside row action buttons.
+   - Every interactive surface MUST provide a visible `:focus-visible` indicator, and text inputs MUST retain Forced-Colors-compatible focus rings (`outline: 2px solid transparent` alongside box-shadow focus halos so Windows High Contrast / `forced-colors: active` renders a visible focus contour).
+
+### 10.3 `stratomicon-ui` Adoption Mandate for Host Views and Plugins (`STRAT-UI-019`)
+
+1. **Mandatory Kit Reuse:** Both Host Views (`frontend/views/`, allowed by `FRONTEND_LAYER_ALLOWED_DEPS` to import `frontend/stratomicon-ui/`) and Core or External plugins (`context.ui.components`, 25 builders across 7 frozen namespaces) MUST consume `stratomicon-ui` builders and `.skit-*` primitives rather than hand-rolling duplicate toggles, badges, banners, section headers, search inputs, key-value metadata lists, chip lists, status pills, tabs, toolbars, empty states, or virtualized lists/grids.
+2. **Performance, Visibility Gating, and Render Hygiene:**
+   - Media, canvas, PDF, and high-frequency views MUST observe tile visibility via `context.ui.dom.observeTileVisibility` (pausing background playback/animation immediately on hide and releasing heavy buffers after the grace delay) and implement `trimMemory()`.
+   - Scrollable surfaces, tile viewports, and virtualized containers MUST apply `contain: layout paint` to bound browser reflow and repaint cost.
+   - Views reacting to container dimension changes MUST coalesce `ResizeObserver` callbacks through `requestAnimationFrame`.
+   - Stylesheets MUST NOT animate layout-triggering CSS properties (`left`, `top`, `width`, `height`) and MUST NOT apply `backdrop-filter`.
+   - Embedded `.nom` video blocks (`app-media::video`) MUST render a lightweight click-to-load poster facade (using optional `poster` or central `context.thumbnails`) and MUST NOT eagerly preload `<video>` streams at document load time.
+
 ## Appendix A: Normative Rule ID Index (`STRAT-UI-TRACE-001`)
 
 | Rule ID | Section | Summary |
@@ -363,23 +415,26 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 | `STRAT-UI-006` | [3.3](#33-contrast-guarantees-and-solid-fill-boundary-strat-ui-006) | WCAG 2.1 AA contrast baseline matrix across all neutral planes and solid-fill guidance. |
 | `STRAT-UI-007` | [4](#4-typographic-system-strat-ui-007) | Native OS font stacks, typographic scale, tabular numerals, Sentence case, and LTR code isolation. |
 | `STRAT-UI-008` | [5.1](#51-corner-geometry-and-concentric-nesting-rule-strat-ui-008) | Corner geometry scale and concentric `R_inner = max(0, R_outer - B)` inner nesting formula. |
-| `STRAT-UI-009` | [5.2](#52-depth-planes-floating-elevation-and-stacking-tiers-strat-ui-009) | Flat resting planes, floating `--shadow-popover` elevation, modal scrims, and five z-index stacking tiers. |
+| `STRAT-UI-009` | [5.2](#52-depth-planes-floating-elevation-and-stacking-tiers-strat-ui-009) | Flat resting planes, floating `--shadow-popover` elevation, uniform `--backdrop`/`--scrim`, and five z-index tiers. |
 | `STRAT-UI-010` | [6](#6-spatial-grid-region-geometry-and-zero-shift-stability-strat-ui-010) | `4px` spatial grid, region proportions, reading canvas bounds, and zero-shift Display/Edit alignment. |
 | `STRAT-UI-011` | [7.1](#71-deterministic-state-model-and-drag-feedback-strat-ui-011) | Hover, active, focus, invalid, disabled, and drag/drop visual state rules. |
-| `STRAT-UI-012` | [7.2](#72-utilitarian-motion-scale-and-monochrome-iconography-strat-ui-012) | `90ms` to `140ms` utilitarian motion scale and `24x24` monochrome stroke icon geometry. |
+| `STRAT-UI-012` | [7.2](#72-utilitarian-motion-scale-and-monochrome-iconography-strat-ui-012) | `90ms` to `140ms` utilitarian motion scale, universal reduced-motion suppression, and `24x24` monochrome stroke icons. |
 | `STRAT-UI-013` | [8.1](#81-shared-app-shell-ui-primitives-strat-ui-013) | Shared App Shell buttons, icon controls, inputs, pills, switches, context menus, dialogs, and popovers. |
 | `STRAT-UI-014` | [8.2](#82-canonical-nom-block-card-archetypes-and-framed-block-standard-strat-ui-014) | Six entity-blind `.nom` block card archetypes and the mandatory Framed Block Card standard. |
 | `STRAT-UI-015` | [9.1](#91-breakpoints-container-queries-pointer-accessibility-and-safe-areas-strat-ui-015) | Desktop, tablet, `< 720px` auto-max, `< 640px` bottom Ribbon, per-window container queries, `hover: none`, and safe-area adaptation. |
 | `STRAT-UI-016` | [9.2](#92-stylesheet-ownership-shadow-dom-and-live-theme-sync-strat-ui-016) | Stylesheet ownership isolation, Shadow DOM encapsulation, and live `theme:changed` sync. |
+| `STRAT-UI-017` | [10.1](#101-control-height-alignment-action-hierarchy-and-surface-minimalism-strat-ui-017) | `28px` vs `34px` control height alignment, single-CTA action hierarchy, and single-seam containment. |
+| `STRAT-UI-018` | [10.2](#102-drawer-inspector-search-and-overlay-ux-contract-strat-ui-018) | Persistent drawer DOM handles, canonical kit widgets, and overlay/combobox/disclosure/separator accessibility. |
+| `STRAT-UI-019` | [10.3](#103-stratomicon-ui-adoption-mandate-for-host-views-and-plugins-strat-ui-019) | Mandatory `stratomicon-ui` adoption (25 builders), tile visibility gating, `contain: layout paint`, rAF resize, and lazy video facades. |
 | `STRAT-UI-TRACE-001` | [Appendix A](#appendix-a-normative-rule-id-index-strat-ui-trace-001) | Normative Rule ID Index. |
 
 ## Appendix B: Conformance Verification Checklist *(Informative)*
 
 Before merging a new App Shell surface or Core/External UI plugin, verify:
 
-1. **Semantic tokens only:** Zero hardcoded UI color values or font stacks outside `frontend/styles/tokens.css` root polarity blocks; visually verified in both Dark (`:root`) and Light (`html[data-theme="light"]`) modes.
-2. **Intentional block archetype:** Flowing prose, lists, and dividers use Borderless Prose; headings use Borderless Heading; key-value and schema forms use Standard Contained Card; verbatim code, diagrams, visualizations, tables, and embedded media adopt Archetype 5 (**Canonical Framed Block Card**) via `nom.onRegisterCardChrome?.("framed")` at rest and `"default"` while editing with zero double borders.
-3. **Framed header parity:** `min-height: 32px`, `padding: 4px 10px`, `--surface` header with `--border-subtle` bottom hairline, `11px` monospace `--surface-alt` left chip (`4px` radius), right ghost action control with `13px x 13px` icon, and `--surface-alt` body (`padding: 12px 14px`).
-4. **Zero layout shift:** Resting geometry stays aligned across Display and Edit modes; outer drag gutters are never clipped by `overflow: hidden` on `.block-card`.
-5. **Accessible states and copy:** Visible keyboard focus indicators, muted disabled states with `:not(:disabled)` hover guards, strict Sentence case on all UI strings, and `tabular-nums` on dynamic numeric counters.
+1. **Semantic tokens only:** Zero hardcoded UI color values or font stacks outside `frontend/styles/tokens.css` root polarity blocks; visually verified in both Dark (`:root`) and Light (`html[data-theme="light"]`) modes (including `--danger: #b42c2c` WCAG AA contrast).
+2. **`stratomicon-ui` adoption and height alignment:** Host views and plugins reuse `context.ui.components` (25 builders) and `.skit-*` primitives, keep `28px` compact toolbar rows separate from `34px` forms, limit views/dialogs to one primary CTA, keep destructive controls in overflow menus or behind confirmation, and avoid duplicate window-header vs toolbar buttons.
+3. **Intentional block archetype:** Flowing prose, lists, and dividers use Borderless Prose; headings use Borderless Heading; key-value and schema forms use Standard Contained Card; verbatim code, diagrams, visualizations, tables, and embedded media adopt Archetype 5 (**Canonical Framed Block Card**) via `nom.onRegisterCardChrome?.("framed")` at rest and `"default"` while editing with zero double borders.
+4. **Zero layout shift and render hygiene:** Resting geometry stays aligned across Display and Edit modes; outer drag gutters are never clipped by `overflow: hidden` on `.block-card`; scrollable views set `contain: layout paint`; no `backdrop-filter` or layout-property CSS transitions; `ResizeObserver` callbacks coalesce via rAF; media/high-frequency views wire `observeTileVisibility` and `trimMemory()`.
+5. **Accessible states, overlays, and copy:** Persistent drawer inputs preserve focus across async updates, dialogs set `aria-labelledby`, search palettes expose combobox ARIA, separators support keyboard resize, disclosures avoid nested interactive buttons, `:focus-visible` and Forced-Colors-safe focus rings apply everywhere, strict Sentence case on all UI strings, and `tabular-nums` on dynamic numeric counters.
 6. **Isolation and live polarity sync:** Plugin selectors use a unique plugin prefix, generated SVG/HTML mounts inside `ShadowRoot`, and polarity switches update live without resetting active text editors.

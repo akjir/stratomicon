@@ -39,7 +39,7 @@ const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
  */
 export function createTilingStage(options) {
     const {
@@ -47,6 +47,7 @@ export function createTilingStage(options) {
         documentObject,
         globalObject,
         isHoverFocusBlocked,
+        onBeforeCloseError,
         onDropTargetsChanged,
         onFocusWindow,
         onKeyboardResizeSplit,
@@ -451,6 +452,7 @@ export function createTilingStage(options) {
         const typeSpec = store.getWindowType(record.typeId);
         const shell = createWindowShell({
             callbacks: {
+                onBeforeCloseError,
                 onClose: (id) => onWindowAction("close", id),
                 onDrawerStateChange: (id, patch, changeOptions) =>
                     store.updateWindowDrawerState(id, patch, changeOptions),

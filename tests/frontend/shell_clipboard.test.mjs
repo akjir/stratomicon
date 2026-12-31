@@ -19,9 +19,13 @@ import {
     writeClipboardFilesWithFallback,
     writeClipboardTextWithFallback,
 } from "../../frontend/shared/clipboard.js";
+import { createShellClipboardController } from "../../frontend/shell/clipboard.js";
+import { createWorkspaceStore } from "../../frontend/tiling/workspace_store.js";
 import {
     createMockDocument,
     createMockDocumentFromIndexHtml,
+    createMockGlobalObject,
+    flushMicrotasks,
     MockElement,
 } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
@@ -911,4 +915,196 @@ test("regression: Shell host clears vault-scoped clipboard on core:vault:closed 
         false,
         "core:vault:closed must clear vault-scoped clipboard item unconditionally"
     );
+});
+
+test("executeAction and dispatchPasteToFocusedWindow abort cleanly after every await on vaultEpoch mismatch", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    const workspaceStore = createWorkspaceStore({
+        windowTypes: [
+            {
+                default: true,
+                icon: "documents",
+                id: "app-docs:documents",
+                order: 10,
+                pluginId: "app-docs",
+                title: "Documents",
+                windowMode: "multi",
+            },
+        ],
+    });
+    const win = workspaceStore.spawnWindow("app-docs:documents");
+    assert.ok(win !== null);
+
+    let vaultEpoch = 1;
+    let fingerprintGate = null;
+    let snapshotGate = null;
+    const consumedEvents = [];
+
+    const transport = {
+        kind: "tauri",
+        async readClipboardFingerprint() {
+            if (fingerprintGate !== null) {
+                const gate = fingerprintGate;
+                fingerprintGate = null;
+                await gate;
+            }
+            return { fingerprint: "fp-os-1", itemCount: 1, kind: "text" };
+        },
+        async readClipboardSnapshot() {
+            if (snapshotGate !== null) {
+                const gate = snapshotGate;
+                snapshotGate = null;
+                await gate;
+            }
+            return {
+                fingerprint: "fp-os-1",
+                itemCount: 1,
+                kind: "text",
+                paths: [],
+                text: "External text payload",
+            };
+        },
+    };
+
+    const controller = createShellClipboardController({
+        documentObject,
+        emit: (eventName, payload) => {
+            if (eventName === "clipboard:consumed") {
+                consumedEvents.push(payload);
+            }
+        },
+        getTransport: () => /** @type {any} */ (transport),
+        getVaultEpoch: () => vaultEpoch,
+        globalObject,
+        workspaceStore,
+    });
+    t.after(() => controller.dispose());
+
+    // 1. executeAction aborts after read() when vaultEpoch advances mid-read.
+    let actionRunCalls = 0;
+    controller.registerAction("app-docs", true, {
+        accepts: ["text/plain"],
+        id: "paste-epoch-check",
+        label: "Paste check",
+        run() {
+            actionRunCalls += 1;
+            return { accepted: true, consumeCut: true };
+        },
+        surfaces: ["global"],
+    });
+
+    let resolveSnapshot = null;
+    snapshotGate = new Promise((resolve) => {
+        resolveSnapshot = resolve;
+    });
+    const readAbortPromise = controller.executeAction("app-docs:paste-epoch-check");
+    await flushMicrotasks();
+    vaultEpoch = 2;
+    resolveSnapshot?.();
+    const readAbortResult = await readAbortPromise;
+    assert.equal(readAbortResult.accepted, false, "executeAction must abort when epoch changes during read()");
+    assert.equal(actionRunCalls, 0, "action.run must not invoke after epoch mismatch");
+
+    // 2. executeAction aborts after action.run() without calling consumeCut when epoch changes during run.
+    await controller.write(
+        { effect: "cut", payload: "cut text", syncToOs: false, types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: win.windowId }
+    );
+    let resolveActionRun = null;
+    controller.registerAction("app-docs", true, {
+        accepts: ["text/plain"],
+        id: "paste-run-epoch",
+        label: "Paste run check",
+        async run() {
+            await new Promise((resolve) => {
+                resolveActionRun = resolve;
+            });
+            return { accepted: true, consumeCut: true };
+        },
+        surfaces: ["global"],
+    });
+    const runAbortPromise = controller.executeAction("app-docs:paste-run-epoch");
+    await flushMicrotasks();
+    vaultEpoch = 3;
+    resolveActionRun?.();
+    const runAbortResult = await runAbortPromise;
+    assert.equal(runAbortResult.accepted, false, "executeAction must return accepted:false on post-run epoch mismatch");
+    assert.equal(consumedEvents.length, 0, "executeAction must not consume cut item after epoch mismatch");
+
+    // 3. dispatchPasteToFocusedWindow aborts after syncFromOs, onProbe, read, and onPaste on epoch mismatch.
+    let probeCalls = 0;
+    let pasteCalls = 0;
+    let probeHook = async () => true;
+    let pasteHook = async () => ({ accepted: true, consumeCut: true });
+    controller.registerClipboardTarget(win.windowId, "app-docs", {
+        accepts: ["text/plain"],
+        onPaste: async (payload) => {
+            pasteCalls += 1;
+            return pasteHook(payload);
+        },
+        onProbe: async () => {
+            probeCalls += 1;
+            return probeHook();
+        },
+    });
+
+    // 3a. Epoch changes during syncFromOs -> aborts before onProbe/onPaste.
+    let resolveFp = null;
+    fingerprintGate = new Promise((resolve) => {
+        resolveFp = resolve;
+    });
+    const syncAbortPromise = controller.dispatchPasteToFocusedWindow();
+    vaultEpoch = 4;
+    resolveFp?.();
+    const syncAbortResult = await syncAbortPromise;
+    assert.equal(syncAbortResult.accepted, false, "dispatchPaste must abort on epoch change during syncFromOs");
+    assert.equal(probeCalls, 0);
+    assert.equal(pasteCalls, 0);
+
+    // 3b. Epoch changes during onProbe -> aborts before read/onPaste.
+    probeHook = async () => {
+        vaultEpoch = 5;
+        return true;
+    };
+    const probeAbortResult = await controller.dispatchPasteToFocusedWindow();
+    assert.equal(probeAbortResult.accepted, false, "dispatchPaste must abort on epoch change during onProbe");
+    assert.equal(probeCalls, 1);
+    assert.equal(pasteCalls, 0);
+
+    // 3c. Epoch changes during read() (hydrating pending OS snapshot) -> aborts before onPaste.
+    controller.clear();
+    probeHook = async () => true;
+    snapshotGate = new Promise((resolve) => {
+        resolveSnapshot = resolve;
+    });
+    // Force pending OS fingerprint via fresh fingerprint value.
+    const originalReadFp = transport.readClipboardFingerprint;
+    transport.readClipboardFingerprint = async () => ({
+        fingerprint: "fp-os-2",
+        itemCount: 1,
+        kind: "text",
+    });
+    const pasteReadAbortPromise = controller.dispatchPasteToFocusedWindow();
+    await flushMicrotasks();
+    vaultEpoch = 6;
+    resolveSnapshot?.();
+    const pasteReadAbortResult = await pasteReadAbortPromise;
+    transport.readClipboardFingerprint = originalReadFp;
+    assert.equal(pasteReadAbortResult.accepted, false, "dispatchPaste must abort on epoch change during read()");
+    assert.equal(pasteCalls, 0);
+
+    // 3d. Epoch changes during onPaste -> aborts cleanly without consuming cut item.
+    await controller.write(
+        { effect: "cut", payload: "cut paste target", syncToOs: false, types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: win.windowId }
+    );
+    pasteHook = async () => {
+        vaultEpoch = 7;
+        return { accepted: true, consumeCut: true };
+    };
+    const onPasteAbortResult = await controller.dispatchPasteToFocusedWindow();
+    assert.equal(onPasteAbortResult.accepted, false, "dispatchPaste must abort on epoch change during onPaste");
+    assert.equal(pasteCalls, 1);
+    assert.equal(consumedEvents.length, 0, "dispatchPaste must not consume cut item after epoch mismatch");
 });

@@ -224,3 +224,123 @@ test("settleSandboxMessages drains slow multi-hop MessageChannel chains without 
     const reached = await waitForSandboxCondition(() => counter === 1, { timeoutMs: 1000 });
     assert.equal(reached, true, "waitForSandboxCondition must observe asynchronous port delivery");
 });
+
+test("createMockDocumentFromIndexHtml clones cached body templates with isolated mutations and fresh ownerDocument", () => {
+    const firstDocument = createMockDocumentFromIndexHtml();
+    const secondDocument = createMockDocumentFromIndexHtml();
+
+    assert.equal(firstDocument === secondDocument, false, "each call must return a distinct MockDocument");
+    assert.equal(
+        firstDocument.body === secondDocument.body,
+        false,
+        "each call must return a freshly cloned body element"
+    );
+    assert.equal(
+        firstDocument.body.ownerDocument === firstDocument,
+        true,
+        "first cloned body must point to firstDocument"
+    );
+    assert.equal(
+        secondDocument.body.ownerDocument === secondDocument,
+        true,
+        "second cloned body must point to secondDocument"
+    );
+
+    const firstShell = firstDocument.getElementById("app-shell");
+    const secondShell = secondDocument.getElementById("app-shell");
+    assert.ok(firstShell !== null && secondShell !== null, "both cloned documents must contain #app-shell");
+    assert.equal(firstShell === secondShell, false, "cloned #app-shell instances must be distinct");
+    assert.equal(firstShell.isConnected, true, "first cloned #app-shell must be connected");
+    assert.equal(secondShell.isConnected, true, "second cloned #app-shell must be connected");
+
+    // Verify every descendant node (element and text) has the right non-enumerable ownerDocument.
+    const verifySubtreeOwner = (rootNode, expectedDocument) => {
+        const stack = [rootNode];
+        let visitedCount = 0;
+        while (stack.length > 0) {
+            const current = stack.pop();
+            visitedCount += 1;
+            assert.equal(
+                current.ownerDocument === expectedDocument,
+                true,
+                "every cloned descendant must point to its new MockDocument"
+            );
+            assert.equal(
+                Object.keys(current).includes("ownerDocument"),
+                false,
+                "cloned node ownerDocument must remain non-enumerable"
+            );
+            for (const child of current.childNodes) {
+                stack.push(child);
+            }
+        }
+        return visitedCount;
+    };
+    const firstNodeCount = verifySubtreeOwner(firstDocument.body, firstDocument);
+    const secondNodeCount = verifySubtreeOwner(secondDocument.body, secondDocument);
+    assert.ok(firstNodeCount > 10, "cloned index.html body must contain full shell subtree");
+    assert.equal(firstNodeCount, secondNodeCount, "both cloned documents must have identical node counts");
+
+    // Mutate attributes, classes, dataset, styles, listeners, children, and removals in firstDocument only.
+    const initialSecondClassName = secondShell.className;
+    const initialSecondChildCount = secondShell.childNodes.length;
+    firstShell.setAttribute("data-isolation-probe", "mutated");
+    firstShell.dataset.customFlag = "yes";
+    firstShell.classList.add("mutated-only-in-first");
+    firstShell.style.width = "777px";
+    firstShell.addEventListener("click", () => {});
+    const appendedMarker = firstDocument.createElement("div");
+    appendedMarker.id = "only-in-first-doc";
+    appendedMarker.textContent = "first-only";
+    firstShell.appendChild(appendedMarker);
+
+    const firstSettingsModal = firstDocument.getElementById("settings-modal");
+    assert.ok(firstSettingsModal !== null, "first document must contain #settings-modal");
+    firstSettingsModal.remove();
+
+    assert.equal(
+        secondShell.getAttribute("data-isolation-probe"),
+        null,
+        "attribute mutation in firstDocument must not leak to secondDocument"
+    );
+    assert.equal(
+        secondShell.dataset.customFlag,
+        undefined,
+        "dataset mutation in firstDocument must not leak to secondDocument"
+    );
+    assert.equal(
+        secondShell.classList.contains("mutated-only-in-first"),
+        false,
+        "classList mutation in firstDocument must not leak to secondDocument"
+    );
+    assert.equal(secondShell.className, initialSecondClassName, "secondDocument className must stay unchanged");
+    assert.equal(secondShell.style.width, "", "inline style mutation must not leak to secondDocument");
+    assert.equal(secondShell.listenerCount(), 0, "event listener registration must not leak to secondDocument");
+    assert.equal(
+        secondShell.childNodes.length,
+        initialSecondChildCount,
+        "child append in firstDocument must not leak to secondDocument"
+    );
+    assert.equal(
+        secondDocument.getElementById("only-in-first-doc") === null,
+        true,
+        "appended element ID must not appear in secondDocument"
+    );
+    assert.equal(
+        secondDocument.getElementById("settings-modal") !== null,
+        true,
+        "node removal in firstDocument must not remove node from secondDocument"
+    );
+
+    // A third fresh document created after mutations must also start completely clean.
+    const thirdDocument = createMockDocumentFromIndexHtml();
+    const thirdShell = thirdDocument.getElementById("app-shell");
+    assert.ok(thirdShell !== null, "third document must contain #app-shell");
+    assert.equal(thirdShell.ownerDocument === thirdDocument, true, "third #app-shell must own thirdDocument");
+    assert.equal(thirdShell.getAttribute("data-isolation-probe"), null, "cached template must remain pristine");
+    assert.equal(
+        thirdDocument.getElementById("settings-modal") !== null,
+        true,
+        "cached template must retain removed nodes"
+    );
+});

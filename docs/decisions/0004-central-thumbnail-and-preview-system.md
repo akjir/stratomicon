@@ -10,11 +10,11 @@
 Multiple Stratomicon surfaces need fast, memory-safe visual thumbnails and structured file previews across both vault files and desktop host files:
 
 - `app-gallery` renders lazy grid thumbnails across vault image libraries.
-- `app-images` embeds resting `.nom` `app-images::image` blocks inside documents (`app-docs`) without loading multi-megabyte full-resolution originals until opened in the viewer.
+- `app-media` embeds resting `.nom` `app-media::image` blocks inside documents (`app-docs`) without loading multi-megabyte full-resolution originals until opened in the viewer.
 - Future desktop `Files` plugins (backed by `context.systemFs`) need thumbnails and inspector previews for arbitrary host files (images, PDFs, videos, archives, documents, folders) without each plugin building bespoke decoders or shipping heavy native libraries.
 - AI and MCP clients benefit from cheap, pure-data metadata previews (`get_file_preview`) without downloading full binary payloads.
 
-Previously, `app-gallery` and `app-images` duplicated ~1,000 lines of WebView `<canvas>` downscaling logic, worked only for browser-decodable images, could not reuse native OS thumbnailers, and offered no shared API for external plugins or `Files`.
+Previously, `app-gallery` and `app-media` duplicated ~1,000 lines of WebView `<canvas>` downscaling logic, worked only for browser-decodable images, could not reuse native OS thumbnailers, and offered no shared API for external plugins or `Files`.
 
 Two design tensions had to be resolved cleanly within Stratomicon's guardrails (`P-MINIMAL-DEPS`, `#![forbid(unsafe_code)]`, cross-platform Windows/Linux/Android support):
 
@@ -34,11 +34,11 @@ Stratomicon introduces a **two-tier central thumbnail and preview subsystem** ow
 2. **Strict Error Policy During Development (No Silent Fallback):**
    - Cleanly unhandled file types return `status: "unsupported"` (HTTP `422` / `thumbnail_unsupported_type`) so UIs render a clean file-type icon without treating it as a crash.
    - Operational failures (`thumbnail_os_backend_unavailable` `503`, `thumbnail_os_backend_failed` `502`, `thumbnail_provider_failed` `502`, `thumbnail_timeout` `504`, `thumbnail_invalid_output` `502`, `thumbnail_too_large` `413`) MUST propagate strictly to callers with their typed error code (`X-Stratomicon-Error-Code` on `HEAD`/binary routes).
-   - Callers (`app-gallery`, `app-images`, `context.thumbnails`) MUST NOT silently fall back to WebView `<canvas>` downscaling or raw source bytes when thumbnail generation fails.
+   - Callers (`app-gallery`, `app-media`, `context.thumbnails`) MUST NOT silently fall back to WebView `<canvas>` downscaling or raw source bytes when thumbnail generation fails.
 3. **Preserved Native Animation for Safe Raster Formats:**
    - `stratomicon-library::thumbnail` detects multi-frame animation from bounded file headers (`GIF87a`/`GIF89a` with `>= 2` frames, `WebP` `ANIM`/`VP8X` animation flag, `APNG` `acTL` with `num_frames > 1`) and stamps `animated: true` on the thumbnail metadata.
-   - When a caller opts in with `preserveAnimation: true` and `animated === true` (and file size is within bounded limits), `context.thumbnails` serves the validated native raster stream (`image/gif`, `image/webp`, `image/png`, `image/apng` only; NEVER `image/svg+xml` or active HTML/XHTML documents) so animated images stay animated in `app-gallery`, resting `.nom` `app-images::image` blocks (`size: "xl"`), and future `Files` views.
-   - Full-resolution interactive viewing (`<stratomicon-image-viewer>` / `app-images:viewer`) loads direct source files without `<canvas>` downscaling.
+   - When a caller opts in with `preserveAnimation: true` and `animated === true` (and file size is within bounded limits), `context.thumbnails` serves the validated native raster stream (`image/gif`, `image/webp`, `image/png`, `image/apng` only; NEVER `image/svg+xml` or active HTML/XHTML documents) so animated images stay animated in `app-gallery`, resting `.nom` `app-media::image` blocks (`size: "xl"`), and future `Files` views.
+   - Full-resolution interactive viewing (`<stratomicon-media-viewer>` / `app-media:viewer`) loads direct source files without `<canvas>` downscaling.
 4. **Tier B (Pure-Data Structured File Previews):**
    - `context.previews.inspect({ target })` and read-only MCP tool `get_file_preview` return a bounded `FilePreview` DTO (`archive`, `audio`, `binary`, `document`, `folder`, `image`, `pdf`, `text`, `video`) with `{ animated, coverRelativePath, excerptLines, fileName, height, kind, metadata, mimeType, sizeBytes, thumbnailSupported, title, width }` computed directly from entity/file metadata and bounded header reads without invoking external processes or WASM.
 5. **Disposable Partitioned Disk Cache and Device-Only Settings:**
@@ -55,7 +55,7 @@ Stratomicon introduces a **two-tier central thumbnail and preview subsystem** ow
 ### Positive
 - Zero new Cargo crates and zero `unsafe` code across the entire workspace.
 - Broad native OS format coverage (images, PDFs, videos, office/3D/RAW formats installed on Linux/Windows/Android) plus deterministic WASM `thumbnail_provider` extensibility for custom formats.
-- Removed ~1,000 lines of duplicated `<canvas>` downscaling code across `app-gallery` and `app-images`.
+- Removed ~1,000 lines of duplicated `<canvas>` downscaling code across `app-gallery` and `app-media`.
 - Single, thoroughly documented `context.thumbnails` and `context.previews` interface shared by Core plugins, External sandboxed plugins, and future desktop `Files` plugins.
 - Strict error propagation surfaces OS backend and provider issues immediately during development.
 

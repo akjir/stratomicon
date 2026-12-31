@@ -429,6 +429,22 @@ impl CoreBridge {
             .collect())
     }
 
+    /// Reloads `<vault>/.stratomicon/config.nom` from disk only when `expected_vault_epoch` still
+    /// matches the open vault and no sync cycle is active, returning `true` if any settings changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_vault_epoch` is stale, a sync
+    /// cycle is currently running, or locking fails.
+    pub fn reload_vault_shared_settings_for_epoch(
+        &self,
+        expected_vault_epoch: u64,
+    ) -> Result<bool, CoreBridgeError> {
+        self.mutate_core("reload_vault_shared_settings_for_epoch", |api| {
+            api.reload_vault_shared_settings_for_epoch(expected_vault_epoch)
+        })
+    }
+
     /// Reads one key or an entire scope from the unified settings store as Host.
     ///
     /// # Errors
@@ -548,12 +564,19 @@ fn build_write_options(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::panic;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::{json, Value as JsonValue};
-    use stratomicon_core::{CoreApi, LogLevel, LogSubsystem, MutationSource, RuntimeMode};
+    use stratomicon_core::{
+        CoreApi, CoreError, LogLevel, LogSubsystem, MutationSource, RuntimeMode,
+        VAULT_SHARED_SETTINGS_FILE_NAME,
+    };
 
     use crate::bridge::{CoreBridge, CoreBridgeError};
     use crate::settings::{
@@ -561,6 +584,20 @@ mod tests {
         SettingsResetScopeRequestDto, SettingsScopeDto, SettingsSetBatchRequestDto,
         SettingsSetRequestDto,
     };
+    use crate::sync::{ConfigureWebDavSyncRequestDto, WebDavSyncModeDto};
+
+    static SETTINGS_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_settings_test_vault(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = SETTINGS_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stratomicon-bridge-settings-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
 
     fn logging_global_scope() -> SettingsScopeDto {
         SettingsScopeDto {
@@ -858,5 +895,122 @@ mod tests {
 
         let gate = bridge.mcp_enabled_gate().expect("mcp_enabled_gate");
         assert!(gate.is_enabled());
+    }
+
+    #[test]
+    fn reload_vault_shared_settings_for_epoch_guards_stale_epoch_and_active_sync() {
+        let vault_dir = unique_settings_test_vault("reload-for-epoch");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let vault_path = vault_dir.to_str().expect("utf8 vault path");
+        let _ = bridge.open_vault(vault_path, false).expect("open vault");
+        let epoch_one = bridge
+            .get_runtime_status()
+            .expect("status after open")
+            .vault_epoch;
+
+        let editor_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "editor".to_owned(),
+        };
+        let _ = bridge
+            .settings_set(SettingsSetRequestDto {
+                bucket: "vault_shared".to_owned(),
+                expected_vault_epoch: Some(epoch_one),
+                key: "tab_width".to_owned(),
+                scope: editor_scope.clone(),
+                value: json!(2),
+            })
+            .expect("seed vault_shared tab_width");
+
+        let shared_path = vault_dir
+            .join(".stratomicon")
+            .join(VAULT_SHARED_SETTINGS_FILE_NAME);
+        let original_nom = fs::read_to_string(&shared_path).expect("read config.nom");
+        let edited_nom = original_nom.replace("tab_width 2", "tab_width 8");
+        assert_ne!(original_nom, edited_nom);
+        fs::write(&shared_path, edited_nom).expect("write external config.nom edit");
+
+        // Matching epoch reloads external changes and reports true, then false when unchanged.
+        assert!(bridge
+            .reload_vault_shared_settings_for_epoch(epoch_one)
+            .expect("reload on matching epoch"));
+        let effective = bridge
+            .settings_get(SettingsGetRequestDto {
+                key: Some("tab_width".to_owned()),
+                scope: editor_scope,
+                view: Some("effective".to_owned()),
+            })
+            .expect("read reloaded tab_width");
+        assert_eq!(effective.value, Some(json!(8)));
+        assert!(!bridge
+            .reload_vault_shared_settings_for_epoch(epoch_one)
+            .expect("second reload with unchanged file returns false"));
+
+        // Stale epoch is rejected before reading disk.
+        let mismatched = bridge.reload_vault_shared_settings_for_epoch(epoch_one.saturating_add(1));
+        assert!(
+            matches!(
+                mismatched,
+                Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch))
+            ),
+            "expected StaleVaultEpoch on wrong epoch, got {mismatched:?}"
+        );
+
+        // Reopen advances vault_epoch; prior epoch is rejected.
+        let _ = bridge.close_vault().expect("close vault");
+        let _ = bridge.open_vault(vault_path, false).expect("reopen vault");
+        let epoch_two = bridge
+            .get_runtime_status()
+            .expect("status after reopen")
+            .vault_epoch;
+        assert!(epoch_two > epoch_one);
+        let stale_after_reopen = bridge.reload_vault_shared_settings_for_epoch(epoch_one);
+        assert!(matches!(
+            stale_after_reopen,
+            Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch))
+        ));
+
+        // Active sync cycle rejects reload with SyncInProgress.
+        let _ = bridge
+            .configure_webdav_sync(ConfigureWebDavSyncRequestDto {
+                allow_insecure_local_http: true,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncModeDto::Manual,
+                url: "http://127.0.0.1:1/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure loopback webdav");
+        let prepared_sync = bridge
+            .lock_core()
+            .expect("lock core")
+            .prepare_sync_run("manual")
+            .expect("start sync run");
+        let during_sync = bridge.reload_vault_shared_settings_for_epoch(epoch_two);
+        assert!(
+            matches!(
+                during_sync,
+                Err(CoreBridgeError::Core(CoreError::SyncInProgress))
+            ),
+            "expected SyncInProgress while sync is active, got {during_sync:?}"
+        );
+        bridge
+            .lock_core()
+            .expect("lock core for cleanup")
+            .commit_sync_run_failure(
+                &prepared_sync,
+                &CoreError::SyncRemoteUnavailable {
+                    detail: "test cleanup".to_owned(),
+                },
+            );
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 }

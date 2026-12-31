@@ -17,16 +17,20 @@ import {
     createBanner,
     createButton,
     createCard,
+    createChipList,
     createConfigForm,
     createEmptyState,
     createField,
     createFramedCard,
     createIconButton,
     createInput,
+    createKeyValueList,
     createListRow,
     createProgressBar,
+    createSearchInput,
     createSection,
     createSelect,
+    createStatusPill,
     createSurface,
     createTabs,
     createTextarea,
@@ -73,6 +77,7 @@ import {
     formatShortcutKey,
 } from "../../frontend/stratomicon-ui/shortcut_manager.js";
 import {
+    UI_THEME_PALETTES,
     UI_TOKENS,
     UI_Z_INDEX,
     createStyleScope,
@@ -113,10 +118,15 @@ test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.
         );
     }
     assert.equal("splitWorkspace" in STRATOMICON_UI, false, "deprecated splitWorkspace must be removed");
+    assert.equal(Object.keys(STRATOMICON_UI.components).length, 25);
     assert.equal(STRATOMICON_UI.components.createButton, createButton);
+    assert.equal(STRATOMICON_UI.components.createChipList, createChipList);
     assert.equal(STRATOMICON_UI.components.createConfigForm, createConfigForm);
     assert.equal(STRATOMICON_UI.components.createFramedCard, createFramedCard);
+    assert.equal(STRATOMICON_UI.components.createKeyValueList, createKeyValueList);
     assert.equal(STRATOMICON_UI.components.createProgressBar, createProgressBar);
+    assert.equal(STRATOMICON_UI.components.createSearchInput, createSearchInput);
+    assert.equal(STRATOMICON_UI.components.createStatusPill, createStatusPill);
     assert.equal(STRATOMICON_UI.components.createTabs, createTabs);
     assert.equal(STRATOMICON_UI.components.createVirtualGrid, createVirtualGrid);
     assert.equal(STRATOMICON_UI.components.createVirtualList, createVirtualList);
@@ -207,7 +217,14 @@ test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.
     }
 
     // STRAT-UI-005 / STRAT-UI-009 / STRAT-UI-012 / STRAT-UI-013 conformance checks:
-    assert.equal(uiCss.includes("!important"), false, "stratomicon-ui.css must avoid !important");
+    const cssWithoutReducedMotion = uiCss
+        .replace(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g, "")
+        .replace(/html\[data-motion="reduce"\][\s\S]*?\n\}/g, "");
+    assert.equal(
+        cssWithoutReducedMotion.includes("!important"),
+        false,
+        "stratomicon-ui.css must avoid !important outside reduced-motion suppression"
+    );
     assert.equal(
         /#[0-9a-fA-F]{3,8}\b/.test(uiCss),
         false,
@@ -1843,18 +1860,28 @@ test("regression: overlay_service handles sync choose() selection, pre-mount bod
     localOverlay.dispose();
 });
 
-test("regression: theme_helpers UI_TOKENS exposes all 28 canonical tokens including onAccent, onDanger, and selectChevron", () => {
+test("regression: theme_helpers UI_TOKENS exposes all 30 canonical tokens including backdrop, scrim, onAccent, onDanger, and selectChevron", () => {
     const keys = Object.keys(UI_TOKENS);
-    assert.equal(keys.length, 28, "UI_TOKENS must expose all 28 canonical Tier 2 tokens");
+    assert.equal(keys.length, 30, "UI_TOKENS must expose all 30 canonical Tier 2 tokens");
     assert.deepEqual(
         keys,
         [...keys].sort(),
         "UI_TOKENS keys must remain alphabetically sorted"
     );
+    assert.equal(UI_TOKENS.backdrop, "--backdrop");
     assert.equal(UI_TOKENS.onAccent, "--on-accent");
     assert.equal(UI_TOKENS.onDanger, "--on-danger");
+    assert.equal(UI_TOKENS.scrim, "--scrim");
     assert.equal(UI_TOKENS.selectChevron, "--select-chevron");
 
+    assert.equal(UI_THEME_PALETTES.light["--danger"], "#b42c2c");
+    assert.equal(UI_THEME_PALETTES.dark["--backdrop"], "rgba(0, 0, 0, 0.54)");
+    assert.equal(UI_THEME_PALETTES.dark["--scrim"], "rgba(0, 0, 0, 0.34)");
+    assert.equal(UI_THEME_PALETTES.light["--backdrop"], "rgba(15, 23, 42, 0.32)");
+    assert.equal(UI_THEME_PALETTES.light["--scrim"], "rgba(15, 23, 42, 0.18)");
+
+    assert.equal(tokenVar("backdrop"), "var(--backdrop)");
+    assert.equal(tokenVar("scrim"), "var(--scrim)");
     assert.equal(tokenVar("onAccent"), "var(--on-accent)");
     assert.equal(tokenVar("--on-danger"), "var(--on-danger)");
     assert.equal(tokenVar("selectChevron"), "var(--select-chevron)");
@@ -2684,4 +2711,316 @@ test("createVirtualList coalesces scroll updates via requestAnimationFrame and r
     list.dispose();
     assert.equal(cancelledFrames.length, 1, "dispose() must cancel pending scroll rAF");
     assert.equal(scheduledFrames.size, 0);
+});
+
+test("createVirtualList coalesces ResizeObserver bursts via rAF and cancels pending resize frame on dispose", () => {
+    const doc = createMockDocument();
+    /** @type {Map<number, Function>} */
+    const scheduledFrames = new Map();
+    const cancelledFrames = [];
+    let nextFrameId = 1;
+    let resizeCallback = null;
+    doc.defaultView = {
+        ResizeObserver: class MockResizeObserver {
+            constructor(cb) {
+                resizeCallback = cb;
+            }
+            observe() {}
+            disconnect() {
+                resizeCallback = null;
+            }
+        },
+        cancelAnimationFrame(id) {
+            cancelledFrames.push(id);
+            scheduledFrames.delete(id);
+        },
+        requestAnimationFrame(cb) {
+            const id = nextFrameId++;
+            scheduledFrames.set(id, cb);
+            return id;
+        },
+    };
+    const flushFrames = () => {
+        for (const [id, cb] of [...scheduledFrames.entries()]) {
+            scheduledFrames.delete(id);
+            cb(16);
+        }
+    };
+
+    const list = createVirtualList(doc, {
+        itemHeight: 32,
+        items: Array.from({ length: 100 }, (_, i) => `Row ${i}`),
+        overscan: 1,
+        renderItem(label) {
+            return createElement(doc, "div", { textContent: label });
+        },
+    });
+    list.root.clientHeight = 96; // 3 rows + overscan 1 -> [0..3]
+    list.refresh();
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 3, startIndex: 0 });
+
+    // Burst ResizeObserver events coalesce into a single rAF.
+    list.root.clientHeight = 160;
+    resizeCallback?.([]);
+    list.root.clientHeight = 256; // 8 rows + overscan 1 -> [0..8]
+    resizeCallback?.([]);
+    assert.equal(scheduledFrames.size, 1, "ResizeObserver burst must coalesce into one rAF");
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 3, startIndex: 0 });
+
+    flushFrames();
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 8, startIndex: 0 });
+
+    // Dispose cancels pending ResizeObserver rAF.
+    list.root.clientHeight = 320;
+    resizeCallback?.([]);
+    assert.equal(scheduledFrames.size, 1);
+    list.dispose();
+    assert.equal(cancelledFrames.length, 1, "dispose() must cancel pending resize rAF");
+    assert.equal(scheduledFrames.size, 0);
+});
+
+test("createSearchInput supports size sm, monochrome SVG icon, debounce, clear button, Escape stopPropagation, and disposal", async () => {
+    const doc = createMockDocument();
+    const inputEvents = [];
+    const changeEvents = [];
+    let clearCount = 0;
+    const controller = new AbortController();
+
+    const search = createSearchInput(doc, {
+        ariaLabel: "Filter notes",
+        attrs: { "data-search": "notes", onclick: "alert(1)" },
+        className: "custom-search",
+        clearLabel: "Reset query",
+        debounceMs: 15,
+        onChange: (val) => changeEvents.push(val),
+        onClear: () => {
+            clearCount += 1;
+        },
+        onInput: (val) => inputEvents.push(val),
+        placeholder: "Search...",
+        signal: controller.signal,
+        size: "sm",
+        title: "Search notes",
+        value: "",
+    });
+
+    assert.equal(search.root.classList.contains("skit-search-input"), true);
+    assert.equal(search.root.classList.contains("skit-search-input-sm"), true);
+    assert.equal(search.root.classList.contains("custom-search"), true);
+    assert.equal(search.root.getAttribute("data-search"), "notes");
+    assert.equal(search.root.getAttribute("onclick"), null);
+    assert.equal(search.root.querySelector(".skit-search-input-icon") !== null, true);
+    assert.equal(search.input.classList.contains("skit-search-input-field"), true);
+    assert.equal(search.input.type, "search");
+    assert.equal(search.input.getAttribute("aria-label"), "Filter notes");
+    assert.equal(search.clearButton.classList.contains("skit-search-input-clear"), true);
+    assert.equal(search.clearButton.getAttribute("aria-label"), "Reset query");
+    assert.equal(search.clearButton.hidden, true, "clear button must be hidden when empty");
+
+    // Empty Escape must NOT stopPropagation.
+    let emptyEscStopped = false;
+    search.input.dispatchEvent({
+        key: "Escape",
+        preventDefault() {},
+        stopPropagation() {
+            emptyEscStopped = true;
+        },
+        type: "keydown",
+    });
+    assert.equal(emptyEscStopped, false, "Escape when empty must not stopPropagation");
+
+    // Typing shows clear button and coalesces debounced onInput.
+    search.input.value = "a";
+    search.input.dispatchEvent({ type: "input" });
+    search.input.value = "alpha";
+    search.input.dispatchEvent({ type: "input" });
+    assert.equal(search.clearButton.hidden, false);
+    assert.equal(search.getValue(), "alpha");
+    assert.deepEqual(inputEvents, [], "debounced onInput must not fire synchronously");
+
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.deepEqual(inputEvents, ["alpha"]);
+
+    // Non-empty Escape clears, stops propagation, and fires onClear + onInput + onChange.
+    let nonEmptyEscStopped = false;
+    search.input.dispatchEvent({
+        key: "Escape",
+        preventDefault() {},
+        stopPropagation() {
+            nonEmptyEscStopped = true;
+        },
+        type: "keydown",
+    });
+    assert.equal(nonEmptyEscStopped, true, "Escape when non-empty must call stopPropagation");
+    assert.equal(search.getValue(), "");
+    assert.equal(search.clearButton.hidden, true);
+    assert.equal(clearCount, 1);
+    assert.deepEqual(inputEvents, ["alpha", ""]);
+    assert.deepEqual(changeEvents, [""]);
+
+    // Programmatic setValue updates input & clear visibility without firing callbacks.
+    search.setValue("beta");
+    assert.equal(search.getValue(), "beta");
+    assert.equal(search.clearButton.hidden, false);
+    assert.deepEqual(inputEvents, ["alpha", ""]);
+
+    // Clicking clear button clears value and focuses input.
+    search.clearButton.click();
+    assert.equal(search.getValue(), "");
+    assert.equal(search.clearButton.hidden, true);
+    assert.equal(clearCount, 2);
+
+    // AbortSignal cancels pending debounce and removes listeners cleanly.
+    search.input.value = "pending";
+    search.input.dispatchEvent({ type: "input" });
+    controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(inputEvents.includes("pending"), false, "abort must cancel pending debounce");
+    assert.equal(search.input.listenerCount(), 0);
+    assert.equal(search.clearButton.listenerCount(), 0);
+    search.dispose();
+});
+
+test("createKeyValueList, createChipList, createStatusPill, and compact modifiers emit exact STRAT-UI contracts", () => {
+    const doc = createMockDocument();
+
+    // 1. createKeyValueList
+    const copied = [];
+    const kv = createKeyValueList(doc, {
+        attrs: { "data-kv": "meta", onclick: "alert(1)" },
+        className: "custom-kv",
+        compact: true,
+        items: [
+            {
+                copyLabel: "Copy ID",
+                copyValue: "9kLmNpQrSt",
+                label: "Entity ID",
+                mono: true,
+                onCopy: (val) => copied.push(val),
+                tabular: true,
+                title: "Base62 ID",
+                tone: "accent",
+                value: "<b>9kLmNpQrSt</b>",
+            },
+            { label: "Status", tone: "success", value: "Healthy" },
+        ],
+    });
+    assert.equal(kv.root.tagName, "DL");
+    assert.equal(kv.root.classList.contains("skit-kv-list"), true);
+    assert.equal(kv.root.classList.contains("skit-kv-list-compact"), true);
+    assert.equal(kv.root.classList.contains("custom-kv"), true);
+    assert.equal(kv.root.getAttribute("data-kv"), "meta");
+    assert.equal(kv.root.getAttribute("onclick"), null);
+
+    const rows = kv.root.querySelectorAll(".skit-kv-row");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].querySelector(".skit-kv-term")?.textContent, "Entity ID");
+    const val0 = rows[0].querySelector(".skit-kv-value");
+    assert.equal(val0?.classList.contains("skit-mono"), true);
+    assert.equal(val0?.classList.contains("skit-tabular"), true);
+    assert.equal(val0?.classList.contains("skit-kv-tone-accent"), true);
+    assert.equal(val0?.querySelector("b") === null, true, "value string must stay inert text");
+    const copyBtn = rows[0].querySelector(".skit-kv-copy-btn");
+    assert.equal(copyBtn !== null, true);
+    copyBtn?.click();
+    assert.deepEqual(copied, ["9kLmNpQrSt"]);
+    assert.equal(rows[1].querySelector(".skit-kv-value")?.classList.contains("skit-kv-tone-success"), true);
+    assert.equal(rows[1].querySelector(".skit-kv-copy-btn") === null, true);
+
+    kv.setItems([{ label: "Errors", tone: "danger", value: 3 }]);
+    assert.equal(kv.root.querySelectorAll(".skit-kv-row").length, 1);
+    assert.equal(kv.root.querySelector(".skit-kv-value")?.classList.contains("skit-kv-tone-danger"), true);
+
+    // 2. createChipList
+    const selectedIds = [];
+    const removedIds = [];
+    const chipSignal = new AbortController();
+    const chips = createChipList(doc, {
+        ariaLabel: "Tags",
+        emptyLabel: "No tags",
+        items: [
+            { active: true, count: 12, id: "tag-a", label: "#work", removable: true, tone: "accent" },
+            { id: "tag-b", label: "#home", removable: false, tone: "template" },
+            { id: "tag-c", label: "#extra", tone: "warn" },
+        ],
+        maxVisible: 2,
+        onRemove: (id) => removedIds.push(id),
+        onSelect: (id) => selectedIds.push(id),
+        signal: chipSignal.signal,
+    });
+    assert.equal(chips.root.classList.contains("skit-chip-list"), true);
+    assert.equal(chips.root.getAttribute("aria-label"), "Tags");
+    const overflowEl = chips.root.querySelector(".skit-chip-overflow");
+    assert.equal(overflowEl?.textContent, "+1");
+
+    const chipA = chips.root.querySelector('[data-chip-id="tag-a"]');
+    assert.equal(chipA?.tagName, "SPAN", "removable chip must avoid nested <button> inside <button>");
+    assert.equal(chipA?.classList.contains("skit-chip-active"), true);
+    assert.equal(chipA?.classList.contains("skit-chip-tone-accent"), true);
+    assert.equal(chipA?.querySelector(".skit-chip-label")?.textContent, "#work");
+    assert.equal(chipA?.querySelector(".skit-chip-count")?.textContent, "12");
+    const removeBtnA = chipA?.querySelector(".skit-chip-remove");
+    assert.equal(removeBtnA !== null, true);
+    removeBtnA?.click();
+    assert.deepEqual(removedIds, ["tag-a"]);
+    assert.deepEqual(selectedIds, [], "clicking remove button must not also fire onSelect");
+
+    const chipB = chips.root.querySelector('[data-chip-id="tag-b"]');
+    assert.equal(chipB?.tagName, "BUTTON");
+    assert.equal(chipB?.classList.contains("skit-chip-tone-template"), true);
+    chipB?.click();
+    assert.deepEqual(selectedIds, ["tag-b"]);
+
+    chips.setItems([]);
+    assert.equal(chips.root.textContent, "No tags");
+    chipSignal.abort();
+
+    // 3. createStatusPill (interactive button vs static span)
+    let pillClicks = 0;
+    const interactivePill = createStatusPill(doc, {
+        ariaLabel: "Sync status",
+        count: 4,
+        label: "Conflicts",
+        onClick: () => {
+            pillClicks += 1;
+        },
+        tone: "warn",
+    });
+    assert.equal(interactivePill.root.tagName, "BUTTON");
+    assert.equal(interactivePill.root.classList.contains("skit-status-pill"), true);
+    assert.equal(interactivePill.root.classList.contains("skit-status-pill-interactive"), true);
+    assert.equal(interactivePill.root.classList.contains("skit-status-pill-tone-warn"), true);
+    assert.equal(interactivePill.root.querySelector(".skit-status-pill-dot") !== null, true);
+    assert.equal(interactivePill.root.querySelector(".skit-status-pill-label")?.textContent, "Conflicts");
+    assert.equal(interactivePill.root.querySelector(".skit-status-pill-count")?.textContent, "4");
+    interactivePill.root.click();
+    assert.equal(pillClicks, 1);
+
+    interactivePill.setLabel("Synced");
+    interactivePill.setCount(null);
+    interactivePill.setTone("success");
+    assert.equal(interactivePill.root.querySelector(".skit-status-pill-label")?.textContent, "Synced");
+    assert.equal(interactivePill.root.querySelector(".skit-status-pill-count")?.hidden, true);
+    assert.equal(interactivePill.root.classList.contains("skit-status-pill-tone-warn"), false);
+    assert.equal(interactivePill.root.classList.contains("skit-status-pill-tone-success"), true);
+
+    const staticPill = createStatusPill(doc, { label: "Offline", tone: "neutral" });
+    assert.equal(staticPill.root.tagName, "SPAN");
+    assert.equal(staticPill.root.classList.contains("skit-status-pill-interactive"), false);
+    assert.equal(staticPill.root.classList.contains("skit-status-pill-tone-neutral"), true);
+
+    // 4. Compact modifiers on existing builders
+    const smInput = createInput(doc, { size: "sm" });
+    assert.equal(smInput.classList.contains("skit-input-sm"), true);
+    const mdInput = createInput(doc, { size: "md" });
+    assert.equal(mdInput.classList.contains("skit-input-sm"), false);
+
+    const smSelect = createSelect(doc, { options: [{ label: "One", value: "1" }], size: "sm" });
+    assert.equal(smSelect.classList.contains("skit-select-sm"), true);
+
+    const compactToolbar = createToolbar(doc, { compact: true, left: "Tools" });
+    assert.equal(compactToolbar.classList.contains("skit-toolbar-compact"), true);
+
+    const compactEmpty = createEmptyState(doc, { compact: true, title: "Nothing here" });
+    assert.equal(compactEmpty.classList.contains("skit-empty-state-compact"), true);
 });

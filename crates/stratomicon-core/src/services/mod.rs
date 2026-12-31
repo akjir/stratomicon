@@ -21,9 +21,12 @@ pub(crate) mod workspace;
 pub use self::document::{ConditionalFileRead, ResolvedVaultFileHandle};
 pub use self::plugin::MAX_DEV_PLUGIN_DIRS;
 pub use self::plugin_secrets::{
-    build_plugin_secret_account_key, validate_plugin_secret_key, PluginSecretScope,
-    MAX_CACHED_PLUGIN_SECRETS, MAX_PLUGIN_SECRET_KEY_BYTES, MAX_PLUGIN_SECRET_VALUE_BYTES,
-    MAX_SESSION_SECRETS_PER_PLUGIN, MAX_TOTAL_SESSION_SECRETS, PLUGIN_SECRET_NAMESPACE,
+    build_plugin_secret_account_key, validate_plugin_secret_key, PluginSecretDeleteOutcome,
+    PluginSecretGetOutcome, PluginSecretHasOutcome, PluginSecretScope, PluginSecretSetOutcome,
+    PreparedPluginSecretDelete, PreparedPluginSecretGet, PreparedPluginSecretHas,
+    PreparedPluginSecretSet, MAX_CACHED_PLUGIN_SECRETS, MAX_PLUGIN_SECRET_KEY_BYTES,
+    MAX_PLUGIN_SECRET_VALUE_BYTES, MAX_SESSION_SECRETS_PER_PLUGIN, MAX_TOTAL_SESSION_SECRETS,
+    PLUGIN_SECRET_NAMESPACE,
 };
 pub use self::plugin_wasm::PreparedCorePluginCommand;
 pub use self::read_service::{CoreReadHandle, CoreReadSession};

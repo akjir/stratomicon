@@ -954,3 +954,150 @@ test("radial menu editor preserves focus and cursor on inspector edits, uses pro
         "subsequent setCustomContextMenus after closing Settings must not be permanently ignored"
     );
 });
+
+test("radial menu editor sets ARIA breadcrumb/slice/status semantics, keeps toolbar intact on slice selection, and locks controls while saving", async (t) => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    /** @type {(value: unknown) => void} */
+    let resolveSave = () => {};
+    /** @type {(reason: unknown) => void} */
+    let rejectSave = () => {};
+    let shouldRejectSave = false;
+    let saveCalls = 0;
+
+    const initialConfig = {
+        profiles: {
+            custom: {
+                items: [
+                    {
+                        actionId: "shell:open-settings",
+                        angle: 270,
+                        icon: "settings",
+                        id: "slice-a",
+                        kind: "action",
+                        label: "Open settings",
+                        shortLabel: "Settings",
+                    },
+                    {
+                        children: [
+                            {
+                                actionId: "shell:toggle-theme",
+                                id: "slice-sub-1",
+                                kind: "action",
+                                label: "Toggle theme",
+                                shortLabel: "Theme",
+                            },
+                        ],
+                        icon: "folder",
+                        id: "slice-sub",
+                        kind: "submenu",
+                        label: "More tools",
+                        shortLabel: "More",
+                    },
+                ],
+            },
+        },
+        version: 1,
+    };
+
+    const controller = createRadialMenuEditorController({
+        container,
+        documentObject,
+        getAvailableActions: () => makeSampleActions(),
+        getCustomMenus: () => initialConfig,
+        onNotify() {},
+        onSaveContextMenus(config) {
+            saveCalls += 1;
+            return new Promise((resolve, reject) => {
+                resolveSave = () => resolve({ config, updatedUtc: "2026-12-31T00:00:00Z" });
+                rejectSave = reject;
+            });
+        },
+    });
+    t.after(() => controller.dispose());
+
+    // 1. Scope badge and initial ARIA semantics.
+    const scopeBadge = container.querySelector(".settings-scope-badge");
+    assert.equal(scopeBadge?.getAttribute("data-settings-scope-badge"), "device");
+    const rootCrumb = container.querySelector(".radial-editor-crumb");
+    assert.equal(rootCrumb?.getAttribute("aria-current"), "page");
+
+    const initialSlices = container.querySelectorAll(".radial-editor-slice");
+    assert.equal(initialSlices.length, 2);
+    assert.equal(initialSlices[0].getAttribute("aria-pressed"), "true");
+    assert.equal(initialSlices[1].getAttribute("aria-pressed"), "false");
+
+    // 2. Selecting another slice preserves the exact toolbar DOM nodes without rebuilding the toolbar.
+    const toolbarBefore = container.querySelector(".radial-editor-toolbar");
+    const profileSelectBefore = container.querySelector('[data-testid="radial-editor-profile-select"]');
+    const saveButtonBefore = container.querySelector('[data-testid="radial-editor-save-btn"]');
+
+    initialSlices[1].dispatchEvent({ type: "click" });
+
+    const toolbarAfter = container.querySelector(".radial-editor-toolbar");
+    const profileSelectAfter = container.querySelector('[data-testid="radial-editor-profile-select"]');
+    const saveButtonAfter = container.querySelector('[data-testid="radial-editor-save-btn"]');
+    assert.equal(toolbarBefore === toolbarAfter, true, "slice selection must not rebuild toolbar");
+    assert.equal(profileSelectBefore === profileSelectAfter, true);
+    assert.equal(saveButtonBefore === saveButtonAfter, true);
+
+    const updatedSlices = container.querySelectorAll(".radial-editor-slice");
+    assert.equal(updatedSlices[0].getAttribute("aria-pressed"), "false");
+    assert.equal(updatedSlices[1].getAttribute("aria-pressed"), "true");
+
+    // Drilling into submenu updates aria-current="page" to the active child crumb only.
+    container.querySelector('[data-testid="radial-editor-open-submenu"]').dispatchEvent({ type: "click" });
+    const nestedCrumbs = container.querySelectorAll(".radial-editor-crumb");
+    assert.equal(nestedCrumbs.length, 2);
+    assert.equal(nestedCrumbs[0].getAttribute("aria-current"), null);
+    assert.equal(nestedCrumbs[1].getAttribute("aria-current"), "page");
+
+    // Return to root and trigger Save to test saving lock.
+    nestedCrumbs[0].dispatchEvent({ type: "click" });
+    const labelInput = container.querySelector('[data-testid="radial-editor-label-input"]');
+    labelInput.value = "Updated settings";
+    labelInput.dispatchEvent({ type: "change" });
+
+    saveButtonBefore.dispatchEvent({ type: "click" });
+    assert.equal(saveCalls, 1);
+
+    const statusLine = container.querySelector(".radial-editor-status");
+    assert.equal(statusLine?.hidden, false);
+    assert.equal(statusLine?.getAttribute("role"), "status");
+
+    // While state.saving === true, all controls are disabled and mutation handlers are rejected.
+    assert.equal(profileSelectBefore.disabled, true);
+    assert.equal(container.querySelector('[data-testid="radial-editor-add-action"]').disabled, true);
+    assert.equal(container.querySelector('[data-testid="radial-editor-add-submenu"]').disabled, true);
+    assert.equal(container.querySelector('[data-testid="radial-editor-add-context"]').disabled, true);
+    const lockedLabelInput = container.querySelector('[data-testid="radial-editor-label-input"]');
+    const lockedActionSelect = container.querySelector('[data-testid="radial-editor-action-select"]');
+    assert.equal(lockedLabelInput.disabled, true);
+    assert.equal(lockedActionSelect.disabled, true);
+
+    // Attempt programmatic mutation events during save: draft must stay untouched.
+    container.querySelector('[data-testid="radial-editor-add-action"]').dispatchEvent({ type: "click" });
+    lockedLabelInput.value = "Clobbered during save";
+    lockedLabelInput.dispatchEvent({ type: "change" });
+    assert.equal(container.querySelectorAll(".radial-editor-slice").length, 2);
+    assert.equal(lockedLabelInput.value, "Updated settings");
+
+    // Rejecting save displays role="alert" error status and re-enables controls.
+    shouldRejectSave = true;
+    if (shouldRejectSave) {
+        rejectSave(new Error("Write rejected by disk"));
+    }
+    await waitForCondition(() => saveButtonBefore.disabled === false, "save lock must clear on error");
+    assert.equal(statusLine?.getAttribute("role"), "alert");
+    assert.equal(statusLine?.textContent, "Write rejected by disk");
+    assert.equal(profileSelectBefore.disabled, false);
+
+    // Successful save restores role="status" and clears dirty state.
+    saveButtonBefore.dispatchEvent({ type: "click" });
+    resolveSave(null);
+    await waitForCondition(() => saveButtonBefore.disabled === false, "save must settle");
+    assert.equal(statusLine?.getAttribute("role"), "status");
+    assert.equal(statusLine?.textContent, "Saved custom radial menus.");
+});

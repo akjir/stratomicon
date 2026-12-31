@@ -1955,30 +1955,30 @@ test("renderDisplayWorkspace hoists entities array once and pre-groups per-block
     handle.dispose();
 });
 
-test("disabled optional Core app-images::image blocks stay non-editable in visual Display mode while active namespaced directives label cleanly", async () => {
+test("disabled optional Core app-media::image blocks stay non-editable in visual Display mode while active namespaced directives label cleanly", async () => {
     // Active namespaced directive labels strip the plugin prefix cleanly unless colliding.
     assert.equal(
-        formatNamespacedDirectiveLabel("app-images::image", "app-images", false),
+        formatNamespacedDirectiveLabel("app-media::image", "app-media", false),
         "Image"
     );
     assert.equal(
-        formatNamespacedDirectiveLabel("app-images::image", "app-images", true),
-        "Image (app-images)"
+        formatNamespacedDirectiveLabel("app-media::image", "app-media", true),
+        "Image (app-media)"
     );
     assert.equal(isValidDirectiveName("document"), true);
-    assert.equal(isValidDirectiveName("app-images::image"), true);
+    assert.equal(isValidDirectiveName("app-media::image"), true);
     assert.equal(isValidDirectiveName("acme-ext::item_ref"), true);
-    assert.equal(isValidDirectiveName("app-images:image"), false);
-    assert.equal(isValidDirectiveName("app-images::"), false);
+    assert.equal(isValidDirectiveName("app-media:image"), false);
+    assert.equal(isValidDirectiveName("app-media::"), false);
     assert.equal(isValidDirectiveName("::image"), false);
     assert.equal(isValidDirectiveName("a::b::c"), false);
-    assert.equal(isValidDirectiveName("app-images::0bad"), false);
+    assert.equal(isValidDirectiveName("app-media::0bad"), false);
     assert.equal(isValidDirectiveName(`a::${"b".repeat(62)}`), false);
 
     const documentObject = createMockDocument();
     const slotContainer = documentObject.createElement("div");
     const activeSchema = createDefaultActiveSchema();
-    const imageBlock = makeBlock("app-images::image", "iMg1", [
+    const imageBlock = makeBlock("app-media::image", "iMg1", [
         { arguments: [{ kind: "quoted", value: "assets/hero.png" }], name: "src" },
     ]);
     const activeEntity = {
@@ -2050,8 +2050,8 @@ test("disabled optional Core app-images::image blocks stay non-editable in visua
                 mountBlockView: async () => null,
                 resolveBlockHandler: () => null,
                 resolveInactiveBlockHandler: (_entityDir, blockDir) =>
-                    blockDir === "app-images::image"
-                        ? { pluginId: "app-images", pluginName: "Images", status: "disabled" }
+                    blockDir === "app-media::image"
+                        ? { pluginId: "app-media", pluginName: "Media", status: "disabled" }
                         : null,
             },
         },
@@ -2059,9 +2059,9 @@ test("disabled optional Core app-images::image blocks stay non-editable in visua
 
     const card = slotContainer.querySelector(".block-card");
     assert.ok(card);
-    assert.equal(card.dataset.blockDirective, "app-images::image");
+    assert.equal(card.dataset.blockDirective, "app-media::image");
     assert.equal(
-        card.classList.contains("block-card-app-images--image"),
+        card.classList.contains("block-card-app-media--image"),
         true,
         "namespaced block card CSS class must sanitize :: into CSS-safe --"
     );

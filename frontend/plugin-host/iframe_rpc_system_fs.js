@@ -7,6 +7,7 @@
  */
 
 import { TransportError } from "../transport/errors.js";
+import { isPluginActive } from "./helpers.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
 
 const SYSTEM_FS_INTERACTIVE_METHODS = new Set([
@@ -145,16 +146,25 @@ export function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId, guards
                     PLUGIN_BRIDGE_PROTOCOL
                 );
             }
-            if (
-                requiredPermission !== null &&
-                typeof guards.getPluginDescriptor === "function" &&
-                !isLivePluginAuthorizedForMethod(guards.getPluginDescriptor(), requiredPermission)
-            ) {
-                throw new TransportError(
-                    "permission_denied",
-                    `Plugin ${pluginId} is no longer authorized for ${rpcMethod}.`,
-                    PLUGIN_BRIDGE_PROTOCOL
-                );
+            if (typeof guards.getPluginDescriptor === "function") {
+                const livePlugin = guards.getPluginDescriptor();
+                if (!livePlugin || !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin))) {
+                    throw new TransportError(
+                        "plugin_disabled",
+                        `Plugin ${pluginId} is not active and cannot call ${rpcMethod}.`,
+                        PLUGIN_BRIDGE_PROTOCOL
+                    );
+                }
+                if (
+                    requiredPermission !== null &&
+                    !isLivePluginAuthorizedForMethod(livePlugin, requiredPermission)
+                ) {
+                    throw new TransportError(
+                        "permission_denied",
+                        `Plugin ${pluginId} is no longer authorized for ${rpcMethod}.`,
+                        PLUGIN_BRIDGE_PROTOCOL
+                    );
+                }
             }
             if (!guards.isCore) {
                 if (SYSTEM_FS_LAUNCH_METHODS.has(localName)) {
@@ -191,14 +201,16 @@ export function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId, guards
  * @returns {boolean}
  */
 function isLivePluginAuthorizedForMethod(livePlugin, requiredPermission) {
-    if (!livePlugin) {
+    if (!livePlugin || !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin))) {
         return false;
     }
     const declared = Array.isArray(livePlugin.permissions) ? livePlugin.permissions : [];
     const approved = Array.isArray(livePlugin.approvedHostPermissions)
         ? livePlugin.approvedHostPermissions
         : [];
-    const hasOne = (permission) => declared.includes(permission) && approved.includes(permission);
+    const isCore = livePlugin.origin === "core";
+    const hasOne = (permission) =>
+        declared.includes(permission) && (isCore || approved.includes(permission));
     if (typeof requiredPermission === "string") {
         return hasOne(requiredPermission);
     }

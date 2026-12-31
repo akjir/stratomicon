@@ -16,17 +16,34 @@ const MAX_SSE_BUFFER_BYTES = 1_048_576;
 const UTF8_ENCODER = new TextEncoder();
 
 /**
+ * @typedef {{
+ *   eventName: string,
+ *   fields: Record<string, boolean | number | string>,
+ *   level: "debug" | "error" | "info" | "warn",
+ *   message: string | null,
+ * }} HttpSseDiagnosticEvent
+ */
+
+/**
+ * @typedef {SubscribeCoreEventsOptions & {
+ *   initialVaultEpoch?: number,
+ *   onDiagnostic?: (diagnostic: HttpSseDiagnosticEvent) => void,
+ * }} HttpSseSubscribeOptions
+ */
+
+/**
  * Subscribes to the HTTP SSE `/api/events` stream with sequence resume, bounded frame buffering,
  * live connection state transitions, immediate reconnect support, and exponential backoff.
- * @param {{ baseUrl: string, fetchFunction: typeof fetch, handler: (envelope: CoreEventEnvelope) => void, options?: SubscribeCoreEventsOptions }} parameters Stream configuration.
- * @returns {CoreEventSubscriptionDispose & { reconnectNow: () => void }}
+ * @param {{ baseUrl: string, fetchFunction: typeof fetch, handler: (envelope: CoreEventEnvelope) => void, options?: HttpSseSubscribeOptions }} parameters Stream configuration.
+ * @returns {CoreEventSubscriptionDispose & { reconnectNow: () => void, resetSequence: (nextSeq: number, nextVaultEpoch?: number) => void }}
  */
 export function subscribeHttpCoreEvents(parameters) {
     const { baseUrl, fetchFunction, handler, options } = parameters;
     if (typeof handler !== "function") {
-        /** @type {CoreEventSubscriptionDispose & { reconnectNow: () => void }} */
+        /** @type {CoreEventSubscriptionDispose & { reconnectNow: () => void, resetSequence: (nextSeq: number, nextVaultEpoch?: number) => void }} */
         const noopDispose = () => {};
         noopDispose.reconnectNow = () => {};
+        noopDispose.resetSequence = () => {};
         return noopDispose;
     }
 
@@ -34,7 +51,10 @@ export function subscribeHttpCoreEvents(parameters) {
         typeof options?.onConnectionStateChange === "function"
             ? options.onConnectionStateChange
             : null;
+    const onDiagnostic =
+        typeof options?.onDiagnostic === "function" ? options.onDiagnostic : null;
 
+    const rawInitialVaultEpoch = options?.initialVaultEpoch;
     const rawRetryDelayMs = options?.retryDelayMs;
     const rawSince = options?.since;
     const state = {
@@ -53,12 +73,35 @@ export function subscribeHttpCoreEvents(parameters) {
             typeof rawSince === "number" && Number.isFinite(rawSince) && rawSince >= 0
                 ? Math.floor(rawSince)
                 : 0,
-        lastVaultEpoch: 0,
+        lastVaultEpoch:
+            typeof rawInitialVaultEpoch === "number" &&
+            Number.isFinite(rawInitialVaultEpoch) &&
+            rawInitialVaultEpoch >= 0
+                ? Math.floor(rawInitialVaultEpoch)
+                : 0,
         maxRetryDelayMs: DEFAULT_SSE_MAX_RETRY_DELAY_MS,
         retryAttempt: 0,
         retryTimerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
     };
     state.maxRetryDelayMs = Math.max(state.baseRetryDelayMs, DEFAULT_SSE_MAX_RETRY_DELAY_MS);
+
+    /**
+     * Reports bounded transport diagnostics while isolating callback failures.
+     * @param {"debug" | "error" | "info" | "warn"} level Diagnostic severity.
+     * @param {string} eventName Machine-readable transport event name.
+     * @param {Record<string, boolean | number | string>} fields Structured primitive fields.
+     * @param {string | null} message Concise human-readable summary.
+     */
+    const reportDiagnostic = (level, eventName, fields, message) => {
+        if (onDiagnostic === null) {
+            return;
+        }
+        try {
+            onDiagnostic({ eventName, fields, level, message });
+        } catch {
+            // Isolate diagnostic listener errors so SSE streaming stays healthy.
+        }
+    };
 
     /**
      * Reports connection state changes strictly on transitions while isolating listener errors.
@@ -68,14 +111,36 @@ export function subscribeHttpCoreEvents(parameters) {
         if (state.connectionState === nextState) {
             return;
         }
+        const previousState = state.connectionState;
         state.connectionState = nextState;
-        if (onConnectionStateChange === null) {
-            return;
+        if (onConnectionStateChange !== null) {
+            try {
+                onConnectionStateChange(nextState);
+            } catch {
+                // Isolate connection state listener failures so SSE recovery stays healthy.
+            }
         }
-        try {
-            onConnectionStateChange(nextState);
-        } catch {
-            // Isolate connection state listener failures so SSE recovery stays healthy.
+        if (nextState === "reconnecting") {
+            reportDiagnostic(
+                "warn",
+                "transport.sse.reconnecting",
+                { attempt: state.retryAttempt },
+                "SSE event stream reconnecting."
+            );
+        } else if (nextState === "disconnected") {
+            reportDiagnostic(
+                "info",
+                "transport.sse.disconnected",
+                {},
+                "SSE event stream disconnected."
+            );
+        } else if (nextState === "connected" && previousState === "reconnecting") {
+            reportDiagnostic(
+                "info",
+                "transport.sse.recovered",
+                { lastSeq: state.lastSeq },
+                "SSE event stream recovered."
+            );
         }
     };
 
@@ -83,11 +148,23 @@ export function subscribeHttpCoreEvents(parameters) {
         if (!state.active) {
             return;
         }
-        if (envelope.seq > state.lastSeq) {
-            state.lastSeq = envelope.seq;
-        }
-        if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch > state.lastVaultEpoch) {
-            state.lastVaultEpoch = envelope.vaultEpoch;
+        const isServerResync =
+            envelope.event?.type === "resync_required" &&
+            envelope.event?.reason !== "sse_reconnected";
+        if (isServerResync) {
+            if (Number.isFinite(envelope.seq) && envelope.seq >= 0) {
+                state.lastSeq = Math.floor(envelope.seq);
+            }
+            if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch >= 0) {
+                state.lastVaultEpoch = Math.floor(envelope.vaultEpoch);
+            }
+        } else {
+            if (envelope.seq > state.lastSeq) {
+                state.lastSeq = envelope.seq;
+            }
+            if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch > state.lastVaultEpoch) {
+                state.lastVaultEpoch = envelope.vaultEpoch;
+            }
         }
         state.retryAttempt = 0;
         try {
@@ -143,6 +220,15 @@ export function subscribeHttpCoreEvents(parameters) {
                 return;
             }
             if (!response?.ok || !response.body || typeof response.body.getReader !== "function") {
+                reportDiagnostic(
+                    "warn",
+                    "transport.sse.connection_failed",
+                    {
+                        attempt: state.retryAttempt,
+                        status: typeof response?.status === "number" ? response.status : 0,
+                    },
+                    "SSE event stream rejected connection."
+                );
                 cancelReadableBody(response?.body);
                 return;
             }
@@ -170,12 +256,24 @@ export function subscribeHttpCoreEvents(parameters) {
                 reader,
                 controller,
                 () => state.active && state.abortController === controller,
-                deliverEnvelope
+                deliverEnvelope,
+                reportDiagnostic
             );
             if (!stayedBounded && state.abortController === controller) {
                 state.retryAttempt = Math.min(state.retryAttempt + 1, 10);
             }
-        } catch {
+        } catch (error) {
+            if (state.active && state.abortController === controller) {
+                reportDiagnostic(
+                    "warn",
+                    "transport.sse.connection_failed",
+                    {
+                        attempt: state.retryAttempt,
+                        reason: formatSseErrorReason(error),
+                    },
+                    formatSseErrorMessage(error, "SSE connection failed.")
+                );
+            }
             // Reconnect cleanly after transient stream or abort errors unless disposed.
         } finally {
             if (state.abortController === controller) {
@@ -190,7 +288,7 @@ export function subscribeHttpCoreEvents(parameters) {
 
     void connect();
 
-    /** @type {CoreEventSubscriptionDispose & { reconnectNow: () => void }} */
+    /** @type {CoreEventSubscriptionDispose & { reconnectNow: () => void, resetSequence: (nextSeq: number, nextVaultEpoch?: number) => void }} */
     const dispose = () => {
         if (!state.active) {
             return;
@@ -217,6 +315,18 @@ export function subscribeHttpCoreEvents(parameters) {
         }
         state.retryAttempt = 0;
         void connect();
+    };
+    dispose.resetSequence = (nextSeq, nextVaultEpoch) => {
+        if (typeof nextSeq === "number" && Number.isFinite(nextSeq) && nextSeq >= 0) {
+            state.lastSeq = Math.floor(nextSeq);
+        }
+        if (
+            typeof nextVaultEpoch === "number" &&
+            Number.isFinite(nextVaultEpoch) &&
+            nextVaultEpoch >= 0
+        ) {
+            state.lastVaultEpoch = Math.floor(nextVaultEpoch);
+        }
     };
     return dispose;
 }
@@ -273,15 +383,16 @@ function cancelReadableBody(body) {
  * @param {string} buffer Normalized SSE text buffer.
  * @param {() => boolean} isActive Predicate indicating whether the subscription is still active.
  * @param {(envelope: CoreEventEnvelope) => void} deliverEnvelope Callback for each valid envelope.
+ * @param {(level: "debug" | "error" | "info" | "warn", eventName: string, fields: Record<string, boolean | number | string>, message: string | null) => void} reportDiagnostic Diagnostic reporter.
  * @returns {string}
  */
-function dispatchBufferedSseFrames(buffer, isActive, deliverEnvelope) {
+function dispatchBufferedSseFrames(buffer, isActive, deliverEnvelope, reportDiagnostic) {
     let remainder = buffer;
     let separatorIndex = remainder.indexOf("\n\n");
     while (isActive() && separatorIndex !== -1) {
         const frame = remainder.slice(0, separatorIndex);
         remainder = remainder.slice(separatorIndex + 2);
-        const envelope = parseSseFrame(frame);
+        const envelope = parseSseFrame(frame, reportDiagnostic);
         if (envelope !== null) {
             deliverEnvelope(envelope);
         }
@@ -311,11 +422,37 @@ function disposeSseSubscription(state) {
 }
 
 /**
+ * Extracts a concise secret-free error message for SSE diagnostics.
+ * @param {unknown} error Caught stream error.
+ * @param {string} fallback Fallback summary.
+ * @returns {string}
+ */
+function formatSseErrorMessage(error, fallback) {
+    if (error instanceof Error && error.message.trim().length > 0) {
+        return error.message.trim().slice(0, 200);
+    }
+    return fallback;
+}
+
+/**
+ * Extracts a short error name token for SSE connection diagnostics.
+ * @param {unknown} error Caught stream error.
+ * @returns {string}
+ */
+function formatSseErrorReason(error) {
+    if (error instanceof Error && typeof error.name === "string" && error.name.length > 0) {
+        return error.name.slice(0, 48);
+    }
+    return "stream_error";
+}
+
+/**
  * Parses one complete SSE frame into a normalized core event envelope, ignoring comments and invalid payloads.
  * @param {string} rawFrame Single SSE event frame separated by blank lines.
+ * @param {(level: "debug" | "error" | "info" | "warn", eventName: string, fields: Record<string, boolean | number | string>, message: string | null) => void} reportDiagnostic Diagnostic reporter.
  * @returns {CoreEventEnvelope | null}
  */
-function parseSseFrame(rawFrame) {
+function parseSseFrame(rawFrame, reportDiagnostic) {
     const dataLines = [];
     for (const rawLine of rawFrame.split("\n")) {
         if (rawLine.length === 0 || rawLine.startsWith(":")) {
@@ -329,10 +466,26 @@ function parseSseFrame(rawFrame) {
     if (dataLines.length === 0) {
         return null;
     }
+    const joinedData = dataLines.join("\n");
     try {
-        const parsed = JSON.parse(dataLines.join("\n"));
-        return normalizeCoreEventEnvelope(parsed, "http");
+        const parsed = JSON.parse(joinedData);
+        const envelope = normalizeCoreEventEnvelope(parsed, "http");
+        if (envelope === null) {
+            reportDiagnostic(
+                "warn",
+                "transport.sse.malformed_frame",
+                { bytes: joinedData.length },
+                "Ignored malformed SSE event frame."
+            );
+        }
+        return envelope;
     } catch {
+        reportDiagnostic(
+            "warn",
+            "transport.sse.malformed_frame",
+            { bytes: joinedData.length },
+            "Ignored malformed SSE event frame."
+        );
         return null;
     }
 }
@@ -344,9 +497,16 @@ function parseSseFrame(rawFrame) {
  * @param {AbortController} controller Fetch abort controller for the active connection.
  * @param {() => boolean} isActive Predicate indicating whether the subscription is still active.
  * @param {(envelope: CoreEventEnvelope) => void} deliverEnvelope Callback invoked per valid envelope.
+ * @param {(level: "debug" | "error" | "info" | "warn", eventName: string, fields: Record<string, boolean | number | string>, message: string | null) => void} reportDiagnostic Diagnostic reporter.
  * @returns {Promise<boolean>}
  */
-async function readBoundedSseStream(reader, controller, isActive, deliverEnvelope) {
+async function readBoundedSseStream(
+    reader,
+    controller,
+    isActive,
+    deliverEnvelope,
+    reportDiagnostic
+) {
     const decoder = new TextDecoder();
     let buffer = "";
     let bufferedBytes = 0;
@@ -358,6 +518,12 @@ async function readBoundedSseStream(reader, controller, isActive, deliverEnvelop
         }
         const chunkBytes = value?.byteLength ?? 0;
         if (bufferedBytes + chunkBytes > MAX_SSE_BUFFER_BYTES) {
+            reportDiagnostic(
+                "error",
+                "transport.sse.buffer_overflow",
+                { limitBytes: MAX_SSE_BUFFER_BYTES },
+                "SSE frame buffer exceeded maximum size; reconnecting."
+            );
             abortOverflowingSseStream(reader, controller);
             return false;
         }
@@ -365,13 +531,20 @@ async function readBoundedSseStream(reader, controller, isActive, deliverEnvelop
         buffer = dispatchBufferedSseFrames(
             appendNormalizedSseChunk(buffer, chunkText),
             isActive,
-            deliverEnvelope
+            deliverEnvelope,
+            reportDiagnostic
         );
         if (!isActive()) {
             break;
         }
         bufferedBytes = buffer.length === 0 ? 0 : UTF8_ENCODER.encode(buffer).byteLength;
         if (bufferedBytes > MAX_SSE_BUFFER_BYTES) {
+            reportDiagnostic(
+                "error",
+                "transport.sse.buffer_overflow",
+                { limitBytes: MAX_SSE_BUFFER_BYTES },
+                "SSE frame buffer exceeded maximum size; reconnecting."
+            );
             abortOverflowingSseStream(reader, controller);
             return false;
         }

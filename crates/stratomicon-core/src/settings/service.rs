@@ -405,7 +405,7 @@ impl SettingsService {
         &mut self,
         path: &Path,
         now: NomUtcTimestamp,
-    ) -> Result<SettingsSnapshot, CoreError> {
+    ) -> Result<(SettingsSnapshot, Option<&'static str>), CoreError> {
         self.store.configure_device_path(path, now)
     }
 

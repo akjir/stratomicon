@@ -22,6 +22,7 @@ const MAX_DISPLAYED_LOCK_OPERATIONS = 8;
  *   lockBody: HTMLDivElement,
  *   lockRefreshButton: HTMLButtonElement,
  *   lockResetButton: HTMLButtonElement,
+ *   probeBannerHost: HTMLDivElement,
  *   revealFolderButton: HTMLButtonElement,
  *   root: HTMLDivElement,
  *   runtimeBody: HTMLDivElement,
@@ -37,6 +38,10 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
     const root = documentObject.createElement("div");
     root.className = "log-diagnostics-drawer";
     root.id = "log-diagnostics-drawer";
+
+    const probeBannerHost = documentObject.createElement("div");
+    probeBannerHost.className = "log-diag-probe-banner-host";
+    probeBannerHost.hidden = true;
 
     const runtimeCard = buildDiagnosticSection(documentObject, {
         title: "Logger runtime",
@@ -102,6 +107,7 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
     bridgeCard.actions.append(bridgeRefreshButton, bridgeOpenButton);
 
     root.append(
+        probeBannerHost,
         runtimeCard.section,
         bridgeCard.section,
         breakdownCard.section,
@@ -119,6 +125,7 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
         lockBody: lockCard.body,
         lockRefreshButton,
         lockResetButton,
+        probeBannerHost,
         revealFolderButton,
         root,
         runtimeBody: runtimeCard.body,
@@ -135,13 +142,21 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
  *   lockTelemetry: LockTelemetrySnapshot | null,
  *   onFilterEvent?: (eventName: string) => void,
  *   onFilterSource?: (sourceLabel: string) => void,
+ *   probeErrors?: { bridge?: string | null, index?: string | null, lock?: string | null } | null,
  *   retainedFileCount: number,
  *   revealSupported: boolean,
  *   snapshot: LogSnapshot | null,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} data Latest diagnostic data.
  */
 export function renderLogDiagnosticsDrawer(documentObject, elements, data) {
     elements.revealFolderButton.hidden = !data.revealSupported;
+    renderDiagnosticsProbeBanner(
+        documentObject,
+        elements.probeBannerHost,
+        data.probeErrors ?? null,
+        data.ui ?? null
+    );
     renderLoggerRuntimeSection(
         documentObject,
         elements.runtimeBody,
@@ -230,6 +245,48 @@ function formatLatencyMs(valueMs) {
         return `${num.toFixed(2)} ms`;
     }
     return `${num.toFixed(1)} ms`;
+}
+
+function renderDiagnosticsProbeBanner(documentObject, host, probeErrors, ui) {
+    if (!host) {
+        return;
+    }
+    /** @type {Array<string>} */
+    const messages = [];
+    if (typeof probeErrors?.lock === "string" && probeErrors.lock.trim().length > 0) {
+        messages.push(`Lock telemetry: ${probeErrors.lock.trim()}`);
+    }
+    if (typeof probeErrors?.index === "string" && probeErrors.index.trim().length > 0) {
+        messages.push(`Index health: ${probeErrors.index.trim()}`);
+    }
+    if (typeof probeErrors?.bridge === "string" && probeErrors.bridge.trim().length > 0) {
+        messages.push(`Plugin bridge: ${probeErrors.bridge.trim()}`);
+    }
+    if (messages.length === 0) {
+        host.hidden = true;
+        host.replaceChildren();
+        return;
+    }
+    const combinedMessage = messages.join(" · ");
+    const banner =
+        typeof ui?.components?.createBanner === "function"
+            ? ui.components.createBanner(documentObject, {
+                  className: "log-diag-probe-banner",
+                  message: combinedMessage,
+                  title: "Diagnostic probe unavailable",
+                  tone: "warn",
+              })
+            : createFallbackDiagProbeBanner(documentObject, combinedMessage);
+    host.replaceChildren(banner);
+    host.hidden = false;
+}
+
+function createFallbackDiagProbeBanner(documentObject, message) {
+    const box = documentObject.createElement("div");
+    box.className = "log-diag-probe-banner log-diag-inline-error";
+    box.setAttribute("role", "status");
+    box.textContent = `Diagnostic probe unavailable: ${message}`;
+    return box;
 }
 
 /**

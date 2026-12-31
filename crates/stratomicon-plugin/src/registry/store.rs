@@ -18,8 +18,8 @@ use crate::registry::discovery;
 use crate::registry::dispatch;
 use crate::registry::types::{
     ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport, PluginDescriptor,
-    PreparedWasmInvocation, RegisteredPlugin, ResolvedPluginAsset, StagedExternalPlugins,
-    MAX_REGISTERED_PLUGINS,
+    PreparedCorePluginsReload, PreparedWasmInvocation, RegisteredPlugin, ResolvedPluginAsset,
+    StagedExternalPlugins, MAX_REGISTERED_PLUGINS,
 };
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::link::{LinkHandlerCandidate, ResolvedLinkHandler};
@@ -486,6 +486,43 @@ impl PluginRegistry {
         )
     }
 
+    /// Scans `dir` and stages Core plugins (optionally verified against `whitelist`) without
+    /// mutating this registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when scanning, manifest validation, hashing, collision checks, or
+    /// capacity bounds fail.
+    pub fn prepare_core_plugins_reload(
+        &self,
+        dir: &Path,
+        whitelist: Option<&CorePluginWhitelist>,
+    ) -> Result<PreparedCorePluginsReload, PluginError> {
+        self.prepare_core_plugins_reload_excluding(dir, whitelist, &[])
+    }
+
+    /// Scans `dir` and stages Core plugins (optionally verified against `whitelist`), skipping
+    /// candidates matching `excluded_ids` prior to directory scanning, hashing, or manifest parsing
+    /// whenever their package name matches an excluded identifier or prefix pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when scanning, manifest validation, hashing, collision checks, or
+    /// capacity bounds fail.
+    pub fn prepare_core_plugins_reload_excluding(
+        &self,
+        dir: &Path,
+        whitelist: Option<&CorePluginWhitelist>,
+        excluded_ids: &[&str],
+    ) -> Result<PreparedCorePluginsReload, PluginError> {
+        discovery::prepare_core_plugins_reload_excluding(
+            &self.plugins,
+            dir,
+            whitelist,
+            excluded_ids,
+        )
+    }
+
     /// Validates trust policy and builds a thumbnail-bounded [`PreparedWasmInvocation`] for off-lock
     /// `thumbnail_provider` execution.
     ///
@@ -742,14 +779,9 @@ impl PluginRegistry {
         directory: &Path,
         excluded_ids: &[&str],
     ) -> Result<usize, PluginError> {
-        let staged =
-            discovery::prepare_core_plugins_reload(&self.plugins, directory, excluded_ids)?;
-        let loaded_count = staged.entries.len();
-        self.clear_origin(PluginOrigin::Core);
-        self.excluded_core_ids = staged.excluded_core_ids;
-        for (plugin_id, registered) in staged.entries {
-            self.plugins.insert(plugin_id, registered);
-        }
+        let prepared = self.prepare_core_plugins_reload_excluding(directory, None, excluded_ids)?;
+        let loaded_count = prepared.loaded_count();
+        let _ = self.try_apply_prepared_core_plugins_reload(prepared)?;
         Ok(loaded_count)
     }
 
@@ -765,18 +797,9 @@ impl PluginRegistry {
         whitelist: &CorePluginWhitelist,
         excluded_ids: &[&str],
     ) -> Result<CorePluginLoadReport, PluginError> {
-        let (report, staged) = discovery::prepare_core_plugins_reload_verified(
-            &self.plugins,
-            directory,
-            whitelist,
-            excluded_ids,
-        )?;
-        self.clear_origin(PluginOrigin::Core);
-        self.excluded_core_ids = staged.excluded_core_ids;
-        for (plugin_id, registered) in staged.entries {
-            self.plugins.insert(plugin_id, registered);
-        }
-        Ok(report)
+        let prepared =
+            self.prepare_core_plugins_reload_excluding(directory, Some(whitelist), excluded_ids)?;
+        self.try_apply_prepared_core_plugins_reload(prepared)
     }
 
     /// Verifies that `plugin_id` is registered and currently active.
@@ -1038,6 +1061,67 @@ impl PluginRegistry {
     #[must_use]
     pub fn sync_rules_for(&self, relative_path: &str) -> ResolvedSyncRules {
         dispatch::sync_rules_for(&self.plugins, &self.policy, relative_path)
+    }
+
+    /// Re-verifies a [`PreparedCorePluginsReload`] against the current registry state and
+    /// atomically replaces all [`PluginOrigin::Core`] entries and tracked excluded Core IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::OriginMismatch`], [`PluginError::DuplicatePluginId`], or
+    /// [`PluginError::RegistryLimitExceeded`] without mutating the registry when validation fails.
+    pub fn try_apply_prepared_core_plugins_reload(
+        &mut self,
+        prepared: PreparedCorePluginsReload,
+    ) -> Result<CorePluginLoadReport, PluginError> {
+        let mut seen_ids = BTreeSet::new();
+        for (plugin_id, entry) in &prepared.staged.entries {
+            if entry.origin != PluginOrigin::Core
+                || entry.manifest.origin != PluginOrigin::Core
+                || plugin_id != &entry.manifest.id
+            {
+                return Err(PluginError::OriginMismatch);
+            }
+            if !seen_ids.insert(plugin_id.as_str())
+                || self
+                    .plugins
+                    .get(plugin_id)
+                    .is_some_and(|existing| existing.origin != PluginOrigin::Core)
+            {
+                return Err(PluginError::DuplicatePluginId);
+            }
+        }
+        for excluded_id in &prepared.staged.excluded_core_ids {
+            if self
+                .plugins
+                .get(excluded_id)
+                .is_some_and(|existing| existing.origin != PluginOrigin::Core)
+            {
+                return Err(PluginError::DuplicatePluginId);
+            }
+        }
+        drop(seen_ids);
+
+        let retained_non_core_count = self
+            .plugins
+            .values()
+            .filter(|entry| entry.origin != PluginOrigin::Core)
+            .count();
+        if retained_non_core_count.saturating_add(prepared.staged.entries.len())
+            > MAX_REGISTERED_PLUGINS
+        {
+            return Err(PluginError::RegistryLimitExceeded {
+                max_plugins: MAX_REGISTERED_PLUGINS,
+            });
+        }
+
+        self.clear_origin(PluginOrigin::Core);
+        self.excluded_core_ids = prepared.staged.excluded_core_ids;
+        for (plugin_id, registered) in prepared.staged.entries {
+            self.plugins.insert(plugin_id, registered);
+        }
+        self.evict_inactive_wasm_plugins();
+        Ok(prepared.report)
     }
 
     /// Re-verifies staged dev-mode plugins against the current registry state and atomically

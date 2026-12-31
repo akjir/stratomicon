@@ -36,8 +36,10 @@ import {
 } from "./query.js";
 import { isIndexDegradedError } from "./renderers.js";
 
+const DEFAULT_FILTER_DEBOUNCE_MS = 100;
 const DEFAULT_REFRESH_DEBOUNCE_MS = 150;
 const FALLBACK_BOARD_GROUP_KEY = "__uncategorized__";
+const MAX_DIAGNOSTICS_PER_SECOND = 8;
 const REACTIVE_EVENT_TOPICS = [
     "core:entity:created",
     "core:entity:deleted",
@@ -52,9 +54,11 @@ const VAULT_OPENED_EVENT_TOPICS = ["vault:opened", "core:vault:opened"];
 /**
  * @typedef {{
  *   documentObject?: Document,
+ *   filterDebounceMs?: number,
  *   getVaultEpoch?: () => number,
  *   globalObject?: StratomiconGlobalObject,
  *   initialState?: { filterQuery?: string, sort?: QuerySort | null } | null,
+ *   onDiagnostic?: (level: "info" | "warn" | "error", eventName: string, fields: Record<string, unknown>, message: string | null) => void,
  *   onEvent?: (eventName: string, handler: (payload: any) => void) => () => void,
  *   onNotify?: (message: string, tone?: "info" | "success" | "warn" | "error") => void,
  *   onOpenEntity?: (entityId: string, blockId: string | null, openOptions?: { newWindow?: boolean }) => void,
@@ -78,6 +82,11 @@ export function mountDeclarativeView(container, viewSpec, options) {
     const documentObject = options.documentObject ?? container.ownerDocument;
     const globalObject = options.globalObject ?? globalThis;
     const transport = options.transport;
+    const filterDebounceMs =
+        Number.isFinite(options.filterDebounceMs) &&
+        /** @type {number} */ (options.filterDebounceMs) >= 0
+            ? /** @type {number} */ (options.filterDebounceMs)
+            : DEFAULT_FILTER_DEBOUNCE_MS;
     const refreshDebounceMs =
         Number.isFinite(options.refreshDebounceMs) && /** @type {number} */ (options.refreshDebounceMs) >= 0
             ? /** @type {number} */ (options.refreshDebounceMs)
@@ -132,7 +141,12 @@ export function mountDeclarativeView(container, viewSpec, options) {
     /** @type {(() => void) | null} */
     let disposeBoardDrag = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
+    let filterTimer = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
     let refreshTimer = null;
+    let diagnosticWindowSecond = 0;
+    let diagnosticWindowCount = 0;
+    let diagnosticReentrant = false;
     /** @type {Array<() => void>} */
     const eventUnsubscribers = [];
     /** @type {Array<{ item: QueryResultItem, searchText: string }>} */
@@ -176,6 +190,17 @@ export function mountDeclarativeView(container, viewSpec, options) {
         generation !== state.requestGeneration ||
         isVaultEpochChanged(expectedVaultEpoch);
 
+    const cancelFilterTimer = () => {
+        if (filterTimer !== null) {
+            if (typeof globalObject.clearTimeout === "function") {
+                globalObject.clearTimeout(filterTimer);
+            } else {
+                globalThis.clearTimeout(filterTimer);
+            }
+            filterTimer = null;
+        }
+    };
+
     const cancelRefreshTimer = () => {
         if (refreshTimer !== null) {
             if (typeof globalObject.clearTimeout === "function") {
@@ -184,6 +209,52 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 globalThis.clearTimeout(refreshTimer);
             }
             refreshTimer = null;
+        }
+    };
+
+    /**
+     * Emits a rate-limited, secret-free diagnostic record for view query, OCC, or creation errors.
+     * @param {"info" | "warn" | "error"} level Diagnostic severity.
+     * @param {string} eventName Machine-readable event name.
+     * @param {Record<string, unknown>} fields Structured primitive metadata.
+     * @param {string | null} [message] Optional concise message.
+     */
+    const emitViewDiagnostic = (level, eventName, fields, message = null) => {
+        if (state.disposed || diagnosticReentrant) {
+            return;
+        }
+        if (typeof options.onDiagnostic === "function") {
+            diagnosticReentrant = true;
+            try {
+                options.onDiagnostic(level, eventName, fields, message);
+            } catch {
+                // Isolate host diagnostic callback failures.
+            } finally {
+                diagnosticReentrant = false;
+            }
+            return;
+        }
+        if (typeof transport?.logEvent !== "function") {
+            return;
+        }
+        const nowSecond = Math.floor(Date.now() / 1000);
+        if (nowSecond !== diagnosticWindowSecond) {
+            diagnosticWindowSecond = nowSecond;
+            diagnosticWindowCount = 0;
+        }
+        if (diagnosticWindowCount >= MAX_DIAGNOSTICS_PER_SECOND) {
+            return;
+        }
+        diagnosticWindowCount += 1;
+        diagnosticReentrant = true;
+        try {
+            void Promise.resolve(
+                transport.logEvent(level, "ui", eventName, fields, message)
+            ).catch(() => {});
+        } catch {
+            // Isolate transport log errors so view recovery remains intact.
+        } finally {
+            diagnosticReentrant = false;
         }
     };
 
@@ -238,6 +309,17 @@ export function mountDeclarativeView(container, viewSpec, options) {
             void loadCurrentPage();
         } catch (error) {
             if (!state.disposed && !isVaultEpochChanged(vaultEpochBefore)) {
+                emitViewDiagnostic(
+                    "error",
+                    "declarative_view.create_entity_failed",
+                    {
+                        actionLabel: String(action?.label ?? "").slice(0, 64),
+                        code: extractErrorCode(error),
+                        error: formatErrorMessage(error, "Unable to create entity."),
+                        viewId: viewSpec.id,
+                    },
+                    null
+                );
                 options.onNotify?.(formatErrorMessage(error, "Unable to create entity."), "error");
             }
         }
@@ -273,12 +355,34 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 return;
             }
             if (isRevisionConflictError(error)) {
+                emitViewDiagnostic(
+                    "warn",
+                    "declarative_view.occ_conflict",
+                    {
+                        entityId,
+                        field: fieldName,
+                        viewId: viewSpec.id,
+                    },
+                    null
+                );
                 state.conflictMessage =
                     "This entity changed before your update completed. The view was refreshed without overwriting.";
                 options.onNotify?.("Revision conflict detected. View refreshed.", "warn");
                 needsBodyRefresh = false;
                 await loadCurrentPage();
             } else {
+                emitViewDiagnostic(
+                    "error",
+                    "declarative_view.mutation_failed",
+                    {
+                        code: extractErrorCode(error),
+                        entityId,
+                        error: formatErrorMessage(error, "Unable to update field."),
+                        field: fieldName,
+                        viewId: viewSpec.id,
+                    },
+                    null
+                );
                 options.onNotify?.(formatErrorMessage(error, "Unable to update field."), "error");
             }
         } finally {
@@ -529,10 +633,42 @@ export function mountDeclarativeView(container, viewSpec, options) {
             if (isStaleSession(generation, vaultEpochBefore)) {
                 return;
             }
+            emitViewDiagnostic(
+                "error",
+                "declarative_view.query_failed",
+                {
+                    code: extractErrorCode(error),
+                    error: formatErrorMessage(error, "Unable to query vault items."),
+                    viewId: viewSpec.id,
+                    viewType: viewSpec.viewType,
+                },
+                null
+            );
             state.loading = false;
             state.error = error;
             renderCurrentState();
         }
+    };
+
+    const scheduleFilteredBodyRender = () => {
+        if (state.disposed) {
+            return;
+        }
+        cancelFilterTimer();
+        if (filterDebounceMs === 0) {
+            renderBody();
+            return;
+        }
+        const onTimer = () => {
+            filterTimer = null;
+            if (!state.disposed) {
+                renderBody();
+            }
+        };
+        filterTimer =
+            typeof globalObject.setTimeout === "function"
+                ? globalObject.setTimeout(onTimer, filterDebounceMs)
+                : globalThis.setTimeout(onTimer, filterDebounceMs);
     };
 
     const scheduleDebouncedRefresh = () => {
@@ -553,6 +689,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
     };
 
     const resetVaultViewState = () => {
+        cancelFilterTimer();
         cancelRefreshTimer();
         cleanupBoardDrag();
         state.requestGeneration += 1;
@@ -643,6 +780,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         if (state.disposed) {
             return;
         }
+        cancelFilterTimer();
         cleanupBoardDrag();
         if (state.loading && state.lastResult === null) {
             const loadingBox = documentObject.createElement("div");
@@ -724,7 +862,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         onFilterInput: (value) => {
             state.quickFilterText = value;
             emitStateChange();
-            renderBody();
+            scheduleFilteredBodyRender();
         },
         onRefresh: () => void loadCurrentPage(),
         viewSpec,
@@ -788,6 +926,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 return;
             }
             state.disposed = true;
+            cancelFilterTimer();
             cancelRefreshTimer();
             cleanupBoardDrag();
             while (eventUnsubscribers.length > 0) {
@@ -815,4 +954,16 @@ export function mountDeclarativeView(container, viewSpec, options) {
         },
         refresh: () => loadCurrentPage(),
     };
+}
+
+/**
+ * Extracts a bounded machine-readable error code from a transport or domain error when present.
+ * @param {unknown} error Caught error object.
+ * @returns {string}
+ */
+function extractErrorCode(error) {
+    if (error && typeof error === "object" && typeof /** @type {any} */ (error).code === "string") {
+        return /** @type {any} */ (error).code.trim().slice(0, 64);
+    }
+    return "unknown";
 }

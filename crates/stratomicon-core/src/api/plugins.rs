@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use stratomicon_plugin::{
-    CorePluginLoadReport, CorePluginWhitelist, PluginDescriptor, PluginPermission,
+    CorePluginLoadReport, CorePluginWhitelist, PluginDescriptor, PluginOrigin, PluginPermission,
 };
 
 use crate::api::CoreApi;
@@ -168,13 +168,21 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.set_allow_external_plugins(
+        let result = self.plugins.set_allow_external_plugins(
             allowed,
             &mut self.settings,
             open_vault,
             now,
             &mut sink,
-        )
+        )?;
+        if !allowed {
+            for descriptor in &result {
+                if descriptor.origin == PluginOrigin::External && !descriptor.dev_mode {
+                    self.plugin_secrets.wipe_plugin_cache(&descriptor.id);
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Enables or disables global WASM execution across all plugins, persists to `settings.json`,
@@ -224,14 +232,18 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.set_plugin_enabled(
+        let descriptor = self.plugins.set_plugin_enabled(
             plugin_id,
             enabled,
             &mut self.settings,
             open_vault,
             now,
             &mut sink,
-        )
+        )?;
+        if !descriptor.enabled {
+            self.plugin_secrets.wipe_plugin_cache(plugin_id);
+        }
+        Ok(descriptor)
     }
 
     /// Grants or revokes hash-pinned desktop host permissions (`system_fs:*`, `os:launch`, `clipboard:*`)
@@ -246,6 +258,23 @@ impl CoreApi {
         plugin_id: &str,
         approved_permissions: &[PluginPermission],
     ) -> Result<PluginDescriptor, CoreError> {
+        let previously_approved_secrets = self
+            .plugins
+            .list_plugins()
+            .into_iter()
+            .find(|descriptor| descriptor.id == plugin_id)
+            .map_or_default(|descriptor| {
+                descriptor
+                    .approved_host_permissions
+                    .into_iter()
+                    .filter(|permission| {
+                        matches!(
+                            permission,
+                            PluginPermission::SecretsRead | PluginPermission::SecretsWrite
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
         let now = self.now_utc();
         let vault_epoch = self.vault_session.vault_epoch();
         let mut sink = EventLogSink::new(
@@ -254,13 +283,20 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.set_plugin_host_permissions(
+        let descriptor = self.plugins.set_plugin_host_permissions(
             plugin_id,
             approved_permissions,
             &mut self.settings,
             now,
             &mut sink,
-        )
+        )?;
+        let revoked_secrets = previously_approved_secrets
+            .iter()
+            .any(|permission| !descriptor.approved_host_permissions.contains(permission));
+        if revoked_secrets {
+            self.plugin_secrets.wipe_plugin_cache(plugin_id);
+        }
+        Ok(descriptor)
     }
 
     /// Grants or revokes explicit WASM approval for an external plugin and persists to `settings.json`.

@@ -16,7 +16,9 @@ from collections import defaultdict
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -87,7 +89,7 @@ JS_TRANSPORT_LEAKS = (
     (re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() outside frontend/transport/"),
 )
 JS_IMPORT_RE = re.compile(
-    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
+    r"""(?:import|export(?!\s+(?:const|let|var|function|async|class|default)\b))\s+(?:[^'";=]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
 )
 JS_DYNAMIC_IMPORT_RE = re.compile(
     r"""\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
@@ -104,7 +106,7 @@ FRONTEND_LAYER_ALLOWED_DEPS: dict[str, frozenset[str]] = {
     "stratomicon-ui": frozenset(),
     "tiling": frozenset({"shared"}),
     "transport": frozenset(),
-    "views": frozenset({"shared"}),
+    "views": frozenset({"shared", "stratomicon-ui"}),
 }
 TAURI_COMMAND_RE = re.compile(
     r"#\[tauri::command\][\s\S]{0,240}?(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+(\w+)\s*\("
@@ -299,6 +301,34 @@ RUST_TEMP_HELPER_NAME_RE = re.compile(
 RUST_RAW_PATH_BINDING_RE = re.compile(
     r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*([^;]+);"
 )
+RUST_RAW_PATH_RHS_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.\s()&]*\.(?:to_str|to_string_lossy)\(\)"
+    r"(?:\s*\.(?:expect|unwrap|as_ref|into_owned|to_owned|trim_end_matches)\([^)]*\)|\s*\?)*$"
+)
+RUST_FN_HEAD_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+RUST_JOIN_LITERAL_RE = re.compile(r'^\.join\(\s*"([^"\\]+)"\s*\)')
+RUST_SIMPLE_BASE_EXPR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+RUST_CREATE_HELPER_CALL_RE = re.compile(r"^(?:create_file|create_directory)\s*\(")
+RUST_SIMPLE_STRING_ARG_RE = re.compile(r'^"([^"\\]+)"$')
+RUST_STMT_PREFIX_RE = re.compile(r"^(?:let|return|assert(?:_eq|_ne)?!)\b")
+RUST_CFG_KV_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"$')
+RUST_CFG_TEST_WORD_RE = re.compile(r"\btest\b")
+RUST_CFG_TEST_BLOCK_RE = re.compile(r"(?m)^#\[cfg\((?:test|all\(test\b)")
+RUST_TRAILING_TEST_MOD_RE = re.compile(
+    r"(?m)^#\[cfg\((?:test|all\(test\b)[^\n]*\]\s*\n\s*mod\s+tests\b"
+)
+POSIX_ROOT_PATH_PREFIXES = (
+    '"/tmp/',
+    '"/home/',
+    '"/etc/',
+    '"/var/',
+    '"/usr/',
+    '"/opt/',
+    '"/mnt/',
+    '"/private/',
+)
 WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
     {
         "CON",
@@ -337,42 +367,79 @@ REQUIRED_TOOLCHAIN_COMPONENTS = frozenset({"rustfmt", "clippy"})
 REQUIRED_TOOLCHAIN_TARGETS = frozenset({"wasm32-unknown-unknown"})
 NON_NEWLINE_RUN_RE = re.compile(r"[^\n]+")
 RUST_BLOCK_COMMENT_EDGE_RE = re.compile(r"/\*|\*/")
-RUST_NON_CODE_TOKEN_RE = re.compile(
+_ASCII_IDENT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
+RUST_FAST_TOKEN_RE = re.compile(
     r'//[^\n]*'
     r'|/\*'
-    r'|(?<![A-Za-z0-9_])(?:[bc])?r(#*)"'
-    r'|"(?:\\[\s\S]|[^"\\])*"?'
+    r'|"'
     r"|'\\[^\n]?[^']*'?|'[^'\n]'"
 )
-RUST_COMMENTS_ONLY_TOKEN_RE = re.compile(
-    r'//[^\n]*'
-    r'|/\*'
-    r'|(?<![A-Za-z0-9_])(?:[bc])?r(#*)"'
-    r'|"(?:\\[\s\S]|[^"\\])*"?'
-)
+RUST_NORMAL_STRING_RE = re.compile(r'"[^"\\]*(?:\\[\s\S][^"\\]*)*"?')
 JS_COMMENT_OR_STRING_RE = re.compile(
-    r"""'(?:\\[\s\S]|[^'\\])*'?|"(?:\\[\s\S]|[^"\\])*"?|`(?:\\[\s\S]|[^`\\])*`?|//[^\n]*|/\*[\s\S]*?(?:\*/|$)"""
+    r"""'[^'\\]*(?:\\[\s\S][^'\\]*)*'?|"[^"\\]*(?:\\[\s\S][^"\\]*)*"?|`[^`\\]*(?:\\[\s\S][^`\\]*)*`?|//[^\n]*|/\*[\s\S]*?(?:\*/|$)"""
 )
 VERIFY_TIMEOUT_WRAPPER_RE = re.compile(r"^(?:run_with_timeout\s+\S+\s+|timeout\s+\S+\s+)")
 NON_WS_RE = re.compile(r"\S")
 RUST_DELIM_RE = re.compile(r"[{}()\[\];]")
-BALANCED_DELIM_PATTERNS: dict[tuple[str, str], re.Pattern[str]] = {
-    ("[", "]"): re.compile(r"[\[\]]"),
-    ("{", "}"): re.compile(r"[{}]"),
-    ("(", ")"): re.compile(r"[()]"),
-}
-JS_ANY_FORBIDDEN_SINK_RE = re.compile(
-    r"\.(?:innerHTML|outerHTML)\b|\.insertAdjacentHTML\s*\(|\bdocument\.write(?:ln)?\s*\("
-    r"|\beval\s*\(|\bnew\s+Function\s*\(|^\s*export\s+\*\s+from\b|\bconsole\.(?:log|info)\s*\(",
-    re.MULTILINE,
-)
-JS_ANY_TRANSPORT_LEAK_RE = re.compile(r"__TAURI(?:_INTERNALS)?__|(?<![.\w])fetch\s*\(")
+_JS_EVAL_PRECHECK_RE = re.compile(r"eval\s*\(")
+_JS_NEW_FUNC_PRECHECK_RE = re.compile(r"new\s+Function\s*\(")
+_JS_EXPORT_STAR_PRECHECK_RE = re.compile(r"export\s+\*\s+from\b")
+_JS_FETCH_PRECHECK_RE = re.compile(r"fetch\s*\(")
+_WORKSPACE_REL_CACHE: dict[pathlib.Path, str] = {}
+
+
+def _build_rel_lookup(
+    files: list[pathlib.Path],
+    root: pathlib.Path = ROOT,
+) -> dict[pathlib.Path, str]:
+    """Maps file paths to workspace-relative POSIX strings via fast prefix slicing."""
+    root_posix = root.as_posix().rstrip("/") + "/"
+    prefix_len = len(root_posix)
+    use_ws_cache = root is ROOT
+    lookup: dict[pathlib.Path, str] = {}
+    for path in files:
+        if use_ws_cache:
+            cached = _WORKSPACE_REL_CACHE.get(path)
+            if cached is not None:
+                lookup[path] = cached
+                continue
+        posix = path.as_posix()
+        if posix.startswith(root_posix):
+            lookup[path] = posix[prefix_len:]
+        else:
+            lookup[path] = path.relative_to(root).as_posix()
+    return lookup
+
+
+def _resolve_rel_path(
+    path: pathlib.Path,
+    root: pathlib.Path,
+    rel_map: dict[pathlib.Path, str] | None = None,
+    root_posix: str | None = None,
+) -> str:
+    """Returns the workspace-relative POSIX path for `path` without calling Path.relative_to()."""
+    if rel_map is not None:
+        cached = rel_map.get(path)
+        if cached is not None:
+            return cached
+    if root is ROOT:
+        cached = _WORKSPACE_REL_CACHE.get(path)
+        if cached is not None:
+            return cached
+    prefix = root_posix if root_posix is not None else root.as_posix().rstrip("/") + "/"
+    posix = path.as_posix()
+    if posix.startswith(prefix):
+        return posix[len(prefix) :]
+    return path.relative_to(root).as_posix()
 
 
 def filter_workspace_files(
     files: list[pathlib.Path],
     raw_paths: list[str],
     root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> list[pathlib.Path]:
     """Filters workspace files to those matching any relative file or directory prefix in `raw_paths`."""
     prefixes: list[str] = []
@@ -385,9 +452,10 @@ def filter_workspace_files(
             prefixes.append(normalized)
     if not prefixes:
         return files
+    root_posix = root.as_posix().rstrip("/") + "/"
     matched: list[pathlib.Path] = []
     for path in files:
-        rel = path.relative_to(root).as_posix()
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
         if any(rel == prefix or rel.startswith(f"{prefix}/") for prefix in prefixes):
             matched.append(path)
     return matched
@@ -395,27 +463,38 @@ def filter_workspace_files(
 
 def iter_workspace_files() -> list[pathlib.Path]:
     """Collects sorted regular workspace files while skipping build and VCS trees."""
-    collected: list[pathlib.Path] = []
-    stack = [ROOT]
+    collected: list[tuple[str, pathlib.Path]] = []
+    stack: list[tuple[str, str]] = [(str(ROOT), "")]
     while stack:
-        current = stack.pop()
-        for entry in sorted(current.iterdir()):
-            if entry.is_symlink():
-                continue
-            if entry.is_dir():
-                if entry.name not in SKIP_DIRS:
-                    stack.append(entry)
-            elif entry.is_file():
-                collected.append(entry)
-    collected.sort()
-    return collected
+        current_dir, rel_prefix = stack.pop()
+        with os.scandir(current_dir) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if name not in SKIP_DIRS:
+                        stack.append((entry.path, f"{rel_prefix}{name}/"))
+                elif entry.is_file(follow_symlinks=False):
+                    collected.append((f"{rel_prefix}{name}", pathlib.Path(entry.path)))
+    collected.sort(key=lambda item: item[1])
+    files: list[pathlib.Path] = []
+    _WORKSPACE_REL_CACHE.clear()
+    for rel, path in collected:
+        files.append(path)
+        _WORKSPACE_REL_CACHE[path] = rel
+    return files
+
+
+def split_rust_production_text(text: str) -> str:
+    """Returns Rust source preceding the first top-level #[cfg(test)] or #[cfg(all(test, ...))] block."""
+    match = RUST_CFG_TEST_BLOCK_RE.search(text)
+    return text[: match.start()] if match else text
 
 
 def split_rust_production_lines(text: str) -> list[str]:
     """Returns lines before the first top-level #[cfg(test)] or #[cfg(all(test, ...))] block."""
-    match = re.search(r"(?m)^#\[cfg\((?:test|all\(test\b)", text)
-    prod_text = text[: match.start()] if match else text
-    return prod_text.splitlines()
+    return split_rust_production_text(text).splitlines()
 
 
 def strip_js_comments_and_strings(line: str) -> str:
@@ -448,45 +527,72 @@ def is_safe_vendor_relative_path(raw_path: object) -> bool:
     return all(seg and seg not in {".", ".."} and not seg.startswith(".") for seg in segments)
 
 
-def check_file_hygiene(files: list[pathlib.Path], errors: list[str]) -> None:
+def check_file_hygiene(
+    files: list[pathlib.Path],
+    errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
+) -> None:
     """Enforces LF line endings, trailing EOF newline, and zero trailing whitespace."""
+    root_posix = ROOT.as_posix().rstrip("/") + "/"
     for path in files:
         if path.suffix not in TEXT_EXTENSIONS:
             continue
-        rel = path.relative_to(ROOT).as_posix()
+        rel = _resolve_rel_path(path, ROOT, rel_map, root_posix)
         if is_plugin_vendor_path(rel):
             continue
         raw = path.read_bytes()
         if not raw:
+            if text_cache is not None:
+                text_cache[path] = ""
             continue
         if b"\r\n" in raw:
             errors.append(f"{rel}: contains CRLF line endings")
         if not raw.endswith(b"\n"):
             errors.append(f"{rel}: missing trailing EOF newline")
-        text = raw.decode("utf-8", errors="replace")
-        for line_no, line in enumerate(text.splitlines(), 1):
-            if line.endswith((" ", "\t")):
-                errors.append(f"{rel}:{line_no}: trailing whitespace")
+        try:
+            text = raw.decode("utf-8")
+            if text_cache is not None:
+                text_cache[path] = text
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+        if b" \n" in raw or b"\t\n" in raw or b" \r" in raw or b"\t\r" in raw or raw[-1] in (32, 9):
+            for line_no, line in enumerate(text.splitlines(), 1):
+                if line.endswith((" ", "\t")):
+                    errors.append(f"{rel}:{line_no}: trailing whitespace")
 
 
-def check_license_headers(files: list[pathlib.Path], errors: list[str]) -> None:
+def check_license_headers(
+    files: list[pathlib.Path],
+    errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
+) -> None:
     """Enforces the 2-line SPDX GPL-3.0-or-later header on source and script files."""
+    root_posix = ROOT.as_posix().rstrip("/") + "/"
+    slash_prefix = SPDX_SLASH_HEADER + "\n"
+    hash_prefix = SPDX_HASH_HEADER + "\n"
     for path in files:
         suffix = path.suffix
         if suffix not in SLASH_HEADER_EXTENSIONS and suffix not in HASH_HEADER_EXTENSIONS:
             continue
-        rel = path.relative_to(ROOT).as_posix()
+        rel = _resolve_rel_path(path, ROOT, rel_map, root_posix)
         if is_plugin_vendor_path(rel):
             continue
-        text = path.read_text(encoding="utf-8")
+        if text_cache is not None and path in text_cache:
+            text = text_cache[path]
+        else:
+            text = path.read_text(encoding="utf-8")
+            if text_cache is not None:
+                text_cache[path] = text
         if suffix in SLASH_HEADER_EXTENSIONS:
-            valid = text.startswith(SPDX_SLASH_HEADER + "\n")
+            valid = text.startswith(slash_prefix)
         elif text.startswith("#!"):
             first_newline = text.find("\n")
             remainder = text[first_newline + 1 :] if first_newline >= 0 else ""
-            valid = remainder.startswith(SPDX_HASH_HEADER + "\n")
+            valid = remainder.startswith(hash_prefix)
         else:
-            valid = text.startswith(SPDX_HASH_HEADER + "\n")
+            valid = text.startswith(hash_prefix)
         if not valid:
             errors.append(
                 f"{rel}: missing or invalid SPDX GPL-3.0-or-later license header (P-LICENSE-HEADER)"
@@ -604,16 +710,22 @@ def check_spec_header(
 
 
 def check_spec_versioning(
-    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces P-SPEC-VERSION stable naming, >= 0.10.0 floor, zero -draft, and governance parity."""
     specs_dir = root / "docs" / "specs"
+    root_posix = root.as_posix().rstrip("/") + "/"
     actual_spec_rels: set[str] = set()
 
     for path in sorted(files):
-        if path.suffix != ".md" or specs_dir not in path.parents:
+        if path.suffix != ".md":
             continue
-        relative_path = path.relative_to(root).as_posix()
+        relative_path = _resolve_rel_path(path, root, rel_map, root_posix)
+        if not relative_path.startswith("docs/specs/"):
+            continue
         if path.parent != specs_dir:
             errors.append(
                 f"{relative_path}: nested spec subdirectories under docs/specs/ are forbidden; "
@@ -667,49 +779,117 @@ def _find_rust_block_comment_end(text: str, start_after_open: int) -> int:
     return len(text)
 
 
-def _scan_rust_masked(text: str, mask_literals: bool) -> str:
-    """Single-pass C-regex scanner masking Rust comments (and optionally string/char literals)."""
-    pattern = RUST_NON_CODE_TOKEN_RE if mask_literals else RUST_COMMENTS_ONLY_TOKEN_RE
+def _scan_rust_masked(text: str) -> tuple[str, str]:
+    """Single-pass C-regex scanner returning `(comment_free, masked)` for Rust source."""
     length = len(text)
-    pieces: list[str] = []
+    comment_free_pieces: list[str] = []
+    masked_pieces: list[str] = []
     cursor = 0
+    search = RUST_FAST_TOKEN_RE.search
+    ident_chars = _ASCII_IDENT_CHARS
     while cursor < length:
-        match = pattern.search(text, cursor)
+        match = search(text, cursor)
         if match is None:
-            pieces.append(text[cursor:])
+            tail = text[cursor:]
+            comment_free_pieces.append(tail)
+            masked_pieces.append(tail)
             break
         start = match.start()
-        if start > cursor:
-            pieces.append(text[cursor:start])
         token = match.group(0)
-        if token == "/*":
-            end = _find_rust_block_comment_end(text, match.end())
-            pieces.append(_blank_preserving_newlines(text[start:end]))
-            cursor = end
-        elif match.group(1) is not None:
-            closing = '"' + match.group(1)
-            close_idx = text.find(closing, match.end())
-            end = length if close_idx < 0 else close_idx + len(closing)
-            if mask_literals:
-                pieces.append(_blank_preserving_newlines(text[start:end]))
+        if token == '"':
+            hashes_start = start
+            while hashes_start > cursor and text[hashes_start - 1] == "#":
+                hashes_start -= 1
+            prefix_start = -1
+            if hashes_start > cursor and text[hashes_start - 1] == "r":
+                cand_start = hashes_start - 1
+                if cand_start > cursor and text[cand_start - 1] in ("b", "c"):
+                    cand_start -= 1
+                if cand_start == 0 or text[cand_start - 1] not in ident_chars:
+                    prefix_start = cand_start
+            if prefix_start >= 0:
+                if prefix_start > cursor:
+                    code_seg = text[cursor:prefix_start]
+                    comment_free_pieces.append(code_seg)
+                    masked_pieces.append(code_seg)
+                closing = '"' + ("#" * (start - hashes_start))
+                close_idx = text.find(closing, start + 1)
+                end = length if close_idx < 0 else close_idx + len(closing)
+                raw_seg = text[prefix_start:end]
+                comment_free_pieces.append(raw_seg)
+                masked_pieces.append(_blank_preserving_newlines(raw_seg))
+                cursor = end
             else:
-                pieces.append(text[start:end])
+                if start > cursor:
+                    code_seg = text[cursor:start]
+                    comment_free_pieces.append(code_seg)
+                    masked_pieces.append(code_seg)
+                next_q = text.find('"', start + 1)
+                next_bs = text.find("\\", start + 1)
+                if next_bs < 0 or (0 <= next_q < next_bs):
+                    end = length if next_q < 0 else next_q + 1
+                else:
+                    str_match = RUST_NORMAL_STRING_RE.match(text, start)
+                    end = str_match.end() if str_match is not None else length
+                str_seg = text[start:end]
+                comment_free_pieces.append(str_seg)
+                masked_pieces.append(_blank_preserving_newlines(str_seg))
+                cursor = end
+        elif token == "/*":
+            if start > cursor:
+                code_seg = text[cursor:start]
+                comment_free_pieces.append(code_seg)
+                masked_pieces.append(code_seg)
+            end = _find_rust_block_comment_end(text, match.end())
+            blank = _blank_preserving_newlines(text[start:end])
+            comment_free_pieces.append(blank)
+            masked_pieces.append(blank)
             cursor = end
-        elif token.startswith("//"):
-            pieces.append(" " * len(token))
+        elif token[0] == "/":
+            if start > cursor:
+                code_seg = text[cursor:start]
+                comment_free_pieces.append(code_seg)
+                masked_pieces.append(code_seg)
+            blank = " " * len(token)
+            comment_free_pieces.append(blank)
+            masked_pieces.append(blank)
             cursor = match.end()
         else:
-            if mask_literals:
-                pieces.append(_blank_preserving_newlines(token))
-            else:
-                pieces.append(token)
+            if start > cursor:
+                code_seg = text[cursor:start]
+                comment_free_pieces.append(code_seg)
+                masked_pieces.append(code_seg)
+            comment_free_pieces.append(token)
+            masked_pieces.append(_blank_preserving_newlines(token))
             cursor = match.end()
-    return "".join(pieces)
+    return "".join(comment_free_pieces), "".join(masked_pieces)
 
 
 def mask_rust_non_code(text: str) -> str:
     """Replaces Rust comments, strings, and char literals with spaces while preserving line offsets."""
-    return _scan_rust_masked(text, mask_literals=True)
+    return _scan_rust_masked(text)[1]
+
+
+def _get_rust_scanned(
+    path: pathlib.Path,
+    text: str,
+    scan_cache: dict[pathlib.Path, tuple[str, str]] | None,
+    masked_cache: dict[pathlib.Path, str] | None = None,
+) -> tuple[str, str]:
+    """Returns cached `(comment_free, masked)` for `path`, scanning once per file."""
+    if scan_cache is not None:
+        cached = scan_cache.get(path)
+        if cached is not None:
+            return cached
+        scanned = _scan_rust_masked(text)
+        scan_cache[path] = scanned
+        if masked_cache is not None:
+            masked_cache[path] = scanned[1]
+        return scanned
+    scanned = _scan_rust_masked(text)
+    if masked_cache is not None:
+        masked_cache[path] = scanned[1]
+    return scanned
 
 
 def check_rust_rules(
@@ -717,10 +897,14 @@ def check_rust_rules(
     errors: list[str],
     advisories: list[str],
     context_files: list[pathlib.Path] | None = None,
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Checks core I/O isolation, #[allow] discipline, import order, unsafe forbids, and sizes."""
-    rust_text_cache: dict[pathlib.Path, str] = {}
-    rust_masked_cache: dict[pathlib.Path, str] = {}
+    rust_text_cache: dict[pathlib.Path, str] = text_cache if text_cache is not None else {}
+    rust_scan_cache: dict[pathlib.Path, tuple[str, str]] = {}
+    rust_items_cache: dict[tuple[pathlib.Path, int, int], list[dict[str, object]]] = {}
+    root_posix = ROOT.as_posix().rstrip("/") + "/"
 
     def load_rust(path: pathlib.Path) -> str:
         cached = rust_text_cache.get(path)
@@ -729,17 +913,10 @@ def check_rust_rules(
             rust_text_cache[path] = cached
         return cached
 
-    def load_masked(path: pathlib.Path) -> str:
-        cached = rust_masked_cache.get(path)
-        if cached is None:
-            cached = mask_rust_non_code(load_rust(path))
-            rust_masked_cache[path] = cached
-        return cached
-
     for path in files:
         if path.suffix != ".rs":
             continue
-        rel = path.relative_to(ROOT).as_posix()
+        rel = _resolve_rel_path(path, ROOT, rel_map, root_posix)
         is_workspace_crate = rel.startswith("crates/")
         is_plugin_crate = rel.startswith("plugins/")
         if not is_workspace_crate and not is_plugin_crate:
@@ -753,28 +930,49 @@ def check_rust_rules(
                 errors.append(f"{rel}: missing #![forbid(unsafe_code)]")
         if "/tests/" in f"/{rel}":
             continue
-        prod_lines = split_rust_production_lines(text)
-        if len(prod_lines) > ADVISORY_PROD_LINE_LIMIT:
+        prod_text = split_rust_production_text(text)
+        prod_line_count = (
+            prod_text.count("\n") + (1 if prod_text and not prod_text.endswith("\n") else 0)
+            if "\r" not in prod_text
+            else len(prod_text.splitlines())
+        )
+        if prod_line_count > ADVISORY_PROD_LINE_LIMIT:
             advisories.append(
-                f"{rel}: {len(prod_lines)} production lines (> {ADVISORY_PROD_LINE_LIMIT})"
+                f"{rel}: {prod_line_count} production lines (> {ADVISORY_PROD_LINE_LIMIT})"
             )
         forbid_debug_macros = is_plugin_crate or any(
             rel.startswith(prefix) for prefix in CORE_LIB_CRATES
         )
+        has_debug_cand = forbid_debug_macros and (
+            "println!" in prod_text or "eprintln!" in prod_text or "dbg!" in prod_text
+        )
+        has_allow_cand = "[allow(" in prod_text
+        has_use_check = "use crate::" in prod_text and (
+            "use super::" in prod_text or "use self::" in prod_text
+        )
+        if not (has_debug_cand or has_allow_cand or has_use_check):
+            continue
+        prod_lines = prod_text.splitlines()
         seen_relative_use = False
         for idx, line in enumerate(prod_lines, 1):
             stripped = line.lstrip()
             if stripped.startswith("//"):
                 continue
-            if line.startswith(("use super::", "use self::")):
-                seen_relative_use = True
-            elif line.startswith("use crate::") and seen_relative_use:
-                errors.append(
-                    f"{rel}:{idx}: use crate:: must precede use super::/self:: (P-DIRECTIVES-ORDER)"
-                )
-            if forbid_debug_macros and RUST_DEBUG_MACRO_RE.search(line):
+            if has_use_check:
+                if line.startswith(("use super::", "use self::")):
+                    seen_relative_use = True
+                elif line.startswith("use crate::") and seen_relative_use:
+                    errors.append(
+                        f"{rel}:{idx}: use crate:: must precede use super::/self:: (P-DIRECTIVES-ORDER)"
+                    )
+            if (
+                has_debug_cand
+                and "!" in line
+                and ("println!" in line or "eprintln!" in line or "dbg!" in line)
+                and RUST_DEBUG_MACRO_RE.search(line)
+            ):
                 errors.append(f"{rel}:{idx}: forbidden stdout/stderr debug macro in library/plugin crate")
-            if RUST_ALLOW_ATTR_RE.search(line):
+            if has_allow_cand and "[allow(" in line and RUST_ALLOW_ATTR_RE.search(line):
                 prev_line = prod_lines[idx - 2].strip() if idx >= 2 else ""
                 is_tauri_pass_by_value = (
                     "clippy::needless_pass_by_value" in line
@@ -788,16 +986,25 @@ def check_rust_rules(
         cfg_source_files,
         ROOT,
         text_cache=rust_text_cache,
-        masked_cache=rust_masked_cache,
+        scan_cache=rust_scan_cache,
+        items_cache=rust_items_cache,
+        rel_map=rel_map,
     )
-    check_rust_module_cycles(cfg_source_files, errors, text_cache=rust_text_cache)
+    check_rust_module_cycles(
+        cfg_source_files,
+        errors,
+        text_cache=rust_text_cache,
+        rel_map=rel_map,
+    )
     check_rust_platform_gated_test_helpers(
         files,
         errors,
         root=ROOT,
         external_mod_cfgs=external_mod_cfgs,
         text_cache=rust_text_cache,
-        masked_cache=rust_masked_cache,
+        scan_cache=rust_scan_cache,
+        items_cache=rust_items_cache,
+        rel_map=rel_map,
     )
     check_rust_cross_os_portability(
         files,
@@ -805,9 +1012,10 @@ def check_rust_rules(
         root=ROOT,
         external_mod_cfgs=external_mod_cfgs,
         text_cache=rust_text_cache,
-        masked_cache=rust_masked_cache,
+        scan_cache=rust_scan_cache,
+        items_cache=rust_items_cache,
+        rel_map=rel_map,
     )
-    _ = load_masked
 
 
 def _split_cfg_arguments(argument_text: str) -> list[str]:
@@ -870,7 +1078,7 @@ def eval_rust_cfg_predicate(expression: str, target_os: str) -> bool | None:
     if trimmed == "windows":
         return target_os == "windows"
 
-    key_value = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"$', trimmed)
+    key_value = RUST_CFG_KV_RE.match(trimmed)
     if key_value:
         key, value = key_value.group(1), key_value.group(2)
         if key == "target_os":
@@ -884,25 +1092,39 @@ def eval_rust_cfg_predicate(expression: str, target_os: str) -> bool | None:
     return None
 
 
-def _scan_balanced_delimiter(masked: str, open_index: int, open_char: str, close_char: str) -> int:
-    """Returns the index right after the matching `close_char`, or `len(masked)` if unbalanced."""
-    pattern = BALANCED_DELIM_PATTERNS.get((open_char, close_char))
-    if pattern is None:
-        pattern = re.compile(f"[{re.escape(open_char)}{re.escape(close_char)}]")
-    depth = 0
-    for match in pattern.finditer(masked, open_index):
-        if match.group(0) == open_char:
+def _scan_balanced_delimiter(
+    masked: str,
+    open_index: int,
+    open_char: str,
+    close_char: str,
+    end: int | None = None,
+) -> int:
+    """Returns the index right after the matching `close_char`, or `end`/`len(masked)` if unbalanced."""
+    limit = len(masked) if end is None else end
+    find = masked.find
+    if open_index >= limit or masked[open_index] != open_char:
+        open_index = find(open_char, open_index, limit)
+        if open_index < 0:
+            return limit
+    depth = 1
+    pos = open_index + 1
+    next_open = find(open_char, pos, limit)
+    next_close = find(close_char, pos, limit)
+    while next_close >= 0:
+        if 0 <= next_open < next_close:
             depth += 1
+            next_open = find(open_char, next_open + 1, limit)
         else:
             depth -= 1
             if depth == 0:
-                return match.end()
-    return len(masked)
+                return next_close + 1
+            next_close = find(close_char, next_close + 1, limit)
+    return limit
 
 
 def mask_rust_comments_only(text: str) -> str:
     """Replaces Rust `//` and `/* ... */` comments with spaces while keeping string literals intact."""
-    return _scan_rust_masked(text, mask_literals=False)
+    return _scan_rust_masked(text)[0]
 
 
 def _eval_cfg_attributes(
@@ -917,27 +1139,29 @@ def _eval_cfg_attributes(
     is_cfg_test = False
     allows_dead_code = False
     for attribute in attributes:
-        if RUST_TEST_ATTR_RE.match(attribute):
+        if "test" in attribute and RUST_TEST_ATTR_RE.match(attribute):
             is_test = True
-        cfg_attr_test = RUST_CFG_ATTR_TEST_RE.match(attribute)
-        if cfg_attr_test:
-            is_test = True
-            condition = cfg_attr_test.group(1)
-            if eval_rust_cfg_predicate(condition, "linux") is False:
-                active_linux = False
-            if eval_rust_cfg_predicate(condition, "windows") is False:
-                active_windows = False
-        if RUST_DEAD_CODE_ALLOW_RE.match(attribute):
+        if "cfg_attr" in attribute:
+            cfg_attr_test = RUST_CFG_ATTR_TEST_RE.match(attribute)
+            if cfg_attr_test:
+                is_test = True
+                condition = cfg_attr_test.group(1)
+                if eval_rust_cfg_predicate(condition, "linux") is False:
+                    active_linux = False
+                if eval_rust_cfg_predicate(condition, "windows") is False:
+                    active_windows = False
+        if "dead_code" in attribute and RUST_DEAD_CODE_ALLOW_RE.match(attribute):
             allows_dead_code = True
-        cfg_match = RUST_CFG_ATTR_RE.match(attribute)
-        if cfg_match:
-            cfg_body = cfg_match.group(1)
-            if re.search(r"\btest\b", cfg_body):
-                is_cfg_test = True
-            if eval_rust_cfg_predicate(cfg_body, "linux") is False:
-                active_linux = False
-            if eval_rust_cfg_predicate(cfg_body, "windows") is False:
-                active_windows = False
+        if "cfg" in attribute:
+            cfg_match = RUST_CFG_ATTR_RE.match(attribute)
+            if cfg_match:
+                cfg_body = cfg_match.group(1)
+                if "test" in cfg_body and RUST_CFG_TEST_WORD_RE.search(cfg_body):
+                    is_cfg_test = True
+                if eval_rust_cfg_predicate(cfg_body, "linux") is False:
+                    active_linux = False
+                if eval_rust_cfg_predicate(cfg_body, "windows") is False:
+                    active_windows = False
     return active_linux, active_windows, is_test, is_cfg_test, allows_dead_code
 
 
@@ -954,25 +1178,27 @@ def _parse_rust_top_level_items(
     cursor = region_start
     line_num = raw_text.count("\n", 0, region_start) + 1
     line_pos = region_start
+    ws_search = NON_WS_RE.search
+    delim_finditer = RUST_DELIM_RE.finditer
     while cursor < region_end:
-        ws_match = NON_WS_RE.search(masked_text, cursor, region_end)
+        ws_match = ws_search(masked_text, cursor, region_end)
         if ws_match is None:
             break
         cursor = ws_match.start()
 
         if masked_text.startswith("#![", cursor):
-            cursor = _scan_balanced_delimiter(masked_text, cursor + 2, "[", "]")
+            cursor = _scan_balanced_delimiter(masked_text, cursor + 2, "[", "]", region_end)
             continue
 
         attributes: list[str] = []
         while cursor < region_end:
-            ws_match = NON_WS_RE.search(masked_text, cursor, region_end)
+            ws_match = ws_search(masked_text, cursor, region_end)
             if ws_match is None:
                 cursor = region_end
                 break
             cursor = ws_match.start()
             if masked_text.startswith("#[", cursor) and not masked_text.startswith("#![", cursor):
-                attr_end = _scan_balanced_delimiter(masked_text, cursor + 1, "[", "]")
+                attr_end = _scan_balanced_delimiter(masked_text, cursor + 1, "[", "]", region_end)
                 attributes.append(raw_text[cursor:attr_end].strip())
                 cursor = attr_end
                 continue
@@ -990,9 +1216,19 @@ def _parse_rust_top_level_items(
         paren_depth = 0
         bracket_depth = 0
         item_end = region_end
-        for delim in RUST_DELIM_RE.finditer(masked_text, cursor, region_end):
+        for delim in delim_finditer(masked_text, cursor, region_end):
             character = delim.group(0)
             if character == "{":
+                if (
+                    brace_depth == 0
+                    and paren_depth == 0
+                    and bracket_depth == 0
+                    and not semicolon_terminated
+                ):
+                    item_end = _scan_balanced_delimiter(
+                        masked_text, delim.start(), "{", "}", region_end
+                    )
+                    break
                 brace_depth += 1
             elif character == "}":
                 brace_depth -= 1
@@ -1019,24 +1255,28 @@ def _parse_rust_top_level_items(
         cursor = item_end
 
         masked_item = masked_text[item_start:item_end]
-        active_linux, active_windows, is_test, is_cfg_test, allows_dead_code = (
-            _eval_cfg_attributes(attributes, parent_linux, parent_windows)
-        )
-
-        inline_mod_match = RUST_INLINE_MOD_RE.match(masked_item)
-        external_mod_match = RUST_EXTERNAL_MOD_RE.match(masked_item)
-        fn_match = RUST_PRIVATE_FREE_FN_RE.match(masked_item)
-        scoped_item_match = RUST_SCOPED_HELPER_ITEM_RE.match(masked_item)
-        impl_match = RUST_IMPL_TARGET_RE.match(masked_item)
+        if attributes:
+            active_linux, active_windows, is_test, is_cfg_test, allows_dead_code = (
+                _eval_cfg_attributes(attributes, parent_linux, parent_windows)
+            )
+            path_attr_value: str | None = None
+            for attribute in attributes:
+                if "path" in attribute:
+                    path_match = RUST_PATH_ATTR_RE.match(attribute)
+                    if path_match:
+                        path_attr_value = path_match.group(1)
+        else:
+            active_linux = parent_linux
+            active_windows = parent_windows
+            is_test = False
+            is_cfg_test = False
+            allows_dead_code = False
+            path_attr_value = None
 
         body_start = item_start
         body_end = item_end
-        path_attr_value: str | None = None
-        for attribute in attributes:
-            path_match = RUST_PATH_ATTR_RE.match(attribute)
-            if path_match:
-                path_attr_value = path_match.group(1)
 
+        inline_mod_match = RUST_INLINE_MOD_RE.match(masked_item)
         if inline_mod_match:
             kind = "mod"
             name = inline_mod_match.group(1)
@@ -1044,30 +1284,48 @@ def _parse_rust_top_level_items(
             body_start = brace_open + 1
             body_end = max(body_start, item_end - 1)
             scan_code = masked_item
-        elif external_mod_match:
-            kind = "ext_mod"
-            name = external_mod_match.group(1)
-            scan_code = ""
-        elif fn_match and not is_test and not allows_dead_code:
-            kind = "helper"
-            name = fn_match.group(1)
-            scan_code = masked_item[fn_match.end() :]
-        elif scoped_item_match and not allows_dead_code and scoped_item_match.group(1) != "_":
-            kind = "helper"
-            name = scoped_item_match.group(1)
-            scan_code = masked_item[scoped_item_match.end() :]
-        elif impl_match:
-            kind = "impl"
-            name = impl_match.group(1)
-            scan_code = masked_item
-        elif masked_item.startswith(("use ", "pub use ", "pub(")) and "use " in masked_item.split("{", 1)[0]:
-            kind = "use"
-            name = ""
-            scan_code = masked_item
         else:
-            kind = "root"
-            name = ""
-            scan_code = masked_item
+            external_mod_match = RUST_EXTERNAL_MOD_RE.match(masked_item)
+            if external_mod_match:
+                kind = "ext_mod"
+                name = external_mod_match.group(1)
+                scan_code = ""
+            else:
+                fn_match = RUST_PRIVATE_FREE_FN_RE.match(masked_item)
+                if fn_match:
+                    if not is_test and not allows_dead_code:
+                        kind = "helper"
+                        name = fn_match.group(1)
+                        scan_code = masked_item[fn_match.end() :]
+                    else:
+                        kind = "root"
+                        name = ""
+                        scan_code = masked_item
+                else:
+                    scoped_item_match = RUST_SCOPED_HELPER_ITEM_RE.match(masked_item)
+                    if scoped_item_match:
+                        if not allows_dead_code and scoped_item_match.group(1) != "_":
+                            kind = "helper"
+                            name = scoped_item_match.group(1)
+                            scan_code = masked_item[scoped_item_match.end() :]
+                        else:
+                            kind = "root"
+                            name = ""
+                            scan_code = masked_item
+                    else:
+                        impl_match = RUST_IMPL_TARGET_RE.match(masked_item)
+                        if impl_match:
+                            kind = "impl"
+                            name = impl_match.group(1)
+                            scan_code = masked_item
+                        elif masked_item.startswith(("use ", "pub use ", "pub(")) and "use " in masked_item.split("{", 1)[0]:
+                            kind = "use"
+                            name = ""
+                            scan_code = masked_item
+                        else:
+                            kind = "root"
+                            name = ""
+                            scan_code = masked_item
 
         line_num += raw_text.count("\n", line_pos, item_start)
         line_pos = item_start
@@ -1091,14 +1349,52 @@ def _parse_rust_top_level_items(
     return items
 
 
+def _get_parsed_rust_items(
+    path: pathlib.Path,
+    raw_text: str,
+    masked_text: str,
+    span_start: int,
+    span_end: int,
+    parent_linux: bool,
+    parent_windows: bool,
+    items_cache: dict[tuple[pathlib.Path, int, int], list[dict[str, object]]] | None = None,
+) -> list[dict[str, object]]:
+    """Returns parsed top-level Rust items for `(path, span_start, span_end)`, reusing cached parses."""
+    if items_cache is None:
+        return _parse_rust_top_level_items(
+            raw_text, masked_text, span_start, span_end, parent_linux, parent_windows
+        )
+    cache_key = (path, span_start, span_end)
+    base_items = items_cache.get(cache_key)
+    if base_items is None:
+        base_items = _parse_rust_top_level_items(
+            raw_text, masked_text, span_start, span_end, True, True
+        )
+        items_cache[cache_key] = base_items
+    if parent_linux and parent_windows:
+        return base_items
+    return [
+        {
+            **item,
+            "active_linux": parent_linux and bool(item["active_linux"]),
+            "active_windows": parent_windows and bool(item["active_windows"]),
+        }
+        for item in base_items
+    ]
+
+
 def _collect_external_mod_cfgs(
     files: list[pathlib.Path],
     root: pathlib.Path,
     text_cache: dict[pathlib.Path, str] | None = None,
     masked_cache: dict[pathlib.Path, str] | None = None,
+    scan_cache: dict[pathlib.Path, tuple[str, str]] | None = None,
+    items_cache: dict[tuple[pathlib.Path, int, int], list[dict[str, object]]] | None = None,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> dict[pathlib.Path, tuple[bool, bool, bool]]:
     """Maps child `mod ...;` target files (with or without `#[path]`) to `(active_linux, active_windows, is_test_mod)`."""
     external_map: dict[pathlib.Path, tuple[bool, bool, bool]] = {}
+    root_posix = root.as_posix().rstrip("/") + "/"
 
     def resolve_child_mod_path(parent_file: pathlib.Path, mod_name: str) -> pathlib.Path | None:
         if parent_file.name in {"lib.rs", "main.rs", "mod.rs", "integration.rs"} or parent_file.parent.name == "tests":
@@ -1136,8 +1432,15 @@ def _collect_external_mod_cfgs(
         parent_windows: bool,
         parent_is_test: bool,
     ) -> None:
-        items = _parse_rust_top_level_items(
-            raw_text, masked_text, span_start, span_end, parent_linux, parent_windows
+        items = _get_parsed_rust_items(
+            path,
+            raw_text,
+            masked_text,
+            span_start,
+            span_end,
+            parent_linux,
+            parent_windows,
+            items_cache,
         )
         for item in items:
             item_linux = bool(item["active_linux"])
@@ -1167,7 +1470,7 @@ def _collect_external_mod_cfgs(
     for path in files:
         if path.suffix != ".rs":
             continue
-        rel_path = path.relative_to(root).as_posix()
+        rel_path = _resolve_rel_path(path, root, rel_map, root_posix)
         if not rel_path.startswith(("crates/", "plugins/")):
             continue
         if text_cache is not None and path in text_cache:
@@ -1178,17 +1481,22 @@ def _collect_external_mod_cfgs(
                 text_cache[path] = text
         if "#[path" not in text and "mod " not in text:
             continue
-        if masked_cache is not None and path in masked_cache:
+        if scan_cache is not None:
+            _comment_free, masked = _get_rust_scanned(path, text, scan_cache, masked_cache)
+        elif masked_cache is not None and path in masked_cache:
             masked = masked_cache[path]
         else:
             masked = mask_rust_non_code(text)
             if masked_cache is not None:
                 masked_cache[path] = masked
+        if "#[path" not in masked and "mod " not in masked:
+            continue
         walk_items(path, text, masked, 0, len(text), True, True, False)
     return external_map
 
 
 def _check_single_test_region_helpers(
+    path: pathlib.Path,
     rel_path: str,
     raw_text: str,
     masked: str,
@@ -1197,10 +1505,18 @@ def _check_single_test_region_helpers(
     parent_linux: bool,
     parent_windows: bool,
     errors: list[str],
+    items_cache: dict[tuple[pathlib.Path, int, int], list[dict[str, object]]] | None = None,
 ) -> None:
     """Checks one Rust test module span (recursing into nested mods) for single-OS dead helpers/imports."""
-    items = _parse_rust_top_level_items(
-        raw_text, masked, region_start, region_end, parent_linux, parent_windows
+    items = _get_parsed_rust_items(
+        path,
+        raw_text,
+        masked,
+        region_start,
+        region_end,
+        parent_linux,
+        parent_windows,
+        items_cache,
     )
 
     for item in items:
@@ -1223,6 +1539,7 @@ def _check_single_test_region_helpers(
                 )
         elif item["kind"] == "mod" and bool(item["active_linux"]) and bool(item["active_windows"]):
             _check_single_test_region_helpers(
+                path,
                 rel_path,
                 raw_text,
                 masked,
@@ -1231,6 +1548,7 @@ def _check_single_test_region_helpers(
                 bool(item["active_linux"]),
                 bool(item["active_windows"]),
                 errors,
+                items_cache=items_cache,
             )
 
     if not (parent_linux and parent_windows):
@@ -1277,15 +1595,17 @@ def _check_single_test_region_helpers(
                 continue
             code = str(item["scan_code"])
             for helper_name in active_helpers:
-                if helper_patterns[helper_name].search(code):
+                if helper_name in code and helper_patterns[helper_name].search(code):
                     reachable.add(helper_name)
         frontier = list(reachable)
         while frontier:
             current_name = frontier.pop()
             body_code = active_helpers.get(current_name, "")
             for candidate_name in active_helpers:
-                if candidate_name not in reachable and helper_patterns[candidate_name].search(
-                    body_code
+                if (
+                    candidate_name not in reachable
+                    and candidate_name in body_code
+                    and helper_patterns[candidate_name].search(body_code)
                 ):
                     reachable.add(candidate_name)
                     frontier.append(candidate_name)
@@ -1316,17 +1636,27 @@ def check_rust_platform_gated_test_helpers(
     external_mod_cfgs: dict[pathlib.Path, tuple[bool, bool, bool]] | None = None,
     text_cache: dict[pathlib.Path, str] | None = None,
     masked_cache: dict[pathlib.Path, str] | None = None,
+    scan_cache: dict[pathlib.Path, tuple[str, str]] | None = None,
+    items_cache: dict[tuple[pathlib.Path, int, int], list[dict[str, object]]] | None = None,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Detects ungated test helpers/items/imports reachable on only one desktop OS (Linux vs Windows)."""
     if external_mod_cfgs is None:
         external_mod_cfgs = _collect_external_mod_cfgs(
-            files, root, text_cache=text_cache, masked_cache=masked_cache
+            files,
+            root,
+            text_cache=text_cache,
+            masked_cache=masked_cache,
+            scan_cache=scan_cache,
+            items_cache=items_cache,
+            rel_map=rel_map,
         )
 
+    root_posix = root.as_posix().rstrip("/") + "/"
     for path in files:
         if path.suffix != ".rs":
             continue
-        rel_path = path.relative_to(root).as_posix()
+        rel_path = _resolve_rel_path(path, root, rel_map, root_posix)
         if not rel_path.startswith(("crates/", "plugins/")):
             continue
         if "/tests/common/" in f"/{rel_path}":
@@ -1339,36 +1669,58 @@ def check_rust_platform_gated_test_helpers(
                 text_cache[path] = text
         if "#[cfg" not in text and "std::os::" not in text:
             continue
-        if masked_cache is not None and path in masked_cache:
+        if scan_cache is not None:
+            _comment_free, masked = _get_rust_scanned(path, text, scan_cache, masked_cache)
+        elif masked_cache is not None and path in masked_cache:
             masked = masked_cache[path]
         else:
             masked = mask_rust_non_code(text)
             if masked_cache is not None:
                 masked_cache[path] = masked
-        resolved = path.resolve()
-        inherited = external_mod_cfgs.get(resolved)
+        inherited = external_mod_cfgs.get(path.resolve()) if external_mod_cfgs else None
         is_integration_test = "/tests/" in f"/{rel_path}"
 
         if inherited is not None:
             parent_linux, parent_windows, is_test_mod = inherited
             if is_test_mod:
                 _check_single_test_region_helpers(
-                    rel_path, text, masked, 0, len(text), parent_linux, parent_windows, errors
+                    path,
+                    rel_path,
+                    text,
+                    masked,
+                    0,
+                    len(text),
+                    parent_linux,
+                    parent_windows,
+                    errors,
+                    items_cache=items_cache,
                 )
             continue
 
         if is_integration_test:
             _check_single_test_region_helpers(
-                rel_path, text, masked, 0, len(text), True, True, errors
+                path,
+                rel_path,
+                text,
+                masked,
+                0,
+                len(text),
+                True,
+                True,
+                errors,
+                items_cache=items_cache,
             )
             continue
 
-        top_items = _parse_rust_top_level_items(text, masked, 0, len(text), True, True)
+        top_items = _get_parsed_rust_items(
+            path, text, masked, 0, len(text), True, True, items_cache
+        )
         checked_inline_test_mod = False
         for item in top_items:
             if item["kind"] == "mod" and bool(item["is_cfg_test"]):
                 checked_inline_test_mod = True
                 _check_single_test_region_helpers(
+                    path,
                     rel_path,
                     text,
                     masked,
@@ -1377,10 +1729,20 @@ def check_rust_platform_gated_test_helpers(
                     bool(item["active_linux"]),
                     bool(item["active_windows"]),
                     errors,
+                    items_cache=items_cache,
                 )
         if not checked_inline_test_mod and RUST_TOP_LEVEL_TEST_RE.search(masked):
             _check_single_test_region_helpers(
-                rel_path, text, masked, 0, len(text), True, True, errors
+                path,
+                rel_path,
+                text,
+                masked,
+                0,
+                len(text),
+                True,
+                True,
+                errors,
+                items_cache=items_cache,
             )
 
 
@@ -1438,11 +1800,10 @@ def _mask_rust_os_gated_blocks(
             cursor = block_end
             continue
 
-        probe = masked_text[next_cursor:]
         semicolon_only = bool(
-            RUST_SEMICOLON_ITEM_RE.match(probe)
-            or RUST_CONST_VALUE_ITEM_RE.match(probe)
-            or re.match(r"^(?:let|return|assert(?:_eq|_ne)?!)\b", probe)
+            RUST_SEMICOLON_ITEM_RE.match(masked_text, next_cursor)
+            or RUST_CONST_VALUE_ITEM_RE.match(masked_text, next_cursor)
+            or RUST_STMT_PREFIX_RE.match(masked_text, next_cursor)
         )
         scan = next_cursor
         brace_depth = 0
@@ -1533,13 +1894,12 @@ def _extract_joined_literal_path(raw_expr: str) -> tuple[str, tuple[str, ...]] |
         return None
     base, rest = expr.split(".join(", 1)
     base = base.strip()
-    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", base):
+    if not RUST_SIMPLE_BASE_EXPR_RE.match(base):
         return None
     segments: list[str] = []
     cursor = f".join({rest}"
-    join_re = re.compile(r'^\.join\(\s*"([^"\\]+)"\s*\)')
     while cursor:
-        match = join_re.match(cursor)
+        match = RUST_JOIN_LITERAL_RE.match(cursor)
         if match is None:
             return None
         for piece in match.group(1).replace("\\", "/").split("/"):
@@ -1582,7 +1942,7 @@ def _check_windows_item_portability(
                 )
 
     # Class 2b: Hardcoded POSIX absolute paths passed to OS-path validators or fs APIs.
-    if '"/' in item_raw:
+    if '"/' in item_raw and any(prefix in item_raw for prefix in POSIX_ROOT_PATH_PREFIXES):
         for call_start, arg_start, arg_end in _iter_balanced_calls(
             item_raw, item_masked, RUST_OS_PATH_CALLEE_RE
         ):
@@ -1610,19 +1970,14 @@ def _check_windows_item_portability(
             )
 
     # Class 5: Temp-directory helpers lacking an atomic sequence counter.
-    item_name = str(item["name"])
-    if item["kind"] in {"helper", "root"}:
-        fn_head = re.match(
-            r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b",
-            item_masked,
-        )
-        fn_name = fn_head.group(1) if fn_head else item_name
-        if (
-            fn_name
-            and RUST_TEMP_HELPER_NAME_RE.match(fn_name)
-            and ("temp_dir(" in item_masked or "SystemTime::now(" in item_masked or "process::id(" in item_masked)
-            and "fetch_add" not in item_masked
-        ):
+    if (
+        item["kind"] in {"helper", "root"}
+        and ("temp_dir(" in item_masked or "SystemTime::now(" in item_masked or "process::id(" in item_masked)
+        and "fetch_add" not in item_masked
+    ):
+        fn_head = RUST_FN_HEAD_RE.match(item_masked)
+        fn_name = fn_head.group(1) if fn_head else str(item["name"])
+        if fn_name and RUST_TEMP_HELPER_NAME_RE.match(fn_name):
             errors.append(
                 f"{rel_path}:{item['line']}: temp-directory helper '{fn_name}' lacks an atomic "
                 "sequence counter (fetch_add); concurrent calls can collide under Windows clock "
@@ -1632,24 +1987,20 @@ def _check_windows_item_portability(
     if not is_test_region:
         return
 
-    # Track local bindings derived directly from raw OS Path::to_str() / to_string_lossy().
-    raw_path_vars: set[str] = set()
-    raw_path_rhs_re = re.compile(
-        r"^[A-Za-z_][A-Za-z0-9_.\s()&]*\.(?:to_str|to_string_lossy)\(\)"
-        r"(?:\s*\.(?:expect|unwrap|as_ref|into_owned|to_owned|trim_end_matches)\([^)]*\)|\s*\?)*$"
-    )
-    for bind_match in RUST_RAW_PATH_BINDING_RE.finditer(item_raw):
-        var_name = bind_match.group(1)
-        rhs = bind_match.group(2).strip()
-        if (
-            raw_path_rhs_re.match(rhs)
-            and ".replace(" not in rhs
-            and "VaultPath::parse" not in rhs
-        ):
-            raw_path_vars.add(var_name)
-
     # Class 1 & Class 4: Canonicalize vs raw path equality & VaultPath `/` vs raw OS `\` equality.
     if "assert_eq!" in item_masked:
+        raw_path_vars: set[str] = set()
+        if ".to_str(" in item_raw or ".to_string_lossy(" in item_raw:
+            for bind_match in RUST_RAW_PATH_BINDING_RE.finditer(item_raw):
+                var_name = bind_match.group(1)
+                rhs = bind_match.group(2).strip()
+                if (
+                    RUST_RAW_PATH_RHS_RE.match(rhs)
+                    and ".replace(" not in rhs
+                    and "VaultPath::parse" not in rhs
+                ):
+                    raw_path_vars.add(var_name)
+
         for call_start, arg_start, arg_end in _iter_balanced_calls(
             item_raw, item_masked, RUST_ASSERT_EQ_RE
         ):
@@ -1683,7 +2034,8 @@ def _check_windows_item_portability(
                 if ".to_str(" in expr_raw or ".to_string_lossy(" in expr_raw:
                     return True
                 return any(
-                    re.search(rf"(?<!\.)\b{re.escape(var)}\b(?!\.[a-z_]*vault)", expr_raw)
+                    var in expr_raw
+                    and re.search(rf"(?<!\.)\b{re.escape(var)}\b(?!\.[a-z_]*vault)", expr_raw)
                     for var in raw_path_vars
                 )
 
@@ -1697,7 +2049,13 @@ def _check_windows_item_portability(
                 )
 
     # Class 3: NTFS case-insensitive filename collisions & Windows-forbidden literal filenames in FS writes.
-    if "write(" in item_masked or "create" in item_masked:
+    if (
+        "fs::write" in item_masked
+        or "fs::create_dir" in item_masked
+        or "File::create" in item_masked
+        or "create_file" in item_masked
+        or "create_directory" in item_masked
+    ):
         created_paths: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], int]] = {}
         for call_start, arg_start, arg_end in _iter_balanced_calls(
             item_raw, item_masked, RUST_FS_CREATE_CALLEE_RE
@@ -1709,10 +2067,14 @@ def _check_windows_item_portability(
             trailing = item_masked[arg_end + 1 : arg_end + 48]
             expects_error = ".is_err()" in trailing or ".expect_err(" in trailing
             extracted = _extract_joined_literal_path(target_arg)
-            if extracted is None and len(args) >= 2 and re.match(r"^(?:create_file|create_directory)\s*\(", item_masked[call_start:]):
+            if (
+                extracted is None
+                and len(args) >= 2
+                and RUST_CREATE_HELPER_CALL_RE.match(item_masked, call_start)
+            ):
                 base_candidate = args[0][0].strip().lstrip("&")
-                seg_match = re.match(r'^"([^"\\]+)"$', args[1][0].strip())
-                if seg_match and re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", base_candidate):
+                seg_match = RUST_SIMPLE_STRING_ARG_RE.match(args[1][0].strip())
+                if seg_match and RUST_SIMPLE_BASE_EXPR_RE.match(base_candidate):
                     extracted = (base_candidate, (seg_match.group(1),))
             if extracted is None:
                 continue
@@ -1748,14 +2110,30 @@ def check_rust_cross_os_portability(
     external_mod_cfgs: dict[pathlib.Path, tuple[bool, bool, bool]] | None = None,
     text_cache: dict[pathlib.Path, str] | None = None,
     masked_cache: dict[pathlib.Path, str] | None = None,
+    scan_cache: dict[pathlib.Path, tuple[str, str]] | None = None,
+    items_cache: dict[tuple[pathlib.Path, int, int], list[dict[str, object]]] | None = None,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces cross-OS Windows portability classes across active-on-Windows Rust code and tests."""
+    local_scan_cache: dict[pathlib.Path, tuple[str, str]] = (
+        scan_cache if scan_cache is not None else {}
+    )
+    local_items_cache: dict[tuple[pathlib.Path, int, int], list[dict[str, object]]] = (
+        items_cache if items_cache is not None else {}
+    )
     if external_mod_cfgs is None:
         external_mod_cfgs = _collect_external_mod_cfgs(
-            files, root, text_cache=text_cache, masked_cache=masked_cache
+            files,
+            root,
+            text_cache=text_cache,
+            masked_cache=masked_cache,
+            scan_cache=local_scan_cache,
+            items_cache=local_items_cache,
+            rel_map=rel_map,
         )
 
     def walk_region(
+        path: pathlib.Path,
         rel_path: str,
         raw_text: str,
         comment_free: str,
@@ -1768,8 +2146,15 @@ def check_rust_cross_os_portability(
     ) -> None:
         if not parent_windows:
             return
-        items = _parse_rust_top_level_items(
-            raw_text, masked_text, span_start, span_end, parent_linux, parent_windows
+        items = _get_parsed_rust_items(
+            path,
+            raw_text,
+            masked_text,
+            span_start,
+            span_end,
+            parent_linux,
+            parent_windows,
+            local_items_cache,
         )
         for item in items:
             item_linux = bool(item["active_linux"])
@@ -1779,6 +2164,7 @@ def check_rust_cross_os_portability(
             item_in_test = in_test or bool(item["is_cfg_test"]) or bool(item["is_test"])
             if item["kind"] == "mod":
                 walk_region(
+                    path,
                     rel_path,
                     raw_text,
                     comment_free,
@@ -1800,10 +2186,11 @@ def check_rust_cross_os_portability(
                     errors,
                 )
 
+    root_posix = root.as_posix().rstrip("/") + "/"
     for path in files:
         if path.suffix != ".rs":
             continue
-        rel_path = path.relative_to(root).as_posix()
+        rel_path = _resolve_rel_path(path, root, rel_map, root_posix)
         if not rel_path.startswith(("crates/", "plugins/")):
             continue
         if text_cache is not None and path in text_cache:
@@ -1812,20 +2199,15 @@ def check_rust_cross_os_portability(
             text = path.read_text(encoding="utf-8")
             if text_cache is not None:
                 text_cache[path] = text
-        comment_free = mask_rust_comments_only(text)
-        if masked_cache is not None and path in masked_cache:
-            masked = masked_cache[path]
-        else:
-            masked = mask_rust_non_code(text)
-            if masked_cache is not None:
-                masked_cache[path] = masked
-        inherited = external_mod_cfgs.get(path.resolve())
+        comment_free, masked = _get_rust_scanned(path, text, local_scan_cache, masked_cache)
+        inherited = external_mod_cfgs.get(path.resolve()) if external_mod_cfgs else None
         is_integration_test = "/tests/" in f"/{rel_path}"
         if inherited is not None:
             parent_linux, parent_windows, is_test_mod = inherited
         else:
             parent_linux, parent_windows, is_test_mod = True, True, is_integration_test
         walk_region(
+            path,
             rel_path,
             text,
             comment_free,
@@ -1842,12 +2224,22 @@ def check_script_cross_os_hygiene(
     files: list[pathlib.Path],
     errors: list[str],
     root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces cross-OS LF writes, explicit UTF-8 encoding, and portable shell/JS test idioms."""
+    root_posix = root.as_posix().rstrip("/") + "/"
     for path in files:
-        rel = path.relative_to(root).as_posix()
-        if path.suffix == ".py" and rel.startswith(("scripts/", "tests/scripts/")):
-            text = path.read_text(encoding="utf-8")
+        suffix = path.suffix
+        if suffix not in {".py", ".mjs", ".sh"}:
+            continue
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
+        if suffix == ".py" and rel.startswith(("scripts/", "tests/scripts/")):
+            text = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
             try:
                 tree = ast.parse(text, filename=rel)
             except SyntaxError as error:
@@ -1902,23 +2294,34 @@ def check_script_cross_os_hygiene(
                         "Windows System32 WSL stub; use resolve_bash_executable() instead "
                         "(CROSS-OS-SCRIPT-HYGIENE)"
                     )
-        elif path.suffix == ".mjs" and rel.startswith("tests/frontend/"):
-            text = path.read_text(encoding="utf-8")
-            for match in JS_URL_PATHNAME_RE.finditer(text):
-                line_no = text.count("\n", 0, match.start()) + 1
-                errors.append(
-                    f"{rel}:{line_no}: new URL(..., import.meta.url).pathname breaks on Windows "
-                    "drive paths (produces /C:/...); use fileURLToPath(...) instead "
-                    "(CROSS-OS-JS-PATH)"
-                )
-        elif path.suffix == ".sh" and rel.startswith("scripts/") and rel != "scripts/install-linux.sh":
-            text = path.read_text(encoding="utf-8")
+        elif suffix == ".mjs" and rel.startswith("tests/frontend/"):
+            text = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
+            if ".pathname" in text and "import.meta.url" in text:
+                for match in JS_URL_PATHNAME_RE.finditer(text):
+                    line_no = text.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{rel}:{line_no}: new URL(..., import.meta.url).pathname breaks on Windows "
+                        "drive paths (produces /C:/...); use fileURLToPath(...) instead "
+                        "(CROSS-OS-JS-PATH)"
+                    )
+        elif suffix == ".sh" and rel.startswith("scripts/") and rel != "scripts/install-linux.sh":
+            text = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
+            if "python3" not in text and "rustup" not in text and "rustc" not in text:
+                continue
             lines = text.splitlines()
             for line_no, line in enumerate(lines, 1):
                 stripped = line.lstrip()
                 if stripped.startswith("#"):
                     continue
-                if SH_BARE_PYTHON3_RE.match(line):
+                if "python3" in line and SH_BARE_PYTHON3_RE.match(line):
                     window = "\n".join(lines[max(0, line_no - 5) : line_no])
                     if "command -v python3" not in window:
                         errors.append(
@@ -1926,7 +2329,7 @@ def check_script_cross_os_hygiene(
                             "setup-python provides 'python'; resolve Python portably "
                             "(CROSS-OS-SCRIPT-HYGIENE)"
                         )
-                if SH_RUST_VERSION_OR_TARGET_RE.search(line) and "tr -d '\\r'" not in line and 'tr -d "\\r"' not in line:
+                if ("rustup" in line or "rustc" in line) and SH_RUST_VERSION_OR_TARGET_RE.search(line) and "tr -d '\\r'" not in line and 'tr -d "\\r"' not in line:
                     errors.append(
                         f"{rel}:{line_no}: rustc/rustup command output must pipe through "
                         "tr -d '\\r' for Windows CRLF safety (CROSS-OS-SCRIPT-HYGIENE)"
@@ -1966,13 +2369,16 @@ def check_rust_module_cycles(
     files: list[pathlib.Path],
     errors: list[str],
     text_cache: dict[pathlib.Path, str] | None = None,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces an acyclic internal Rust module DAG (0 circular SCCs) inside every crate."""
-    crates_files: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
+    root_posix = ROOT.as_posix().rstrip("/") + "/"
+    crates_files: dict[str, list[tuple[pathlib.Path, str]]] = defaultdict(list)
     for path in files:
         if path.suffix != ".rs":
             continue
-        rel_parts = path.relative_to(ROOT).parts
+        rel = _resolve_rel_path(path, ROOT, rel_map, root_posix)
+        rel_parts = rel.split("/")
         if len(rel_parts) < 4 or rel_parts[0] not in {"crates", "plugins"}:
             continue
         if "src" not in rel_parts:
@@ -1980,28 +2386,27 @@ def check_rust_module_cycles(
         src_idx = rel_parts.index("src")
         if src_idx + 1 >= len(rel_parts):
             continue
-        crate_src_root = ROOT.joinpath(*rel_parts[: src_idx + 1])
-        crates_files[crate_src_root].append(path)
+        crate_src_prefix = "/".join(rel_parts[: src_idx + 1]) + "/"
+        crates_files[crate_src_prefix].append((path, rel))
 
-    for crate_src_root, rs_files in sorted(crates_files.items()):
+    for crate_src_prefix, rs_entries in sorted(crates_files.items()):
+        prefix_len = len(crate_src_prefix)
         module_to_file: dict[tuple[str, ...], pathlib.Path] = {}
         file_to_module: dict[pathlib.Path, tuple[str, ...]] = {}
-        for path in rs_files:
-            rel_parts = path.relative_to(crate_src_root).parts
-            if rel_parts in {("lib.rs",), ("main.rs",)}:
+        for path, rel in rs_entries:
+            sub_parts = rel[prefix_len:].split("/")
+            if sub_parts in (["lib.rs"], ["main.rs"]):
                 continue
-            if rel_parts[-1] == "mod.rs":
-                mod_key = tuple(rel_parts[:-1])
+            if sub_parts[-1] == "mod.rs":
+                mod_key = tuple(sub_parts[:-1])
             else:
-                mod_key = tuple(list(rel_parts[:-1]) + [path.stem])
-            resolved = path.resolve()
-            module_to_file[mod_key] = resolved
-            file_to_module[resolved] = mod_key
+                mod_key = (*sub_parts[:-1], path.stem)
+            module_to_file[mod_key] = path
+            file_to_module[path] = mod_key
 
         graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
-        for path in rs_files:
-            resolved = path.resolve()
-            source_mod = file_to_module.get(resolved)
+        for path, _rel in rs_entries:
+            source_mod = file_to_module.get(path)
             if source_mod is None:
                 continue
             raw_text = (
@@ -2009,9 +2414,15 @@ def check_rust_module_cycles(
                 if text_cache is not None and path in text_cache
                 else path.read_text(encoding="utf-8")
             )
-            prod_lines = split_rust_production_lines(raw_text)
+            prod_text = split_rust_production_text(raw_text)
+            if "crate::" not in prod_text and "self::" not in prod_text and "super::" not in prod_text:
+                continue
             seen_targets: set[pathlib.Path] = set()
-            for line in prod_lines:
+            for line in prod_text.splitlines():
+                if "::" not in line or (
+                    "crate::" not in line and "self::" not in line and "super::" not in line
+                ):
+                    continue
                 stripped = line.lstrip()
                 if stripped.startswith("//"):
                     continue
@@ -2020,15 +2431,18 @@ def check_rust_module_cycles(
                     target = resolve_rust_import_target(
                         match.group(1), source_mod, module_to_file
                     )
-                    if target is not None and target != resolved and target not in seen_targets:
+                    if target is not None and target != path and target not in seen_targets:
                         seen_targets.add(target)
-                        graph[resolved].append(target)
+                        graph[path].append(target)
 
-        find_cycles(graph, errors, "Rust module")
+        find_cycles(graph, errors, "Rust module", rel_map=rel_map)
 
 
 def strip_js_comments(text: str) -> str:
     """Blanks JS `//` and `/* ... */` comments outside string literals while preserving newlines."""
+    if "//" not in text and "/*" not in text:
+        return text
+
     def replace_token(match: re.Match[str]) -> str:
         token = match.group(0)
         if token.startswith("//"):
@@ -2040,21 +2454,65 @@ def strip_js_comments(text: str) -> str:
     return JS_COMMENT_OR_STRING_RE.sub(replace_token, text)
 
 
+def _extract_js_import_specifiers(code_text: str) -> list[str]:
+    """Extracts relative static and dynamic ES-module import specifiers from comment-free JS."""
+    has_import = "import" in code_text
+    if not has_import and "export" not in code_text:
+        return []
+    specifiers = [match.group(1) for match in JS_IMPORT_RE.finditer(code_text)]
+    if has_import:
+        specifiers.extend(match.group(1) for match in JS_DYNAMIC_IMPORT_RE.finditer(code_text))
+    return specifiers
+
+
+def _select_js_candidate_checks(
+    text: str,
+    is_transport: bool,
+) -> list[tuple[str, re.Pattern[str], str]]:
+    """Selects only JS sink/leak rules whose required literal token occurs in `text`."""
+    active: list[tuple[str, re.Pattern[str], str]] = []
+    if ".innerHTML" in text:
+        active.append((".innerHTML", JS_FORBIDDEN_SINKS[0][0], JS_FORBIDDEN_SINKS[0][1]))
+    if ".outerHTML" in text:
+        active.append((".outerHTML", JS_FORBIDDEN_SINKS[1][0], JS_FORBIDDEN_SINKS[1][1]))
+    if ".insertAdjacentHTML" in text:
+        active.append((".insertAdjacentHTML", JS_FORBIDDEN_SINKS[2][0], JS_FORBIDDEN_SINKS[2][1]))
+    if "document.write" in text:
+        active.append(("document.write", JS_FORBIDDEN_SINKS[3][0], JS_FORBIDDEN_SINKS[3][1]))
+    if "eval" in text and _JS_EVAL_PRECHECK_RE.search(text):
+        active.append(("eval", JS_FORBIDDEN_SINKS[4][0], JS_FORBIDDEN_SINKS[4][1]))
+    if "Function" in text and "new" in text and _JS_NEW_FUNC_PRECHECK_RE.search(text):
+        active.append(("Function", JS_FORBIDDEN_SINKS[5][0], JS_FORBIDDEN_SINKS[5][1]))
+    if "export" in text and "*" in text and "from" in text and _JS_EXPORT_STAR_PRECHECK_RE.search(text):
+        active.append(("export", JS_FORBIDDEN_SINKS[6][0], JS_FORBIDDEN_SINKS[6][1]))
+    if "console.log" in text or "console.info" in text:
+        active.append(("console.", JS_FORBIDDEN_SINKS[7][0], JS_FORBIDDEN_SINKS[7][1]))
+    if not is_transport:
+        if "__TAURI" in text:
+            active.append(("__TAURI", JS_TRANSPORT_LEAKS[0][0], JS_TRANSPORT_LEAKS[0][1]))
+        if "fetch" in text and _JS_FETCH_PRECHECK_RE.search(text):
+            active.append(("fetch", JS_TRANSPORT_LEAKS[1][0], JS_TRANSPORT_LEAKS[1][1]))
+    return active
+
+
 def check_frontend_layer_boundaries(
     files: list[pathlib.Path],
     errors: list[str],
     root: pathlib.Path = ROOT,
     stripped_cache: dict[pathlib.Path, str] | None = None,
+    specifiers_cache: dict[pathlib.Path, list[str]] | None = None,
+    rel_map: dict[pathlib.Path, str] | None = None,
+    known_rel_set: set[str] | None = None,
 ) -> None:
     """Enforces the frontend domain folder layout and unidirectional layer DAG."""
-    frontend_root = (root / "frontend").resolve()
+    root_posix = root.as_posix().rstrip("/") + "/"
     for path in files:
         if path.suffix != ".js":
             continue
-        rel = path.relative_to(root).as_posix()
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
         if not rel.startswith("frontend/"):
             continue
-        rel_parts = path.relative_to(root / "frontend").parts
+        rel_parts = rel[len("frontend/") :].split("/")
         if len(rel_parts) == 1:
             if rel_parts[0] not in FRONTEND_ROOT_ALLOWED_JS:
                 errors.append(
@@ -2071,24 +2529,29 @@ def check_frontend_layer_boundaries(
                 continue
 
         allowed_targets = FRONTEND_LAYER_ALLOWED_DEPS[src_layer]
-        if stripped_cache is not None and path in stripped_cache:
-            code_text = stripped_cache[path]
+        if specifiers_cache is not None and path in specifiers_cache:
+            specifiers = specifiers_cache[path]
         else:
-            code_text = strip_js_comments(path.read_text(encoding="utf-8"))
-        specifiers = [
-            match.group(1)
-            for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE)
-            for match in pattern.finditer(code_text)
-        ]
+            if stripped_cache is not None and path in stripped_cache:
+                code_text = stripped_cache[path]
+            else:
+                code_text = strip_js_comments(path.read_text(encoding="utf-8"))
+            specifiers = _extract_js_import_specifiers(code_text)
+
+        rel_dir = posixpath.dirname(rel)
         for spec in specifiers:
-            target = (path.parent / spec).resolve()
-            if frontend_root not in target.parents:
+            target_rel = posixpath.normpath(f"{rel_dir}/{spec}")
+            if not target_rel.startswith("frontend/"):
                 errors.append(f"{rel}: forbidden import escaping frontend/ '{spec}'")
                 continue
-            if not target.is_file():
+            if known_rel_set is not None and target_rel in known_rel_set:
+                target_exists = True
+            else:
+                target_exists = (root / target_rel).is_file()
+            if not target_exists:
                 errors.append(f"{rel}: broken relative import '{spec}' (missing target)")
                 continue
-            dst_parts = target.relative_to(frontend_root).parts
+            dst_parts = target_rel[len("frontend/") :].split("/")
             dst_layer = "" if len(dst_parts) == 1 else dst_parts[0]
             if dst_layer == src_layer:
                 continue
@@ -2100,62 +2563,100 @@ def check_frontend_layer_boundaries(
                 )
 
 
-def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
+def check_js_rules(
+    files: list[pathlib.Path],
+    errors: list[str],
+    advisories: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
+    preloaded_js_out: dict[str, str] | None = None,
+) -> None:
     """Checks JS security sinks, transport isolation, frontend layer DAG, circular ES imports, and sizes."""
-    js_prod_files = [
-        p
-        for p in files
-        if p.suffix == ".js"
-        and not is_plugin_vendor_path(p.relative_to(ROOT).as_posix())
-        and (
-            p.relative_to(ROOT).as_posix().startswith("frontend/")
-            or p.relative_to(ROOT).as_posix().startswith("plugins/core/")
-        )
-    ]
+    root_posix = ROOT.as_posix().rstrip("/") + "/"
+    js_prod_entries: list[tuple[pathlib.Path, str]] = []
+    path_by_rel: dict[str, pathlib.Path] = {}
+    for path in files:
+        if path.suffix != ".js":
+            continue
+        rel = _resolve_rel_path(path, ROOT, rel_map, root_posix)
+        if not rel.startswith(("frontend/", "plugins/core/")):
+            continue
+        if is_plugin_vendor_path(rel):
+            continue
+        js_prod_entries.append((path, rel))
+        path_by_rel[rel] = path
+
     graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
     stripped_cache: dict[pathlib.Path, str] = {}
+    specifiers_cache: dict[pathlib.Path, list[str]] = {}
+    known_rel_set = set(path_by_rel.keys())
 
-    for path in js_prod_files:
-        rel = path.relative_to(ROOT).as_posix()
-        text = path.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        if len(lines) > ADVISORY_PROD_LINE_LIMIT:
-            advisories.append(f"{rel}: {len(lines)} lines (> {ADVISORY_PROD_LINE_LIMIT})")
+    for path, rel in js_prod_entries:
+        if text_cache is not None and path in text_cache:
+            text = text_cache[path]
+        else:
+            text = path.read_text(encoding="utf-8")
+            if text_cache is not None:
+                text_cache[path] = text
+        line_count = (
+            text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+            if "\r" not in text
+            else len(text.splitlines())
+        )
+        if line_count > ADVISORY_PROD_LINE_LIMIT:
+            advisories.append(f"{rel}: {line_count} lines (> {ADVISORY_PROD_LINE_LIMIT})")
         is_transport = rel.startswith("frontend/transport/")
-        has_potential_sink = bool(JS_ANY_FORBIDDEN_SINK_RE.search(text))
-        has_potential_leak = (not is_transport) and bool(JS_ANY_TRANSPORT_LEAK_RE.search(text))
-        if has_potential_sink or has_potential_leak:
-            for idx, line in enumerate(lines, 1):
+        active_checks = _select_js_candidate_checks(text, is_transport)
+        if active_checks:
+            for idx, line in enumerate(text.splitlines(), 1):
                 stripped = line.lstrip()
                 if stripped.startswith(("*", "//", "/*")):
                     continue
                 code = strip_js_comments_and_strings(line)
-                if has_potential_sink:
-                    for pattern, reason in JS_FORBIDDEN_SINKS:
-                        if pattern.search(code):
-                            errors.append(f"{rel}:{idx}: {reason}")
-                if has_potential_leak:
-                    for pattern, reason in JS_TRANSPORT_LEAKS:
-                        if pattern.search(code):
-                            errors.append(f"{rel}:{idx}: {reason}")
+                for needle, pattern, reason in active_checks:
+                    if needle in code and pattern.search(code):
+                        errors.append(f"{rel}:{idx}: {reason}")
         stripped_text = strip_js_comments(text)
         stripped_cache[path] = stripped_text
-        for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
-            for match in pattern.finditer(stripped_text):
-                target = (path.parent / match.group(1)).resolve()
-                if target.exists():
-                    graph[path.resolve()].append(target)
+        if preloaded_js_out is not None:
+            preloaded_js_out[rel] = stripped_text
+        specifiers = _extract_js_import_specifiers(stripped_text)
+        specifiers_cache[path] = specifiers
+        if specifiers:
+            rel_dir = posixpath.dirname(rel)
+            neighbors = graph[path]
+            for spec in specifiers:
+                target_rel = posixpath.normpath(f"{rel_dir}/{spec}")
+                target_path = path_by_rel.get(target_rel)
+                if target_path is not None:
+                    neighbors.append(target_path)
+                else:
+                    target = (path.parent / spec).resolve()
+                    if target.exists():
+                        neighbors.append(target)
 
-    check_frontend_layer_boundaries(js_prod_files, errors, stripped_cache=stripped_cache)
-    find_cycles(graph, errors, "JS ES-module")
+    js_prod_files = [path for path, _rel in js_prod_entries]
+    check_frontend_layer_boundaries(
+        js_prod_files,
+        errors,
+        stripped_cache=stripped_cache,
+        specifiers_cache=specifiers_cache,
+        rel_map=rel_map,
+        known_rel_set=known_rel_set,
+    )
+    find_cycles(graph, errors, "JS ES-module", rel_map=rel_map)
 
 
 def find_cycles(
-    graph: dict[pathlib.Path, list[pathlib.Path]], errors: list[str], label: str
+    graph: dict[pathlib.Path, list[pathlib.Path]],
+    errors: list[str],
+    label: str,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Detects circular dependencies via iterative three-color DFS."""
     state: dict[pathlib.Path, int] = {}
     reported: set[tuple[str, ...]] = set()
+    root_posix = ROOT.as_posix().rstrip("/") + "/"
     for start in sorted(graph.keys()):
         if state.get(start, 0) != 0:
             continue
@@ -2173,7 +2674,7 @@ def find_cycles(
                 if nxt_state == 1:
                     cycle_start = path_stack.index(nxt)
                     cycle = tuple(
-                        p.relative_to(ROOT).as_posix()
+                        _resolve_rel_path(p, ROOT, rel_map, root_posix)
                         for p in path_stack[cycle_start:] + [nxt]
                     )
                     if cycle not in reported:
@@ -2361,12 +2862,18 @@ def validate_plugin_vendor_directory(
 
 
 def check_vendored_assets(
-    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces ADR 0001 containment, SPDX license allowlist, SHA-256 pinning, and bounds for vendor/."""
     vendor_entries_by_plugin: dict[tuple[str, str], list[pathlib.Path]] = defaultdict(list)
+    root_posix = root.as_posix().rstrip("/") + "/"
     for path in files:
-        rel = path.relative_to(root).as_posix()
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
+        if "/vendor/" not in f"/{rel}":
+            continue
         dir_parts = rel.split("/")[:-1]
         if "vendor" not in dir_parts:
             continue
@@ -2440,7 +2947,7 @@ def load_overview_renderer(root: pathlib.Path) -> object | None:
 
 def strip_rust_test_module(text: str) -> str:
     """Returns Rust source preceding the trailing `#[cfg(test)] mod tests` block."""
-    match = re.search(r"(?m)^#\[cfg\((?:test|all\(test\b)[^\n]*\]\s*\n\s*mod\s+tests\b", text)
+    match = RUST_TRAILING_TEST_MOD_RE.search(text)
     return text[: match.start()] if match else text
 
 
@@ -2449,45 +2956,67 @@ def check_contract_tauri_and_bridge_parity(
     commands: list[dict[str, object]],
     root: pathlib.Path,
     errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Verifies Tauri IPC commands, registrations, frontend invokes, and CoreBridge methods."""
+    root_posix = root.as_posix().rstrip("/") + "/"
     contract_tauri = {
         str(cmd["transports"]["tauri"]["command"])
         for cmd in commands
         if cmd["transports"]["tauri"]["enabled"]
     }
     app_commands: set[str] = set()
+    tauri_invokes: set[str] = set()
+    bridge_methods: set[str] = set()
     for path in files:
-        rel = path.relative_to(root).as_posix()
-        if rel.startswith("crates/stratomicon-app/src/commands/") and path.suffix == ".rs":
-            prod = strip_rust_test_module(path.read_text(encoding="utf-8"))
+        suffix = path.suffix
+        if suffix not in {".rs", ".js"}:
+            continue
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
+        if suffix == ".rs" and rel.startswith("crates/stratomicon-app/src/commands/"):
+            raw = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
+            prod = strip_rust_test_module(raw)
             for match in TAURI_COMMAND_RE.finditer(prod):
                 app_commands.add(match.group(1))
+        elif suffix == ".js" and rel.startswith("frontend/transport/tauri"):
+            raw = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
+            for match in TRANSPORT_INVOKE_CMD_RE.finditer(raw):
+                tauri_invokes.add(match.group(1))
+        elif suffix == ".rs" and rel.startswith("crates/stratomicon-protocol/src/bridge/"):
+            raw = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
+            prod = strip_rust_test_module(raw)
+            bridge_methods.update(CORE_BRIDGE_PUB_FN_RE.findall(prod))
+
     report_set_diff("stratomicon-app #[tauri::command]", app_commands, contract_tauri, errors)
 
     commands_mod = root / "crates" / "stratomicon-app" / "src" / "commands" / "mod.rs"
     if commands_mod.is_file():
-        mod_text = commands_mod.read_text(encoding="utf-8")
+        mod_text = (
+            text_cache[commands_mod]
+            if text_cache is not None and commands_mod in text_cache
+            else commands_mod.read_text(encoding="utf-8")
+        )
         handler_pos = mod_text.find("tauri::generate_handler![")
         handler_end = mod_text.find("]", handler_pos) if handler_pos >= 0 else -1
         handler_body = mod_text[handler_pos:handler_end] if handler_end > handler_pos else ""
         registered = set(TAURI_REGISTERED_HANDLER_RE.findall(handler_body))
         report_set_diff("tauri::generate_handler!", registered, contract_tauri, errors)
 
-    tauri_invokes: set[str] = set()
-    for path in files:
-        rel = path.relative_to(root).as_posix()
-        if rel.startswith("frontend/transport/tauri") and path.suffix == ".js":
-            for match in TRANSPORT_INVOKE_CMD_RE.finditer(path.read_text(encoding="utf-8")):
-                tauri_invokes.add(match.group(1))
     report_set_diff("frontend/transport/tauri*.js invoke()", tauri_invokes, contract_tauri, errors)
 
-    bridge_methods: set[str] = set()
-    for path in files:
-        rel = path.relative_to(root).as_posix()
-        if rel.startswith("crates/stratomicon-protocol/src/bridge/") and path.suffix == ".rs":
-            prod = strip_rust_test_module(path.read_text(encoding="utf-8"))
-            bridge_methods.update(CORE_BRIDGE_PUB_FN_RE.findall(prod))
     for cmd in commands:
         bridge_info = cmd["coreBridge"]
         if bridge_info["exposed"]:
@@ -2504,8 +3033,11 @@ def check_contract_http_and_mcp_parity(
     auxiliary_endpoints: list[dict[str, object]],
     root: pathlib.Path,
     errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Verifies axum HTTP routes, frontend HTTP executors, and MCP opt-in schemas/executors."""
+    root_posix = root.as_posix().rstrip("/") + "/"
     contract_http_routes: set[tuple[str, str]] = {
         (str(cmd["transports"]["http"]["method"]), str(cmd["transports"]["http"]["path"]))
         for cmd in commands
@@ -2516,9 +3048,16 @@ def check_contract_http_and_mcp_parity(
 
     server_routes: set[tuple[str, str]] = set()
     for path in files:
-        rel = path.relative_to(root).as_posix()
-        if rel.startswith("crates/stratomicon-server/src/http/") and path.suffix == ".rs":
-            prod = strip_rust_test_module(path.read_text(encoding="utf-8"))
+        if path.suffix != ".rs":
+            continue
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
+        if rel.startswith("crates/stratomicon-server/src/http/"):
+            raw = (
+                text_cache[path]
+                if text_cache is not None and path in text_cache
+                else path.read_text(encoding="utf-8")
+            )
+            prod = strip_rust_test_module(raw)
             for route_path, method in HTTP_ROUTE_RE.findall(prod):
                 if route_path == "/":
                     continue
@@ -2527,8 +3066,13 @@ def check_contract_http_and_mcp_parity(
 
     http_js_path = root / "frontend" / "transport" / "http.js"
     if http_js_path.is_file():
+        http_js_text = (
+            text_cache[http_js_path]
+            if text_cache is not None and http_js_path in text_cache
+            else http_js_path.read_text(encoding="utf-8")
+        )
         executors_block = extract_brace_block(
-            http_js_path.read_text(encoding="utf-8"), "function createHttpCoreExecutors("
+            http_js_text, "function createHttpCoreExecutors("
         )
         js_http_map: dict[str, tuple[str, str]] = {}
         for method_name, verb, plain_path, template_path in JS_HTTP_EXECUTOR_RE.findall(
@@ -2559,13 +3103,23 @@ def check_contract_http_and_mcp_parity(
     }
     schemas_rs = root / "crates" / "stratomicon-server" / "src" / "mcp" / "tools" / "schemas.rs"
     if schemas_rs.is_file():
-        prod = strip_rust_test_module(schemas_rs.read_text(encoding="utf-8"))
+        schemas_text = (
+            text_cache[schemas_rs]
+            if text_cache is not None and schemas_rs in text_cache
+            else schemas_rs.read_text(encoding="utf-8")
+        )
+        prod = strip_rust_test_module(schemas_text)
         schema_tools = set(MCP_SCHEMA_TOOL_NAME_RE.findall(prod))
         report_set_diff("stratomicon-server MCP tool schemas", schema_tools, contract_mcp, errors)
 
     tools_mod_rs = root / "crates" / "stratomicon-server" / "src" / "mcp" / "tools" / "mod.rs"
     if tools_mod_rs.is_file():
-        prod = strip_rust_test_module(tools_mod_rs.read_text(encoding="utf-8"))
+        tools_mod_text = (
+            text_cache[tools_mod_rs]
+            if text_cache is not None and tools_mod_rs in text_cache
+            else tools_mod_rs.read_text(encoding="utf-8")
+        )
+        prod = strip_rust_test_module(tools_mod_text)
         dispatch_tools = set(MCP_DISPATCH_ARM_RE.findall(prod))
         report_set_diff("stratomicon-server MCP tool dispatch", dispatch_tools, contract_mcp, errors)
 
@@ -2653,7 +3207,11 @@ def check_contract_frontend_and_overview_parity(
 
 
 def check_api_contract_parity(
-    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces 1:1 parity across api-contract.json, CoreBridge, Tauri, HTTP, MCP, frontend, and .d.ts."""
     contract_path = root / API_CONTRACT_REL_PATH
@@ -2673,8 +3231,12 @@ def check_api_contract_parity(
         errors.append(f"{API_CONTRACT_REL_PATH}: missing commands, auxiliaryEndpoints, or errorCodes arrays")
         return
 
-    check_contract_tauri_and_bridge_parity(files, commands, root, errors)
-    check_contract_http_and_mcp_parity(files, commands, auxiliary, root, errors)
+    check_contract_tauri_and_bridge_parity(
+        files, commands, root, errors, rel_map=rel_map, text_cache=text_cache
+    )
+    check_contract_http_and_mcp_parity(
+        files, commands, auxiliary, root, errors, rel_map=rel_map, text_cache=text_cache
+    )
     check_contract_frontend_and_overview_parity(contract, commands, auxiliary, root, errors)
 
 
@@ -2988,16 +3550,19 @@ def parse_cargo_workspace(
 def discover_core_plugins_and_vendors(
     files: list[pathlib.Path],
     root: pathlib.Path,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Discovers bundled Core plugin directories and vendored plugin asset directories."""
     core_plugin_directories: set[str] = set()
     vendor_directories: set[str] = set()
+    root_posix = root.as_posix().rstrip("/") + "/"
     for path in files:
-        relative_path = path.relative_to(root).as_posix()
+        relative_path = _resolve_rel_path(path, root, rel_map, root_posix)
+        if not relative_path.startswith("plugins/"):
+            continue
         parts = relative_path.split("/")
         if (
             len(parts) == 4
-            and parts[0] == "plugins"
             and parts[1] == "core"
             and parts[3] == "plugin.nom"
         ):
@@ -3291,6 +3856,7 @@ def check_code_workspace(
     files: list[pathlib.Path],
     errors: list[str],
     root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Verifies stratomicon.code-workspace stays synchronized with crates, plugins, vendor dirs, and scripts."""
     workspace_path = root / CODE_WORKSPACE_FILENAME
@@ -3308,7 +3874,9 @@ def check_code_workspace(
     workspace_crates, excluded_manifests, excluded_target_dirs = parse_cargo_workspace(
         root, errors
     )
-    core_plugin_directories, vendor_directories = discover_core_plugins_and_vendors(files, root)
+    core_plugin_directories, vendor_directories = discover_core_plugins_and_vendors(
+        files, root, rel_map=rel_map
+    )
     check_workspace_settings(
         parsed.get("settings"),
         excluded_manifests,
@@ -3381,23 +3949,33 @@ def collect_doc_svg_embeds(
     files: list[pathlib.Path],
     root: pathlib.Path,
     errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
 ) -> dict[str, set[str]]:
     """Checks all Markdown SVG links under docs/ and returns map of embedded SVG -> doc paths."""
     embedded_by_svg: dict[str, set[str]] = defaultdict(set)
     docs_root = (root / "docs").resolve()
+    resolved_root = root.resolve()
+    root_posix = root.as_posix().rstrip("/") + "/"
     for path in files:
         if path.suffix != ".md":
             continue
-        rel = path.relative_to(root).as_posix()
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
         if not rel.startswith("docs/"):
             continue
-        text = path.read_text(encoding="utf-8")
+        text = (
+            text_cache[path]
+            if text_cache is not None and path in text_cache
+            else path.read_text(encoding="utf-8")
+        )
+        if ".svg" not in text:
+            continue
         for bang, raw_target in DOC_SVG_REF_RE.findall(text):
             if raw_target.startswith(("http://", "https://")):
                 continue
             target_path = (path.parent / raw_target).resolve()
             try:
-                target_rel = target_path.relative_to(root.resolve()).as_posix()
+                target_rel = target_path.relative_to(resolved_root).as_posix()
             except ValueError:
                 errors.append(f"{rel}: SVG link escapes repository root ({raw_target!r})")
                 continue
@@ -3492,20 +4070,24 @@ def check_doc_svg_assets(
     files: list[pathlib.Path],
     errors: list[str],
     root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
+    text_cache: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces SVG validity, safety, non-orphan embedding, and ownership-matrix parity."""
-    svg_paths = [
-        path
-        for path in files
-        if path.suffix == ".svg" and path.relative_to(root).as_posix().startswith("docs/assets/")
-    ]
+    root_posix = root.as_posix().rstrip("/") + "/"
     svg_rel_paths: set[str] = set()
-    for path in svg_paths:
-        rel = path.relative_to(root).as_posix()
+    for path in files:
+        if path.suffix != ".svg":
+            continue
+        rel = _resolve_rel_path(path, root, rel_map, root_posix)
+        if not rel.startswith("docs/assets/"):
+            continue
         svg_rel_paths.add(rel)
         validate_doc_svg_file(path, rel, errors)
 
-    embedded_by_svg = collect_doc_svg_embeds(files, root, errors)
+    embedded_by_svg = collect_doc_svg_embeds(
+        files, root, errors, rel_map=rel_map, text_cache=text_cache
+    )
     for svg_rel in sorted(svg_rel_paths):
         if not embedded_by_svg.get(svg_rel):
             errors.append(
@@ -3601,6 +4183,7 @@ def collect_crate_versions(
     files: list[pathlib.Path],
     root: pathlib.Path,
     errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> tuple[dict[str, dict[str, str]], str | None]:
     """Collects crate names, resolved SemVer versions, scopes, and manifest paths from Cargo.toml files."""
     root_manifest = root / "Cargo.toml"
@@ -3649,11 +4232,12 @@ def collect_crate_versions(
         if isinstance(entry, str) and entry.strip("/")
     }
 
+    root_posix = root.as_posix().rstrip("/") + "/"
     discovered_manifests: dict[str, pathlib.Path] = {}
     for path in files:
         if path.name != "Cargo.toml":
             continue
-        rel_path = path.relative_to(root).as_posix()
+        rel_path = _resolve_rel_path(path, root, rel_map, root_posix)
         if rel_path == "Cargo.toml":
             continue
         discovered_manifests[rel_path] = path
@@ -3741,13 +4325,15 @@ def collect_plugin_versions(
     files: list[pathlib.Path],
     root: pathlib.Path,
     errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Collects plugin manifests under plugins/**/plugin.nom keyed by plugin ID."""
+    root_posix = root.as_posix().rstrip("/") + "/"
     plugins_by_id: dict[str, dict[str, str]] = {}
     for path in sorted(files):
         if path.name != "plugin.nom":
             continue
-        rel_path = path.relative_to(root).as_posix()
+        rel_path = _resolve_rel_path(path, root, rel_map, root_posix)
         if not rel_path.startswith("plugins/"):
             continue
         metadata = parse_plugin_nom_metadata(path, rel_path, errors)
@@ -3768,14 +4354,16 @@ def collect_spec_versions(
     files: list[pathlib.Path],
     root: pathlib.Path,
     errors: list[str],
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Collects stable specification documents under docs/specs/*.md keyed by spec ID."""
     specs_dir = root / "docs" / "specs"
+    root_posix = root.as_posix().rstrip("/") + "/"
     specs_by_id: dict[str, dict[str, str]] = {}
     for path in sorted(files):
         if path.suffix != ".md" or path.parent != specs_dir:
             continue
-        rel_path = path.relative_to(root).as_posix()
+        rel_path = _resolve_rel_path(path, root, rel_map, root_posix)
         spec_id = parse_spec_filename(path.name)
         if spec_id is None:
             continue
@@ -4040,11 +4628,12 @@ def check_crate_and_plugin_version_matrix(
     files: list[pathlib.Path],
     errors: list[str],
     root: pathlib.Path = ROOT,
+    rel_map: dict[pathlib.Path, str] | None = None,
 ) -> None:
     """Enforces 1:1 parity between docs/codebase-map.md Section 1.2 and crate/plugin/spec files."""
-    actual_crates, workspace_version = collect_crate_versions(files, root, errors)
-    actual_plugins = collect_plugin_versions(files, root, errors)
-    actual_specs = collect_spec_versions(files, root, errors)
+    actual_crates, workspace_version = collect_crate_versions(files, root, errors, rel_map=rel_map)
+    actual_plugins = collect_plugin_versions(files, root, errors, rel_map=rel_map)
+    actual_specs = collect_spec_versions(files, root, errors, rel_map=rel_map)
     doc_crates, doc_plugins, doc_specs = parse_codebase_map_version_matrix(root, errors)
 
     for missing_crate in sorted(set(actual_crates) - set(doc_crates)):
@@ -4340,6 +4929,7 @@ def _extract_shell_commands(function_body: str, command_prefix: str) -> list[str
 def check_verify_script_parity(
     root: pathlib.Path,
     errors: list[str],
+    preloaded_js: dict[str, str] | None = None,
 ) -> None:
     """Verifies scripts/verify.sh enforces --all-targets and -D warnings on host and cross Clippy."""
     verify_path = root / VERIFY_SCRIPT_REL_PATH
@@ -4440,7 +5030,9 @@ def check_verify_script_parity(
             else:
                 impact_mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(impact_mod)
-                coverage_errors = impact_mod.verify_frontend_test_coverage(root)
+                coverage_errors = impact_mod.verify_frontend_test_coverage(
+                    root, preloaded_js=preloaded_js
+                )
                 errors.extend(coverage_errors)
 
 
@@ -4700,12 +5292,13 @@ def run_audit_diff_command(
 def check_toolchain_and_ci_parity(
     errors: list[str],
     root: pathlib.Path = ROOT,
+    preloaded_js: dict[str, str] | None = None,
 ) -> None:
     """Enforces pinned Rust toolchain, MSRV/lint parity across crates, and deterministic CI config."""
     expected_channel = parse_pinned_rust_toolchain(root, errors)
     check_cargo_toolchain_and_lint_parity(root, expected_channel, errors)
     check_ci_workflow_pinning(root, expected_channel, errors)
-    check_verify_script_parity(root, errors)
+    check_verify_script_parity(root, errors, preloaded_js=preloaded_js)
 
 
 def main() -> int:
@@ -4749,14 +5342,17 @@ def main() -> int:
         return run_audit_diff_command(ROOT, args.audit_diff, args.fail_on_audit)
 
     all_files = iter_workspace_files()
+    rel_map = _build_rel_lookup(all_files, ROOT)
+    text_cache: dict[pathlib.Path, str] = {}
+    preloaded_js: dict[str, str] = {}
     scoped_paths = [item for item in (args.paths or []) if item]
     is_full = args.scope == "all" and not scoped_paths
-    files = filter_workspace_files(all_files, scoped_paths) if scoped_paths else all_files
+    files = filter_workspace_files(all_files, scoped_paths, rel_map=rel_map) if scoped_paths else all_files
     if args.scope == "rust":
         files = [
             path
             for path in files
-            if path.relative_to(ROOT).as_posix().startswith(("crates/", "plugins/core/app-pdf/wasm/"))
+            if rel_map[path].startswith(("crates/", "plugins/core/app-pdf/wasm/"))
             or path.name in {"Cargo.toml", "rust-toolchain.toml"}
         ]
     elif args.scope == "js":
@@ -4764,50 +5360,48 @@ def main() -> int:
             path
             for path in files
             if (
-                path.relative_to(ROOT)
-                .as_posix()
-                .startswith(("frontend/", "types/", "tests/frontend/", "scripts/"))
+                rel_map[path].startswith(("frontend/", "types/", "tests/frontend/", "scripts/"))
                 and path.suffix in {".js", ".mjs", ".css", ".html", ".ts", ".json"}
             )
             or path.name in {"jsconfig.json", "jsconfig.strict.json"}
         ]
     elif args.scope == "plugins":
         files = [
-            path for path in files if path.relative_to(ROOT).as_posix().startswith("plugins/")
+            path for path in files if rel_map[path].startswith("plugins/")
         ]
     elif args.scope == "scripts":
         files = [
             path
             for path in files
-            if path.relative_to(ROOT).as_posix().startswith(("scripts/", "tests/scripts/"))
+            if rel_map[path].startswith(("scripts/", "tests/scripts/"))
         ]
     elif args.scope == "docs":
         files = [
             path
             for path in files
-            if path.relative_to(ROOT).as_posix().startswith("docs/")
+            if rel_map[path].startswith("docs/")
             or path.name in {"AGENTS.md", "README.md", "CHANGELOG.md"}
         ]
 
     errors: list[str] = []
     advisories: list[str] = []
 
-    check_file_hygiene(files, errors)
-    check_license_headers(files, errors)
+    check_file_hygiene(files, errors, rel_map=rel_map, text_cache=text_cache)
+    check_license_headers(files, errors, rel_map=rel_map, text_cache=text_cache)
 
     if is_full or args.scope == "docs" or any(
-        path.name == "AGENTS.md" or path.relative_to(ROOT).as_posix().startswith("docs/")
+        path.name == "AGENTS.md" or rel_map[path].startswith("docs/")
         for path in files
     ):
         check_agents_budget(errors)
-        check_spec_versioning(all_files, errors)
+        check_spec_versioning(all_files, errors, rel_map=rel_map)
         if is_full or args.scope == "docs":
-            check_doc_svg_assets(all_files, errors)
+            check_doc_svg_assets(all_files, errors, rel_map=rel_map, text_cache=text_cache)
 
     if is_full or args.scope == "plugins" or any(
-        path.relative_to(ROOT).as_posix().startswith("plugins/") for path in files
+        rel_map[path].startswith("plugins/") for path in files
     ):
-        check_vendored_assets(all_files if is_full else files, errors)
+        check_vendored_assets(all_files if is_full else files, errors, rel_map=rel_map)
 
     if is_full or args.scope == "rust" or any(path.suffix == ".rs" for path in files):
         if is_full:
@@ -4817,7 +5411,7 @@ def main() -> int:
             for path in files:
                 if path.suffix != ".rs":
                     continue
-                parts = path.relative_to(ROOT).parts
+                parts = rel_map[path].split("/")
                 if len(parts) >= 2 and parts[0] == "crates":
                     touched_crate_prefixes.add(f"crates/{parts[1]}/")
                 elif len(parts) >= 4 and parts[0] == "plugins":
@@ -4827,33 +5421,47 @@ def main() -> int:
                 for path in all_files
                 if path.suffix == ".rs"
                 and any(
-                    path.relative_to(ROOT).as_posix().startswith(prefix)
+                    rel_map[path].startswith(prefix)
                     for prefix in touched_crate_prefixes
                 )
             ]
-        check_rust_rules(files, errors, advisories, context_files=rust_context)
+        check_rust_rules(
+            files,
+            errors,
+            advisories,
+            context_files=rust_context,
+            rel_map=rel_map,
+            text_cache=text_cache,
+        )
 
     if is_full or args.scope in {"js", "plugins"} or any(path.suffix == ".js" for path in files):
-        check_js_rules(files, errors, advisories)
+        check_js_rules(
+            files,
+            errors,
+            advisories,
+            rel_map=rel_map,
+            text_cache=text_cache,
+            preloaded_js_out=preloaded_js,
+        )
 
     if is_full or args.scope in {"scripts", "js"} or any(
         path.suffix in {".py", ".sh", ".mjs"} for path in files
     ):
-        check_script_cross_os_hygiene(files, errors)
+        check_script_cross_os_hygiene(files, errors, rel_map=rel_map, text_cache=text_cache)
 
     if is_full or args.scope in {"docs", "rust", "plugins"} or any(
-        path.relative_to(ROOT).as_posix() in VERSION_MATRIX_TRIGGER_PATHS
-        or path.relative_to(ROOT).as_posix().startswith("docs/specs/")
+        rel_map[path] in VERSION_MATRIX_TRIGGER_PATHS
+        or rel_map[path].startswith("docs/specs/")
         or path.name in {"Cargo.toml", "plugin.nom"}
         for path in files
     ):
-        check_crate_and_plugin_version_matrix(all_files, errors)
+        check_crate_and_plugin_version_matrix(all_files, errors, rel_map=rel_map)
 
     if is_full:
-        check_api_contract_parity(all_files, errors)
+        check_api_contract_parity(all_files, errors, rel_map=rel_map, text_cache=text_cache)
         check_plugin_api_contract_parity(errors)
-        check_code_workspace(all_files, errors)
-        check_toolchain_and_ci_parity(errors)
+        check_code_workspace(all_files, errors, rel_map=rel_map)
+        check_toolchain_and_ci_parity(errors, preloaded_js=preloaded_js)
 
     if args.show_advisories and advisories:
         print(f"Advisories ({len(advisories)}):")

@@ -57,6 +57,23 @@ import {
 
 /** @type {WeakMap<AppBaseRuntime, ActiveCutTarget>} */
 const ACTIVE_CUT_BY_RUNTIME = new WeakMap();
+const BARE_ENUM_TOKEN_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const IMAGE_CLIPBOARD_EXTENSIONS = new Set([
+    ".avif",
+    ".bmp",
+    ".gif",
+    ".ico",
+    ".jpeg",
+    ".jpg",
+    ".png",
+    ".svg",
+    ".webp",
+]);
+const NON_MEDIA_EDITOR_PASTE_ACTION_IDS = new Set([
+    "app-docs:paste-blocks",
+    "app-docs:paste-interlink",
+]);
+const VIDEO_CLIPBOARD_EXTENSIONS = new Set([".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm"]);
 
 /**
  * Clears tracked active cut dimming state and removes `.is-clipboard-cut` across owned containers.
@@ -431,13 +448,12 @@ export async function insertBlocksIntoPane(runtime, controllers, paneId, rawBloc
         if (!candidate || typeof candidate !== "object" || typeof candidate.directive !== "string") {
             continue;
         }
-        if (
-            findBlockRuleForEntityNode(
-                runtime.state.activeSchema,
-                activeEntity,
-                candidate.directive
-            ) === null
-        ) {
+        const blockRule = findBlockRuleForEntityNode(
+            runtime.state.activeSchema,
+            activeEntity,
+            candidate.directive
+        );
+        if (blockRule === null) {
             continue;
         }
         if (Array.isArray(candidate.children) && !candidate.fields) {
@@ -449,8 +465,12 @@ export async function insertBlocksIntoPane(runtime, controllers, paneId, rawBloc
                     if (rawValue === null || rawValue === undefined) {
                         continue;
                     }
+                    const argToken = encodeBlockFieldArgument(blockRule, fieldName, rawValue);
+                    if (argToken === null) {
+                        continue;
+                    }
                     children.push({
-                        arguments: [{ kind: "quoted", value: String(rawValue) }],
+                        arguments: [argToken],
                         kind: "field",
                         name: fieldName,
                     });
@@ -936,6 +956,22 @@ export function registerAppDocsWindowClipboardTarget(runtime, controllers, pane)
                 const activePath =
                     pane.activeDetail?.relativePath ?? pane.activeVaultFile?.relativePath ?? "";
                 const targetFolder = activePath.length > 0 ? parentFolderPath(activePath) : "";
+                if (
+                    pane.editMode &&
+                    !pane.rawMode &&
+                    pane.activeDetail !== null &&
+                    isCopiedVaultMediaPayload(payload, runtime.shell.clipboard?.getInfo?.() ?? null)
+                ) {
+                    const dispatched = await tryDispatchMediaEditorPasteAction(
+                        runtime,
+                        controllers,
+                        pane.paneId,
+                        targetFolder
+                    );
+                    if (dispatched !== null && dispatched.accepted) {
+                        return dispatched;
+                    }
+                }
                 return pasteIntoFolder(runtime, controllers, targetFolder, payload);
             }
             return { accepted: false, consumeCut: false, effect: "none" };
@@ -1329,4 +1365,129 @@ function allocateUniquePathInFolder(existingLower, folderPath, fileName) {
         }
     }
     return `${base}-copy`;
+}
+
+/**
+ * Encodes one pasted block field scalar into a valid `NOM Base 1.0.0` AST argument token.
+ * Emits `{ kind: "bare" }` for booleans, finite numbers, and known schema enum values, and
+ * skips non-finite numbers so pasted plugin blocks produce valid syntax (`loop true`, `start 15`).
+ * @param {BlockRule | null | undefined} blockRule Compiled block rule for the pasted block.
+ * @param {string} fieldName Direct field name.
+ * @param {unknown} rawValue Candidate scalar value.
+ * @returns {NomArgToken | null}
+ */
+function encodeBlockFieldArgument(blockRule, fieldName, rawValue) {
+    if (typeof rawValue === "boolean") {
+        return { kind: "bare", value: rawValue ? "true" : "false" };
+    }
+    if (typeof rawValue === "number") {
+        if (!Number.isFinite(rawValue)) {
+            return null;
+        }
+        return { kind: "bare", value: String(rawValue) };
+    }
+    const stringValue = String(rawValue);
+    const fieldRule =
+        blockRule?.fields?.find((candidate) => candidate?.name === fieldName) ??
+        blockRule?.anyField ??
+        null;
+    const firstSlot = fieldRule?.fixedArgs?.[0] ?? null;
+    if (firstSlot?.primitiveType === "enum") {
+        const enumValues = Array.isArray(firstSlot.enumValues) ? firstSlot.enumValues : [];
+        const matchesEnum =
+            enumValues.length > 0
+                ? enumValues.includes(stringValue)
+                : BARE_ENUM_TOKEN_PATTERN.test(stringValue);
+        if (matchesEnum) {
+            return { kind: "bare", value: stringValue };
+        }
+    }
+    return { kind: "quoted", value: stringValue };
+}
+
+/**
+ * Returns true when `payload` represents copied (non-cut) vault media files (all images or all videos).
+ * @param {ClipboardPayload | null | undefined} payload Active clipboard payload.
+ * @param {Readonly<ClipboardInfo> | null | undefined} info Active clipboard metadata summary.
+ * @returns {boolean}
+ */
+function isCopiedVaultMediaPayload(payload, info) {
+    if (!payload || payload.effect === "cut" || !payload.types?.includes("stratomicon/vault-files")) {
+        return false;
+    }
+    if (
+        info?.hints?.allImages === true ||
+        info?.hints?.allVideos === true ||
+        payload.hints?.allImages === true ||
+        payload.hints?.allVideos === true
+    ) {
+        return true;
+    }
+    const entries = payload.dataByType?.["stratomicon/vault-files"]?.entries;
+    if (!Array.isArray(entries) || entries.length === 0) {
+        return false;
+    }
+    let allImages = true;
+    let allVideos = true;
+    for (const entry of entries) {
+        if (!entry || entry.isDir || typeof entry.relativePath !== "string") {
+            return false;
+        }
+        const lower = entry.relativePath.toLowerCase();
+        const dotIndex = lower.lastIndexOf(".");
+        const extension = dotIndex >= 0 ? lower.slice(dotIndex) : "";
+        if (!IMAGE_CLIPBOARD_EXTENSIONS.has(extension)) {
+            allImages = false;
+        }
+        if (!VIDEO_CLIPBOARD_EXTENSIONS.has(extension)) {
+            allVideos = false;
+        }
+    }
+    return allImages || allVideos;
+}
+
+/**
+ * Dispatches copied vault media files through the highest-priority registered `"nom-editor"`
+ * media block insertion action (for example `app-media:insert-image-block` or `insert-video-block`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} paneId Target window ID.
+ * @param {string} targetFolder Fallback folder for OS imports.
+ * @returns {Promise<Readonly<ClipboardPasteResult> | null>}
+ */
+async function tryDispatchMediaEditorPasteAction(runtime, controllers, paneId, targetFolder) {
+    const clipboard = runtime.shell?.clipboard;
+    if (!clipboard) {
+        return null;
+    }
+    const surfaceContext = {
+        folderPath: targetFolder,
+        importSystemFiles: (hostPaths) =>
+            importOsFilesIntoFolder(runtime, controllers, hostPaths, targetFolder),
+        insertBlocks: (blocks) =>
+            insertBlocksIntoPane(runtime, controllers, paneId, blocks, null),
+        surface: "nom-editor",
+    };
+    const rawActions =
+        typeof clipboard.resolvePasteMenuSync === "function"
+            ? clipboard.resolvePasteMenuSync(surfaceContext)
+            : typeof clipboard.resolvePasteMenu === "function"
+              ? await clipboard.resolvePasteMenu(surfaceContext)
+              : [];
+    if (!Array.isArray(rawActions) || rawActions.length === 0) {
+        return null;
+    }
+    const mediaActions = rawActions.filter(
+        (action) =>
+            action &&
+            typeof action.run === "function" &&
+            !NON_MEDIA_EDITOR_PASTE_ACTION_IDS.has(action.actionId)
+    );
+    for (const action of mediaActions) {
+        const result = await action.run();
+        if (result?.accepted) {
+            return result;
+        }
+    }
+    return null;
 }

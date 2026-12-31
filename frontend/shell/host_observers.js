@@ -10,6 +10,7 @@ import { isEditableTarget } from "../shared/dom.js";
 import { computeSubtreeMinSize } from "../tiling/layout_solver.js";
 import { resolvePresentationPolicy } from "../tiling/responsive_policy.js";
 import { ULTRAWIDE_BREAKPOINT_PX } from "../tiling/types.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 import { formatShellError } from "./dom.js";
 
 const CLOSING_PRUNE_REASONS = new Set(["hydrate", "plugin-unloaded", "reset", "window-closed"]);
@@ -27,6 +28,7 @@ const DIRTY_SESSION_REASONS = new Set([
 ]);
 const FALLBACK_STAGE_HEIGHT_PX = 800;
 const FALLBACK_STAGE_WIDTH_PX = 1280;
+const MAX_DEFERRED_TRANSPORT_DIAGNOSTICS = 8;
 const MAX_UI_ERRORS_PER_SECOND = 10;
 const POPOVER_CLOSE_REASONS = new Set(["hydrate", "reset", "workspace"]);
 const PRESET_SYNC_REASONS = new Set(["hydrate", "layout", "redo", "reset", "undo", "workspace"]);
@@ -566,66 +568,144 @@ export async function fetchOptionalBootstrapConfig(transport) {
 export function subscribeTransportStreams(hostDeps, transport) {
     const { emit, eventController, externalFileDrop, state, topBar, vaultLifecycle, windowChrome } =
         hostDeps;
+    /** @type {CoreEventConnectionState | null} */
+    let sseConnectionState = null;
+    /** @type {Array<{ eventName: string, fields: Record<string, unknown>, level: string, message: string | null }>} */
+    const deferredTransportDiagnostics = [];
+
+    const flushDeferredTransportDiagnostics = () => {
+        if (state.disposed || deferredTransportDiagnostics.length === 0) {
+            deferredTransportDiagnostics.length = 0;
+            return;
+        }
+        const pending = deferredTransportDiagnostics.splice(0, deferredTransportDiagnostics.length);
+        for (const entry of pending) {
+            logShellDiagnostic(
+                state,
+                entry.level,
+                "transport",
+                entry.eventName,
+                entry.fields,
+                entry.message
+            );
+        }
+    };
+
+    /**
+     * Routes transport stream diagnostics through the rate-limited logger while buffering HTTP
+     * diagnostics during `reconnecting`/`disconnected` states to avoid HTTP feedback loops.
+     * @param {{ eventName?: string, fields?: Record<string, unknown>, level?: string, message?: string | null }} diagnostic Transport diagnostic payload.
+     */
+    const handleTransportDiagnostic = (diagnostic) => {
+        if (state.disposed || !diagnostic || typeof diagnostic.eventName !== "string") {
+            return;
+        }
+        const entry = {
+            eventName: diagnostic.eventName,
+            fields: diagnostic.fields ?? {},
+            level: typeof diagnostic.level === "string" ? diagnostic.level : "warn",
+            message: typeof diagnostic.message === "string" ? diagnostic.message : null,
+        };
+        if (
+            transport.kind === "http" &&
+            (sseConnectionState === "reconnecting" || sseConnectionState === "disconnected")
+        ) {
+            if (deferredTransportDiagnostics.length >= MAX_DEFERRED_TRANSPORT_DIAGNOSTICS) {
+                deferredTransportDiagnostics.shift();
+            }
+            deferredTransportDiagnostics.push(entry);
+            return;
+        }
+        logShellDiagnostic(
+            state,
+            entry.level,
+            "transport",
+            entry.eventName,
+            entry.fields,
+            entry.message
+        );
+    };
+
+    const transportWithOptionalOptions = /** @type {Record<string, any>} */ (transport);
     if (typeof transport.subscribeEvents === "function") {
         if (typeof state.coreEventUnsubscribe === "function") {
             state.coreEventUnsubscribe();
         }
+        /** @type {SubscribeCoreEventsOptions & { initialVaultEpoch?: number, onDiagnostic?: typeof handleTransportDiagnostic }} */
+        const subscribeEventsOptions = {
+            initialVaultEpoch: state.activeVaultEpoch,
+            onConnectionStateChange: (connectionState) => {
+                sseConnectionState = connectionState;
+                if (!state.disposed) {
+                    topBar?.setConnectionState?.(connectionState, () => {
+                        state.coreEventUnsubscribe?.reconnectNow?.();
+                    });
+                    if (connectionState === "connected") {
+                        flushDeferredTransportDiagnostics();
+                    }
+                } else {
+                    deferredTransportDiagnostics.length = 0;
+                }
+            },
+            onDiagnostic: handleTransportDiagnostic,
+            since: state.lastCoreEventSeq,
+        };
         state.coreEventUnsubscribe = transport.subscribeEvents(
             (envelope) => eventController.handleCoreEvent(envelope),
-            {
-                onConnectionStateChange: (connectionState) => {
-                    if (!state.disposed) {
-                        topBar?.setConnectionState?.(connectionState, () => {
-                            state.coreEventUnsubscribe?.reconnectNow?.();
-                        });
-                    }
-                },
-                since: state.lastCoreEventSeq,
-            }
+            subscribeEventsOptions
         );
     }
     if (typeof transport.subscribeExternalFileDrop === "function") {
         if (typeof state.externalFileDropUnsubscribe === "function") {
             state.externalFileDropUnsubscribe();
         }
-        state.externalFileDropUnsubscribe = transport.subscribeExternalFileDrop((dropEvent) =>
-            externalFileDrop.handleEvent(dropEvent)
+        state.externalFileDropUnsubscribe = transportWithOptionalOptions.subscribeExternalFileDrop(
+            (dropEvent) => externalFileDrop.handleEvent(dropEvent),
+            { onDiagnostic: handleTransportDiagnostic }
         );
     }
     if (typeof transport.subscribeSystemFsJobProgress === "function") {
         if (typeof state.systemFsJobProgressUnsubscribe === "function") {
             state.systemFsJobProgressUnsubscribe();
         }
-        state.systemFsJobProgressUnsubscribe = transport.subscribeSystemFsJobProgress(
-            (progressEvent) => {
-                if (state.disposed || !progressEvent) {
-                    return;
-                }
-                emit?.("system-fs:job-progress", progressEvent);
-            }
-        );
+        state.systemFsJobProgressUnsubscribe =
+            transportWithOptionalOptions.subscribeSystemFsJobProgress(
+                (progressEvent) => {
+                    if (state.disposed || !progressEvent) {
+                        return;
+                    }
+                    emit?.("system-fs:job-progress", progressEvent);
+                },
+                { onDiagnostic: handleTransportDiagnostic }
+            );
     }
     if (typeof transport.subscribeWindowCloseRequested === "function") {
         if (typeof state.windowCloseRequestedUnsubscribe === "function") {
             state.windowCloseRequestedUnsubscribe();
         }
-        state.windowCloseRequestedUnsubscribe = transport.subscribeWindowCloseRequested(() => {
-            void vaultLifecycle.flushAndCloseWindow();
-        });
+        state.windowCloseRequestedUnsubscribe =
+            transportWithOptionalOptions.subscribeWindowCloseRequested(
+                () => {
+                    void vaultLifecycle.flushAndCloseWindow();
+                },
+                { onDiagnostic: handleTransportDiagnostic }
+            );
     }
     if (typeof transport.subscribeWindowStateChanged === "function") {
         if (typeof state.windowStateChangedUnsubscribe === "function") {
             state.windowStateChangedUnsubscribe();
         }
-        state.windowStateChangedUnsubscribe = transport.subscribeWindowStateChanged(
-            (nextWindowState) => {
-                if (state.disposed || !nextWindowState) {
-                    return;
-                }
-                state.windowState = nextWindowState;
-                windowChrome.syncWindowChrome();
-            }
-        );
+        state.windowStateChangedUnsubscribe =
+            transportWithOptionalOptions.subscribeWindowStateChanged(
+                (nextWindowState) => {
+                    if (state.disposed || !nextWindowState) {
+                        return;
+                    }
+                    state.windowState = nextWindowState;
+                    windowChrome.syncWindowChrome();
+                },
+                { onDiagnostic: handleTransportDiagnostic }
+            );
     }
     if (typeof transport.logEvent === "function") {
         void transport

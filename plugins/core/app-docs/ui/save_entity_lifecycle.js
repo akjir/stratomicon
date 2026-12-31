@@ -5,6 +5,7 @@
  * Schema, catalog, and editor-config refreshes plus split-pane sibling synchronization after saves.
  */
 
+import { evictRemoteEntityBlocksCache } from "./app_docs_runtime.js";
 import { cloneNomFile } from "./editor_model.js";
 import { syncRenderedLinkChipsInPane } from "./external_conflict_sync.js";
 import { normalizeEditorConfig } from "./raw_editor_editing.js";
@@ -323,6 +324,7 @@ export async function toggleRawWordWrap(runtime, controllers) {
  * @param {EntityDetail} savedDetail Saved canonical entity detail.
  */
 export function syncSiblingPaneAfterEntitySave(runtime, controllers, sourcePane, savedDetail) {
+    evictRemoteEntityBlocksCache(runtime, savedDetail.file.entity.id);
     controllers.hoverPreview?.invalidateEntity?.(savedDetail.file.entity.id);
     for (const siblingPane of runtime.getVisiblePanes()) {
         if (siblingPane === sourcePane) {

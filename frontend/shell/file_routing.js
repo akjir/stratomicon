@@ -10,6 +10,7 @@
 
 import { TransportError, isPluginActive } from "../plugin-host/helpers.js";
 import { logShellListenerError } from "./chrome_bindings.js";
+import { extractSafeFileExtension, logShellDiagnostic } from "./diagnostics.js";
 import { formatShellError } from "./dom.js";
 
 /**
@@ -159,6 +160,17 @@ export function createShellFileRouter(context) {
         const activeTransport = state.transport;
         if (typeof activeTransport?.openFileExternally !== "function") {
             const message = "Opening files externally is unavailable in this environment.";
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.file_routing.external_open_failed",
+                {
+                    extension: extractSafeFileExtension(opened.relativePath),
+                    reason: "unsupported",
+                },
+                message
+            );
             notify(message, "error");
             return routeToVaultFileHost(
                 opened.relativePath,
@@ -177,6 +189,17 @@ export function createShellFileRouter(context) {
             if (state.disposed || state.activeVaultEpoch !== initialEpoch) {
                 return false;
             }
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.file_routing.external_open_failed",
+                {
+                    error: formatShellError(error),
+                    extension: extractSafeFileExtension(opened.relativePath),
+                },
+                null
+            );
             notify(formatShellError(error), "error");
             return routeToVaultFileHost(
                 opened.relativePath,
@@ -251,6 +274,17 @@ export function createShellFileRouter(context) {
             return await dispatchOpenedVaultFile(opened, openOptions, initialEpoch);
         } catch (error) {
             if (!state.disposed && state.activeVaultEpoch === initialEpoch) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.file_routing.open_vault_file_failed",
+                    {
+                        error: formatShellError(error),
+                        extension: extractSafeFileExtension(normalizedPath),
+                    },
+                    null
+                );
                 notify(formatShellError(error), "error");
             }
             return false;
@@ -326,6 +360,18 @@ export function createShellFileRouter(context) {
             );
         } catch (error) {
             if (!state.disposed && state.activeVaultEpoch === initialEpoch) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.file_routing.open_system_file_failed",
+                    {
+                        callerPluginId: callerId,
+                        error: formatShellError(error),
+                        extension: extractSafeFileExtension(normalizedPath),
+                    },
+                    null
+                );
                 notify(formatShellError(error), "error");
             }
             return false;
@@ -393,6 +439,17 @@ export function createShellFileRouter(context) {
             targetType.pluginId !== resolved.pluginId ||
             typeof targetType.onOpenSystemFile !== "function"
         ) {
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.file_routing.handler_unavailable",
+                {
+                    pluginId: resolved.pluginId,
+                    windowSlot: resolved.windowSlot,
+                },
+                null
+            );
             revokeGrantBestEffort(resolved.grantToken);
             return false;
         }

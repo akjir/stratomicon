@@ -40,8 +40,6 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
  *   clearButton: HTMLButtonElement,
  *   consoleBody: HTMLDivElement,
  *   consolePanel: HTMLDivElement,
- *   copyAllButton: HTMLButtonElement,
- *   copyFilteredButton: HTMLButtonElement,
  *   exportButton: HTMLButtonElement,
  *   fileSelect: HTMLSelectElement,
  *   followPillButton: HTMLButtonElement,
@@ -52,10 +50,10 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
  *   nextErrorButton: HTMLButtonElement,
  *   prevErrorButton: HTMLButtonElement,
  *   refreshButton: HTMLButtonElement,
- *   revealFolderButton: HTMLButtonElement,
  *   root: HTMLElement,
  *   scrollBottomButton: HTMLButtonElement,
  *   statsCounter: HTMLSpanElement,
+ *   viewModeTabs: { dispose: () => void, setActiveId: (id: string) => void },
  * }} LogViewerSurfaceElements
  */
 
@@ -95,18 +93,29 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
  * Builds the safe-DOM diagnostic log console mounted in the window central surface.
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<ShellPluginApi>} shell Host shell API.
+ * @param {{
+ *   onViewModeChange?: (mode: "bridge" | "logs") => void,
+ *   signal?: AbortSignal | null,
+ *   ui?: Readonly<StratomiconUiApi> | null,
+ * }} [options] Optional UI kit and lifecycle options.
  * @returns {LogViewerSurfaceElements}
  */
-export function buildLogViewerSurfaceDom(documentObject, shell) {
+export function buildLogViewerSurfaceDom(documentObject, shell, options = {}) {
+    const ui = options.ui ?? null;
+    const signal = options.signal ?? null;
     const root = documentObject.createElement("section");
     root.className = "log-viewer-view";
     root.id = "app-log-viewer";
     root.setAttribute("aria-label", "Diagnostic logs");
 
-    const toolbarParts = buildLogViewerToolbar(documentObject, shell);
+    const toolbarParts = buildLogViewerToolbar(documentObject, shell, {
+        onViewModeChange: options.onViewModeChange,
+        signal,
+        ui,
+    });
     const metadataParts = buildMetadataStrip(documentObject);
     const consoleParts = buildConsolePanel(documentObject);
-    const bridgeInspector = buildBridgeInspectorViewDom(documentObject);
+    const bridgeInspector = buildBridgeInspectorViewDom(documentObject, ui, signal);
 
     root.append(
         toolbarParts.toolbar,
@@ -122,8 +131,6 @@ export function buildLogViewerSurfaceDom(documentObject, shell) {
         clearButton: toolbarParts.clearButton,
         consoleBody: consoleParts.consoleBody,
         consolePanel: consoleParts.consolePanel,
-        copyAllButton: toolbarParts.copyAllButton,
-        copyFilteredButton: toolbarParts.copyFilteredButton,
         exportButton: toolbarParts.exportButton,
         fileSelect: toolbarParts.fileSelect,
         followPillButton: toolbarParts.followPillButton,
@@ -134,10 +141,10 @@ export function buildLogViewerSurfaceDom(documentObject, shell) {
         nextErrorButton: toolbarParts.nextErrorButton,
         prevErrorButton: toolbarParts.prevErrorButton,
         refreshButton: toolbarParts.refreshButton,
-        revealFolderButton: toolbarParts.revealFolderButton,
         root,
         scrollBottomButton: toolbarParts.scrollBottomButton,
         statsCounter: metadataParts.statsCounter,
+        viewModeTabs: toolbarParts.viewModeTabs,
     };
 }
 
@@ -464,35 +471,16 @@ function buildConsolePanel(documentObject) {
     return { consoleBody, consolePanel };
 }
 
-function buildLogViewerToolbar(documentObject, shell) {
-    const toolbar = documentObject.createElement("header");
-    toolbar.className = "log-viewer-header";
+function buildLogViewerToolbar(documentObject, shell, options) {
+    const ui = options?.ui ?? null;
+    const signal = options?.signal ?? undefined;
+    const onViewModeChange =
+        typeof options?.onViewModeChange === "function" ? options.onViewModeChange : null;
 
     const streamGroup = documentObject.createElement("div");
     streamGroup.className = "log-viewer-stream-group";
 
-    const viewSwitch = documentObject.createElement("div");
-    viewSwitch.className = "log-view-mode-switch";
-    viewSwitch.setAttribute("role", "tablist");
-    viewSwitch.setAttribute("aria-label", "Diagnostic view mode");
-
-    const logsModeButton = documentObject.createElement("button");
-    logsModeButton.className = "btn btn-xs log-view-mode-btn log-view-mode-btn-active";
-    logsModeButton.id = "log-viewer-mode-logs";
-    logsModeButton.type = "button";
-    logsModeButton.setAttribute("role", "tab");
-    logsModeButton.setAttribute("aria-selected", "true");
-    logsModeButton.textContent = "Logs";
-
-    const bridgeModeButton = documentObject.createElement("button");
-    bridgeModeButton.className = "btn btn-xs log-view-mode-btn";
-    bridgeModeButton.id = "log-viewer-mode-bridge";
-    bridgeModeButton.type = "button";
-    bridgeModeButton.setAttribute("role", "tab");
-    bridgeModeButton.setAttribute("aria-selected", "false");
-    bridgeModeButton.textContent = "Bridge inspector";
-
-    viewSwitch.append(logsModeButton, bridgeModeButton);
+    const viewModeSwitch = buildViewModeTabs(documentObject, ui, signal, onViewModeChange);
 
     const followPillButton = documentObject.createElement("button");
     followPillButton.className = "btn btn-xs log-follow-pill";
@@ -506,7 +494,7 @@ function buildLogViewerToolbar(documentObject, shell) {
     captureLevelSelect.className = "select-input log-capture-select";
     captureLevelSelect.id = "log-viewer-capture-level-select";
     captureLevelSelect.setAttribute("aria-label", "Capture log level");
-    captureLevelSelect.title = "Minimum severity captured into config.nom and daily log files";
+    captureLevelSelect.title = "Minimum severity captured into device-local settings and daily log files";
     for (const [value, text] of CAPTURE_LEVEL_OPTIONS) {
         const option = documentObject.createElement("option");
         option.value = value;
@@ -539,7 +527,7 @@ function buildLogViewerToolbar(documentObject, shell) {
     });
 
     streamGroup.append(
-        viewSwitch,
+        viewModeSwitch.root,
         followPillButton,
         captureLevelSelect,
         fileSelect,
@@ -562,32 +550,13 @@ function buildLogViewerToolbar(documentObject, shell) {
         id: "log-viewer-refresh-button",
         label: "Refresh",
     });
-    const copyFilteredButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-xs",
-        id: "log-viewer-copy-filtered-button",
-        label: "Copy filtered",
-    });
-    const copyAllButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-xs",
-        id: "log-viewer-copy-all-button",
-        label: "Copy all",
-    });
     const exportButton = createToolbarButton(documentObject, shell, {
         className: "btn btn-xs",
         icon: "download",
         id: "log-viewer-export-button",
         label: "Export",
-        title: "Export logs or a sanitized diagnostic report",
+        title: "Copy or export logs and diagnostic reports",
     });
-    const revealFolderButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-xs",
-        icon: "folder-open",
-        id: "log-viewer-reveal-folder-button",
-        label: "Open folder",
-        title: "Open local diagnostic log directory",
-    });
-    revealFolderButton.hidden = true;
-
     const scrollBottomButton = createToolbarButton(documentObject, shell, {
         className: "btn btn-xs",
         id: "log-viewer-scroll-bottom-button",
@@ -598,37 +567,131 @@ function buildLogViewerToolbar(documentObject, shell) {
         id: "log-viewer-clear-button",
         label: "Clear log",
     });
-    actions.append(
-        markerButton,
-        refreshButton,
-        copyFilteredButton,
-        copyAllButton,
-        exportButton,
-        revealFolderButton,
-        scrollBottomButton,
-        clearButton
-    );
+    actions.append(markerButton, refreshButton, exportButton, scrollBottomButton, clearButton);
 
-    toolbar.append(streamGroup, actions);
+    const toolbar =
+        typeof ui?.components?.createToolbar === "function"
+            ? ui.components.createToolbar(documentObject, {
+                  className: "log-viewer-header",
+                  compact: true,
+                  left: streamGroup,
+                  right: actions,
+              })
+            : createFallbackLogToolbar(documentObject, streamGroup, actions);
 
     return {
-        bridgeModeButton,
+        bridgeModeButton: viewModeSwitch.bridgeModeButton,
         captureLevelSelect,
         clearButton,
-        copyAllButton,
-        copyFilteredButton,
         exportButton,
         fileSelect,
         followPillButton,
-        logsModeButton,
+        logsModeButton: viewModeSwitch.logsModeButton,
         markerButton,
         nextErrorButton,
         prevErrorButton,
         refreshButton,
-        revealFolderButton,
         scrollBottomButton,
         toolbar,
+        viewModeTabs: viewModeSwitch.tabsHandle,
     };
+}
+
+function buildViewModeTabs(documentObject, ui, signal, onViewModeChange) {
+    if (typeof ui?.components?.createTabs === "function") {
+        const handle = ui.components.createTabs(documentObject, {
+            activeId: "logs",
+            ariaLabel: "Diagnostic view mode",
+            className: "log-view-mode-switch",
+            onChange: (nextId) => {
+                onViewModeChange?.(nextId === "bridge" ? "bridge" : "logs");
+            },
+            signal: signal ?? undefined,
+            tabs: [
+                { id: "logs", label: "Logs" },
+                { id: "bridge", label: "Bridge inspector" },
+            ],
+            variant: "segmented",
+        });
+        const logsModeButton = /** @type {HTMLButtonElement} */ (
+            handle.root.querySelector('[data-tab-id="logs"]')
+        );
+        const bridgeModeButton = /** @type {HTMLButtonElement} */ (
+            handle.root.querySelector('[data-tab-id="bridge"]')
+        );
+        if (logsModeButton) {
+            logsModeButton.id = "log-viewer-mode-logs";
+        }
+        if (bridgeModeButton) {
+            bridgeModeButton.id = "log-viewer-mode-bridge";
+        }
+        return {
+            bridgeModeButton,
+            logsModeButton,
+            root: handle.root,
+            tabsHandle: {
+                dispose: handle.dispose,
+                setActiveId: handle.setActiveId,
+            },
+        };
+    }
+
+    const viewSwitch = documentObject.createElement("div");
+    viewSwitch.className = "log-view-mode-switch";
+    viewSwitch.setAttribute("role", "tablist");
+    viewSwitch.setAttribute("aria-label", "Diagnostic view mode");
+
+    const logsModeButton = documentObject.createElement("button");
+    logsModeButton.className = "btn btn-xs log-view-mode-btn log-view-mode-btn-active";
+    logsModeButton.id = "log-viewer-mode-logs";
+    logsModeButton.type = "button";
+    logsModeButton.setAttribute("role", "tab");
+    logsModeButton.setAttribute("aria-selected", "true");
+    logsModeButton.textContent = "Logs";
+
+    const bridgeModeButton = documentObject.createElement("button");
+    bridgeModeButton.className = "btn btn-xs log-view-mode-btn";
+    bridgeModeButton.id = "log-viewer-mode-bridge";
+    bridgeModeButton.type = "button";
+    bridgeModeButton.setAttribute("role", "tab");
+    bridgeModeButton.setAttribute("aria-selected", "false");
+    bridgeModeButton.textContent = "Bridge inspector";
+
+    const onLogsClick = () => onViewModeChange?.("logs");
+    const onBridgeClick = () => onViewModeChange?.("bridge");
+    logsModeButton.addEventListener("click", onLogsClick);
+    bridgeModeButton.addEventListener("click", onBridgeClick);
+    viewSwitch.append(logsModeButton, bridgeModeButton);
+
+    return {
+        bridgeModeButton,
+        logsModeButton,
+        root: viewSwitch,
+        tabsHandle: {
+            dispose() {
+                logsModeButton.removeEventListener("click", onLogsClick);
+                bridgeModeButton.removeEventListener("click", onBridgeClick);
+            },
+            setActiveId(nextId) {
+                const isBridge = nextId === "bridge";
+                logsModeButton.setAttribute("aria-selected", String(!isBridge));
+                logsModeButton.className = !isBridge
+                    ? "btn btn-xs log-view-mode-btn log-view-mode-btn-active"
+                    : "btn btn-xs log-view-mode-btn";
+                bridgeModeButton.setAttribute("aria-selected", String(isBridge));
+                bridgeModeButton.className = isBridge
+                    ? "btn btn-xs log-view-mode-btn log-view-mode-btn-active"
+                    : "btn btn-xs log-view-mode-btn";
+            },
+        },
+    };
+}
+
+function createFallbackLogToolbar(documentObject, streamGroup, actions) {
+    const toolbar = documentObject.createElement("header");
+    toolbar.className = "log-viewer-header";
+    toolbar.append(streamGroup, actions);
+    return toolbar;
 }
 
 function buildMetadataStrip(documentObject) {

@@ -2,21 +2,28 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Multi-window `app-images:viewer` Tile Window controller rendering supported vault images
- * directly inside dedicated viewer windows (without gallery chrome or a Ribbon icon).
+ * Multi-window `app-media:viewer` Tile Window controller rendering supported vault and system
+ * images and videos directly inside dedicated viewer windows (without gallery chrome or a Ribbon icon).
  */
 
-import { renderImageInspectorDrawer } from "./image_inspector_drawer.js";
+import { createImageViewportController } from "./image_viewport.js";
+import { renderMediaInspectorDrawer } from "./media_inspector_drawer.js";
 import {
+    MAX_RESUMED_VIDEO_POSITIONS,
+    buildCompanionSubtitleTracks,
+    buildMediaBlockSnippet,
     collectVaultMediaFiles,
     extractFileName,
+    extractLowercaseExtension,
     extractParentFolder,
-    getImageFormatBadge,
+    getMediaFormatBadge,
     getMediaKind,
     isMediaRelativePath,
-    mimeTypeForImagePath,
-} from "./image_model.js";
-import { createImageViewportController } from "./image_viewport.js";
+    isSubtitleRelativePath,
+    mimeTypeForMediaPath,
+    shouldStoreResumePosition,
+    splitStemExtension,
+} from "./media_model.js";
 import { createVideoViewportController } from "./video_viewport.js";
 
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
@@ -32,6 +39,7 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   isLoadingTags: boolean,
  *   isSavingTags: boolean,
  *   isTileHidden: boolean,
+ *   modifiedAtMs: number | null,
  *   naturalHeight: number,
  *   naturalWidth: number,
  *   relativePath: string | null,
@@ -53,18 +61,25 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  */
 
 /**
- * Creates the multi-window Image viewer controller shared by all open `app-images:viewer` panes.
+ * Creates the multi-window Media viewer controller shared by all open `app-media:viewer` panes.
  * @param {{
  *   context: ShellPluginContext,
  *   documentObject: Document,
- *   getPreferences: () => import("./image_model.js").ImagePreferences,
+ *   eventRefreshDebounceMs?: number,
+ *   getPreferences: () => import("./media_model.js").MediaPreferences,
  *   globalObject: StratomiconGlobalObject,
  *   hiddenTileTrimDelayMs?: number,
  *   onStateChanged: () => void,
  * }} options Controller dependencies.
  */
-export function createImageViewerWorkspaceController(options) {
+export function createMediaViewerWorkspaceController(options) {
     const { context, documentObject, getPreferences, globalObject, onStateChanged } = options;
+    const eventRefreshDebounceMs =
+        typeof options.eventRefreshDebounceMs === "number" &&
+        Number.isFinite(options.eventRefreshDebounceMs) &&
+        options.eventRefreshDebounceMs >= 0
+            ? options.eventRefreshDebounceMs
+            : EVENT_REFRESH_DEBOUNCE_MS;
     const hiddenTileTrimDelayMs =
         typeof options.hiddenTileTrimDelayMs === "number" &&
         Number.isFinite(options.hiddenTileTrimDelayMs) &&
@@ -79,8 +94,12 @@ export function createImageViewerWorkspaceController(options) {
     const openWindows = new Map();
     /** @type {Map<string, Record<string, unknown>>} */
     const savedWindowStates = new Map();
+    /** @type {Map<string, number>} */
+    const resumedPositions = new Map();
     /** @type {Array<VaultFileEntry>} */
     let allImages = [];
+    /** @type {Array<VaultFileEntry>} */
+    let allVaultFiles = [];
     /** @type {Array<VaultTagCount>} */
     let allTagCounts = [];
     let cacheBustSequence = 0;
@@ -166,6 +185,32 @@ export function createImageViewerWorkspaceController(options) {
         return allImages.filter((entry) => extractParentFolder(entry.relativePath) === parentFolder);
     };
 
+    const recordResumePosition = (relativePath, currentTimeSeconds, durationSeconds) => {
+        if (!getPreferences().videoResumePosition || typeof relativePath !== "string" || relativePath.length === 0) {
+            return;
+        }
+        if (!shouldStoreResumePosition(currentTimeSeconds, durationSeconds)) {
+            if (resumedPositions.delete(relativePath)) {
+                onStateChanged();
+            }
+            return;
+        }
+        const rounded = Math.round(currentTimeSeconds * 10) / 10;
+        const previous = resumedPositions.get(relativePath);
+        resumedPositions.delete(relativePath);
+        resumedPositions.set(relativePath, rounded);
+        while (resumedPositions.size > MAX_RESUMED_VIDEO_POSITIONS) {
+            const oldestKey = resumedPositions.keys().next().value;
+            if (oldestKey === undefined) {
+                break;
+            }
+            resumedPositions.delete(oldestKey);
+        }
+        if (previous === undefined || Math.abs(previous - rounded) >= 1) {
+            onStateChanged();
+        }
+    };
+
     const resolveActiveEntry = (pane) => {
         if (pane.relativePath === null) {
             return null;
@@ -174,11 +219,16 @@ export function createImageViewerWorkspaceController(options) {
         if (matched !== null) {
             pane.fileName = matched.fileName;
             pane.sizeBytes = matched.sizeBytes;
+            pane.modifiedAtMs =
+                typeof matched.modifiedAtMs === "number" && Number.isFinite(matched.modifiedAtMs)
+                    ? matched.modifiedAtMs
+                    : pane.modifiedAtMs;
             return matched;
         }
         return {
             fileName: pane.fileName || extractFileName(pane.relativePath),
             mimeType: "",
+            modifiedAtMs: pane.modifiedAtMs,
             relativePath: pane.relativePath,
             sizeBytes: pane.sizeBytes,
         };
@@ -191,13 +241,13 @@ export function createImageViewerWorkspaceController(options) {
             pane.windowShell.setTitle(activeName);
             pane.windowShell.setSubtitle(pane.systemFile.displayPath);
             pane.windowShell.setHeaderBadge(
-                getImageFormatBadge(activeName || pane.systemFile.displayPath),
+                getMediaFormatBadge(activeName || pane.systemFile.displayPath),
                 "neutral"
             );
             return;
         }
         if (pane.relativePath === null) {
-            pane.windowShell.setTitle("Image viewer");
+            pane.windowShell.setTitle("Media viewer");
             pane.windowShell.setSubtitle(null);
             pane.windowShell.setHeaderBadge(null);
             return;
@@ -205,7 +255,7 @@ export function createImageViewerWorkspaceController(options) {
         const activeName = pane.fileName || extractFileName(pane.relativePath);
         pane.windowShell.setTitle(activeName);
         pane.windowShell.setSubtitle(pane.relativePath);
-        pane.windowShell.setHeaderBadge(getImageFormatBadge(pane.relativePath), "neutral");
+        pane.windowShell.setHeaderBadge(getMediaFormatBadge(pane.relativePath), "neutral");
     };
 
     const refreshTagSuggestions = async () => {
@@ -249,7 +299,7 @@ export function createImageViewerWorkspaceController(options) {
             if (!disposed) {
                 void refreshTagSuggestions();
             }
-        }, EVENT_REFRESH_DEBOUNCE_MS);
+        }, eventRefreshDebounceMs);
     };
 
     const loadPaneTags = async (pane) => {
@@ -338,10 +388,14 @@ export function createImageViewerWorkspaceController(options) {
             }
             pane.isSavingTags = false;
             syncInspectorDrawer(pane);
+            void context.log?.warn?.("media.tag_save_failed", {
+                code: String(error?.code ?? "unknown"),
+                extension: extractLowercaseExtension(targetPath),
+            });
             shell.notify(
                 typeof error?.message === "string" && error.message.length > 0
                     ? error.message
-                    : "Could not save image tags.",
+                    : "Could not save media tags.",
                 "error"
             );
         }
@@ -352,37 +406,55 @@ export function createImageViewerWorkspaceController(options) {
             return;
         }
         if (pane.systemFile !== null) {
-            renderImageInspectorDrawer({
+            const sysFileName =
+                pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath);
+            renderMediaInspectorDrawer({
                 allTagCounts,
+                animated: extractLowercaseExtension(sysFileName) === ".gif",
                 container: pane.inspectorDrawerContainer,
                 documentObject,
                 durationSeconds: pane.durationSeconds,
-                fileName:
-                    pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath),
+                fileName: sysFileName,
                 isLoadingTags: false,
                 isSavingTags: false,
                 isSystemFile: true,
                 mimeType: pane.systemFile.mimeType ?? "",
+                modifiedAtMs: null,
                 naturalHeight: pane.naturalHeight,
                 naturalWidth: pane.naturalWidth,
+                onCopyPath:
+                    typeof shell.copyText === "function"
+                        ? () => {
+                              void shell.copyText(pane.systemFile?.displayPath ?? "").then((ok) => {
+                                  if (ok) {
+                                      shell.notify("Copied file path.", "info");
+                                  }
+                              });
+                          }
+                        : undefined,
                 pathLabel: pane.systemFile.displayPath,
                 sizeBytes: pane.systemFile.sizeBytes,
                 tagDetail: null,
+                ui: context.ui ?? null,
             });
             return;
         }
         const activeEntry = resolveActiveEntry(pane);
-        renderImageInspectorDrawer({
+        const activeRelativePath = pane.relativePath;
+        const activeFileName = activeEntry?.fileName ?? pane.fileName;
+        renderMediaInspectorDrawer({
             allTagCounts,
+            animated: extractLowercaseExtension(activeFileName || activeRelativePath || "") === ".gif",
             container: pane.inspectorDrawerContainer,
             documentObject,
             durationSeconds: pane.durationSeconds,
-            fileName: activeEntry?.fileName ?? pane.fileName,
+            fileName: activeFileName,
             isLoadingTags: pane.isLoadingTags,
             isSavingTags: pane.isSavingTags,
             isSystemFile: false,
             mimeType:
-                activeEntry !== null ? mimeTypeForImagePath(activeEntry.relativePath) : "",
+                activeEntry !== null ? mimeTypeForMediaPath(activeEntry.relativePath) : "",
+            modifiedAtMs: activeEntry?.modifiedAtMs ?? pane.modifiedAtMs,
             naturalHeight: pane.naturalHeight,
             naturalWidth: pane.naturalWidth,
             onChangeTags:
@@ -391,23 +463,72 @@ export function createImageViewerWorkspaceController(options) {
                           void savePaneTags(pane, nextTags);
                       }
                     : undefined,
-            pathLabel: pane.relativePath,
+            onCopyNomBlock:
+                activeRelativePath !== null && typeof shell.copyText === "function"
+                    ? () => {
+                          const stem = splitStemExtension(activeFileName).stem;
+                          const snippet = buildMediaBlockSnippet(activeRelativePath, stem);
+                          void shell.copyText(snippet).then((ok) => {
+                              if (ok) {
+                                  shell.notify("Copied .nom media block.", "info");
+                              }
+                          });
+                      }
+                    : undefined,
+            onCopyPath:
+                activeRelativePath !== null && typeof shell.copyText === "function"
+                    ? () => {
+                          void shell.copyText(activeRelativePath).then((ok) => {
+                              if (ok) {
+                                  shell.notify("Copied media path.", "info");
+                              }
+                          });
+                      }
+                    : undefined,
+            onOpenExternally:
+                activeRelativePath !== null && typeof transport?.openFileExternally === "function"
+                    ? () => {
+                          void transport.openFileExternally(activeRelativePath).catch((error) => {
+                              shell.notify(
+                                  typeof error?.message === "string" && error.message.length > 0
+                                      ? error.message
+                                      : "Could not open media externally.",
+                                  "warn"
+                              );
+                          });
+                      }
+                    : undefined,
+            onRevealInExplorer:
+                activeRelativePath !== null && typeof transport?.revealFileInExplorer === "function"
+                    ? () => {
+                          void transport.revealFileInExplorer(activeRelativePath).catch((error) => {
+                              shell.notify(
+                                  typeof error?.message === "string" && error.message.length > 0
+                                      ? error.message
+                                      : "Could not reveal media in explorer.",
+                                  "warn"
+                              );
+                          });
+                      }
+                    : undefined,
+            pathLabel: activeRelativePath,
             sizeBytes: activeEntry?.sizeBytes ?? pane.sizeBytes,
             tagDetail: pane.tagDetail,
+            ui: context.ui ?? null,
         });
     };
 
     const renderEmptySurface = (pane, message) => {
         disposeViewport(pane);
         const root = documentObject.createElement("div");
-        root.className = "app-images-viewer-root";
+        root.className = "app-media-viewer-root";
         const empty = documentObject.createElement("div");
-        empty.className = "app-images-viewer-empty";
+        empty.className = "app-media-viewer-empty";
         const title = documentObject.createElement("div");
-        title.className = "app-images-viewer-empty-title";
-        title.textContent = "Image viewer";
+        title.className = "app-media-viewer-empty-title";
+        title.textContent = "Media viewer";
         const copy = documentObject.createElement("p");
-        copy.className = "app-images-viewer-empty-copy";
+        copy.className = "app-media-viewer-empty-copy";
         copy.textContent = message;
         empty.append(title, copy);
         root.appendChild(empty);
@@ -462,7 +583,7 @@ export function createImageViewerWorkspaceController(options) {
                 openWindows.has(pane.windowId) &&
                 pane.systemNavigationGeneration === requestGeneration
             ) {
-                void context.log?.warn?.("images.system_sibling_nav_failed", {
+                void context.log?.warn?.("media.system_sibling_nav_failed", {
                     code: String(error?.code ?? "unknown"),
                 });
             }
@@ -470,20 +591,37 @@ export function createImageViewerWorkspaceController(options) {
     };
 
     const createViewportForPane = (pane, initialFile, initialSiblings, mediaKind) => {
+        const activeElement = documentObject.activeElement ?? null;
+        const hadViewportFocus = Boolean(
+            activeElement !== null && pane.container.contains?.(activeElement)
+        );
         disposeViewport(pane);
         const host = documentObject.createElement("div");
-        host.className = "app-images-viewer-root";
+        host.className = "app-media-viewer-root";
         pane.container.replaceChildren(host);
+        const initialResumeTimeSeconds =
+            mediaKind === "video" &&
+            initialFile.sourceKind !== "system" &&
+            getPreferences().videoResumePosition
+                ? (resumedPositions.get(initialFile.relativePath) ?? 0)
+                : 0;
+        const subtitleTracks =
+            mediaKind === "video" && initialFile.sourceKind !== "system"
+                ? buildCompanionSubtitleTracks(allVaultFiles, initialFile.relativePath)
+                : [];
         const sharedViewportOptions = {
             canRestore: () => !pane.isTileHidden,
             container: host,
             documentObject,
             file: initialFile,
             files: context.files ?? null,
+            getExistingVaultPaths: () => allVaultFiles.map((entry) => entry.relativePath),
             globalObject,
+            initialResumeTimeSeconds,
             isInteractionBlocked: () =>
                 Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
             loaderScope: /** @type {"workspace"} */ ("workspace"),
+            log: context.log ?? null,
             onDimensionsLoaded: (metrics) => {
                 const expectedPath =
                     pane.systemFile !== null ? pane.systemFile.displayPath : pane.relativePath;
@@ -504,6 +642,7 @@ export function createImageViewerWorkspaceController(options) {
                 pane.relativePath = nextRelativePath;
                 pane.fileName = matched?.fileName ?? extractFileName(nextRelativePath);
                 pane.sizeBytes = matched?.sizeBytes ?? 0;
+                pane.modifiedAtMs = matched?.modifiedAtMs ?? null;
                 pane.durationSeconds = 0;
                 pane.naturalWidth = 0;
                 pane.naturalHeight = 0;
@@ -513,16 +652,26 @@ export function createImageViewerWorkspaceController(options) {
                 onStateChanged();
             },
             onNavigateSystemSibling: (offset) => navigateSystemSibling(pane, offset),
+            onPlaybackPositionUpdate: recordResumePosition,
+            onSnapshotSaved: () => {
+                scheduleVaultRefresh();
+            },
             preferences: getPreferences(),
+            shell,
             siblings: initialSiblings,
             signal: pane.scope.signal,
+            subtitleTracks,
             transport,
+            ui: context.ui ?? null,
         };
         pane.viewportKind = mediaKind;
         pane.viewportController =
             mediaKind === "video"
                 ? createVideoViewportController(sharedViewportOptions)
                 : createImageViewportController(sharedViewportOptions);
+        if (hadViewportFocus) {
+            pane.viewportController.elements?.shell?.focus?.();
+        }
     };
 
     const syncWindowView = (pane, syncOptions = {}) => {
@@ -589,14 +738,35 @@ export function createImageViewerWorkspaceController(options) {
             pane.viewportController.setSiblings(siblings);
             const targetKey = `vault:${activeEntry.relativePath}`;
             if (pane.viewportController.getCurrentSourceKey() !== targetKey) {
-                pane.viewportController.loadFile(activeEntry);
-            } else if (
-                syncOptions.cacheBustToken &&
-                (syncOptions.forceReload ||
-                    (Array.isArray(syncOptions.changedPaths) &&
-                        syncOptions.changedPaths.includes(activeEntry.relativePath)))
-            ) {
-                pane.viewportController.reload(syncOptions.cacheBustToken);
+                const nextLoadOptions =
+                    targetMediaKind === "video"
+                        ? {
+                              initialSeekSeconds: getPreferences().videoResumePosition
+                                  ? (resumedPositions.get(activeEntry.relativePath) ?? 0)
+                                  : 0,
+                              subtitleTracks: buildCompanionSubtitleTracks(
+                                  allVaultFiles,
+                                  activeEntry.relativePath
+                              ),
+                          }
+                        : undefined;
+                pane.viewportController.loadFile(activeEntry, nextLoadOptions);
+            } else {
+                if (targetMediaKind === "video") {
+                    /** @type {{ setSubtitleTracks?: (tracks: Array<any>) => void }} */ (
+                        pane.viewportController
+                    ).setSubtitleTracks?.(
+                        buildCompanionSubtitleTracks(allVaultFiles, activeEntry.relativePath)
+                    );
+                }
+                if (
+                    syncOptions.cacheBustToken &&
+                    (syncOptions.forceReload ||
+                        (Array.isArray(syncOptions.changedPaths) &&
+                            syncOptions.changedPaths.includes(activeEntry.relativePath)))
+                ) {
+                    pane.viewportController.reload(syncOptions.cacheBustToken);
+                }
             }
             return;
         }
@@ -604,7 +774,7 @@ export function createImageViewerWorkspaceController(options) {
         createViewportForPane(pane, activeEntry, siblings, targetMediaKind);
     };
 
-    const refreshVaultImages = async (refreshOptions = {}) => {
+    const refreshVaultMedia = async (refreshOptions = {}) => {
         if (disposed || typeof transport?.listVaultFiles !== "function") {
             return;
         }
@@ -624,7 +794,8 @@ export function createImageViewerWorkspaceController(options) {
             ) {
                 return;
             }
-            allImages = collectVaultMediaFiles(vaultFiles);
+            allVaultFiles = Array.isArray(vaultFiles) ? [...vaultFiles] : [];
+            allImages = collectVaultMediaFiles(allVaultFiles);
             hasLoadedVaultImages = true;
             const changedPaths = [...pendingReloadPaths];
             pendingReloadPaths.clear();
@@ -641,7 +812,7 @@ export function createImageViewerWorkspaceController(options) {
             void refreshTagSuggestions();
         } catch (error) {
             if (!disposed) {
-                void context.log?.warn?.("images.viewer_list_failed", {
+                void context.log?.warn?.("media.viewer_list_failed", {
                     code: String(error?.code ?? "unknown"),
                 });
             }
@@ -653,9 +824,9 @@ export function createImageViewerWorkspaceController(options) {
         eventRefreshTimerId = setTimeout(() => {
             eventRefreshTimerId = null;
             if (!disposed) {
-                void refreshVaultImages();
+                void refreshVaultMedia();
             }
-        }, EVENT_REFRESH_DEBOUNCE_MS);
+        }, eventRefreshDebounceMs);
     };
 
     const cleanupPane = (pane) => {
@@ -727,6 +898,7 @@ export function createImageViewerWorkspaceController(options) {
             isLoadingTags: false,
             isSavingTags: false,
             isTileHidden: false,
+            modifiedAtMs: null,
             naturalHeight: 0,
             naturalWidth: 0,
             relativePath: seededPath,
@@ -804,7 +976,7 @@ export function createImageViewerWorkspaceController(options) {
 
         syncWindowView(pane);
         if (pane.systemFile === null) {
-            void refreshVaultImages();
+            void refreshVaultMedia();
             if (pane.relativePath !== null) {
                 void loadPaneTags(pane);
             }
@@ -824,6 +996,22 @@ export function createImageViewerWorkspaceController(options) {
         },
         applySavedState(saved) {
             savedWindowStates.clear();
+            resumedPositions.clear();
+            const rawResumed = saved?.data?.resumedPositions;
+            if (rawResumed && typeof rawResumed === "object") {
+                for (const [pathKey, rawTime] of Object.entries(rawResumed)) {
+                    if (
+                        typeof pathKey === "string" &&
+                        pathKey.length > 0 &&
+                        typeof rawTime === "number" &&
+                        Number.isFinite(rawTime) &&
+                        rawTime > 0 &&
+                        resumedPositions.size < MAX_RESUMED_VIDEO_POSITIONS
+                    ) {
+                        resumedPositions.set(pathKey, rawTime);
+                    }
+                }
+            }
             const rawWindows = saved?.data?.windows;
             if (!rawWindows || typeof rawWindows !== "object") {
                 return false;
@@ -870,7 +1058,12 @@ export function createImageViewerWorkspaceController(options) {
             for (const [windowId, pane] of openWindows.entries()) {
                 windows[windowId] = serializePaneState(pane);
             }
-            return { windows };
+            /** @type {Record<string, number>} */
+            const positions = {};
+            for (const [pathKey, seconds] of resumedPositions.entries()) {
+                positions[pathKey] = seconds;
+            }
+            return { resumedPositions: positions, windows };
         },
         dispose() {
             disposed = true;
@@ -883,7 +1076,9 @@ export function createImageViewerWorkspaceController(options) {
             }
             openWindows.clear();
             savedWindowStates.clear();
+            resumedPositions.clear();
             allImages = [];
+            allVaultFiles = [];
             allTagCounts = [];
         },
         handleVaultClosed() {
@@ -893,9 +1088,11 @@ export function createImageViewerWorkspaceController(options) {
             pendingForceReload = false;
             pendingReloadPaths.clear();
             allImages = [];
+            allVaultFiles = [];
             allTagCounts = [];
             hasLoadedVaultImages = false;
             savedWindowStates.clear();
+            resumedPositions.clear();
             for (const pane of openWindows.values()) {
                 pane.systemNavigationGeneration += 1;
                 pane.tagLoadGeneration += 1;
@@ -958,6 +1155,13 @@ export function createImageViewerWorkspaceController(options) {
 
             if (eventType === "folder_renamed" && oldPath !== null && newPath !== null) {
                 let anyStateChanged = false;
+                for (const [trackedPath, seconds] of [...resumedPositions.entries()]) {
+                    const rewritten = rewriteFolderPathPrefix(trackedPath, oldPath, newPath);
+                    if (rewritten !== null && rewritten !== trackedPath) {
+                        resumedPositions.delete(trackedPath);
+                        resumedPositions.set(rewritten, seconds);
+                    }
+                }
                 for (const pane of openWindows.values()) {
                     if (pane.relativePath !== null) {
                         const rewritten = rewriteFolderPathPrefix(
@@ -968,8 +1172,24 @@ export function createImageViewerWorkspaceController(options) {
                         if (rewritten !== null && rewritten !== pane.relativePath) {
                             pane.relativePath = rewritten;
                             pane.fileName = extractFileName(rewritten);
+                            if (pane.tagDetail !== null) {
+                                pane.tagDetail = {
+                                    ...pane.tagDetail,
+                                    relativePath: rewritten,
+                                    sidecarPath:
+                                        pane.tagDetail.sidecarPath !== null
+                                            ? rewriteFolderPathPrefix(
+                                                  pane.tagDetail.sidecarPath,
+                                                  oldPath,
+                                                  newPath
+                                              ) ?? pane.tagDetail.sidecarPath
+                                            : null,
+                                };
+                            }
                             pendingReloadPaths.add(rewritten);
                             anyStateChanged = true;
+                            syncInspectorDrawer(pane);
+                            void loadPaneTags(pane);
                         }
                     }
                     if (Array.isArray(pane.explicitSiblingPaths)) {
@@ -985,6 +1205,21 @@ export function createImageViewerWorkspaceController(options) {
                 return;
             }
             if (eventType === "folder_deleted" && singlePath !== null) {
+                const folderPrefix = `${singlePath}/`;
+                for (const trackedPath of [...resumedPositions.keys()]) {
+                    if (trackedPath === singlePath || trackedPath.startsWith(folderPrefix)) {
+                        resumedPositions.delete(trackedPath);
+                    }
+                }
+                scheduleVaultRefresh();
+                return;
+            }
+
+            if (
+                [singlePath, oldPath, newPath].some(
+                    (path) => typeof path === "string" && isSubtitleRelativePath(path)
+                )
+            ) {
                 scheduleVaultRefresh();
                 return;
             }
@@ -1001,12 +1236,30 @@ export function createImageViewerWorkspaceController(options) {
             }
 
             if (eventType === "vault_file_moved" && oldPath !== null && newPath !== null) {
+                const movedResume = resumedPositions.get(oldPath);
+                if (movedResume !== undefined) {
+                    resumedPositions.delete(oldPath);
+                    resumedPositions.set(newPath, movedResume);
+                }
                 let anyStateChanged = false;
                 for (const pane of openWindows.values()) {
                     if (pane.relativePath === oldPath) {
                         pane.relativePath = newPath;
                         pane.fileName = extractFileName(newPath);
+                        if (pane.tagDetail !== null) {
+                            const updatedSidecar =
+                                pane.tagDetail.sidecarPath === `${oldPath}.xmp`
+                                    ? `${newPath}.xmp`
+                                    : pane.tagDetail.sidecarPath;
+                            pane.tagDetail = {
+                                ...pane.tagDetail,
+                                relativePath: newPath,
+                                sidecarPath: updatedSidecar,
+                            };
+                        }
                         anyStateChanged = true;
+                        syncInspectorDrawer(pane);
+                        void loadPaneTags(pane);
                     }
                     if (Array.isArray(pane.explicitSiblingPaths)) {
                         pane.explicitSiblingPaths = pane.explicitSiblingPaths.map((entry) =>
@@ -1099,12 +1352,13 @@ export function createImageViewerWorkspaceController(options) {
                 onStateChanged();
             }
             if (!hasLoadedVaultImages) {
-                void refreshVaultImages();
+                void refreshVaultMedia();
             }
         },
-        refreshVaultImages,
+        refreshVaultMedia,
         resetState() {
             savedWindowStates.clear();
+            resumedPositions.clear();
             for (const pane of openWindows.values()) {
                 pane.systemNavigationGeneration += 1;
                 pane.tagLoadGeneration += 1;

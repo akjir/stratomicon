@@ -471,13 +471,7 @@
 }
 
 .query-table-count-pill {
-    padding: 1px 6px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--surface);
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 600;
+    flex-shrink: 0;
 }
 
 .query-table-actions {
@@ -487,11 +481,9 @@
     gap: 4px;
 }
 
-.query-table-filter-input {
-    width: 140px;
-    height: 24px;
-    padding: 2px 8px;
-    font-size: 12px;
+.query-table-filter {
+    width: 152px;
+    flex: 0 1 152px;
 }
 
 .query-table-sort-btn {
@@ -551,68 +543,22 @@
     gap: 4px;
 }
 
-.query-table-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 600;
-    border: 1px solid var(--border-subtle);
-    background: var(--surface-alt);
-    color: var(--text-muted);
-}
-
-.query-table-badge-accent {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-}
-
-.query-table-badge-success {
-    border-color: var(--success);
-    background: var(--success-soft);
-    color: var(--success);
-}
-
-.query-table-badge-warn {
-    border-color: var(--warn);
-    background: var(--warn-soft);
-    color: var(--warn);
-}
-
-.query-table-badge-danger {
-    border-color: var(--danger);
-    background: var(--danger-soft);
-    color: var(--danger);
-}
-
 .query-table-empty-cell {
     color: var(--text-muted);
     opacity: 0.6;
 }
 
-.query-table-empty {
+.query-table-empty.skit-empty-state-compact {
     padding: 14px 12px;
-    font-size: 12.5px;
-    color: var(--text-muted);
-    text-align: center;
 }
 
-.query-table-notice {
+.query-table-notice.skit-banner {
+    border-radius: 0;
+    border-top: none;
+    border-right: none;
+    border-left: none;
     padding: 7px 10px;
     font-size: 12px;
-    border-bottom: 1px solid var(--border-subtle);
-}
-
-.query-table-notice-warn {
-    background: var(--warn-soft);
-    color: var(--warn);
-}
-
-.query-table-notice-error {
-    background: var(--danger-soft);
-    color: var(--danger);
 }
 
 .query-table-footer {
@@ -730,8 +676,9 @@
         align-items: stretch;
     }
 
-    .query-table-filter-input {
+    .query-table-filter {
         width: 100%;
+        flex-basis: 100%;
     }
 
     .query-editor-source-grid {

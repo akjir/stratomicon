@@ -31,9 +31,49 @@ import {
     createMockGlobalObject,
     flushMicrotasks,
     REPOSITORY_ROOT,
-    waitForCondition,
-    waitMs,
 } from "./helpers/mock_dom.mjs";
+
+function createVirtualClock() {
+    let nowMs = 0;
+    let nextId = 1;
+    /** @type {Map<number, { callback: () => void, dueMs: number }>} */
+    const entries = new Map();
+    return {
+        advance(deltaMs) {
+            nowMs += Math.max(0, Number(deltaMs) || 0);
+            while (true) {
+                let earliestId = null;
+                let earliestDue = Number.POSITIVE_INFINITY;
+                for (const [id, entry] of entries.entries()) {
+                    if (entry.dueMs <= nowMs && entry.dueMs < earliestDue) {
+                        earliestDue = entry.dueMs;
+                        earliestId = id;
+                    }
+                }
+                if (earliestId === null) {
+                    break;
+                }
+                const entry = entries.get(earliestId);
+                entries.delete(earliestId);
+                entry?.callback();
+            }
+        },
+        clearTimeout(id) {
+            entries.delete(id);
+        },
+        setTimeout(callback, delayMs = 0) {
+            const id = nextId;
+            nextId += 1;
+            const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+            entries.set(id, { callback, dueMs: nowMs + safeDelay });
+            return /** @type {any} */ (id);
+        },
+    };
+}
+
+function waitMacrotask() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 test("inline Display editing supports title, text with autocomplete, list quick-add, validation, Undo, Raw error guard, and safe delete", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
@@ -614,11 +654,19 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
     );
 
     const documentObject = createMockDocumentFromIndexHtml();
+    const clock = createVirtualClock();
     const transport = createFakeTransport({ includeRawTextFile: true });
     const app = mountApp({
         autoSaveDebounceMs: 8,
         documentObject,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: {
+            addEventListener() {},
+            clearTimeout: clock.clearTimeout,
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+            setTimeout: clock.setTimeout,
+        },
         transport,
     });
 
@@ -635,10 +683,8 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const activeTextarea = displayBlocks.querySelector("textarea");
         activeTextarea.value = "Debounced inline text";
         activeTextarea.dispatchEvent({ type: "input" });
-        await waitForCondition(() => transport.calls.saveEntity.length >= 1, {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(10);
+        await flushMicrotasks();
 
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
@@ -663,10 +709,8 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const revertTextarea = displayBlocks.querySelector("textarea");
         revertTextarea.value = "Temporary accidental edit";
         revertTextarea.dispatchEvent({ type: "input" });
-        await waitForCondition(() => transport.calls.saveEntity.length >= 2, {
-            intervalMs: 5,
-            timeoutMs: 300,
-        });
+        clock.advance(10);
+        await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 2);
         assert.equal(
             getBlockFieldString(transport.calls.saveEntity[1].entity.blocks[1], "body", ""),
@@ -689,7 +733,8 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const rawSaveButton = documentObject.getElementById("raw-save-button");
         rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec 0.1.0\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
-        await waitMs(35);
+        clock.advance(35);
+        await flushMicrotasks();
         assert.equal(
             transport.calls.saveRawNomFile.length,
             0,
@@ -724,7 +769,8 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const rawTextArea = rawTextPane.querySelector("textarea");
         rawTextArea.value = "Auto-saved plain text";
         rawTextArea.dispatchEvent({ type: "input" });
-        await waitMs(80);
+        clock.advance(80);
+        await flushMicrotasks();
 
         assert.equal(transport.calls.saveRawTextFile.length, 1);
         assert.equal(transport.calls.saveRawTextFile[0].content, "Auto-saved plain text");
@@ -747,10 +793,18 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
     await transport.saveEntity(welcomeDetail.file);
     transport.calls.saveEntity.length = 0;
 
+    const clock = createVirtualClock();
     const app = mountApp({
         autoSaveDebounceMs: 20,
         documentObject,
-        globalObject: { addEventListener() {}, innerHeight: 900, innerWidth: 1366, removeEventListener() {} },
+        globalObject: {
+            addEventListener() {},
+            clearTimeout: clock.clearTimeout,
+            innerHeight: 900,
+            innerWidth: 1366,
+            removeEventListener() {},
+            setTimeout: clock.setTimeout,
+        },
         transport,
     });
 
@@ -800,7 +854,8 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
         // Debounced auto-save must NOT rename file mid-typing while editing title
         titleInput.value = "Partial Name";
         titleInput.dispatchEvent({ type: "input" });
-        await waitMs(80);
+        clock.advance(80);
+        await flushMicrotasks();
         assert.equal(
             transport.calls.moveEntity.length,
             0,
@@ -1193,10 +1248,18 @@ test("generic schema_form_view edits entity fields and variadic tags without mut
             return baseTransport.saveEntity(file);
         },
     };
+    const clock = createVirtualClock();
     const app = mountApp({
         autoSaveDebounceMs: 10,
         documentObject,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: {
+            addEventListener() {},
+            clearTimeout: clock.clearTimeout,
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+            setTimeout: clock.setTimeout,
+        },
         transport: strictTransport,
     });
 
@@ -1285,7 +1348,7 @@ test("generic schema_form_view edits entity fields and variadic tags without mut
             .querySelectorAll("input");
         updatedInputs[1].value = "gamma";
         updatedInputs[1].dispatchEvent({ type: "input" });
-        await new Promise((resolve) => setTimeout(resolve, 70));
+        clock.advance(70);
         await flushMicrotasks();
 
         assert.equal(baseTransport.calls.saveEntity.length, 3);
@@ -1545,10 +1608,18 @@ test("external entity sync preserves edits typed while getEntity is in flight an
             };
         },
     };
+    const clock = createVirtualClock();
     const app = mountApp({
         autoSaveDebounceMs: 500,
         documentObject,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: {
+            addEventListener() {},
+            clearTimeout: clock.clearTimeout,
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+            setTimeout: clock.setTimeout,
+        },
         transport,
     });
 
@@ -1568,7 +1639,8 @@ test("external entity sync preserves edits typed while getEntity is in flight an
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(115);
+        clock.advance(115);
+        await flushMicrotasks();
         assert.equal(typeof releaseDelayedGet, "function", "external sync must be awaiting getEntity");
 
         const textSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
@@ -1615,7 +1687,7 @@ test("external entity sync preserves edits typed while getEntity is in flight an
             source: "mcp",
             vaultEpoch: 1,
         });
-        await waitMs(115);
+        clock.advance(115);
         await flushMicrotasks();
 
         assert.equal(
@@ -1660,10 +1732,18 @@ test("adding a block commits unsaved inline tags and post-await inline actions s
             };
         },
     };
+    const clock = createVirtualClock();
     const app = mountApp({
         autoSaveDebounceMs: 500,
         documentObject,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: {
+            addEventListener() {},
+            clearTimeout: clock.clearTimeout,
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+            setTimeout: clock.setTimeout,
+        },
         transport,
     });
 
@@ -2428,7 +2508,7 @@ test("list and properties quick-add/Remove rerender in place without spurious fo
         addItemButton.dispatchEvent({ type: "mouseup" });
         addItemButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        await waitMs(25);
+        await waitMacrotask();
 
         const editingListCard = displayBlocks.querySelector('[data-block-id="lSt1"].block-card-editing');
         assert.ok(editingListCard, "+ Bullet must keep list inline editor open after deferred blur tick");
@@ -2453,7 +2533,7 @@ test("list and properties quick-add/Remove rerender in place without spurious fo
         listInputs[2].dispatchEvent({ type: "input" });
         listInputs[2].dispatchEvent({ key: "Tab", preventDefault() {}, shiftKey: false, type: "keydown" });
         await flushMicrotasks();
-        await waitMs(25);
+        await waitMacrotask();
         assert.ok(
             displayBlocks.querySelector('[data-block-id="lSt1"].block-card-editing'),
             "Tab indent must keep list inline editor open"
@@ -2469,7 +2549,7 @@ test("list and properties quick-add/Remove rerender in place without spurious fo
         doneButton.dispatchEvent({ type: "mouseup" });
         doneButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        await waitMs(25);
+        await waitMacrotask();
         assert.equal(transport.calls.saveEntity.length, 1, "Done must save list edits");
         assert.equal(workspaceScroll.scrollTop, 780, "saving with Done must preserve scrollTop");
         assert.equal(displayBlocks.style.minHeight, "", "minHeight lock must release after save render settles");
@@ -2489,7 +2569,7 @@ test("list and properties quick-add/Remove rerender in place without spurious fo
         addTaskBtn.dispatchEvent({ type: "mouseup" });
         addTaskBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        await waitMs(25);
+        await waitMacrotask();
         const taskListCard = displayBlocks.querySelector('[data-block-id="lSt2"].block-card-editing');
         assert.ok(taskListCard, "+ Task must keep editor open");
         const taskListInputs = taskListCard.querySelectorAll('input[type="text"]');
@@ -2505,7 +2585,7 @@ test("list and properties quick-add/Remove rerender in place without spurious fo
         removeButtons[2].dispatchEvent({ type: "mouseup" });
         removeButtons[2].dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        await waitMs(25);
+        await waitMacrotask();
         const remainingTaskInputs = displayBlocks
             .querySelector('[data-block-id="lSt2"].block-card-editing')
             .querySelectorAll('input[type="text"]');
@@ -2612,7 +2692,7 @@ test("same-entity saves, cancels, mode switches, and resting toggles preserve sc
         await flushMicrotasks();
         displayBlocks.querySelector(".inline-editable-cell").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        await waitMs(25);
+        await waitMacrotask();
         assert.equal(
             displayBlocks.querySelector(".block-card-editing")?.dataset.blockId,
             "pRp1",

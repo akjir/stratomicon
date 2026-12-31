@@ -1109,7 +1109,21 @@ test("external nom_block propagates async onMutateBlock boolean results, gates r
     const capturedSandboxDoc = harness.frames[0]?.frameDocument ?? null;
     assert.ok(capturedSandboxDoc);
 
-    // 1. Async onMutateBlock propagates exact false/true persistence result over RPC.
+    // 1. Read-only context rejects onMutateBlock with permission_denied and blocks edit-only callbacks.
+    await assert.rejects(
+        () => capturedNom.onMutateBlock({ children: [], directive: "ext-focus_card", id: "blk1" }),
+        (error) => error?.code === "permission_denied",
+        "nom.mutateBlock must reject with permission_denied while readOnly is true"
+    );
+    await capturedNom.onStartEdit(null);
+    await capturedNom.onInputBlock({ children: [], directive: "ext-focus_card", id: "blk1" });
+    await settleSandboxMessages();
+    assert.equal(startEditCalls, 0, "nom.startEdit must be blocked while readOnly is true");
+    assert.equal(inputBlockCalls, 0, "nom.inputBlock must be blocked while readOnly is true");
+
+    // 2. Once editable (readOnly === false), async onMutateBlock propagates exact false/true results over RPC.
+    mounted.update({ readOnly: false });
+    await settleSandboxMessages();
     mutateResult = false;
     assert.equal(
         await capturedNom.onMutateBlock({ children: [], directive: "ext-focus_card", id: "blk1" }),
@@ -1122,13 +1136,6 @@ test("external nom_block propagates async onMutateBlock boolean results, gates r
         true,
         "nom.mutateBlock RPC must resolve true when host onMutateBlock returns true"
     );
-
-    // 2. Edit-only callbacks fail closed while readOnly === true.
-    await capturedNom.onStartEdit(null);
-    await capturedNom.onInputBlock({ children: [], directive: "ext-focus_card", id: "blk1" });
-    await settleSandboxMessages();
-    assert.equal(startEditCalls, 0, "nom.startEdit must be blocked while readOnly is true");
-    assert.equal(inputBlockCalls, 0, "nom.inputBlock must be blocked while readOnly is true");
 
     // 3. Clicking inside the external nom_block iframe focuses its enclosing Tile Window and forwards Alt shortcuts.
     doc.activeElement = /** @type {any} */ (mounted.element);

@@ -14,6 +14,7 @@ import {
     isValidInlineLocalPath,
 } from "../plugin-host/helpers.js";
 import { logShellListenerError } from "./chrome_bindings.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 import { formatShellError } from "./dom.js";
 import { resolveOrSpawnHostWindow } from "./file_routing.js";
 
@@ -95,7 +96,15 @@ export function createShellLinkRouter(context) {
                     state.linkHandlers = loaded;
                     getSettingsController?.()?.setLinkHandlers?.(loaded);
                 }
-            } catch {
+            } catch (error) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.link_routing.list_handlers_failed",
+                    { error: formatShellError(error), kind },
+                    null
+                );
                 if (state.disposed || state.activeVaultEpoch !== initialEpoch) {
                     return false;
                 }
@@ -120,6 +129,14 @@ export function createShellLinkRouter(context) {
                 return true;
             }
             if (resolved.explicitlyConfigured) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.link_routing.plugin_unavailable",
+                    { kind, pluginId },
+                    null
+                );
                 notify("The configured link handler plugin is unavailable.", "warn");
                 return false;
             }
@@ -191,6 +208,14 @@ async function dispatchExternalLinkToTransport(kind, target, state, notify, init
     const activeTransport = state.transport;
     if (kind === "url") {
         if (typeof activeTransport?.openExternalUrl !== "function") {
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.link_routing.external_launch_failed",
+                { kind, reason: "unsupported" },
+                null
+            );
             notify("Opening web URLs externally is unavailable in this environment.", "error");
             return false;
         }
@@ -199,6 +224,14 @@ async function dispatchExternalLinkToTransport(kind, target, state, notify, init
             return !state.disposed && state.activeVaultEpoch === initialEpoch;
         } catch (error) {
             if (!state.disposed && state.activeVaultEpoch === initialEpoch) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.link_routing.external_launch_failed",
+                    { error: formatShellError(error), kind },
+                    null
+                );
                 notify(formatShellError(error), "error");
             }
             return false;
@@ -206,6 +239,14 @@ async function dispatchExternalLinkToTransport(kind, target, state, notify, init
     }
 
     if (typeof activeTransport?.openLocalPathInFileManager !== "function") {
+        logShellDiagnostic(
+            state,
+            "warn",
+            "ui",
+            "shell.link_routing.external_launch_failed",
+            { kind, reason: "unsupported" },
+            null
+        );
         notify(
             "Revealing local paths in the OS file manager is unavailable in this environment.",
             "error"
@@ -217,6 +258,14 @@ async function dispatchExternalLinkToTransport(kind, target, state, notify, init
         return !state.disposed && state.activeVaultEpoch === initialEpoch;
     } catch (error) {
         if (!state.disposed && state.activeVaultEpoch === initialEpoch) {
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.link_routing.external_launch_failed",
+                { error: formatShellError(error), kind },
+                null
+            );
             notify(formatShellError(error), "error");
         }
         return false;

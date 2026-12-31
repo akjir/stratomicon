@@ -7,6 +7,10 @@
  */
 
 import {
+    clearRemoteEntityBlocksCache,
+    evictRemoteEntityBlocksCache,
+} from "./app_docs_runtime.js";
+import {
     applyEntityCreatedCatalogDelta,
     applyEntityDeletedCatalogDelta,
     applyEntityMovedCatalogDelta,
@@ -154,6 +158,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             controllers.conflict?.closeActiveDialog();
             controllers.hoverPreview?.close?.();
             controllers.hoverPreview?.clearCache?.();
+            clearRemoteEntityBlocksCache(runtime);
             controllers.save.clearAutoSaveTimer("all");
             controllers.save.clearRawValidationTimer("all");
             clearReactiveRefreshTimer(runtime);
@@ -442,6 +447,7 @@ function handleCoreEntityDeleted(runtime, controllers, envelope) {
     const entityId = envelope?.event?.entityId ?? null;
     const relativePath = envelope?.event?.relativePath ?? null;
     if (entityId !== null) {
+        evictRemoteEntityBlocksCache(runtime, entityId);
         controllers.hoverPreview?.invalidateEntity?.(entityId, { closeIfShowing: true });
     }
     const clearedAny =
@@ -470,7 +476,11 @@ function handleCoreEntityMoved(runtime, controllers, envelope) {
     const entityId = envelope?.event?.entityId ?? null;
     const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
+    if (typeof oldRelativePath === "string" && oldRelativePath.length > 0) {
+        controllers.hoverPreview?.invalidateMediaFile?.(oldRelativePath, { closeIfShowing: true });
+    }
     if (entityId !== null) {
+        evictRemoteEntityBlocksCache(runtime, entityId);
         controllers.hoverPreview?.invalidateEntity?.(entityId);
     }
     const delta = applyEntityMovedCatalogDelta(runtime.state, {
@@ -525,6 +535,7 @@ function handleCoreEntityUpdated(runtime, controllers, envelope) {
     const { state } = runtime;
     const entityId = envelope?.event?.entityId ?? null;
     if (entityId !== null) {
+        evictRemoteEntityBlocksCache(runtime, entityId);
         controllers.hoverPreview?.invalidateEntity?.(entityId);
     }
     const eventRevision =
@@ -646,6 +657,11 @@ function handleCoreEntityUpdated(runtime, controllers, envelope) {
 function handleCoreFileChanged(runtime, controllers, envelope) {
     const relativePath = envelope?.event?.relativePath ?? null;
     const changeKind = envelope?.event?.changeKind ?? null;
+    if (typeof relativePath === "string" && relativePath.length > 0) {
+        controllers.hoverPreview?.invalidateMediaFile?.(relativePath, {
+            closeIfShowing: changeKind === "deleted",
+        });
+    }
     const delta = applyVaultFileChangedCatalogDelta(runtime.state, envelope?.event);
     if (delta.needsResync) {
         scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
@@ -751,6 +767,9 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
     const { state } = runtime;
     const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
+    if (typeof oldRelativePath === "string" && oldRelativePath.length > 0) {
+        controllers.hoverPreview?.invalidateMediaFile?.(oldRelativePath, { closeIfShowing: true });
+    }
     const delta = applyVaultFileMovedCatalogDelta(state, oldRelativePath, newRelativePath);
     if (delta.needsResync) {
         scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
@@ -984,6 +1003,9 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
     const { state } = runtime;
     const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
+    if (typeof oldRelativePath === "string" && oldRelativePath.length > 0) {
+        controllers.hoverPreview?.invalidateMediaFile?.(oldRelativePath, { closeIfShowing: true });
+    }
     controllers.hoverPreview?.clearCache?.();
     const delta = applyFolderRenamedCatalogDelta(state, oldRelativePath, newRelativePath);
     if (delta.needsResync) {

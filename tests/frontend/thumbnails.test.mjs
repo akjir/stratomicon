@@ -1142,7 +1142,7 @@ test("bindImage with lazy:true defers detached images to IntersectionObserver in
     };
     const hostApi = createScopedPluginThumbnailsApi(
         hostTransport,
-        { id: "app-images", origin: "core", permissions: ["file:read"] },
+        { id: "app-media", origin: "core", permissions: ["file:read"] },
         { globalObject: /** @type {any} */ (hostGlobal) }
     );
 
@@ -1465,7 +1465,7 @@ test("createScopedPluginThumbnailsApi signal disposes bindings automatically on 
     const abortController = new AbortController();
     const api = createScopedPluginThumbnailsApi(
         transport,
-        { id: "app-images", origin: "core", permissions: ["file:read"] },
+        { id: "app-media", origin: "core", permissions: ["file:read"] },
         { globalObject: /** @type {any} */ (makeGlobal()), signal: abortController.signal }
     );
     const img1 = doc.createElement("img");
@@ -1708,4 +1708,60 @@ test("createScopedPluginThumbnailsApi.request composes lifecycleSignal with requ
         "composed HEAD fetch signal must abort immediately when lifecycleSignal aborts"
     );
     await assert.rejects(pendingHead, (error) => error?.name === "AbortError" || error?.code === "aborted");
+});
+
+test("createScopedPluginPreviewsApi and createSandboxThumbnailRpcHandler enforce live descriptor revocation and fail closed on null", async () => {
+    let livePlugin = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read"],
+        enabled: true,
+        id: "ext-live-media",
+        origin: "external",
+        permissions: ["file:read", "system_fs:read"],
+        status: "active",
+    };
+    let systemPreviewCalls = 0;
+    let systemThumbCalls = 0;
+    const rawTransport = {
+        kind: "tauri",
+        async pluginGetSystemThumbnail() {
+            systemThumbCalls += 1;
+            return { status: "unsupported", animated: false, mimeType: "application/octet-stream" };
+        },
+        async pluginInspectSystemFilePreview() {
+            systemPreviewCalls += 1;
+            return { kind: "image", mimeType: "image/png" };
+        },
+    };
+    const previewsApi = createScopedPluginPreviewsApi(rawTransport, livePlugin, () => livePlugin);
+    const thumbRpc = createSandboxThumbnailRpcHandler(rawTransport, livePlugin, () => livePlugin);
+
+    await previewsApi.inspect({ target: { kind: "system", path: "/tmp/a.png" } });
+    await thumbRpc({ size: "sm", target: { kind: "system", path: "/tmp/a.png" } });
+    assert.equal(systemPreviewCalls, 1);
+    assert.equal(systemThumbCalls, 1);
+
+    // Revoking system_fs:read immediately blocks system previews and thumbnails.
+    livePlugin = { ...livePlugin, approvedHostPermissions: [] };
+    await assert.rejects(
+        () => previewsApi.inspect({ target: { kind: "system", path: "/tmp/a.png" } }),
+        (error) => error?.code === "host_permission_approval_required"
+    );
+    await assert.rejects(
+        () => thumbRpc({ size: "sm", target: { kind: "system", path: "/tmp/a.png" } }),
+        (error) => error?.code === "host_permission_approval_required"
+    );
+
+    // Returning null fails closed with plugin_disabled instead of falling back to initial descriptor.
+    livePlugin = null;
+    await assert.rejects(
+        () => previewsApi.inspect({ target: { kind: "system", path: "/tmp/a.png" } }),
+        (error) => error?.code === "plugin_disabled"
+    );
+    await assert.rejects(
+        () => thumbRpc({ size: "sm", target: { kind: "system", path: "/tmp/a.png" } }),
+        (error) => error?.code === "plugin_disabled"
+    );
+    assert.equal(systemPreviewCalls, 1);
+    assert.equal(systemThumbCalls, 1);
 });

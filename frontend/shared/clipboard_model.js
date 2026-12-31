@@ -282,7 +282,13 @@ export class VaultFilesClipboardData extends ClipboardData {
             const single = this.entries[0];
             return {
                 count: 1,
-                icon: single.isDir ? "folder" : this.allImages ? "image" : "file",
+                icon: single.isDir
+                    ? "folder"
+                    : this.allImages
+                      ? "image"
+                      : this.allVideos
+                        ? "video"
+                        : "file",
                 label: single.name,
             };
         }
@@ -418,7 +424,13 @@ export class SystemFsEntriesClipboardData extends ClipboardData {
             const single = this.entries[0];
             return {
                 count: 1,
-                icon: single.isDir ? "folder" : "file",
+                icon: single.isDir
+                    ? "folder"
+                    : this.allImages
+                      ? "image"
+                      : this.allVideos
+                        ? "video"
+                        : "file",
                 label: single.name,
             };
         }

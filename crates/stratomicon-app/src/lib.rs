@@ -15,6 +15,7 @@ mod dev_plugin_watcher;
 mod dto;
 mod error;
 mod fs_open_flags;
+mod http_conditional;
 mod ipc;
 mod platform_os;
 mod protocol;

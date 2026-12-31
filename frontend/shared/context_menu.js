@@ -30,6 +30,7 @@ export function createContextMenu(options) {
 
     const rootMenuElement = documentObject.createElement("div");
     rootMenuElement.className = "context-menu";
+    rootMenuElement.tabIndex = -1;
     rootMenuElement.setAttribute("role", "menu");
     rootMenuElement.setAttribute("aria-label", "Context menu");
     rootMenuElement.hidden = true;
@@ -118,6 +119,7 @@ export function createContextMenu(options) {
 
         const submenuElement = documentObject.createElement("div");
         submenuElement.className = "context-menu context-menu-submenu";
+        submenuElement.tabIndex = -1;
         submenuElement.setAttribute("role", "menu");
         submenuElement.setAttribute("aria-label", parentButton.textContent || "Submenu");
         if (documentObject.body) {
@@ -236,6 +238,9 @@ export function createContextMenu(options) {
         state.panels = [rootPanel];
         rootMenuElement.hidden = false;
         positionContextMenu(rootMenuElement, clientX, clientY, cleanedItems.length, globalObject);
+        if (typeof rootMenuElement.focus === "function") {
+            rootMenuElement.focus({ preventScroll: true });
+        }
         if (wasHidden) {
             onOpenStateChange?.(true);
         }
@@ -289,6 +294,16 @@ export function createContextMenu(options) {
                     ? activePanel.actionEntries.length - 1
                     : activePanel.activeIndex - 1;
             highlightPanelIndex(activePanel, nextIndex);
+            return;
+        }
+        if (event.key === "Home" && activePanel.actionEntries.length > 0) {
+            stopHandledEvent();
+            highlightPanelIndex(activePanel, 0);
+            return;
+        }
+        if (event.key === "End" && activePanel.actionEntries.length > 0) {
+            stopHandledEvent();
+            highlightPanelIndex(activePanel, activePanel.actionEntries.length - 1);
             return;
         }
         if (event.key === "ArrowRight") {

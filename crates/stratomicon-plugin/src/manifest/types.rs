@@ -361,14 +361,11 @@ impl PluginManifest {
                 .ui_slots
                 .iter()
                 .any(|slot| slot.placement == Some(SlotPlacement::Bottom))
-            || self.permissions.iter().any(|permission| {
-                matches!(
-                    permission,
-                    PluginPermission::LogManage
-                        | PluginPermission::LogRead
-                        | PluginPermission::SyncManage
-                )
-            })
+            || self
+                .permissions
+                .iter()
+                .copied()
+                .any(PluginPermission::is_core_only)
     }
 
     /// Returns the effective [`WasmMode`] declared by this plugin manifest.
@@ -528,6 +525,12 @@ impl PluginPermission {
             "wasm:execute" => Some(Self::WasmExecute),
             _ => None,
         }
+    }
+
+    /// Returns true when this permission is restricted exclusively to verified Core plugins.
+    #[must_use]
+    pub const fn is_core_only(self) -> bool {
+        matches!(self, Self::LogManage | Self::LogRead | Self::SyncManage)
     }
 
     /// Returns true when this permission grants host-level OS or clipboard access outside the

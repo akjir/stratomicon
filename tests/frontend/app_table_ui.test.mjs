@@ -133,14 +133,14 @@ function makeTableBlockContext(documentObject, globalObject, overrides = {}) {
         context: Object.freeze({
             config: {},
             handler: { appliesTo: ["*"], directive: APP_TABLE_BLOCK_DIRECTIVE, priority: 100, tagName: "stratomicon-table-block" },
-            log: {},
+            log: overrides.log ?? {},
             nom: Object.freeze(nom),
             onEvent: overrides.onEvent ?? (() => () => {}),
             pluginId: "app-table",
             resolveAssetUrl: () => null,
             signal: abortController.signal,
             transport: overrides.transport ?? {},
-            ui: {},
+            ui: overrides.ui ?? STRATOMICON_UI,
         }),
         copied,
         getFormatHandler: () => formatHandler,
@@ -191,6 +191,7 @@ test("StratomiconTableBlock renders Framed resting card, optional header-less mo
                 modified: "2026-12-27T00:00:00Z",
             },
             isEditing: false,
+            reactiveRefreshDebounceMs: 5,
         },
     });
 
@@ -414,6 +415,7 @@ test("StratomiconQueryTableBlock queries properties.* block fields, resolves sel
                 nomVersion: "1.0.0",
             },
             isEditing: false,
+            reactiveRefreshDebounceMs: 5,
         },
         onEvent: (topic, handler) => {
             if (!eventHandlers.has(topic)) {
@@ -449,15 +451,14 @@ test("StratomiconQueryTableBlock queries properties.* block fields, resolves sel
     assert.ok(filterInput);
     filterInput.value = "nomatch";
     filterInput.dispatchEvent({ type: "input" });
-    assert.equal(
-        element.querySelector(".query-table-filter-input"),
-        filterInput,
+    assert.ok(
+        element.querySelector(".query-table-filter-input") === filterInput,
         "quick filter must update results in place without recreating the input element"
     );
     assert.equal(element.querySelectorAll(".query-table-row").length, 0);
     filterInput.value = "alkara";
     filterInput.dispatchEvent({ type: "input" });
-    assert.equal(element.querySelector(".query-table-filter-input"), filterInput);
+    assert.ok(element.querySelector(".query-table-filter-input") === filterInput);
     assert.equal(element.querySelectorAll(".query-table-row").length, 1);
 
     // Click column header sort button -> queries with blockDirective: "properties".
@@ -474,7 +475,7 @@ test("StratomiconQueryTableBlock queries properties.* block fields, resolves sel
     for (const listener of eventHandlers.get("core:entity:updated") ?? []) {
         listener({});
     }
-    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 15));
     await flushMicrotasks();
     assert.equal(executedQueries.length, 3);
 
@@ -1190,6 +1191,7 @@ test("StratomiconQueryTableBlock caches listPlugins per vaultEpoch, refreshes di
         nom: {
             block: queryBlock,
             isEditing: false,
+            reactiveRefreshDebounceMs: 5,
             vaultEpoch: 1,
         },
         onEvent: (topic, handler) => {
@@ -1231,7 +1233,7 @@ test("StratomiconQueryTableBlock caches listPlugins per vaultEpoch, refreshes di
     const countBeforeIgnored = executedQueries.length;
     emitBusEvent("core:entity:updated", { event: { entityDirective: "task" } });
     emitBusEvent("core:entity:updated", { directive: "note" });
-    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 15));
     await flushMicrotasks();
     assert.equal(
         executedQueries.length,
@@ -1241,7 +1243,7 @@ test("StratomiconQueryTableBlock caches listPlugins per vaultEpoch, refreshes di
 
     // Payload without directive MUST still trigger refresh so updates are never missed.
     emitBusEvent("core:entity:updated", {});
-    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 15));
     await flushMicrotasks();
     assert.equal(
         executedQueries.length,
@@ -1253,7 +1255,7 @@ test("StratomiconQueryTableBlock caches listPlugins per vaultEpoch, refreshes di
     element.updateNomContext({ ...bundle.context.nom, isEditing: true });
     const countWhileEditing = executedQueries.length;
     emitBusEvent("core:entity:updated", { event: { entityDirective: "document" } });
-    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 15));
     await flushMicrotasks();
     assert.equal(executedQueries.length, countWhileEditing, "must not query while editing");
 
@@ -1278,7 +1280,7 @@ test("StratomiconQueryTableBlock caches listPlugins per vaultEpoch, refreshes di
 
     failCursorOnce = true;
     emitBusEvent("core:entity:updated", { event: { entityDirective: "document" } });
-    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 15));
     await flushMicrotasks();
 
     assert.equal(
@@ -1368,5 +1370,300 @@ test("app-table Web Components adopt context.ui.dom.createDisposableScope for re
         listeners.get("core:entity:updated")?.size ?? 0,
         0,
         "aborted query table lifecycle scope must unsubscribe reactive CoreEvents"
+    );
+});
+
+test("StratomiconQueryTableBlock defers reactive queries while hidden via ui.dom.observeTileVisibility and flushes once on restore", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+    const safeTimers = createSafeTestTimers(t);
+    t.after(() => disposePluginRuntime());
+
+    const tileWindow = documentObject.createElement("div");
+    tileWindow.className = "tile-window";
+    const tileSurface = documentObject.createElement("div");
+    tileSurface.className = "tile-window-surface";
+    tileWindow.appendChild(tileSurface);
+    documentObject.body.appendChild(tileWindow);
+
+    const QueryCtor = globalObject.customElements.get(QUERY_TABLE_TAG_NAME);
+    const element = new QueryCtor();
+    element.ownerDocument = documentObject;
+    tileSurface.appendChild(element);
+
+    let observeCalls = 0;
+    let observedTargetIsSurface = false;
+    const spiedUi = Object.freeze({
+        ...STRATOMICON_UI,
+        dom: Object.freeze({
+            ...STRATOMICON_UI.dom,
+            observeTileVisibility(target, options) {
+                observeCalls += 1;
+                observedTargetIsSurface = target === tileSurface;
+                return STRATOMICON_UI.dom.observeTileVisibility(target, options);
+            },
+        }),
+    });
+
+    let queryCalls = 0;
+    /** @type {Map<string, Set<Function>>} */
+    const eventHandlers = new Map();
+    const bundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: {
+                children: [
+                    { arguments: [{ kind: "bare", value: "entities" }], kind: "field", name: "target" },
+                ],
+                directive: APP_TABLE_QUERY_BLOCK_DIRECTIVE,
+                id: "qryHide",
+                modified: "2026-12-30T00:00:00Z",
+            },
+            reactiveRefreshDebounceMs: 5,
+        },
+        onEvent(topic, fn) {
+            if (!eventHandlers.has(topic)) {
+                eventHandlers.set(topic, new Set());
+            }
+            eventHandlers.get(topic).add(fn);
+            return () => eventHandlers.get(topic)?.delete(fn);
+        },
+        transport: {
+            async queryVault() {
+                queryCalls += 1;
+                return { hasMore: false, items: [], nextCursor: null, offset: 0, totalCount: 0 };
+            },
+        },
+        ui: spiedUi,
+    });
+
+    element.setPluginContext(bundle.context);
+    await flushMicrotasks();
+    assert.equal(observeCalls, 1, "must observe enclosing tile visibility via ui.dom.observeTileVisibility");
+    assert.equal(observedTargetIsSurface, true, "must observe enclosing .tile-window-surface");
+    assert.equal(queryCalls, 1, "initial visible mount executes query once");
+
+    // Hide tile -> vault events must mark dirty without firing queryVault.
+    tileSurface.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    for (const topic of ["core:entity:created", "core:entity:updated", "core:index:rebuilt"]) {
+        for (const fn of eventHandlers.get(topic) ?? []) {
+            fn({});
+        }
+    }
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 20));
+    await flushMicrotasks();
+    assert.equal(queryCalls, 1, "must perform 0 queries while enclosing tile is hidden");
+
+    // Restore tile -> flushes dirty state with exactly 1 query.
+    tileSurface.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+    assert.equal(queryCalls, 2, "restoring dirty hidden tile must trigger exactly 1 refresh");
+
+    // Hiding and restoring without new events must fire 0 extra queries.
+    tileSurface.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    tileSurface.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+    assert.equal(queryCalls, 2, "restoring clean hidden tile must not issue redundant query");
+});
+
+test("StratomiconQueryTableBlock renders stratomicon-ui components and emits sanitized structured logs on failures", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+    t.after(() => disposePluginRuntime());
+
+    const QueryCtor = globalObject.customElements.get(QUERY_TABLE_TAG_NAME);
+    const element = new QueryCtor();
+    element.ownerDocument = documentObject;
+
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const logEntries = [];
+    const logSpy = {
+        error(event, fields) {
+            logEntries.push({ event, fields: fields ?? {}, level: "error" });
+            return Promise.resolve({ recorded: true });
+        },
+        warn(event, fields) {
+            logEntries.push({ event, fields: fields ?? {}, level: "warn" });
+            return Promise.resolve({ recorded: true });
+        },
+    };
+
+    let mode = "ok_empty";
+    let failPlugins = false;
+    const transport = {
+        async listPlugins() {
+            if (failPlugins) {
+                const err = new Error("Plugin registry offline");
+                /** @type {any} */ (err).code = "plugins_offline";
+                throw err;
+            }
+            return [];
+        },
+        async queryVault(query) {
+            if (mode === "query_fail") {
+                const err = new Error("Query syntax error");
+                /** @type {any} */ (err).code = "invalid_query";
+                throw err;
+            }
+            if (mode === "cursor_fail_both") {
+                if (query.pagination?.cursor) {
+                    const cursorErr = new Error("Expired cursor");
+                    /** @type {any} */ (cursorErr).code = "invalid_cursor";
+                    throw cursorErr;
+                }
+                const retryErr = new Error("Index crashed on retry");
+                /** @type {any} */ (retryErr).code = "index_unavailable";
+                throw retryErr;
+            }
+            if (mode === "page_one_with_more") {
+                return {
+                    hasMore: true,
+                    items: [
+                        {
+                            blockCount: 1,
+                            blockFields: [],
+                            directive: "document",
+                            fields: [
+                                { arguments: [{ kind: "bare", value: "active" }], name: "status" },
+                                { arguments: [{ kind: "bare", value: "true" }], name: "done" },
+                            ],
+                            id: "4dOcLg0001",
+                            kind: "entity",
+                            relativePath: "Alpha.nom",
+                            titlePlain: "Alpha",
+                        },
+                    ],
+                    limit: 1,
+                    nextCursor: "offset:1",
+                    offset: 0,
+                    target: "entities",
+                    totalCount: 2,
+                };
+            }
+            return { hasMore: false, items: [], nextCursor: null, offset: 0, totalCount: 0 };
+        },
+    };
+
+    const viewRefBlock = {
+        children: [
+            { arguments: [{ kind: "quoted", value: "missing-plugin:board" }], kind: "field", name: "view_ref" },
+            { arguments: [{ kind: "bare", value: "entities" }], kind: "field", name: "target" },
+            {
+                arguments: [
+                    { kind: "bare", value: "status" },
+                    { kind: "quoted", value: "Status" },
+                    { kind: "bare", value: "left" },
+                    { kind: "bare", value: "badge" },
+                ],
+                kind: "field",
+                name: "column",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "done" },
+                    { kind: "quoted", value: "Done" },
+                    { kind: "bare", value: "left" },
+                    { kind: "bare", value: "boolean" },
+                ],
+                kind: "field",
+                name: "column",
+            },
+        ],
+        directive: APP_TABLE_QUERY_BLOCK_DIRECTIVE,
+        id: "qryLog",
+        modified: "2026-12-30T00:00:00Z",
+    };
+
+    const bundle = makeTableBlockContext(documentObject, globalObject, {
+        log: logSpy,
+        nom: { block: viewRefBlock, isEditing: false, vaultEpoch: 1 },
+        transport,
+    });
+
+    // 1. Missing view_ref + empty result renders createSearchInput(sm), createBadge, createBanner, createEmptyState(compact).
+    element.setPluginContext(bundle.context);
+    await flushMicrotasks();
+
+    assert.equal(
+        element.querySelector(".skit-search-input.skit-search-input-sm") !== null,
+        true,
+        "quick filter must adopt createSearchInput({ size: 'sm' })"
+    );
+    assert.equal(
+        element.querySelector(".skit-badge.query-table-count-pill") !== null,
+        true,
+        "count pill must adopt createBadge"
+    );
+    assert.equal(
+        element.querySelector(".skit-banner.query-table-notice-warn") !== null,
+        true,
+        "missing view_ref warning must adopt createBanner"
+    );
+    assert.equal(
+        element.querySelector(".skit-empty-state.skit-empty-state-compact") !== null,
+        true,
+        "empty query result must adopt createEmptyState({ compact: true })"
+    );
+    assert.deepEqual(
+        logEntries.find((entry) => entry.event === "table.view_ref_missing"),
+        {
+            event: "table.view_ref_missing",
+            fields: { code: "view_ref_missing", hasViewRef: true, target: "entities" },
+            level: "warn",
+        }
+    );
+
+    // 2. Populated row renders cell badges via createBadge.
+    mode = "page_one_with_more";
+    element.querySelector('button[data-query-action="refresh"]')?.click();
+    await flushMicrotasks();
+    assert.ok(
+        element.querySelectorAll(".skit-badge.query-table-badge").length >= 2,
+        "badge and boolean cells must render via createBadge"
+    );
+
+    // 3. Cursor reset retry failure emits table.cursor_reset_failed.
+    mode = "cursor_fail_both";
+    element.querySelector('button[data-query-action="next-page"]')?.click();
+    await flushMicrotasks();
+    assert.deepEqual(
+        logEntries.find((entry) => entry.event === "table.cursor_reset_failed"),
+        {
+            event: "table.cursor_reset_failed",
+            fields: { code: "index_unavailable", hasViewRef: true, target: "entities" },
+            level: "error",
+        }
+    );
+    assert.equal(
+        element.querySelector(".skit-banner.query-table-notice-error") !== null,
+        true,
+        "error state must render via createBanner"
+    );
+
+    // 4. Direct queryVault error emits table.query_failed.
+    mode = "query_fail";
+    element.querySelector('button[data-query-action="refresh"]')?.click();
+    await flushMicrotasks();
+    assert.deepEqual(
+        logEntries.find((entry) => entry.event === "table.query_failed"),
+        {
+            event: "table.query_failed",
+            fields: { code: "invalid_query", hasViewRef: true, target: "entities" },
+            level: "error",
+        }
+    );
+
+    // 5. listPlugins failure (on new vaultEpoch so cache misses) emits table.plugins_list_failed.
+    failPlugins = true;
+    element.updateNomContext({ ...bundle.context.nom, vaultEpoch: 2 });
+    await flushMicrotasks();
+    assert.deepEqual(
+        logEntries.find((entry) => entry.event === "table.plugins_list_failed"),
+        {
+            event: "table.plugins_list_failed",
+            fields: { code: "plugins_offline", hasViewRef: true, target: "entities" },
+            level: "warn",
+        }
     );
 });

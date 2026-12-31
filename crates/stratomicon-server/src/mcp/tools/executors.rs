@@ -364,6 +364,10 @@ pub(super) fn execute_list_vault_file_tags(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
+    validation::ensure_no_null_object_keys(
+        &arguments,
+        &["folderPrefix", "includeUntagged", "tagPrefix"],
+    )?;
     let parsed: ListVaultFileTagsArguments = decode_tool_arguments(arguments)?;
     let filter = VaultFileTagFilterDto {
         folder_prefix: parsed.folder_prefix,
@@ -417,6 +421,7 @@ pub(super) fn execute_get_link_graph(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
+    validation::ensure_no_null_object_keys(&arguments, &["includeOrphans"])?;
     let request: LinkGraphRequestDto = decode_tool_arguments_strict(
         arguments,
         &[

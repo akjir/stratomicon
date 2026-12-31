@@ -13,8 +13,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createMockDocumentFromIndexHtml } from "./helpers/mock_dom.mjs";
-import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
+import { activateSandboxedExternalPlugin } from "../../frontend/plugin-host/iframe_host.js";
+import { createMockDocument, createMockDocumentFromIndexHtml } from "./helpers/mock_dom.mjs";
+import {
+    createSandboxTestHarness,
+    settleSandboxMessages,
+    waitForSandboxCondition,
+} from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("sandboxed external plugin windows share unified clipboard across realms while enforcing permissions and isolation", async () => {
@@ -290,5 +295,346 @@ test("sandboxed external plugin windows share unified clipboard across realms wh
     } finally {
         app.dispose();
         await settleSandboxMessages(20);
+    }
+});
+
+test("setClipboardTargetConfig re-checks live clipboard permissions on every onCopy/onCut/onPaste/onProbe invocation", async (t) => {
+    const doc = createMockDocument();
+    let livePlugin = {
+        active: true,
+        approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+        enabled: true,
+        id: "ext-live-clip",
+        name: "Live Clip",
+        origin: "external",
+        permissions: ["clipboard:read", "clipboard:write"],
+        status: "active",
+        ui: { entry: "ui/main.js", styles: null, tagName: null },
+        uiSlots: [{ id: "main", region: "window", title: "Live Clip", windowMode: "multi" }],
+    };
+    const pluginDescriptors = new Map([[livePlugin.id, livePlugin]]);
+    let registeredWindowMount = null;
+    let registeredTarget = null;
+    let targetCopyCalls = 0;
+    let targetCutCalls = 0;
+    let targetPasteCalls = 0;
+    let targetProbeCalls = 0;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-live-clip": {
+                activate(ctx) {
+                    ctx.shell.mountWindowSlot("main", ({ windowShell }) => {
+                        windowShell.registerClipboardTarget({
+                            accepts: ["text/plain"],
+                            onCopy: () => {
+                                targetCopyCalls += 1;
+                                return { effect: "copy", payload: "copied", types: ["text/plain"] };
+                            },
+                            onCut: () => {
+                                targetCutCalls += 1;
+                                return { effect: "cut", payload: "cut", types: ["text/plain"] };
+                            },
+                            onPaste: () => {
+                                targetPasteCalls += 1;
+                                return { accepted: true, consumeCut: false, effect: "copy", message: null };
+                            },
+                            onProbe: () => {
+                                targetProbeCalls += 1;
+                                return true;
+                            },
+                            priority: 100,
+                        });
+                    });
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const disposers = new Set();
+    const abortController = new AbortController();
+    const activation = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: async () => "mock-live-clip",
+            getFocusedPluginId: () => livePlugin.id,
+            getWindowShell: () => ({ setExternalDrawerMirror() {} }),
+            globalObject: harness.globalObject,
+            isModalOpen: () => false,
+            on: () => () => {},
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors,
+                restoreWorkspaceState: true,
+                transport: {
+                    kind: "tauri",
+                    resolvePluginAssetUrl: (id, p) => `mock-plugin://${id}/${p}`,
+                },
+                vaultSnapshot: { vaultPath: "/vault" },
+            },
+            workspaceStore: {
+                getWindow: () => null,
+                updateWindowDrawerState: () => {},
+            },
+        },
+        livePlugin,
+        () => ({
+            isModalOpen: () => false,
+            mountWindowSlot(_slotId, mountOrOptions) {
+                registeredWindowMount =
+                    typeof mountOrOptions === "function" ? mountOrOptions : mountOrOptions.mount;
+                return () => {};
+            },
+        }),
+        disposers,
+        abortController,
+        () => true
+    );
+    const mountContainer = doc.createElement("div");
+    doc.body.appendChild(mountContainer);
+    const unmountWindow = registeredWindowMount({
+        container: mountContainer,
+        windowId: "w-live-clip",
+        windowShell: {
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 800 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            registerClipboardTarget(spec) {
+                registeredTarget = spec;
+                return () => {
+                    registeredTarget = null;
+                };
+            },
+            setDirty() {},
+            setHeaderActions() {},
+            setHeaderBadge() {},
+            setIcon() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+        workspaceId: 1,
+    });
+    try {
+        await waitForSandboxCondition(() => registeredTarget !== null);
+        assert.equal(registeredTarget !== null, true, "clipboard target must register while approved");
+
+        // While approved, callbacks forward into the sandbox.
+        assert.equal(await registeredTarget.onProbe({ types: ["text/plain"] }, {}), true);
+        assert.equal((await registeredTarget.onCopy())?.payload, "copied");
+        assert.equal(targetProbeCalls, 1);
+        assert.equal(targetCopyCalls, 1);
+
+        // Revoke clipboard:write live -> onCopy and onCut fail closed while onProbe/onPaste still work.
+        pluginDescriptors.set("ext-live-clip", {
+            ...livePlugin,
+            approvedHostPermissions: ["clipboard:read"],
+        });
+        assert.equal(await registeredTarget.onCopy(), null);
+        assert.equal(await registeredTarget.onCut(), null);
+        assert.equal(targetCopyCalls, 1);
+        assert.equal(targetCutCalls, 0);
+        assert.equal((await registeredTarget.onPaste({ types: ["text/plain"] }, {}))?.accepted, true);
+        assert.equal(targetPasteCalls, 1);
+
+        // Remove plugin descriptor completely -> onPaste and onProbe fail closed immediately.
+        pluginDescriptors.delete("ext-live-clip");
+        assert.equal(await registeredTarget.onProbe({ types: ["text/plain"] }, {}), false);
+        assert.equal((await registeredTarget.onPaste({ types: ["text/plain"] }, {}))?.accepted, false);
+        assert.equal(targetProbeCalls, 1);
+        assert.equal(targetPasteCalls, 1);
+    } finally {
+        await unmountWindow();
+        activation.dispose();
+    }
+});
+
+test("registered external clipboard actions and clipboard RPC fail closed when clipboard:read is revoked or plugin becomes inactive", async (t) => {
+    const doc = createMockDocument();
+    let livePlugin = {
+        active: true,
+        approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+        enabled: true,
+        id: "ext-live-action",
+        name: "Live Action",
+        origin: "external",
+        permissions: ["clipboard:read", "clipboard:write"],
+        status: "active",
+        ui: { entry: "ui/main.js", styles: null, tagName: null },
+        uiSlots: [{ id: "main", region: "window", title: "Live Action", windowMode: "multi" }],
+    };
+    const pluginDescriptors = new Map([[livePlugin.id, livePlugin]]);
+    let registeredWindowMount = null;
+    let registeredAction = null;
+    let actionRunCalls = 0;
+    let capturedContext = null;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-live-action": {
+                activate(ctx) {
+                    capturedContext = ctx;
+                    ctx.shell.clipboard.registerAction({
+                        accepts: ["text/plain"],
+                        id: "insert-revokable",
+                        label: "Insert revokable",
+                        priority: 120,
+                        run: () => {
+                            actionRunCalls += 1;
+                            return { accepted: true, consumeCut: false, effect: "copy", message: "ok" };
+                        },
+                        surfaces: ["nom-editor"],
+                    });
+                    ctx.shell.mountWindowSlot("main", () => {});
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const disposers = new Set();
+    const abortController = new AbortController();
+    const activation = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: async () => "mock-live-action",
+            getFocusedPluginId: () => livePlugin.id,
+            getWindowShell: () => ({ setExternalDrawerMirror() {} }),
+            globalObject: harness.globalObject,
+            isModalOpen: () => false,
+            on: () => () => {},
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors,
+                restoreWorkspaceState: true,
+                transport: {
+                    kind: "tauri",
+                    resolvePluginAssetUrl: (id, assetPath) => `mock-plugin://${id}/${assetPath}`,
+                },
+                vaultSnapshot: { vaultPath: "/vault" },
+            },
+            workspaceStore: {
+                getWindow: () => null,
+                updateWindowDrawerState: () => {},
+            },
+        },
+        livePlugin,
+        () => ({
+            clipboard: {
+                getCutState: () => ({ active: false, itemId: null, keys: [], revision: 1, sourceWindowId: null }),
+                getInfo: () => ({ hasContent: true, types: ["text/plain"] }),
+                registerAction(spec) {
+                    registeredAction = spec;
+                    return () => {
+                        if (registeredAction === spec) {
+                            registeredAction = null;
+                        }
+                    };
+                },
+            },
+            isModalOpen: () => false,
+            mountWindowSlot(_slotId, mountOrOptions) {
+                registeredWindowMount =
+                    typeof mountOrOptions === "function" ? mountOrOptions : mountOrOptions.mount;
+                return () => {};
+            },
+        }),
+        disposers,
+        abortController,
+        () => true
+    );
+    const mountContainer = doc.createElement("div");
+    doc.body.appendChild(mountContainer);
+    const unmountWindow = registeredWindowMount({
+        container: mountContainer,
+        windowId: "w-live-action",
+        windowShell: {
+            close() {},
+            focus() {},
+            getMetrics: () => ({ drawerMode: "docked", height: 600, sizeClass: "wide", width: 800 }),
+            onBeforeClose: () => () => {},
+            onExternalFileDrop: () => () => {},
+            setDirty() {},
+            setHeaderActions() {},
+            setHeaderBadge() {},
+            setIcon() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+        workspaceId: 1,
+    });
+    try {
+        await waitForSandboxCondition(() => registeredAction !== null && capturedContext !== null);
+        assert.equal(registeredAction !== null, true, "clipboard action must register while approved");
+
+        // 1. Active + approved executes normally.
+        const allowedResult = await registeredAction.run(
+            { dataByType: { "text/plain": "hello" }, effect: "copy", types: ["text/plain"] },
+            { surface: "nom-editor" }
+        );
+        assert.equal(allowedResult.accepted, true);
+        assert.equal(actionRunCalls, 1);
+
+        // 2. Revoking clipboard:read live fails closed without invoking sandbox action handler.
+        pluginDescriptors.set("ext-live-action", {
+            ...livePlugin,
+            approvedHostPermissions: ["clipboard:write"],
+        });
+        const revokedResult = await registeredAction.run(
+            { dataByType: { "text/plain": "secret" }, effect: "copy", types: ["text/plain"] },
+            { surface: "nom-editor" }
+        );
+        assert.deepEqual(revokedResult, {
+            accepted: false,
+            consumeCut: false,
+            effect: "none",
+            message: null,
+        });
+        assert.equal(actionRunCalls, 1, "revoked clipboard:read must never invoke external action handler");
+
+        // 2b. Revoking both clipboard permissions while active denies shell.clipboard.getCutState.
+        pluginDescriptors.set("ext-live-action", {
+            ...livePlugin,
+            approvedHostPermissions: [],
+        });
+        await assert.rejects(
+            () => capturedContext.bridge.request("shell.clipboard.getCutState", {}),
+            (error) => error?.code === "permission_denied",
+            "revoking clipboard permissions must deny shell.clipboard.getCutState"
+        );
+
+        // 3. Re-approving clipboard:read while deactivating plugin still fails closed across action and RPC.
+        pluginDescriptors.set("ext-live-action", {
+            ...livePlugin,
+            active: false,
+            approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+            enabled: false,
+            status: "disabled",
+        });
+        const inactiveResult = await registeredAction.run(
+            { dataByType: { "text/plain": "inactive" }, effect: "copy", types: ["text/plain"] },
+            { surface: "nom-editor" }
+        );
+        assert.deepEqual(inactiveResult, {
+            accepted: false,
+            consumeCut: false,
+            effect: "none",
+            message: null,
+        });
+        assert.equal(actionRunCalls, 1, "inactive plugin must never execute registered clipboard action");
+        await assert.rejects(
+            () => capturedContext.bridge.request("shell.clipboard.getCutState", {}),
+            (error) => error?.code === "plugin_disabled" || error?.code === "permission_denied",
+            "inactive plugin must be denied clipboard RPC"
+        );
+    } finally {
+        await unmountWindow();
+        activation.dispose();
     }
 });

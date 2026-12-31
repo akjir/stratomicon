@@ -6,6 +6,11 @@
  * dirty drafts after IPC round-trips), active link refresh, and debounced reactive sync for `app-base`.
  */
 
+import {
+    cancelRuntimeTimer,
+    logDocsDiagnostic,
+    scheduleRuntimeTimer,
+} from "./app_docs_runtime.js";
 import { applyEntityDetailCatalogDelta, commitCatalogDeltaUi } from "./catalog_store.js";
 import { renderValidationBanner } from "./display_header_view.js";
 import {
@@ -43,7 +48,7 @@ const REACTIVE_REFRESH_DEBOUNCE_MS = 50;
 export function clearReactiveRefreshTimer(runtime) {
     const { state } = runtime;
     if (state.reactiveRefreshTimerId !== null) {
-        clearTimeout(state.reactiveRefreshTimerId);
+        cancelRuntimeTimer(runtime, state.reactiveRefreshTimerId);
         state.reactiveRefreshTimerId = null;
     }
     state.pendingActiveEntityRefresh = false;
@@ -90,19 +95,26 @@ export function isPaneDirty(controllers, pane) {
 }
 
 /**
- * Refreshes backlinks, outgoing links, and Layer 2 diagnostics for open entities across visible panes.
+ * Refreshes backlinks, outgoing links, and Layer 2 diagnostics for open entities across visible panes,
+ * deferring backend `getEntity` and drawer updates on hidden tiles (`isTileHidden`) until restored.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string | null} [targetPaneId] Optional single pane ID to refresh (used when a hidden tile restores).
  * @returns {Promise<void>}
  */
-export async function refreshActiveEntityLinks(runtime, controllers) {
+export async function refreshActiveEntityLinks(runtime, controllers, targetPaneId = null) {
     const { state, transport } = runtime;
     if (state.inFlightSavePromise !== null) {
         return;
     }
+    const explicitPane =
+        typeof targetPaneId === "string" && targetPaneId.length > 0
+            ? runtime.getPane(targetPaneId)
+            : null;
+    const candidatePanes = explicitPane !== null ? [explicitPane] : runtime.getVisiblePanes();
     const capturedGeneration = state.vaultGeneration;
     const processedDocs = new Set();
-    for (const pane of runtime.getVisiblePanes()) {
+    for (const pane of candidatePanes) {
         if (pane.activeDetail === null) {
             continue;
         }
@@ -112,6 +124,16 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
                 continue;
             }
             processedDocs.add(doc);
+            const docPanes = getPanesForDocument(runtime, doc);
+            if (docPanes.length > 0 && docPanes.every((candidate) => Boolean(candidate.isTileHidden))) {
+                for (const hiddenPane of docPanes) {
+                    hiddenPane.pendingHiddenLinksRefresh = true;
+                }
+                continue;
+            }
+        } else if (pane.isTileHidden) {
+            pane.pendingHiddenLinksRefresh = true;
+            continue;
         }
         const activeId = pane.activeDetail.file.entity.id;
         try {
@@ -149,6 +171,12 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
             }
             const targetPanes = doc !== null ? getPanesForDocument(runtime, doc) : [pane];
             for (const targetPane of targetPanes) {
+                targetPane.pendingHiddenLinksRefresh = false;
+                if (targetPane.isTileHidden) {
+                    targetPane.pendingHiddenRightPanelRefresh = true;
+                    continue;
+                }
+                targetPane.pendingHiddenRightPanelRefresh = false;
                 if (!targetPane.rawMode && targetPane.viewport?.displayValidationBanner) {
                     renderValidationBanner(
                         runtime.documentObject,
@@ -161,8 +189,12 @@ export async function refreshActiveEntityLinks(runtime, controllers) {
                 }
                 controllers.explorer.syncRightPanelViews(targetPane.paneId);
             }
-        } catch {
-            // Preserve active view state if background reference refresh fails transiently.
+        } catch (error) {
+            logDocsDiagnostic(runtime, "warn", "docs.external_reload_failed", error, {
+                action: "refresh_links",
+                entityId: activeId,
+                paneId: pane.paneId,
+            });
         }
     }
 }
@@ -291,6 +323,11 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
                         controllers.save.setNotice("Closed excluded file.", "info");
                         continue;
                     }
+                    logDocsDiagnostic(runtime, "error", "docs.external_reload_failed", error, {
+                        action: "reload_vault_file",
+                        paneId: pane.paneId,
+                        relativePath: reloadPath,
+                    });
                     doc.transition({
                         code: errorCode,
                         loadSeq: reloadSeq,
@@ -359,45 +396,50 @@ export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
         }
     }
     if (state.reactiveRefreshTimerId !== null) {
-        clearTimeout(state.reactiveRefreshTimerId);
+        cancelRuntimeTimer(runtime, state.reactiveRefreshTimerId);
     }
-    state.reactiveRefreshTimerId = setTimeout(() => {
-        state.reactiveRefreshTimerId = null;
-        if (runtime.disposed) {
-            return;
-        }
-        const shouldFullCatalogResync = state.pendingFullCatalogResync;
-        const shouldRefreshEntity = state.pendingActiveEntityRefresh;
-        const shouldRefreshFile = state.pendingActiveFileRefresh;
-        const shouldRefreshLinks = state.pendingActiveLinksRefresh;
-        const hydrateEntityIds =
-            state.pendingHydrateEntityIds instanceof Set && state.pendingHydrateEntityIds.size > 0
-                ? [...state.pendingHydrateEntityIds]
-                : [];
-        state.pendingFullCatalogResync = false;
-        state.pendingActiveEntityRefresh = false;
-        state.pendingActiveFileRefresh = false;
-        state.pendingActiveLinksRefresh = false;
-        state.pendingHydrateEntityIds?.clear();
-        const refreshPromise = executeReactiveRefresh(
-            runtime,
-            controllers,
-            shouldFullCatalogResync,
-            shouldRefreshEntity,
-            shouldRefreshFile,
-            shouldRefreshLinks,
-            hydrateEntityIds
-        );
-        if (shouldFullCatalogResync) {
-            state.indexRebuildSyncInFlight = refreshPromise;
-            void refreshPromise.finally(() => {
-                if (state.indexRebuildSyncInFlight === refreshPromise) {
-                    state.indexRebuildSyncInFlight = null;
-                }
-            });
-        }
-        void refreshPromise;
-    }, REACTIVE_REFRESH_DEBOUNCE_MS);
+    state.reactiveRefreshTimerId = scheduleRuntimeTimer(
+        runtime,
+        () => {
+            state.reactiveRefreshTimerId = null;
+            if (runtime.disposed) {
+                return;
+            }
+            const shouldFullCatalogResync = state.pendingFullCatalogResync;
+            const shouldRefreshEntity = state.pendingActiveEntityRefresh;
+            const shouldRefreshFile = state.pendingActiveFileRefresh;
+            const shouldRefreshLinks = state.pendingActiveLinksRefresh;
+            const hydrateEntityIds =
+                state.pendingHydrateEntityIds instanceof Set &&
+                state.pendingHydrateEntityIds.size > 0
+                    ? [...state.pendingHydrateEntityIds]
+                    : [];
+            state.pendingFullCatalogResync = false;
+            state.pendingActiveEntityRefresh = false;
+            state.pendingActiveFileRefresh = false;
+            state.pendingActiveLinksRefresh = false;
+            state.pendingHydrateEntityIds?.clear();
+            const refreshPromise = executeReactiveRefresh(
+                runtime,
+                controllers,
+                shouldFullCatalogResync,
+                shouldRefreshEntity,
+                shouldRefreshFile,
+                shouldRefreshLinks,
+                hydrateEntityIds
+            );
+            if (shouldFullCatalogResync) {
+                state.indexRebuildSyncInFlight = refreshPromise;
+                void refreshPromise.finally(() => {
+                    if (state.indexRebuildSyncInFlight === refreshPromise) {
+                        state.indexRebuildSyncInFlight = null;
+                    }
+                });
+            }
+            void refreshPromise;
+        },
+        REACTIVE_REFRESH_DEBOUNCE_MS
+    );
 }
 
 /**
@@ -594,8 +636,10 @@ async function executeReactiveRefresh(
                 capturedGeneration
             );
         }
-    } catch {
-        // Preserve workspace state when background reactive refresh encounters transient failure.
+    } catch (error) {
+        logDocsDiagnostic(runtime, "warn", "docs.external_reload_failed", error, {
+            action: "reactive_refresh",
+        });
     }
 }
 
@@ -629,8 +673,11 @@ async function hydrateCatalogEntityDetails(runtime, controllers, entityIds, capt
             if (detail?.file?.entity?.id === entityId && state.entityLookup?.has(entityId)) {
                 commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, detail));
             }
-        } catch {
-            // Preserve catalog state if targeted background hydration fails transiently.
+        } catch (error) {
+            logDocsDiagnostic(runtime, "warn", "docs.external_reload_failed", error, {
+                action: "hydrate_catalog_entity",
+                entityId,
+            });
         }
     }
 }
@@ -900,6 +947,12 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
                 vaultGeneration: capturedGeneration,
             });
         }
+        logDocsDiagnostic(runtime, "error", "docs.external_reload_failed", error, {
+            action: "reload_entity",
+            entityId: activeId,
+            paneId: pane.paneId,
+            relativePath: activeRelativePath,
+        });
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
 }

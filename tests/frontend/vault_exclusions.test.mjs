@@ -90,6 +90,21 @@ test("renderFileHandlingOverview renders compact collapsible Excluded vault path
     assert.equal(badge.textContent, "No vault open");
     assert.equal(textarea.disabled, true);
     assert.equal(saveButton.disabled, true);
+    assert.equal(
+        container.querySelector(".vault-exclusions-panel")?.classList.contains("skit-card"),
+        true,
+        "vault exclusions panel must adopt stratomicon-ui card"
+    );
+    assert.equal(
+        textarea.classList.contains("skit-textarea"),
+        true,
+        "vault exclusions textarea must adopt stratomicon-ui textarea"
+    );
+    assert.equal(
+        saveButton.classList.contains("btn-xs") && saveButton.classList.contains("skit-btn-xs"),
+        true,
+        "vault exclusions save action must use uniform compact xs button sizing"
+    );
 
     // Clicking header expands in place.
     toggle.dispatchEvent({ bubbles: true, target: toggle, type: "click" });

@@ -77,6 +77,7 @@ export function buildViewportDom(
     workspaceScroll.appendChild(vaultFileBundle.vaultFilePane);
 
     root.appendChild(headerBundle.viewHeader);
+    root.appendChild(headerBundle.docMorePopover);
     root.appendChild(moveBundle.moveFileForm);
     root.appendChild(externalBundle.externalChangeBanner);
     root.appendChild(workspaceScroll);
@@ -121,12 +122,16 @@ function buildViewportHeader(documentObject, createIcon, elementId) {
         deleteDocButton: endBundle.deleteDocButton,
         docIdBadge: leftBundle.docIdBadge,
         docKindBadge: leftBundle.docKindBadge,
+        docMoreButton: endBundle.docMoreButton,
+        docMorePopover: endBundle.docMorePopover,
         docPathButton: leftBundle.docPathButton,
         docWordCount: leftBundle.docWordCount,
         historyBackButton: leftBundle.historyBackButton,
         historyForwardButton: leftBundle.historyForwardButton,
+        historyGroup: leftBundle.historyGroup,
         modeRawButton: endBundle.modeRawButton,
         modeToggleButton: endBundle.modeToggleButton,
+        renameDocButton: endBundle.renameDocButton,
         splitViewportButton: endBundle.splitViewportButton,
         viewHeader,
         viewHeaderActions: endBundle.viewHeaderActions,
@@ -185,13 +190,7 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
     const workspaceActions = documentObject.createElement("div");
     workspaceActions.className = "workspace-actions";
     workspaceActions.id = elementId("workspace-actions");
-    const deleteDocButton = buildTextButton(
-        documentObject,
-        "Delete",
-        "btn btn-danger btn-xs",
-        "button",
-        elementId("delete-doc-button")
-    );
+    workspaceActions.hidden = true;
     const deleteConfirmGroup = documentObject.createElement("div");
     deleteConfirmGroup.className = "inline-group";
     deleteConfirmGroup.id = elementId("delete-confirm-group");
@@ -212,7 +211,6 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
     );
     deleteConfirmGroup.appendChild(confirmDeleteButton);
     deleteConfirmGroup.appendChild(cancelDeleteButton);
-    workspaceActions.appendChild(deleteDocButton);
     workspaceActions.appendChild(deleteConfirmGroup);
     viewHeaderActions.appendChild(workspaceActions);
 
@@ -233,8 +231,44 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
         label: "Split right",
         title: "Open in new tiled window to the right (Alt+\\)",
     });
-    viewHeaderPaneActions.appendChild(bookmarkToggleButton);
-    viewHeaderPaneActions.appendChild(splitViewportButton);
+    const docMoreButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm doc-more-actions-btn",
+        icon: "more-horizontal",
+        id: elementId("doc-more-actions-button"),
+        label: "More document actions",
+        title: "More actions",
+    });
+    docMoreButton.hidden = true;
+    docMoreButton.setAttribute("aria-haspopup", "menu");
+    docMoreButton.setAttribute("aria-expanded", "false");
+
+    const docMorePopover = documentObject.createElement("div");
+    docMorePopover.className = "doc-more-popover";
+    docMorePopover.id = elementId("doc-more-popover");
+    docMorePopover.setAttribute("role", "menu");
+    docMorePopover.setAttribute("aria-label", "Document actions");
+    docMorePopover.hidden = true;
+
+    const renameDocButton = buildTextButton(
+        documentObject,
+        "Rename / move",
+        "doc-more-menu-item",
+        "button",
+        elementId("rename-doc-button")
+    );
+    renameDocButton.setAttribute("role", "menuitem");
+
+    const deleteDocButton = buildTextButton(
+        documentObject,
+        "Delete",
+        "doc-more-menu-item doc-more-menu-item-danger",
+        "button",
+        elementId("delete-doc-button")
+    );
+    deleteDocButton.setAttribute("role", "menuitem");
+
+    docMorePopover.append(renameDocButton, deleteDocButton);
+    viewHeaderPaneActions.append(bookmarkToggleButton, splitViewportButton, docMoreButton);
 
     headerEnd.appendChild(viewHeaderActions);
     headerEnd.appendChild(viewHeaderPaneActions);
@@ -244,9 +278,12 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
         confirmDeleteButton,
         deleteConfirmGroup,
         deleteDocButton,
+        docMoreButton,
+        docMorePopover,
         headerEnd,
         modeRawButton,
         modeToggleButton,
+        renameDocButton,
         splitViewportButton,
         viewHeaderActions,
         viewHeaderPaneActions,
@@ -335,6 +372,7 @@ function buildViewportHeaderLeft(documentObject, createIcon, elementId) {
         headerLeft,
         historyBackButton,
         historyForwardButton,
+        historyGroup,
         viewHeaderDocMeta,
         viewHeaderEmptyTitle,
     };

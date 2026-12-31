@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM Left (`Folders & filters`) and Right (`Details`) `WindowShell` drawer renderers
- * for Stratomicon's single-window `app-gallery` plugin.
+ * Persistent safe-DOM Left (`Folders & filters`) and Right (`Details`) `WindowShell` drawer
+ * renderers for Stratomicon's unified image + video `app-gallery` plugin.
  */
 
 import {
@@ -11,9 +11,13 @@ import {
     extractParentFolder,
     formatByteSize,
     formatDimensionsSummary,
-    getImageFormatBadge,
+    getMediaFormatBadge,
+    getMediaKind,
 } from "./gallery_model.js";
-import { buildBatchTagSection, buildSingleImageTagSection } from "./gallery_tag_editor.js";
+import {
+    createPersistentBatchTagSection,
+    createPersistentSingleTagSection,
+} from "./gallery_tag_editor.js";
 import {
     buildTagTree,
     countUntaggedImages,
@@ -29,7 +33,55 @@ const FORMAT_FILTER_ORDER = Object.freeze([
     "AVIF",
     "BMP",
     "ICO",
+    "MP4",
+    "WEBM",
+    "MOV",
+    "M4V",
+    "OGV",
+    "MKV",
 ]);
+
+/**
+ * @typedef {{
+ *   batchActions: HTMLDivElement,
+ *   batchSection: HTMLDivElement,
+ *   batchTagHandle: ReturnType<typeof createPersistentBatchTagSection>,
+ *   callbacks: DetailsDrawerCallbacks,
+ *   emptyPasteWrap: HTMLDivElement,
+ *   emptySection: HTMLDivElement,
+ *   kvList: { root: HTMLElement, setItems: (items: ReadonlyArray<UiKeyValueItem>) => void },
+ *   lastEntryPath: string | null,
+ *   lastMode: "batch" | "empty" | "single" | null,
+ *   root: HTMLDivElement,
+ *   singleSection: HTMLDivElement,
+ *   singleTagHandle: ReturnType<typeof createPersistentSingleTagSection>,
+ *   singleTitle: HTMLDivElement,
+ * }} DetailsDrawerHandle
+ */
+
+/**
+ * @typedef {{
+ *   onBatchCopy?: () => void,
+ *   onBatchCut?: () => void,
+ *   onBatchDelete?: () => void,
+ *   onBatchMove?: () => void,
+ *   onBatchUpdateTags?: (paths: Array<string>, addTags: Array<string>, removeTags: Array<string>) => void,
+ *   onChangeTags?: (entry: VaultFileEntry, nextTags: Array<string>) => void,
+ *   onClearMultiSelect?: () => void,
+ *   onCopy?: (entry: VaultFileEntry) => void,
+ *   onCopyNomBlock: (entry: VaultFileEntry) => void,
+ *   onCopyPath: (entry: VaultFileEntry) => void,
+ *   onCut?: (entry: VaultFileEntry) => void,
+ *   onDelete: (entry: VaultFileEntry) => void,
+ *   onMove: (entry: VaultFileEntry) => void,
+ *   onOpenExternally: (entry: VaultFileEntry) => void,
+ *   onOpenImage: (entry: VaultFileEntry, newWindow: boolean) => void,
+ *   onPaste?: () => void,
+ *   onRename: (entry: VaultFileEntry) => void,
+ *   onRevealInExplorer: (entry: VaultFileEntry) => void,
+ *   selectedEntry: VaultFileEntry | null,
+ * }} DetailsDrawerCallbacks
+ */
 
 /**
  * @typedef {{
@@ -59,19 +111,27 @@ const FORMAT_FILTER_ORDER = Object.freeze([
  * }} FoldersDrawerHandle
  */
 
+/** @type {WeakMap<HTMLElement, DetailsDrawerHandle>} */
+const DETAILS_DRAWER_HANDLES = new WeakMap();
+
 /** @type {WeakMap<HTMLElement, FoldersDrawerHandle>} */
 const FOLDERS_DRAWER_HANDLES = new WeakMap();
 
 /**
- * Renders the Right `Details` drawer showing selected image metadata, interactive hierarchical tag
- * editor (or multi-select batch tagging panel), and file management actions.
+ * Mounts or incrementally updates the Right `Details` drawer without destroying live tag inputs
+ * while the user is typing (preserving cursor position, IME composition, and focus).
  * @param {{
  *   allTagCounts?: ReadonlyArray<VaultTagCount>,
  *   canPaste?: boolean,
+ *   components?: Readonly<StratomiconUiComponentsApi> | null,
  *   container: HTMLElement,
  *   dimensionsByPath: Map<string, { naturalHeight: number, naturalWidth: number }>,
  *   documentObject: Document,
  *   isSavingTags?: boolean,
+ *   onBatchCopy?: () => void,
+ *   onBatchCut?: () => void,
+ *   onBatchDelete?: () => void,
+ *   onBatchMove?: () => void,
  *   onBatchUpdateTags?: (paths: Array<string>, addTags: Array<string>, removeTags: Array<string>) => void,
  *   onChangeTags?: (entry: VaultFileEntry, nextTags: Array<string>) => void,
  *   onClearMultiSelect?: () => void,
@@ -93,135 +153,136 @@ const FOLDERS_DRAWER_HANDLES = new WeakMap();
  */
 export function renderDetailsDrawer(options) {
     const { container, documentObject, selectedEntry } = options;
+    const components = options.components ?? null;
     const selectedPaths = Array.isArray(options.selectedPaths) ? options.selectedPaths : [];
     const tagsByPath = options.tagsByPath instanceof Map ? options.tagsByPath : new Map();
     const allTagCounts = Array.isArray(options.allTagCounts) ? options.allTagCounts : [];
-    const root = documentObject.createElement("div");
-    root.className = "app-gallery-drawer-body";
 
-    if (selectedPaths.length > 1 && typeof options.onBatchUpdateTags === "function") {
-        root.appendChild(
-            buildBatchTagSection({
+    let handle = DETAILS_DRAWER_HANDLES.get(container) ?? null;
+    if (handle === null || !container.contains?.(handle.root)) {
+        handle = mountDetailsDrawerShell(container, documentObject, components, options);
+        DETAILS_DRAWER_HANDLES.set(container, handle);
+    } else {
+        handle.callbacks = {
+            onBatchCopy: options.onBatchCopy,
+            onBatchCut: options.onBatchCut,
+            onBatchDelete: options.onBatchDelete,
+            onBatchMove: options.onBatchMove,
+            onBatchUpdateTags: options.onBatchUpdateTags,
+            onChangeTags: options.onChangeTags,
+            onClearMultiSelect: options.onClearMultiSelect,
+            onCopy: options.onCopy,
+            onCopyNomBlock: options.onCopyNomBlock,
+            onCopyPath: options.onCopyPath,
+            onCut: options.onCut,
+            onDelete: options.onDelete,
+            onMove: options.onMove,
+            onOpenExternally: options.onOpenExternally,
+            onOpenImage: options.onOpenImage,
+            onPaste: options.onPaste,
+            onRename: options.onRename,
+            onRevealInExplorer: options.onRevealInExplorer,
+            selectedEntry,
+        };
+    }
+
+    const isBatchMode = selectedPaths.length > 1;
+    const nextMode = isBatchMode ? "batch" : selectedEntry === null ? "empty" : "single";
+
+    if (handle.lastMode !== nextMode) {
+        handle.lastMode = nextMode;
+        if (nextMode === "empty") {
+            handle.root.replaceChildren(handle.emptySection);
+        } else if (nextMode === "batch") {
+            handle.root.replaceChildren(handle.batchSection);
+        } else {
+            handle.root.replaceChildren(handle.singleSection);
+        }
+    }
+    handle.emptySection.hidden = nextMode !== "empty";
+    handle.batchSection.hidden = nextMode !== "batch";
+    handle.singleSection.hidden = nextMode !== "single";
+
+    if (nextMode === "empty") {
+        handle.lastEntryPath = null;
+        handle.emptyPasteWrap.hidden = !(
+            Boolean(options.canPaste) && typeof options.onPaste === "function"
+        );
+        return;
+    }
+
+    if (nextMode === "batch") {
+        handle.lastEntryPath = null;
+        const canBatchTag = typeof options.onBatchUpdateTags === "function";
+        handle.batchTagHandle.root.hidden = !canBatchTag;
+        if (canBatchTag) {
+            handle.batchTagHandle.update({
                 allTagCounts,
-                documentObject,
                 isSaving: Boolean(options.isSavingTags),
                 onBatchUpdate: (addTags, removeTags) =>
-                    options.onBatchUpdateTags?.([...selectedPaths], addTags, removeTags),
-                onClearSelection: () => options.onClearMultiSelect?.(),
+                    handle.callbacks.onBatchUpdateTags?.([...selectedPaths], addTags, removeTags),
+                onClearSelection: () => handle.callbacks.onClearMultiSelect?.(),
                 selectedPaths,
                 tagsByPath,
-            })
-        );
-        container.replaceChildren(root);
-        return;
-    }
-
-    if (selectedEntry === null) {
-        const empty = documentObject.createElement("p");
-        empty.className = "app-gallery-drawer-empty";
-        empty.textContent = "Select an image to inspect details and actions.";
-        root.appendChild(empty);
-        if (options.canPaste && typeof options.onPaste === "function") {
-            const emptyActions = documentObject.createElement("div");
-            emptyActions.className = "app-gallery-detail-actions";
-            emptyActions.appendChild(
-                makeDetailButton(documentObject, "Paste", "paste-image", () => options.onPaste?.())
-            );
-            root.appendChild(emptyActions);
+            });
         }
-        container.replaceChildren(root);
         return;
     }
 
-    const title = documentObject.createElement("div");
-    title.className = "app-gallery-detail-title";
-    title.textContent = selectedEntry.fileName;
+    const entry = /** @type {VaultFileEntry} */ (selectedEntry);
+    handle.lastEntryPath = entry.relativePath;
+    handle.singleTitle.textContent = entry.fileName;
 
-    const metaList = documentObject.createElement("dl");
-    metaList.className = "app-gallery-detail-list";
-    appendMetaRow(documentObject, metaList, "Path", selectedEntry.relativePath);
-    appendMetaRow(
-        documentObject,
-        metaList,
-        "Folder",
-        extractParentFolder(selectedEntry.relativePath) || "Vault root"
-    );
-    appendMetaRow(
-        documentObject,
-        metaList,
-        "Format",
-        `${getImageFormatBadge(selectedEntry.relativePath)} (${selectedEntry.mimeType})`
-    );
-    appendMetaRow(documentObject, metaList, "Size", formatByteSize(selectedEntry.sizeBytes));
+    /** @type {Array<UiKeyValueItem>} */
+    const metaItems = [
+        { label: "Path", mono: true, value: entry.relativePath },
+        {
+            label: "Folder",
+            mono: true,
+            value: extractParentFolder(entry.relativePath) || "Vault root",
+        },
+        {
+            label: "Type",
+            mono: true,
+            value: getMediaKind(entry.relativePath) === "video" ? "Video" : "Image",
+        },
+        {
+            label: "Format",
+            mono: true,
+            value: `${getMediaFormatBadge(entry.relativePath)} (${entry.mimeType})`,
+        },
+        { label: "Size", mono: true, tabular: true, value: formatByteSize(entry.sizeBytes) },
+    ];
 
-    const dims = options.dimensionsByPath.get(selectedEntry.relativePath);
+    const dims = options.dimensionsByPath.get(entry.relativePath);
     if (dims && dims.naturalWidth > 0 && dims.naturalHeight > 0) {
-        appendMetaRow(
-            documentObject,
-            metaList,
-            "Dimensions",
-            formatDimensionsSummary(dims.naturalWidth, dims.naturalHeight)
-        );
+        metaItems.push({
+            label: "Dimensions",
+            mono: true,
+            tabular: true,
+            value: formatDimensionsSummary(dims.naturalWidth, dims.naturalHeight),
+        });
     }
-    const formattedModified = formatUtcTimestampMs(selectedEntry.modifiedAtMs);
+    const formattedModified = formatUtcTimestampMs(entry.modifiedAtMs);
     if (formattedModified !== null) {
-        appendMetaRow(documentObject, metaList, "Modified", formattedModified);
+        metaItems.push({ label: "Modified", mono: true, tabular: true, value: formattedModified });
     }
+    handle.kvList.setItems(metaItems);
 
-    const actions = documentObject.createElement("div");
-    actions.className = "app-gallery-detail-actions";
-    actions.append(
-        makeDetailButton(documentObject, "Open", "open-image", () =>
-            options.onOpenImage(selectedEntry, false)
-        ),
-        makeDetailButton(documentObject, "Open in new window", "open-image-new-window", () =>
-            options.onOpenImage(selectedEntry, true)
-        ),
-        makeDetailButton(documentObject, "Copy path", "copy-path", () =>
-            options.onCopyPath(selectedEntry)
-        ),
-        makeDetailButton(documentObject, "Copy .nom block", "copy-nom-block", () =>
-            options.onCopyNomBlock(selectedEntry)
-        ),
-        makeDetailButton(documentObject, "Reveal in explorer", "reveal-explorer", () =>
-            options.onRevealInExplorer(selectedEntry)
-        ),
-        makeDetailButton(documentObject, "Open externally", "open-external", () =>
-            options.onOpenExternally(selectedEntry)
-        ),
-        makeDetailButton(documentObject, "Cut", "cut-image", () => options.onCut?.(selectedEntry)),
-        makeDetailButton(documentObject, "Copy", "copy-image", () => options.onCopy?.(selectedEntry)),
-        makeDetailButton(documentObject, "Paste", "paste-image", () => options.onPaste?.()),
-        makeDetailButton(documentObject, "Rename", "rename-image", () =>
-            options.onRename(selectedEntry)
-        ),
-        makeDetailButton(documentObject, "Move", "move-image", () => options.onMove(selectedEntry)),
-        makeDetailButton(
-            documentObject,
-            "Delete",
-            "delete-image",
-            () => options.onDelete(selectedEntry),
-            true
-        )
-    );
-
-    const tagSection =
-        typeof options.onChangeTags === "function"
-            ? buildSingleImageTagSection({
-                  allTagCounts,
-                  detail: tagsByPath.get(selectedEntry.relativePath) ?? null,
-                  documentObject,
-                  isSaving: Boolean(options.isSavingTags),
-                  onChangeTags: (nextTags) => options.onChangeTags?.(selectedEntry, nextTags),
-              })
-            : null;
-
-    if (tagSection !== null) {
-        root.append(title, metaList, tagSection, actions);
-    } else {
-        root.append(title, metaList, actions);
+    const canEditTags = typeof options.onChangeTags === "function";
+    handle.singleTagHandle.root.hidden = !canEditTags;
+    if (canEditTags) {
+        handle.singleTagHandle.update({
+            allTagCounts,
+            detail: tagsByPath.get(entry.relativePath) ?? null,
+            isSaving: Boolean(options.isSavingTags),
+            onChangeTags: (nextTags) => {
+                if (handle.callbacks.selectedEntry !== null) {
+                    handle.callbacks.onChangeTags?.(handle.callbacks.selectedEntry, nextTags);
+                }
+            },
+        });
     }
-    container.replaceChildren(root);
 }
 
 /**
@@ -232,6 +293,7 @@ export function renderDetailsDrawer(options) {
  *   activeFormat: string | null,
  *   allImages: Array<VaultFileEntry>,
  *   allTagCounts?: ReadonlyArray<VaultTagCount>,
+ *   components?: Readonly<StratomiconUiComponentsApi> | null,
  *   container: HTMLElement,
  *   documentObject: Document,
  *   onClearTags?: () => void,
@@ -258,6 +320,7 @@ export function renderFoldersAndFiltersDrawer(options) {
         onSelectFormat,
         searchQuery,
     } = options;
+    const components = options.components ?? null;
     const allTagCounts = Array.isArray(options.allTagCounts) ? options.allTagCounts : [];
     const selectedTags = Array.isArray(options.selectedTags) ? options.selectedTags : [];
     const untaggedOnly = Boolean(options.untaggedOnly);
@@ -268,7 +331,7 @@ export function renderFoldersAndFiltersDrawer(options) {
 
     let handle = FOLDERS_DRAWER_HANDLES.get(container) ?? null;
     if (handle === null || !container.contains?.(handle.root)) {
-        handle = mountFoldersDrawerShell(container, documentObject, {
+        handle = mountFoldersDrawerShell(container, documentObject, components, {
             onClearTags,
             onSearchChange,
             onSelectFolder,
@@ -328,35 +391,94 @@ export function renderFoldersAndFiltersDrawer(options) {
 }
 
 /**
- * Appends one `<dt>` / `<dd>` metadata row to a Details definition list.
- * @param {Document} documentObject DOM factory.
- * @param {HTMLDListElement} list Target `<dl>`.
- * @param {string} label Row heading.
- * @param {string} value Row value.
- */
-function appendMetaRow(documentObject, list, label, value) {
-    const dt = documentObject.createElement("dt");
-    dt.className = "app-gallery-detail-key";
-    dt.textContent = label;
-    const dd = documentObject.createElement("dd");
-    dd.className = "app-gallery-detail-value";
-    dd.textContent = value;
-    list.append(dt, dd);
-}
-
-/**
- * Counts vault images grouped by uppercase format badge.
- * @param {Array<VaultFileEntry>} allImages Vault image list.
+ * Counts vault media entries grouped by uppercase format badge.
+ * @param {Array<VaultFileEntry>} allMedia Vault media list.
  * @returns {Map<string, number>}
  */
-function collectFormatCounts(allImages) {
+function collectFormatCounts(allMedia) {
     /** @type {Map<string, number>} */
     const counts = new Map();
-    for (const entry of allImages) {
-        const badge = getImageFormatBadge(entry.relativePath);
+    for (const entry of allMedia) {
+        const badge = getMediaFormatBadge(entry.relativePath);
         counts.set(badge, (counts.get(badge) ?? 0) + 1);
     }
     return counts;
+}
+
+/**
+ * Creates a key-value metadata list handle backed by `createKeyValueList` or a `<dl>` fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
+ * @returns {{ root: HTMLElement, setItems: (items: ReadonlyArray<UiKeyValueItem>) => void }}
+ */
+function createMetadataListHandle(documentObject, components) {
+    if (typeof components?.createKeyValueList === "function") {
+        return components.createKeyValueList(documentObject, {
+            className: "app-gallery-detail-list",
+            compact: true,
+            items: [],
+        });
+    }
+    const list = documentObject.createElement("dl");
+    list.className = "app-gallery-detail-list";
+    return {
+        root: list,
+        setItems(items) {
+            const fragment = documentObject.createDocumentFragment();
+            for (const item of items) {
+                const dt = documentObject.createElement("dt");
+                dt.className = "app-gallery-detail-key";
+                dt.textContent = item.label;
+                const dd = documentObject.createElement("dd");
+                dd.className = "app-gallery-detail-value";
+                dd.textContent = String(item.value ?? "");
+                fragment.append(dt, dd);
+            }
+            list.replaceChildren(fragment);
+        },
+    };
+}
+
+/**
+ * Creates a drawer search field via `createSearchInput` or a plain `<input type="search">`.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
+ * @param {{
+ *   action?: string,
+ *   ariaLabel: string,
+ *   onInput: (value: string) => void,
+ *   placeholder: string,
+ * }} spec Search input configuration.
+ * @returns {{ input: HTMLInputElement, root: HTMLElement }}
+ */
+function createDrawerSearchField(documentObject, components, spec) {
+    if (typeof components?.createSearchInput === "function") {
+        const handle = components.createSearchInput(documentObject, {
+            ariaLabel: spec.ariaLabel,
+            attrs: spec.action ? { "data-action": spec.action } : undefined,
+            className: "app-gallery-drawer-search",
+            debounceMs: 0,
+            onClear: () => spec.onInput(""),
+            onInput: (value) => spec.onInput(value),
+            placeholder: spec.placeholder,
+            size: "sm",
+        });
+        if (spec.action) {
+            handle.input.setAttribute("data-action", spec.action);
+        }
+        handle.input.setAttribute("aria-label", spec.ariaLabel);
+        return { input: handle.input, root: handle.root };
+    }
+    const input = documentObject.createElement("input");
+    input.type = "search";
+    input.className = "text-input app-gallery-drawer-search";
+    input.placeholder = spec.placeholder;
+    input.setAttribute("aria-label", spec.ariaLabel);
+    if (spec.action) {
+        input.setAttribute("data-action", spec.action);
+    }
+    input.addEventListener("input", () => spec.onInput(input.value));
+    return { input, root: input };
 }
 
 /**
@@ -378,13 +500,23 @@ function formatUtcTimestampMs(modifiedAtMs) {
 /**
  * Creates one action button inside the Details drawer.
  * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
  * @param {string} label Visible label.
  * @param {string} actionName `data-action` identifier.
  * @param {() => void} onClick Click handler.
  * @param {boolean} [isDanger] True for destructive styling.
  * @returns {HTMLButtonElement}
  */
-function makeDetailButton(documentObject, label, actionName, onClick, isDanger = false) {
+function makeDetailButton(documentObject, components, label, actionName, onClick, isDanger = false) {
+    if (typeof components?.createButton === "function") {
+        return components.createButton(documentObject, {
+            attrs: { "data-action": actionName },
+            label,
+            onClick,
+            size: "xs",
+            variant: isDanger ? "danger" : "default",
+        });
+    }
     const button = documentObject.createElement("button");
     button.type = "button";
     button.className = isDanger ? "btn btn-xs btn-danger" : "btn btn-xs";
@@ -398,7 +530,7 @@ function makeDetailButton(documentObject, label, actionName, onClick, isDanger =
  * Creates one folder navigation button inside the Folders drawer.
  * @param {Document} documentObject DOM factory.
  * @param {string} label Folder display label.
- * @param {number} count Image count in folder.
+ * @param {number} count Media count in folder.
  * @param {boolean} active True when selected.
  * @param {() => void} onClick Click handler.
  * @returns {HTMLButtonElement}
@@ -438,9 +570,203 @@ function makeFormatChip(documentObject, label, active, onClick) {
 }
 
 /**
+ * Mounts the persistent Right `Details` drawer shell once per drawer container.
+ * @param {HTMLElement} container Drawer host element.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
+ * @param {DetailsDrawerCallbacks} initialCallbacks Initial action callbacks.
+ * @returns {DetailsDrawerHandle}
+ */
+function mountDetailsDrawerShell(container, documentObject, components, initialCallbacks) {
+    const root = documentObject.createElement("div");
+    root.className = "app-gallery-drawer-body";
+
+    const emptySection = documentObject.createElement("div");
+    emptySection.className = "app-gallery-drawer-section";
+    if (typeof components?.createEmptyState === "function") {
+        emptySection.appendChild(
+            components.createEmptyState(documentObject, {
+                compact: true,
+                description: "Select an image or video to inspect details and actions.",
+                title: "No item selected",
+            })
+        );
+    } else {
+        const empty = documentObject.createElement("p");
+        empty.className = "app-gallery-drawer-empty";
+        empty.textContent = "Select an image or video to inspect details and actions.";
+        emptySection.appendChild(empty);
+    }
+    const emptyPasteWrap = documentObject.createElement("div");
+    emptyPasteWrap.className = "app-gallery-detail-actions";
+    emptyPasteWrap.hidden = true;
+    emptySection.appendChild(emptyPasteWrap);
+
+    const batchSection = documentObject.createElement("div");
+    batchSection.className = "app-gallery-drawer-section";
+    batchSection.hidden = true;
+    const batchTagHandle = createPersistentBatchTagSection(documentObject, components);
+    const batchActions = documentObject.createElement("div");
+    batchActions.className = "app-gallery-detail-actions app-gallery-batch-actions";
+    batchSection.append(batchTagHandle.root, batchActions);
+
+    const singleSection = documentObject.createElement("div");
+    singleSection.className = "app-gallery-drawer-section";
+    singleSection.hidden = true;
+
+    const singleTitle = documentObject.createElement("div");
+    singleTitle.className = "app-gallery-detail-title";
+
+    const kvList = createMetadataListHandle(documentObject, components);
+    const singleTagHandle = createPersistentSingleTagSection(documentObject, components);
+
+    const singleActions = documentObject.createElement("div");
+    singleActions.className = "app-gallery-detail-actions";
+
+    /** @type {DetailsDrawerHandle} */
+    const handle = {
+        batchActions,
+        batchSection,
+        batchTagHandle,
+        callbacks: { ...initialCallbacks },
+        emptyPasteWrap,
+        emptySection,
+        kvList,
+        lastEntryPath: null,
+        lastMode: null,
+        root,
+        singleSection,
+        singleTagHandle,
+        singleTitle,
+    };
+
+    const withSelectedEntry = (fn) => () => {
+        if (handle.callbacks.selectedEntry !== null) {
+            fn(handle.callbacks.selectedEntry);
+        }
+    };
+
+    emptyPasteWrap.appendChild(
+        makeDetailButton(documentObject, components, "Paste", "paste-image", () =>
+            handle.callbacks.onPaste?.()
+        )
+    );
+
+    batchActions.append(
+        makeDetailButton(documentObject, components, "Copy selected", "batch-copy", () =>
+            handle.callbacks.onBatchCopy?.()
+        ),
+        makeDetailButton(documentObject, components, "Cut selected", "batch-cut", () =>
+            handle.callbacks.onBatchCut?.()
+        ),
+        makeDetailButton(documentObject, components, "Move selected", "batch-move", () =>
+            handle.callbacks.onBatchMove?.()
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Delete selected",
+            "batch-delete",
+            () => handle.callbacks.onBatchDelete?.(),
+            true
+        )
+    );
+
+    singleActions.append(
+        makeDetailButton(
+            documentObject,
+            components,
+            "Open",
+            "open-image",
+            withSelectedEntry((entry) => handle.callbacks.onOpenImage(entry, false))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Open in new window",
+            "open-image-new-window",
+            withSelectedEntry((entry) => handle.callbacks.onOpenImage(entry, true))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Copy path",
+            "copy-path",
+            withSelectedEntry((entry) => handle.callbacks.onCopyPath(entry))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Copy .nom block",
+            "copy-nom-block",
+            withSelectedEntry((entry) => handle.callbacks.onCopyNomBlock(entry))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Reveal in explorer",
+            "reveal-explorer",
+            withSelectedEntry((entry) => handle.callbacks.onRevealInExplorer(entry))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Open externally",
+            "open-external",
+            withSelectedEntry((entry) => handle.callbacks.onOpenExternally(entry))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Cut",
+            "cut-image",
+            withSelectedEntry((entry) => handle.callbacks.onCut?.(entry))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Copy",
+            "copy-image",
+            withSelectedEntry((entry) => handle.callbacks.onCopy?.(entry))
+        ),
+        makeDetailButton(documentObject, components, "Paste", "paste-image", () =>
+            handle.callbacks.onPaste?.()
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Rename",
+            "rename-image",
+            withSelectedEntry((entry) => handle.callbacks.onRename(entry))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Move",
+            "move-image",
+            withSelectedEntry((entry) => handle.callbacks.onMove(entry))
+        ),
+        makeDetailButton(
+            documentObject,
+            components,
+            "Delete",
+            "delete-image",
+            withSelectedEntry((entry) => handle.callbacks.onDelete(entry)),
+            true
+        )
+    );
+
+    singleSection.append(singleTitle, kvList.root, singleTagHandle.root, singleActions);
+    root.appendChild(emptySection);
+    container.replaceChildren(root);
+    return handle;
+}
+
+/**
  * Mounts the persistent Left drawer shell once per drawer container.
  * @param {HTMLElement} container Drawer host element.
  * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiComponentsApi> | null} components Optional UI kit components.
  * @param {{
  *   onClearTags: () => void,
  *   onSearchChange: (nextQuery: string) => void,
@@ -451,15 +777,9 @@ function makeFormatChip(documentObject, label, active, onClick) {
  * }} callbacks Initial callbacks.
  * @returns {FoldersDrawerHandle}
  */
-function mountFoldersDrawerShell(container, documentObject, callbacks) {
+function mountFoldersDrawerShell(container, documentObject, components, callbacks) {
     const root = documentObject.createElement("div");
     root.className = "app-gallery-drawer-body";
-
-    const searchInput = documentObject.createElement("input");
-    searchInput.type = "search";
-    searchInput.className = "text-input app-gallery-drawer-search";
-    searchInput.placeholder = "Filter images...";
-    searchInput.setAttribute("aria-label", "Filter images");
 
     const foldersSection = documentObject.createElement("div");
     foldersSection.className = "app-gallery-drawer-section";
@@ -504,20 +824,8 @@ function mountFoldersDrawerShell(container, documentObject, callbacks) {
     untaggedButton.setAttribute("data-action", "filter-untagged");
     untaggedButton.setAttribute("aria-pressed", "false");
 
-    const tagFilterInput = documentObject.createElement("input");
-    tagFilterInput.type = "search";
-    tagFilterInput.className = "text-input app-gallery-drawer-search";
-    tagFilterInput.placeholder = "Filter tags...";
-    tagFilterInput.setAttribute("data-action", "tag-filter-search");
-    tagFilterInput.setAttribute("aria-label", "Filter tags");
-    tagFilterRow.append(untaggedButton, tagFilterInput);
-
     const tagTreeContainer = documentObject.createElement("div");
     tagTreeContainer.className = "app-gallery-tag-tree";
-
-    tagsSection.append(tagsHeader, tagFilterRow, tagTreeContainer);
-    root.append(searchInput, foldersSection, formatsSection, tagsSection);
-    container.replaceChildren(root);
 
     /** @type {FoldersDrawerHandle} */
     const handle = {
@@ -540,32 +848,48 @@ function mountFoldersDrawerShell(container, documentObject, callbacks) {
         onToggleTag: callbacks.onToggleTag,
         onToggleUntagged: callbacks.onToggleUntagged,
         root,
-        searchInput,
-        tagFilterInput,
+        searchInput: /** @type {HTMLInputElement} */ (/** @type {unknown} */ (null)),
+        tagFilterInput: /** @type {HTMLInputElement} */ (/** @type {unknown} */ (null)),
         tagTreeContainer,
         untaggedButton,
     };
 
-    searchInput.addEventListener("input", () => {
-        handle.onSearchChange(searchInput.value);
+    const mediaSearch = createDrawerSearchField(documentObject, components, {
+        ariaLabel: "Filter media",
+        onInput: (value) => handle.onSearchChange(value),
+        placeholder: "Filter media...",
     });
+    handle.searchInput = mediaSearch.input;
+
+    const tagSearch = createDrawerSearchField(documentObject, components, {
+        action: "tag-filter-search",
+        ariaLabel: "Filter tags",
+        onInput: (value) => {
+            handle.lastTagQuery = value;
+            updateTagTreeSection(handle, documentObject, {
+                allTagCounts: handle.lastTagCounts ?? [],
+                selectedTags:
+                    handle.lastSelectedTagsSignature && handle.lastSelectedTagsSignature.length > 0
+                        ? handle.lastSelectedTagsSignature.split("\u0000")
+                        : [],
+                untaggedCount: Math.max(0, handle.lastUntaggedCount),
+                untaggedOnly: Boolean(handle.lastUntaggedOnly),
+            });
+        },
+        placeholder: "Filter tags...",
+    });
+    handle.tagFilterInput = tagSearch.input;
+
+    tagFilterRow.append(untaggedButton, tagSearch.root);
+    tagsSection.append(tagsHeader, tagFilterRow, tagTreeContainer);
+    root.append(mediaSearch.root, foldersSection, formatsSection, tagsSection);
+    container.replaceChildren(root);
+
     clearTagsButton.addEventListener("click", () => {
         handle.onClearTags();
     });
     untaggedButton.addEventListener("click", () => {
         handle.onToggleUntagged();
-    });
-    tagFilterInput.addEventListener("input", () => {
-        handle.lastTagQuery = tagFilterInput.value;
-        updateTagTreeSection(handle, documentObject, {
-            allTagCounts: handle.lastTagCounts ?? [],
-            selectedTags:
-                handle.lastSelectedTagsSignature && handle.lastSelectedTagsSignature.length > 0
-                    ? handle.lastSelectedTagsSignature.split("\u0000")
-                    : [],
-            untaggedCount: Math.max(0, handle.lastUntaggedCount),
-            untaggedOnly: Boolean(handle.lastUntaggedOnly),
-        });
     });
     return handle;
 }
@@ -574,21 +898,21 @@ function mountFoldersDrawerShell(container, documentObject, callbacks) {
  * Re-renders only the folder button list inside an already-mounted Left drawer.
  * @param {FoldersDrawerHandle} handle Mounted drawer handle.
  * @param {Document} documentObject DOM factory.
- * @param {Array<VaultFileEntry>} allImages Vault images.
+ * @param {Array<VaultFileEntry>} allMedia Vault media list.
  * @param {string | null} activeFolder Active folder filter.
  */
-function updateFolderList(handle, documentObject, allImages, activeFolder) {
+function updateFolderList(handle, documentObject, allMedia, activeFolder) {
     const fragment = documentObject.createDocumentFragment();
     fragment.appendChild(
         makeFolderItem(
             documentObject,
-            "All images",
-            allImages.length,
+            "All media",
+            allMedia.length,
             activeFolder === null,
             () => handle.onSelectFolder(null)
         )
     );
-    const folders = collectImageFolders(allImages);
+    const folders = collectImageFolders(allMedia);
     let sawActiveFolder = activeFolder === null;
     for (const entry of folders) {
         if (entry.folder === activeFolder) {
@@ -622,11 +946,11 @@ function updateFolderList(handle, documentObject, allImages, activeFolder) {
  * Re-renders only the format chip buttons inside an already-mounted Left drawer.
  * @param {FoldersDrawerHandle} handle Mounted drawer handle.
  * @param {Document} documentObject DOM factory.
- * @param {Array<VaultFileEntry>} allImages Vault images.
+ * @param {Array<VaultFileEntry>} allMedia Vault media list.
  * @param {string | null} activeFormat Active format filter.
  */
-function updateFormatChips(handle, documentObject, allImages, activeFormat) {
-    const formatCounts = collectFormatCounts(allImages);
+function updateFormatChips(handle, documentObject, allMedia, activeFormat) {
+    const formatCounts = collectFormatCounts(allMedia);
     const fragment = documentObject.createDocumentFragment();
     fragment.appendChild(
         makeFormatChip(documentObject, "All", activeFormat === null, () =>
@@ -687,7 +1011,7 @@ function updateTagTreeSection(handle, documentObject, state) {
         const empty = documentObject.createElement("span");
         empty.className = "app-gallery-drawer-empty";
         empty.textContent =
-            tree.length === 0 ? "No image tags in this vault." : "No matching tags.";
+            tree.length === 0 ? "No media tags in this vault." : "No matching tags.";
         fragment.appendChild(empty);
         handle.tagTreeContainer.replaceChildren(fragment);
         return;
@@ -712,7 +1036,10 @@ function updateTagTreeSection(handle, documentObject, state) {
                 expandBtn.setAttribute("data-action", "toggle-tag-expand");
                 expandBtn.setAttribute("data-tag-key", node.fullKey);
                 expandBtn.setAttribute("aria-expanded", isExpanded ? "true" : "false");
-                expandBtn.setAttribute("aria-label", `${isExpanded ? "Collapse" : "Expand"} ${node.fullTag}`);
+                expandBtn.setAttribute(
+                    "aria-label",
+                    `${isExpanded ? "Collapse" : "Expand"} ${node.fullTag}`
+                );
                 expandBtn.textContent = isExpanded ? "▾" : "▸";
                 expandBtn.addEventListener("click", () => {
                     if (handle.expandedTagKeys.has(node.fullKey)) {

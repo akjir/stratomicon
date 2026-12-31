@@ -2,30 +2,34 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Single-window `app-gallery:gallery` Tile Window workspace controller orchestrating vault image
- * indexing, memoized filtering/sorting, closed-window memory reclamation, Left/Right `WindowShell`
- * drawers, multi-select XMP tagging, binary import, and authoritative Shell file-handler routing
- * (`shell.openVaultFile`) over the persistent virtualized surface (`gallery_grid_surface.js`).
+ * Single-window `app-gallery:gallery` Tile Window workspace controller orchestrating unified vault
+ * image and video indexing, memoized filtering/sorting, closed-window memory reclamation,
+ * Left/Right persistent `WindowShell` drawers, multi-select XMP tagging & batch CRUD, full grid
+ * keyboard navigation, binary & streaming import, and authoritative Shell file-handler routing.
  */
 
 import {
     copyOrCutGalleryImage,
     handleExternalOsDrop,
     importBrowserImageFiles,
+    importViaNativePickerIfAvailable,
     pasteIntoGallery,
+    runBatchMediaMutationAction,
     runImageMutationAction,
 } from "./gallery_actions.js";
 import { renderDetailsDrawer, renderFoldersAndFiltersDrawer } from "./gallery_drawers.js";
 import { createGalleryGridSurface } from "./gallery_grid_surface.js";
 import {
     GALLERY_GRID_SIZES,
+    GALLERY_MEDIA_TYPE_FILTERS,
     IMAGE_SORT_MODES,
-    buildNomImageBlockSnippet,
-    collectVaultImageFiles,
-    extractClipboardImageFiles,
-    filterAndSortImages,
+    buildNomMediaBlockSnippet,
+    collectVaultMediaFiles,
+    extractClipboardMediaFiles,
+    filterAndSortMedia,
+    getMediaKind,
     isEditableEventTarget,
-    isImageRelativePath,
+    isMediaRelativePath,
     normalizeGalleryPreferences,
     splitStemExtension,
 } from "./gallery_model.js";
@@ -34,6 +38,7 @@ import { buildTagCountsFromMap, normalizeTagKey } from "./gallery_tags_model.js"
 
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
 const GALLERY_GRID_SIZE_SET = new Set(GALLERY_GRID_SIZES);
+const GALLERY_MEDIA_TYPE_SET = new Set(GALLERY_MEDIA_TYPE_FILTERS);
 const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 const POOL_MAX_CONCURRENT = 4;
 const POOL_MAX_ENTRIES = 96;
@@ -41,16 +46,17 @@ const SEARCH_DEBOUNCE_MS = 120;
 
 /**
  * @typedef {{
- *   allImagesRef: Array<VaultFileEntry>,
+ *   allMediaRef: Array<VaultFileEntry>,
  *   folder: string | null,
  *   format: string | null,
  *   items: Array<VaultFileEntry>,
+ *   mediaType: "all" | "images" | "videos",
  *   query: string,
  *   selectedTagsKey: string,
  *   sort: GalleryWindowRuntime["sortMode"],
  *   tagsRevision: number,
  *   untaggedOnly: boolean,
- * }} FilteredImagesCache
+ * }} FilteredMediaCache
  */
 
 /**
@@ -60,7 +66,7 @@ const SEARCH_DEBOUNCE_MS = 120;
  *   container: HTMLElement,
  *   detailsDrawerContainer: HTMLElement | null,
  *   fileInput: HTMLInputElement,
- *   filteredCache: FilteredImagesCache | null,
+ *   filteredCache: FilteredMediaCache | null,
  *   foldersDrawerContainer: HTMLElement | null,
  *   gridSize: "small" | "medium" | "large",
  *   isSavingTags: boolean,
@@ -68,6 +74,7 @@ const SEARCH_DEBOUNCE_MS = 120;
  *   lastFilteredCount: number,
  *   lastFilteredPaths: Array<string>,
  *   lastRenderedHeaderToolbarState: boolean | null,
+ *   mediaType: "all" | "images" | "videos",
  *   scope: {
  *     add: (disposer: (() => void) | null | undefined) => () => void,
  *     dispose: () => void,
@@ -79,6 +86,7 @@ const SEARCH_DEBOUNCE_MS = 120;
  *   selectedPath: string | null,
  *   selectedPaths: Set<string>,
  *   selectedTags: Array<string>,
+ *   selectionState: UiSelectionState,
  *   showCardInfo: boolean,
  *   showToolbar: boolean,
  *   sortMode: "name_asc" | "name_desc" | "modified_desc" | "size_desc",
@@ -93,15 +101,17 @@ const SEARCH_DEBOUNCE_MS = 120;
  */
 
 /**
- * Creates the single-window Gallery workspace controller for `app-gallery:gallery`.
+ * Creates the single-window unified Media Gallery workspace controller for `app-gallery:gallery`.
  * @param {{
  *   context: ShellPluginContext,
  *   documentObject: Document,
+ *   eventRefreshDebounceMs?: number,
  *   getPreferences: () => import("./gallery_model.js").GalleryPreferences,
  *   globalObject: StratomiconGlobalObject,
  *   hiddenTileTrimDelayMs?: number,
  *   onStateChanged: () => void,
  *   onUpdatePreference?: (key: string, value: boolean | string) => Promise<void> | void,
+ *   searchDebounceMs?: number,
  * }} options Controller dependencies.
  */
 export function createGalleryWorkspaceController(options) {
@@ -113,6 +123,18 @@ export function createGalleryWorkspaceController(options) {
         onStateChanged,
         onUpdatePreference,
     } = options;
+    const eventRefreshDebounceMs =
+        typeof options.eventRefreshDebounceMs === "number" &&
+        Number.isFinite(options.eventRefreshDebounceMs) &&
+        options.eventRefreshDebounceMs >= 0
+            ? options.eventRefreshDebounceMs
+            : EVENT_REFRESH_DEBOUNCE_MS;
+    const searchDebounceMs =
+        typeof options.searchDebounceMs === "number" &&
+        Number.isFinite(options.searchDebounceMs) &&
+        options.searchDebounceMs >= 0
+            ? options.searchDebounceMs
+            : SEARCH_DEBOUNCE_MS;
     const hiddenTileTrimDelayMs =
         typeof options.hiddenTileTrimDelayMs === "number" &&
         Number.isFinite(options.hiddenTileTrimDelayMs) &&
@@ -122,6 +144,7 @@ export function createGalleryWorkspaceController(options) {
     const shell = context.shell;
     const transport = context.transport;
     const filesApi = context.files;
+    const selectionApi = context.ui?.selection ?? null;
 
     /** @type {Map<string, GalleryWindowRuntime>} */
     const openWindows = new Map();
@@ -132,9 +155,9 @@ export function createGalleryWorkspaceController(options) {
     /** @type {Map<string, number>} */
     const cacheBustByPath = new Map();
     /** @type {Array<VaultFileEntry>} */
-    let allImages = [];
+    let allMedia = [];
     /** @type {Map<string, VaultFileEntry>} */
-    const imagesByPath = new Map();
+    const mediaByPath = new Map();
     /** @type {Array<VaultTagCount>} */
     let allTagCounts = [];
     let allVaultPaths = new Set();
@@ -149,15 +172,16 @@ export function createGalleryWorkspaceController(options) {
     /** @type {ReturnType<typeof setTimeout> | null} */
     let eventRefreshTimerId = null;
 
-    const getFilteredImages = (pane) => {
+    const getFilteredMedia = (pane) => {
         const selectedTagsKey = pane.selectedTags.join("\u0000");
         const cached = pane.filteredCache;
         if (
             cached !== null &&
-            cached.allImagesRef === allImages &&
+            cached.allMediaRef === allMedia &&
             cached.tagsRevision === tagsRevision &&
             cached.folder === pane.activeFolder &&
             cached.format === pane.activeFormat &&
+            cached.mediaType === pane.mediaType &&
             cached.query === pane.searchQuery &&
             cached.selectedTagsKey === selectedTagsKey &&
             cached.sort === pane.sortMode &&
@@ -165,9 +189,10 @@ export function createGalleryWorkspaceController(options) {
         ) {
             return cached.items;
         }
-        const items = filterAndSortImages(allImages, {
+        const items = filterAndSortMedia(allMedia, {
             folder: pane.activeFolder,
             format: pane.activeFormat,
+            mediaType: pane.mediaType,
             query: pane.searchQuery,
             selectedTags: pane.selectedTags,
             sort: pane.sortMode,
@@ -175,10 +200,11 @@ export function createGalleryWorkspaceController(options) {
             untaggedOnly: pane.untaggedOnly,
         });
         pane.filteredCache = {
-            allImagesRef: allImages,
+            allMediaRef: allMedia,
             folder: pane.activeFolder,
             format: pane.activeFormat,
             items,
+            mediaType: pane.mediaType,
             query: pane.searchQuery,
             selectedTagsKey,
             sort: pane.sortMode,
@@ -186,6 +212,46 @@ export function createGalleryWorkspaceController(options) {
             untaggedOnly: pane.untaggedOnly,
         };
         return items;
+    };
+
+    const getSelectedEntriesOrdered = (pane) => {
+        /** @type {Array<VaultFileEntry>} */
+        const ordered = [];
+        const seen = new Set();
+        for (const path of pane.lastFilteredPaths) {
+            if (pane.selectedPaths.has(path)) {
+                const entry = mediaByPath.get(path);
+                if (entry) {
+                    ordered.push(entry);
+                    seen.add(path);
+                }
+            }
+        }
+        for (const path of pane.selectedPaths) {
+            if (seen.has(path)) {
+                continue;
+            }
+            const entry = mediaByPath.get(path);
+            if (entry) {
+                ordered.push(entry);
+                seen.add(path);
+            }
+        }
+        if (ordered.length === 0 && pane.selectedPath !== null) {
+            const primary = mediaByPath.get(pane.selectedPath);
+            if (primary) {
+                ordered.push(primary);
+            }
+        }
+        return ordered;
+    };
+
+    const syncSelectionStateMirror = (pane) => {
+        pane.selectionState.selectedIds = pane.selectedPaths;
+        pane.selectionState.cursorId = pane.selectedPath;
+        if (pane.selectionState.anchorId === null && pane.selectedPath !== null) {
+            pane.selectionState.anchorId = pane.selectedPath;
+        }
     };
 
     const clearEventRefreshTimer = () => {
@@ -205,8 +271,8 @@ export function createGalleryWorkspaceController(options) {
     const reclaimClosedWorkspaceData = () => {
         loadGeneration += 1;
         clearEventRefreshTimer();
-        allImages = [];
-        imagesByPath.clear();
+        allMedia = [];
+        mediaByPath.clear();
         allTagCounts = [];
         allVaultPaths = new Set();
         tagsByPath.clear();
@@ -215,16 +281,16 @@ export function createGalleryWorkspaceController(options) {
         cacheBustByPath.clear();
     };
 
-    const openImageViaShell = (pane, relativePath, newWindow = false) => {
+    const openMediaViaShell = (pane, relativePath, newWindow = false) => {
         if (typeof relativePath !== "string" || relativePath.length === 0) {
             return;
         }
-        const filteredPaths = getFilteredImages(pane).map((entry) => entry.relativePath);
+        const filteredPaths = getFilteredMedia(pane).map((entry) => entry.relativePath);
         void shell.openVaultFile(relativePath, {
             newWindow: Boolean(newWindow),
             siblings: filteredPaths.includes(relativePath)
                 ? filteredPaths
-                : allImages.map((entry) => entry.relativePath),
+                : allMedia.map((entry) => entry.relativePath),
         });
     };
 
@@ -274,15 +340,15 @@ export function createGalleryWorkspaceController(options) {
                 return;
             }
             allVaultPaths = new Set(vaultFiles.map((entry) => entry.relativePath));
-            allImages = collectVaultImageFiles(vaultFiles);
-            imagesByPath.clear();
-            const liveImagePaths = new Set();
-            for (const entry of allImages) {
-                imagesByPath.set(entry.relativePath, entry);
-                liveImagePaths.add(entry.relativePath);
+            allMedia = collectVaultMediaFiles(vaultFiles);
+            mediaByPath.clear();
+            const liveMediaPaths = new Set();
+            for (const entry of allMedia) {
+                mediaByPath.set(entry.relativePath, entry);
+                liveMediaPaths.add(entry.relativePath);
             }
-            pruneMapKeysNotInSet(dimensionsByPath, liveImagePaths);
-            pruneMapKeysNotInSet(cacheBustByPath, liveImagePaths);
+            pruneMapKeysNotInSet(dimensionsByPath, liveMediaPaths);
+            pruneMapKeysNotInSet(cacheBustByPath, liveMediaPaths);
 
             if (tagsListing && Array.isArray(tagsListing.files)) {
                 tagsByPath.clear();
@@ -290,7 +356,7 @@ export function createGalleryWorkspaceController(options) {
                     if (
                         item &&
                         typeof item.relativePath === "string" &&
-                        liveImagePaths.has(item.relativePath)
+                        liveMediaPaths.has(item.relativePath)
                     ) {
                         tagsByPath.set(item.relativePath, {
                             relativePath: item.relativePath,
@@ -302,7 +368,7 @@ export function createGalleryWorkspaceController(options) {
                 }
                 allTagCounts = buildTagCountsFromMap(tagsByPath);
                 tagsRevision += 1;
-            } else if (pruneMapKeysNotInSet(tagsByPath, liveImagePaths)) {
+            } else if (pruneMapKeysNotInSet(tagsByPath, liveMediaPaths)) {
                 allTagCounts = buildTagCountsFromMap(tagsByPath);
                 tagsRevision += 1;
             }
@@ -315,6 +381,7 @@ export function createGalleryWorkspaceController(options) {
                 if (pane.selectedPath !== null && !allVaultPaths.has(pane.selectedPath)) {
                     pane.selectedPath = null;
                 }
+                syncSelectionStateMirror(pane);
                 syncWindowView(pane, { preserveScrollTop: true });
             }
         } catch (error) {
@@ -336,7 +403,7 @@ export function createGalleryWorkspaceController(options) {
             if (!disposed && openWindows.size > 0) {
                 void refreshVaultImages();
             }
-        }, EVENT_REFRESH_DEBOUNCE_MS);
+        }, eventRefreshDebounceMs);
     };
 
     const actionDeps = {
@@ -346,14 +413,16 @@ export function createGalleryWorkspaceController(options) {
         getPreferences,
         isDisposed: () => disposed,
         isPaneOpen: (windowId) => openWindows.has(windowId),
-        onOpenVaultImage: openImageViaShell,
+        log: context.log ?? null,
+        onOpenVaultImage: openMediaViaShell,
         onStateChanged,
         refreshVaultImages,
         shell,
         syncWindowView: (pane) => syncWindowView(pane, { preserveScrollTop: true }),
+        transport,
     };
 
-    const updateSingleImageTags = async (pane, entry, nextTags) => {
+    const updateSingleMediaTags = async (pane, entry, nextTags) => {
         if (
             disposed ||
             pane.isSavingTags ||
@@ -386,16 +455,20 @@ export function createGalleryWorkspaceController(options) {
             }
             pane.isSavingTags = false;
             syncDetailsDrawer(pane);
+            void context.log?.warn?.("gallery.tag_save_failed", {
+                code: String(error?.code ?? "unknown"),
+                mode: "single",
+            });
             shell.notify(
                 typeof error?.message === "string" && error.message.length > 0
                     ? error.message
-                    : "Could not save image tags.",
+                    : "Could not save media tags.",
                 "error"
             );
         }
     };
 
-    const batchUpdateSelectedImageTags = async (pane, paths, addTags, removeTags) => {
+    const batchUpdateSelectedMediaTags = async (pane, paths, addTags, removeTags) => {
         if (
             disposed ||
             pane.isSavingTags ||
@@ -439,11 +512,11 @@ export function createGalleryWorkspaceController(options) {
             const updatedCount = Array.isArray(result?.updated) ? result.updated.length : 0;
             if (failedCount > 0) {
                 shell.notify(
-                    `Updated tags on ${updatedCount} image(s); ${failedCount} failed.`,
+                    `Updated tags on ${updatedCount} item(s); ${failedCount} failed.`,
                     "warn"
                 );
             } else if (updatedCount > 0) {
-                shell.notify(`Updated tags on ${updatedCount} image(s).`, "success");
+                shell.notify(`Updated tags on ${updatedCount} item(s).`, "success");
             }
         } catch (error) {
             if (
@@ -455,10 +528,14 @@ export function createGalleryWorkspaceController(options) {
             }
             pane.isSavingTags = false;
             syncDetailsDrawer(pane);
+            void context.log?.warn?.("gallery.tag_save_failed", {
+                code: String(error?.code ?? "unknown"),
+                mode: "batch",
+            });
             shell.notify(
                 typeof error?.message === "string" && error.message.length > 0
                     ? error.message
-                    : "Could not batch-update image tags.",
+                    : "Could not batch-update media tags.",
                 "error"
             );
         }
@@ -468,7 +545,7 @@ export function createGalleryWorkspaceController(options) {
         if (disposed || !openWindows.has(pane.windowId)) {
             return;
         }
-        const nextFiltered = getFilteredImages(pane);
+        const nextFiltered = getFilteredMedia(pane);
         const nextPaths = nextFiltered.map((item) => item.relativePath);
         const visibilityChanged =
             nextPaths.length !== pane.lastFilteredPaths.length ||
@@ -486,7 +563,7 @@ export function createGalleryWorkspaceController(options) {
         if (
             !detail ||
             typeof detail.relativePath !== "string" ||
-            !isImageRelativePath(detail.relativePath)
+            !isMediaRelativePath(detail.relativePath)
         ) {
             return;
         }
@@ -508,7 +585,7 @@ export function createGalleryWorkspaceController(options) {
             return;
         }
         const selectedEntry =
-            pane.selectedPath !== null ? (imagesByPath.get(pane.selectedPath) ?? null) : null;
+            pane.selectedPath !== null ? (mediaByPath.get(pane.selectedPath) ?? null) : null;
         const selectedList = [...pane.selectedPaths];
         const clipInfo = shell.clipboard?.getInfo?.() ?? null;
         const canPaste = Boolean(
@@ -520,42 +597,69 @@ export function createGalleryWorkspaceController(options) {
         renderDetailsDrawer({
             allTagCounts,
             canPaste,
+            components: context.ui?.components ?? null,
             container: pane.detailsDrawerContainer,
             dimensionsByPath,
             documentObject,
             isSavingTags: pane.isSavingTags,
+            onBatchCopy: () => {
+                void copyOrCutGalleryImage(actionDeps, getSelectedEntriesOrdered(pane), "copy");
+            },
+            onBatchCut: () => {
+                void copyOrCutGalleryImage(actionDeps, getSelectedEntriesOrdered(pane), "cut");
+            },
+            onBatchDelete: () => {
+                void runBatchMediaMutationAction(
+                    actionDeps,
+                    pane,
+                    "delete",
+                    getSelectedEntriesOrdered(pane)
+                );
+            },
+            onBatchMove: () => {
+                void runBatchMediaMutationAction(
+                    actionDeps,
+                    pane,
+                    "move",
+                    getSelectedEntriesOrdered(pane)
+                );
+            },
             onBatchUpdateTags:
                 typeof filesApi?.batchUpdateVaultFileTags === "function"
                     ? (paths, addTags, removeTags) => {
-                          void batchUpdateSelectedImageTags(pane, paths, addTags, removeTags);
+                          void batchUpdateSelectedMediaTags(pane, paths, addTags, removeTags);
                       }
                     : undefined,
             onChangeTags:
                 typeof filesApi?.setVaultFileTags === "function"
                     ? (entry, nextTags) => {
-                          void updateSingleImageTags(pane, entry, nextTags);
+                          void updateSingleMediaTags(pane, entry, nextTags);
                       }
                     : undefined,
             onClearMultiSelect: () => clearMultiSelect(pane),
             onCopy: (entry) => void copyOrCutGalleryImage(actionDeps, entry, "copy"),
             onCopyNomBlock: (entry) => {
+                const isVideo = getMediaKind(entry.relativePath) === "video";
                 void shell
                     .copyText(
-                        buildNomImageBlockSnippet(
+                        buildNomMediaBlockSnippet(
                             entry.relativePath,
                             splitStemExtension(entry.fileName).stem
                         )
                     )
                     .then((copied) => {
                         if (copied) {
-                            shell.notify("Copied .nom image block.", "info");
+                            shell.notify(
+                                isVideo ? "Copied .nom video block." : "Copied .nom image block.",
+                                "info"
+                            );
                         }
                     });
             },
             onCopyPath: (entry) => {
                 void shell.copyText(entry.relativePath).then((copied) => {
                     if (copied) {
-                        shell.notify("Copied image path.", "info");
+                        shell.notify("Copied file path.", "info");
                     }
                 });
             },
@@ -564,25 +668,33 @@ export function createGalleryWorkspaceController(options) {
             onMove: (entry) => void runImageMutationAction(actionDeps, pane, "move", entry),
             onOpenExternally: (entry) => {
                 void transport?.openFileExternally?.(entry.relativePath).catch((error) => {
+                    void context.log?.warn?.("gallery.file_action_failed", {
+                        action: "open_external",
+                        code: String(error?.code ?? "unknown"),
+                    });
                     shell.notify(
                         typeof error?.message === "string"
                             ? error.message
-                            : "Could not open image externally.",
+                            : "Could not open file externally.",
                         "warn"
                     );
                 });
             },
             onOpenImage: (entry, newWindow) => {
-                openImageViaShell(pane, entry.relativePath, newWindow);
+                openMediaViaShell(pane, entry.relativePath, newWindow);
             },
             onPaste: () => void pasteIntoGallery(actionDeps, pane),
             onRename: (entry) => void runImageMutationAction(actionDeps, pane, "rename", entry),
             onRevealInExplorer: (entry) => {
                 void transport?.revealFileInExplorer?.(entry.relativePath).catch((error) => {
+                    void context.log?.warn?.("gallery.file_action_failed", {
+                        action: "reveal_explorer",
+                        code: String(error?.code ?? "unknown"),
+                    });
                     shell.notify(
                         typeof error?.message === "string"
                             ? error.message
-                            : "Could not reveal image in explorer.",
+                            : "Could not reveal file in explorer.",
                         "warn"
                     );
                 });
@@ -600,8 +712,9 @@ export function createGalleryWorkspaceController(options) {
         renderFoldersAndFiltersDrawer({
             activeFolder: pane.activeFolder,
             activeFormat: pane.activeFormat,
-            allImages,
+            allImages: allMedia,
             allTagCounts,
+            components: context.ui?.components ?? null,
             container: pane.foldersDrawerContainer,
             documentObject,
             onClearTags: () => {
@@ -619,7 +732,7 @@ export function createGalleryWorkspaceController(options) {
                         syncWindowView(pane, { preserveScrollTop: false });
                         onStateChanged();
                     }
-                }, SEARCH_DEBOUNCE_MS);
+                }, searchDebounceMs);
             },
             onSelectFolder: (folder) => {
                 pane.activeFolder = folder;
@@ -660,7 +773,8 @@ export function createGalleryWorkspaceController(options) {
         });
     };
 
-    const syncWindowHeader = (pane, filteredCount) => {
+    const syncWindowHeader = (pane, filteredItems) => {
+        const filteredCount = filteredItems.length;
         pane.lastFilteredCount = filteredCount;
         pane.windowShell.setTitle("Gallery");
         pane.windowShell.setSubtitle(
@@ -671,9 +785,7 @@ export function createGalleryWorkspaceController(options) {
                   : "Vault root"
         );
         pane.windowShell.setHeaderBadge(
-            pane.showToolbar
-                ? `${filteredCount} ${filteredCount === 1 ? "image" : "images"}`
-                : null,
+            pane.showToolbar ? formatHeaderMediaCount(filteredItems, pane.mediaType) : null,
             "neutral"
         );
         if (
@@ -705,11 +817,12 @@ export function createGalleryWorkspaceController(options) {
     const applyPaneDisplayState = (pane) => {
         pane.surface?.syncDisplayState({
             gridSize: pane.gridSize,
+            mediaType: pane.mediaType,
             showCardInfo: pane.showCardInfo,
             showToolbar: pane.showToolbar,
             sortMode: pane.sortMode,
         });
-        syncWindowHeader(pane, pane.lastFilteredCount);
+        syncWindowHeader(pane, getFilteredMedia(pane));
     };
 
     const togglePaneCardInfo = (pane) => {
@@ -727,9 +840,34 @@ export function createGalleryWorkspaceController(options) {
     };
 
     const clearMultiSelect = (pane) => {
-        pane.selectedPaths.clear();
+        if (selectionApi !== null) {
+            selectionApi.clearSelection(pane.selectionState, { keepCursor: true });
+        } else {
+            pane.selectedPaths.clear();
+        }
         if (pane.selectedPath !== null) {
             pane.selectedPaths.add(pane.selectedPath);
+            pane.selectionState.anchorId = pane.selectedPath;
+            pane.selectionState.cursorId = pane.selectedPath;
+        }
+        pane.surface?.syncSelectionUi();
+        syncDetailsDrawer(pane);
+    };
+
+    const selectAllVisible = (pane) => {
+        const visible = getFilteredMedia(pane);
+        const visibleIds = visible.map((item) => item.relativePath);
+        if (selectionApi !== null) {
+            selectionApi.selectAll(pane.selectionState, visibleIds);
+            pane.selectedPath = pane.selectionState.cursorId ?? visibleIds[0] ?? null;
+        } else {
+            pane.selectedPaths.clear();
+            for (const id of visibleIds) {
+                pane.selectedPaths.add(id);
+            }
+            if (pane.selectedPath === null && visibleIds.length > 0) {
+                pane.selectedPath = visibleIds[0];
+            }
         }
         pane.surface?.syncSelectionUi();
         syncDetailsDrawer(pane);
@@ -738,6 +876,35 @@ export function createGalleryWorkspaceController(options) {
     const selectGalleryCard = (pane, _cardElement, relativePath, modifiers = {}) => {
         const isToggle = Boolean(modifiers.toggle);
         const isRange = Boolean(modifiers.range);
+        syncSelectionStateMirror(pane);
+        if (selectionApi !== null) {
+            if (isRange && pane.lastFilteredPaths.length > 0) {
+                selectionApi.selectRange(
+                    pane.selectionState,
+                    pane.lastFilteredPaths,
+                    relativePath,
+                    isToggle
+                );
+                pane.selectedPath = pane.selectionState.cursorId ?? relativePath;
+            } else if (isToggle) {
+                if (pane.selectedPaths.size === 0 && pane.selectedPath !== null) {
+                    pane.selectedPaths.add(pane.selectedPath);
+                }
+                selectionApi.toggleItem(pane.selectionState, relativePath);
+                pane.selectedPath = pane.selectedPaths.has(relativePath)
+                    ? relativePath
+                    : ([...pane.selectedPaths][0] ?? null);
+                pane.selectionState.cursorId = pane.selectedPath;
+            } else {
+                selectionApi.selectSingle(pane.selectionState, relativePath);
+                pane.selectedPath = relativePath;
+            }
+            pane.surface?.syncSelectionUi();
+            syncDetailsDrawer(pane);
+            onStateChanged();
+            return;
+        }
+
         if (isRange && pane.selectedPath !== null && pane.lastFilteredPaths.length > 0) {
             const anchorIndex = pane.lastFilteredPaths.indexOf(pane.selectedPath);
             const targetIndex = pane.lastFilteredPaths.indexOf(relativePath);
@@ -777,7 +944,103 @@ export function createGalleryWorkspaceController(options) {
         pane.selectedPaths.clear();
         pane.selectedPaths.add(relativePath);
         pane.selectedPath = relativePath;
+        pane.selectionState.anchorId = relativePath;
+        pane.selectionState.cursorId = relativePath;
         pane.surface?.syncSelectionUi();
+        syncDetailsDrawer(pane);
+        onStateChanged();
+    };
+
+    const navigateSelectionByDelta = (pane, delta, extend) => {
+        const visibleIds = pane.lastFilteredPaths;
+        if (visibleIds.length === 0) {
+            return;
+        }
+        syncSelectionStateMirror(pane);
+        /** @type {string | null} */
+        let nextId = null;
+        if (selectionApi !== null) {
+            nextId = selectionApi.moveCursor(pane.selectionState, visibleIds, delta, { extend });
+        } else {
+            const currentIndex =
+                pane.selectedPath !== null ? visibleIds.indexOf(pane.selectedPath) : -1;
+            const targetIndex =
+                currentIndex < 0
+                    ? delta >= 0
+                        ? 0
+                        : visibleIds.length - 1
+                    : Math.max(0, Math.min(visibleIds.length - 1, currentIndex + delta));
+            nextId = visibleIds[targetIndex] ?? null;
+            if (nextId !== null) {
+                if (extend) {
+                    const anchorIndex = Math.max(
+                        0,
+                        visibleIds.indexOf(pane.selectionState.anchorId ?? nextId)
+                    );
+                    const start = Math.min(anchorIndex, targetIndex);
+                    const end = Math.max(anchorIndex, targetIndex);
+                    pane.selectedPaths.clear();
+                    for (let idx = start; idx <= end; idx += 1) {
+                        pane.selectedPaths.add(visibleIds[idx]);
+                    }
+                } else {
+                    pane.selectedPaths.clear();
+                    pane.selectedPaths.add(nextId);
+                    pane.selectionState.anchorId = nextId;
+                }
+            }
+        }
+        if (nextId === null) {
+            return;
+        }
+        pane.selectedPath = nextId;
+        pane.selectionState.cursorId = nextId;
+        const nextIndex = visibleIds.indexOf(nextId);
+        if (nextIndex >= 0) {
+            pane.surface?.scrollToIndex(nextIndex);
+        }
+        pane.surface?.syncSelectionUi();
+        pane.surface?.focusCard(nextId);
+        syncDetailsDrawer(pane);
+        onStateChanged();
+    };
+
+    const navigateSelectionToIndex = (pane, targetIndex, extend) => {
+        const visibleIds = pane.lastFilteredPaths;
+        if (visibleIds.length === 0) {
+            return;
+        }
+        const clamped = Math.max(0, Math.min(visibleIds.length - 1, targetIndex));
+        const targetId = visibleIds[clamped];
+        if (!targetId) {
+            return;
+        }
+        syncSelectionStateMirror(pane);
+        if (extend && selectionApi !== null) {
+            selectionApi.selectRange(pane.selectionState, visibleIds, targetId, false);
+        } else if (extend) {
+            const anchorIndex = Math.max(
+                0,
+                visibleIds.indexOf(pane.selectionState.anchorId ?? targetId)
+            );
+            const start = Math.min(anchorIndex, clamped);
+            const end = Math.max(anchorIndex, clamped);
+            pane.selectedPaths.clear();
+            for (let idx = start; idx <= end; idx += 1) {
+                pane.selectedPaths.add(visibleIds[idx]);
+            }
+        } else if (selectionApi !== null) {
+            selectionApi.selectSingle(pane.selectionState, targetId);
+        } else {
+            pane.selectedPaths.clear();
+            pane.selectedPaths.add(targetId);
+            pane.selectionState.anchorId = targetId;
+        }
+        pane.selectedPath = targetId;
+        pane.selectionState.cursorId = targetId;
+        pane.surface?.scrollToIndex(clamped);
+        pane.surface?.syncSelectionUi();
+        pane.surface?.focusCard(targetId);
         syncDetailsDrawer(pane);
         onStateChanged();
     };
@@ -786,18 +1049,19 @@ export function createGalleryWorkspaceController(options) {
         if (disposed || !openWindows.has(pane.windowId)) {
             return;
         }
-        const filteredImages = getFilteredImages(pane);
-        pane.lastFilteredPaths = filteredImages.map((entry) => entry.relativePath);
-        syncWindowHeader(pane, filteredImages.length);
+        const filteredMedia = getFilteredMedia(pane);
+        pane.lastFilteredPaths = filteredMedia.map((entry) => entry.relativePath);
+        syncWindowHeader(pane, filteredMedia);
         syncFoldersDrawer(pane);
         syncDetailsDrawer(pane);
         pane.surface?.syncDisplayState({
             gridSize: pane.gridSize,
+            mediaType: pane.mediaType,
             showCardInfo: pane.showCardInfo,
             showToolbar: pane.showToolbar,
             sortMode: pane.sortMode,
         });
-        pane.surface?.updateItems(filteredImages, allImages.length, {
+        pane.surface?.updateItems(filteredMedia, allMedia.length, {
             preserveScrollTop: viewOptions.preserveScrollTop !== false,
         });
     };
@@ -806,6 +1070,9 @@ export function createGalleryWorkspaceController(options) {
         const preferences = normalizeGalleryPreferences(getPreferences());
         pane.activeFolder = typeof saved?.activeFolder === "string" ? saved.activeFolder : null;
         pane.activeFormat = typeof saved?.activeFormat === "string" ? saved.activeFormat : null;
+        pane.mediaType = GALLERY_MEDIA_TYPE_SET.has(/** @type {any} */ (saved?.mediaType))
+            ? /** @type {"all" | "images" | "videos"} */ (saved.mediaType)
+            : "all";
         pane.gridSize = GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize))
             ? /** @type {GalleryWindowRuntime["gridSize"]} */ (saved.gridSize)
             : preferences.galleryGridSize;
@@ -818,6 +1085,7 @@ export function createGalleryWorkspaceController(options) {
         if (pane.selectedPath !== null) {
             pane.selectedPaths.add(pane.selectedPath);
         }
+        syncSelectionStateMirror(pane);
         pane.selectedTags = Array.isArray(saved?.selectedTags)
             ? saved.selectedTags
                   .filter((tag) => typeof tag === "string" && tag.trim().length > 0)
@@ -862,9 +1130,22 @@ export function createGalleryWorkspaceController(options) {
 
         const fileInput = documentObject.createElement("input");
         fileInput.type = "file";
-        fileInput.accept = "image/*";
+        fileInput.accept = "image/*,video/*";
         fileInput.multiple = true;
         fileInput.hidden = true;
+
+        const initialSelectedPath =
+            typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
+                ? saved.selectedPath
+                : null;
+        const initialSelectedSet = new Set(initialSelectedPath ? [initialSelectedPath] : []);
+        const selectionState =
+            selectionApi !== null
+                ? selectionApi.createSelectionState()
+                : { anchorId: null, cursorId: null, selectedIds: initialSelectedSet };
+        selectionState.selectedIds = initialSelectedSet;
+        selectionState.anchorId = initialSelectedPath;
+        selectionState.cursorId = initialSelectedPath;
 
         /** @type {GalleryWindowRuntime} */
         const pane = {
@@ -883,23 +1164,20 @@ export function createGalleryWorkspaceController(options) {
             lastFilteredCount: 0,
             lastFilteredPaths: [],
             lastRenderedHeaderToolbarState: null,
+            mediaType: GALLERY_MEDIA_TYPE_SET.has(/** @type {any} */ (saved?.mediaType))
+                ? /** @type {"all" | "images" | "videos"} */ (saved.mediaType)
+                : "all",
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             searchDebounceTimerId: null,
             searchQuery: typeof saved?.searchQuery === "string" ? saved.searchQuery : "",
-            selectedPath:
-                typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
-                    ? saved.selectedPath
-                    : null,
-            selectedPaths: new Set(
-                typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
-                    ? [saved.selectedPath]
-                    : []
-            ),
+            selectedPath: initialSelectedPath,
+            selectedPaths: initialSelectedSet,
             selectedTags: Array.isArray(saved?.selectedTags)
                 ? saved.selectedTags
                       .filter((tag) => typeof tag === "string" && tag.trim().length > 0)
                       .map((tag) => normalizeTagKey(tag))
                 : [],
+            selectionState,
             showCardInfo:
                 typeof saved?.showCardInfo === "boolean"
                     ? saved.showCardInfo
@@ -939,11 +1217,34 @@ export function createGalleryWorkspaceController(options) {
             globalObject,
             gridSize: pane.gridSize,
             isTileHidden: () => pane.isTileHidden,
+            mediaType: pane.mediaType,
+            onBatchCopy: () => {
+                void copyOrCutGalleryImage(actionDeps, getSelectedEntriesOrdered(pane), "copy");
+            },
+            onBatchCut: () => {
+                void copyOrCutGalleryImage(actionDeps, getSelectedEntriesOrdered(pane), "cut");
+            },
+            onBatchDelete: () => {
+                void runBatchMediaMutationAction(
+                    actionDeps,
+                    pane,
+                    "delete",
+                    getSelectedEntriesOrdered(pane)
+                );
+            },
+            onBatchMove: () => {
+                void runBatchMediaMutationAction(
+                    actionDeps,
+                    pane,
+                    "move",
+                    getSelectedEntriesOrdered(pane)
+                );
+            },
             onCardClick: (cardElement, relativePath, modifiers) => {
                 selectGalleryCard(pane, cardElement, relativePath, modifiers);
             },
             onCardOpen: (relativePath, newWindow) => {
-                openImageViaShell(pane, relativePath, newWindow);
+                openMediaViaShell(pane, relativePath, newWindow);
             },
             onClearMultiSelect: () => clearMultiSelect(pane),
             onDimensionsLoaded: (relativePath, dims) => {
@@ -958,6 +1259,19 @@ export function createGalleryWorkspaceController(options) {
                 applyPaneDisplayState(pane);
                 onStateChanged();
             },
+            onImportClick: () => {
+                void importViaNativePickerIfAvailable(actionDeps, pane).then((handled) => {
+                    if (!handled && !disposed && openWindows.has(pane.windowId)) {
+                        fileInput.value = "";
+                        fileInput.click();
+                    }
+                });
+            },
+            onMediaTypeChange: (nextType) => {
+                pane.mediaType = nextType;
+                syncWindowView(pane, { preserveScrollTop: false });
+                onStateChanged();
+            },
             onOpenBatchTags: () => {
                 pane.windowShell.setDrawerOpen?.("right", true);
                 pane.windowShell.activateDrawerView?.("right", "details");
@@ -966,18 +1280,7 @@ export function createGalleryWorkspaceController(options) {
             onRefreshClick: () => {
                 void refreshVaultImages({ bustCache: true });
             },
-            onSelectAllVisible: () => {
-                const visible = getFilteredImages(pane);
-                pane.selectedPaths.clear();
-                for (const item of visible) {
-                    pane.selectedPaths.add(item.relativePath);
-                }
-                if (pane.selectedPath === null && visible.length > 0) {
-                    pane.selectedPath = visible[0].relativePath;
-                }
-                pane.surface?.syncSelectionUi();
-                syncDetailsDrawer(pane);
-            },
+            onSelectAllVisible: () => selectAllVisible(pane),
             onSortModeChange: (nextSort) => {
                 pane.sortMode = nextSort;
                 syncWindowView(pane, { preserveScrollTop: false });
@@ -1051,59 +1354,31 @@ export function createGalleryWorkspaceController(options) {
             );
         }
         if (typeof windowShell.registerClipboardTarget === "function") {
+            const buildClipboardPayload = (effect) => {
+                const selectedEntries = getSelectedEntriesOrdered(pane);
+                if (selectedEntries.length === 0) {
+                    return null;
+                }
+                return {
+                    dataByType: {
+                        "stratomicon/vault-files": {
+                            entries: selectedEntries.map((entry) => ({
+                                isDir: false,
+                                mimeType: entry.mimeType ?? null,
+                                relativePath: entry.relativePath,
+                            })),
+                        },
+                        "text/plain": selectedEntries.map((entry) => entry.relativePath).join("\n"),
+                    },
+                    effect,
+                    types: ["stratomicon/vault-files", "text/plain"],
+                };
+            };
             pane.scope.add(
                 windowShell.registerClipboardTarget({
                     accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
-                    onCopy: () => {
-                        const selected =
-                            pane.selectedPath !== null
-                                ? (imagesByPath.get(pane.selectedPath) ?? null)
-                                : null;
-                        if (selected === null) {
-                            return null;
-                        }
-                        return {
-                            dataByType: {
-                                "stratomicon/vault-files": {
-                                    entries: [
-                                        {
-                                            isDir: false,
-                                            mimeType: selected.mimeType ?? null,
-                                            relativePath: selected.relativePath,
-                                        },
-                                    ],
-                                },
-                                "text/plain": selected.relativePath,
-                            },
-                            effect: "copy",
-                            types: ["stratomicon/vault-files", "text/plain"],
-                        };
-                    },
-                    onCut: () => {
-                        const selected =
-                            pane.selectedPath !== null
-                                ? (imagesByPath.get(pane.selectedPath) ?? null)
-                                : null;
-                        if (selected === null) {
-                            return null;
-                        }
-                        return {
-                            dataByType: {
-                                "stratomicon/vault-files": {
-                                    entries: [
-                                        {
-                                            isDir: false,
-                                            mimeType: selected.mimeType ?? null,
-                                            relativePath: selected.relativePath,
-                                        },
-                                    ],
-                                },
-                                "text/plain": selected.relativePath,
-                            },
-                            effect: "cut",
-                            types: ["stratomicon/vault-files", "text/plain"],
-                        };
-                    },
+                    onCopy: () => buildClipboardPayload("copy"),
+                    onCut: () => buildClipboardPayload("cut"),
                     onPaste: (payload) => pasteIntoGallery(actionDeps, pane, payload),
                     onProbe: (info) =>
                         Boolean(
@@ -1125,12 +1400,88 @@ export function createGalleryWorkspaceController(options) {
             );
         }
 
+        const onKeyDown = (event) => {
+            const keyboardEvent = /** @type {KeyboardEvent} */ (event);
+            if (isEditableEventTarget(keyboardEvent.target)) {
+                return;
+            }
+            if (shell.isModalOpen?.() || shell.isContextMenuOpen?.()) {
+                return;
+            }
+            const key = keyboardEvent.key;
+            const mod = Boolean(keyboardEvent.ctrlKey || keyboardEvent.metaKey);
+            if (mod && (key === "a" || key === "A")) {
+                keyboardEvent.preventDefault();
+                selectAllVisible(pane);
+                return;
+            }
+            if (key === "Escape") {
+                if (pane.selectedPaths.size > 1) {
+                    keyboardEvent.preventDefault();
+                    clearMultiSelect(pane);
+                }
+                return;
+            }
+            if (key === "Delete" || key === "Backspace") {
+                const selectedEntries = getSelectedEntriesOrdered(pane);
+                if (selectedEntries.length > 0) {
+                    keyboardEvent.preventDefault();
+                    void runBatchMediaMutationAction(actionDeps, pane, "delete", selectedEntries);
+                }
+                return;
+            }
+            if (key === "F2") {
+                const primary =
+                    pane.selectedPath !== null ? (mediaByPath.get(pane.selectedPath) ?? null) : null;
+                if (primary !== null) {
+                    keyboardEvent.preventDefault();
+                    void runImageMutationAction(actionDeps, pane, "rename", primary);
+                }
+                return;
+            }
+            if (key === "ArrowRight") {
+                keyboardEvent.preventDefault();
+                navigateSelectionByDelta(pane, 1, Boolean(keyboardEvent.shiftKey));
+                return;
+            }
+            if (key === "ArrowLeft") {
+                keyboardEvent.preventDefault();
+                navigateSelectionByDelta(pane, -1, Boolean(keyboardEvent.shiftKey));
+                return;
+            }
+            if (key === "ArrowDown") {
+                keyboardEvent.preventDefault();
+                const cols = pane.surface?.getColumnCount() ?? 1;
+                navigateSelectionByDelta(pane, cols, Boolean(keyboardEvent.shiftKey));
+                return;
+            }
+            if (key === "ArrowUp") {
+                keyboardEvent.preventDefault();
+                const cols = pane.surface?.getColumnCount() ?? 1;
+                navigateSelectionByDelta(pane, -cols, Boolean(keyboardEvent.shiftKey));
+                return;
+            }
+            if (key === "Home") {
+                keyboardEvent.preventDefault();
+                navigateSelectionToIndex(pane, 0, Boolean(keyboardEvent.shiftKey));
+                return;
+            }
+            if (key === "End") {
+                keyboardEvent.preventDefault();
+                navigateSelectionToIndex(
+                    pane,
+                    pane.lastFilteredPaths.length - 1,
+                    Boolean(keyboardEvent.shiftKey)
+                );
+            }
+        };
+
         const onPaste = (event) => {
             const clipboardEvent = /** @type {ClipboardEvent} */ (event);
             if (isEditableEventTarget(clipboardEvent.target)) {
                 return;
             }
-            const files = extractClipboardImageFiles(clipboardEvent);
+            const files = extractClipboardMediaFiles(clipboardEvent);
             if (files.length === 0) {
                 return;
             }
@@ -1188,6 +1539,7 @@ export function createGalleryWorkspaceController(options) {
             pane.surface?.restoreVisibleThumbnails();
         };
 
+        pane.scope.on(container, "keydown", onKeyDown);
         pane.scope.on(container, "paste", onPaste);
         pane.scope.on(container, "dragover", onDragOver);
         pane.scope.on(container, "dragleave", onDragLeave);
@@ -1299,9 +1651,11 @@ export function createGalleryWorkspaceController(options) {
                 pane.thumbnailPool?.trimMemory();
                 pane.activeFolder = null;
                 pane.activeFormat = null;
+                pane.mediaType = "all";
                 pane.searchQuery = "";
                 pane.selectedPath = null;
                 pane.selectedPaths.clear();
+                syncSelectionStateMirror(pane);
                 pane.selectedTags = [];
                 pane.untaggedOnly = false;
                 pane.filteredCache = null;
@@ -1350,7 +1704,7 @@ export function createGalleryWorkspaceController(options) {
                     eventType === "folder_renamed" ||
                     eventType === "folder_deleted" ||
                     [singlePath, oldPath, newPath].some(
-                        (path) => typeof path === "string" && isImageRelativePath(path)
+                        (path) => typeof path === "string" && isMediaRelativePath(path)
                     )
                 ) {
                     needsCacheBustOnNextOpen = true;
@@ -1429,6 +1783,7 @@ export function createGalleryWorkspaceController(options) {
                             anyStateChanged = true;
                         }
                     }
+                    syncSelectionStateMirror(pane);
                 }
                 if (anyStateChanged) {
                     onStateChanged();
@@ -1483,6 +1838,7 @@ export function createGalleryWorkspaceController(options) {
                             anyStateChanged = true;
                         }
                     }
+                    syncSelectionStateMirror(pane);
                 }
                 if (anyStateChanged) {
                     onStateChanged();
@@ -1494,9 +1850,9 @@ export function createGalleryWorkspaceController(options) {
             const relevantPaths = [singlePath, oldPath, newPath].filter(
                 (path) =>
                     typeof path === "string" &&
-                    (isImageRelativePath(path) ||
+                    (isMediaRelativePath(path) ||
                         dimensionsByPath.has(path) ||
-                        imagesByPath.has(path))
+                        mediaByPath.has(path))
             );
             if (relevantPaths.length === 0) {
                 return;
@@ -1533,6 +1889,7 @@ export function createGalleryWorkspaceController(options) {
                         pane.selectedPaths.add(newPath);
                         anyStateChanged = true;
                     }
+                    syncSelectionStateMirror(pane);
                 }
                 if (anyStateChanged) {
                     onStateChanged();
@@ -1555,11 +1912,13 @@ export function createGalleryWorkspaceController(options) {
                 clearPaneSearchTimer(pane);
                 pane.activeFolder = null;
                 pane.activeFormat = null;
+                pane.mediaType = "all";
                 pane.gridSize = preferences.galleryGridSize;
                 pane.userOverrodeGridSize = false;
                 pane.searchQuery = "";
                 pane.selectedPath = null;
                 pane.selectedPaths.clear();
+                syncSelectionStateMirror(pane);
                 pane.selectedTags = [];
                 pane.untaggedOnly = false;
                 pane.showCardInfo = preferences.showCardInfo;
@@ -1681,10 +2040,42 @@ function createPaneScope(ui, parentSignal) {
 }
 
 /**
+ * Formats the window header badge count using image/video/item labels depending on visible media.
+ * @param {ReadonlyArray<VaultFileEntry>} items Filtered media items.
+ * @param {"all" | "images" | "videos"} mediaType Active media type filter.
+ * @returns {string}
+ */
+function formatHeaderMediaCount(items, mediaType) {
+    const count = items.length;
+    if (mediaType === "videos") {
+        return `${count} ${count === 1 ? "video" : "videos"}`;
+    }
+    if (mediaType === "images") {
+        return `${count} ${count === 1 ? "image" : "images"}`;
+    }
+    let hasImage = false;
+    let hasVideo = false;
+    for (const item of items) {
+        if (getMediaKind(item.relativePath) === "video") {
+            hasVideo = true;
+        } else {
+            hasImage = true;
+        }
+        if (hasImage && hasVideo) {
+            return `${count} ${count === 1 ? "item" : "items"}`;
+        }
+    }
+    if (hasVideo && !hasImage) {
+        return `${count} ${count === 1 ? "video" : "videos"}`;
+    }
+    return `${count} ${count === 1 ? "image" : "images"}`;
+}
+
+/**
  * Removes every entry from `map` whose key is not present in `liveKeys`, returning true if any key was deleted.
  * @template V
  * @param {Map<string, V>} map Target cache map.
- * @param {ReadonlySet<string>} liveKeys Current live vault image paths.
+ * @param {ReadonlySet<string>} liveKeys Current live vault media paths.
  * @returns {boolean}
  */
 function pruneMapKeysNotInSet(map, liveKeys) {
@@ -1726,6 +2117,7 @@ function serializePaneState(pane) {
         activeFolder: pane.activeFolder,
         activeFormat: pane.activeFormat,
         gridSize: pane.gridSize,
+        mediaType: pane.mediaType,
         searchQuery: pane.searchQuery,
         selectedPath: pane.selectedPath,
         selectedTags: [...pane.selectedTags],

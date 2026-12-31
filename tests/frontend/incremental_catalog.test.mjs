@@ -41,25 +41,64 @@ import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
 const EXTRA_ENTITY_ID = "7nEwEnT001";
 const MOVED_ENTITY_ID = "8mOvEnT002";
 
-function createTestGlobal(documentObject) {
+function createVirtualClock() {
+    let nowMs = 0;
+    let nextId = 1;
+    /** @type {Map<number, { callback: () => void, dueMs: number }>} */
+    const entries = new Map();
+    return {
+        advance(deltaMs) {
+            nowMs += Math.max(0, Number(deltaMs) || 0);
+            while (true) {
+                let earliestId = null;
+                let earliestDue = Number.POSITIVE_INFINITY;
+                for (const [id, entry] of entries.entries()) {
+                    if (entry.dueMs <= nowMs && entry.dueMs < earliestDue) {
+                        earliestDue = entry.dueMs;
+                        earliestId = id;
+                    }
+                }
+                if (earliestId === null) {
+                    break;
+                }
+                const entry = entries.get(earliestId);
+                entries.delete(earliestId);
+                entry?.callback();
+            }
+        },
+        clearTimeout(id) {
+            entries.delete(id);
+        },
+        setTimeout(callback, delayMs = 0) {
+            const id = nextId;
+            nextId += 1;
+            const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+            entries.set(id, { callback, dueMs: nowMs + safeDelay });
+            return /** @type {any} */ (id);
+        },
+    };
+}
+
+function createTestGlobal(documentObject, clock = null) {
     const timers = createSafeTestTimers();
     return {
         HTMLElement: MockElement,
         addEventListener() {},
         clearInterval: timers.clearInterval,
-        clearTimeout: timers.clearTimeout,
+        clearTimeout: clock ? clock.clearTimeout : timers.clearTimeout,
         customElements: documentObject.customElements,
         innerHeight: 860,
         innerWidth: 1344,
         removeEventListener() {},
         setInterval: timers.setInterval,
-        setTimeout: timers.setTimeout,
+        setTimeout: clock ? clock.setTimeout : timers.setTimeout,
     };
 }
 
-function createCountingReactiveHarness() {
+function createCountingReactiveHarness(options = {}) {
     const doc = createMockDocumentFromIndexHtml();
-    const globalObject = createTestGlobal(doc);
+    const clock = options.useVirtualClock ? createVirtualClock() : null;
+    const globalObject = createTestGlobal(doc, clock);
     const eventSubscribers = new Set();
     const listCounts = {
         listEntities: 0,
@@ -541,6 +580,7 @@ function createCountingReactiveHarness() {
     };
 
     return {
+        clock,
         doc,
         emitCoreEvent,
         entitiesById,
@@ -557,7 +597,7 @@ function createCountingReactiveHarness() {
 }
 
 test("5 consecutive block edits and autosaves trigger zero full catalog reloads and preserve explorer DOM nodes", async () => {
-    const harness = createCountingReactiveHarness();
+    const harness = createCountingReactiveHarness({ useVirtualClock: true });
     const app = mountApp({
         autoSaveDebounceMs: 6,
         documentObject: harness.doc,
@@ -599,16 +639,18 @@ test("5 consecutive block edits and autosaves trigger zero full catalog reloads 
             assert.notEqual(textarea, null, `inline textarea must remain mounted at edit ${iteration}`);
             textarea.value = `Updated block body pass ${iteration}`;
             textarea.dispatchEvent({ type: "input" });
-            await waitForCondition(
-                () =>
-                    harness.entitiesById.get(WELCOME_ENTITY_ID)?.file.entity.blocks[0].children[0]
-                        .arguments[0].value === `Updated block body pass ${iteration}`,
-                { intervalMs: 5, timeoutMs: 300 }
+            harness.clock.advance(10);
+            await flushMicrotasks();
+            await flushMicrotasks();
+            assert.equal(
+                harness.entitiesById.get(WELCOME_ENTITY_ID)?.file.entity.blocks[0].children[0]
+                    .arguments[0].value,
+                `Updated block body pass ${iteration}`
             );
         }
 
         // Wait past reactive debounce window as well to ensure own entity_updated events caused no reload.
-        await new Promise((resolve) => setTimeout(resolve, 65));
+        harness.clock.advance(100);
         await flushMicrotasks();
 
         assert.deepEqual(
@@ -637,7 +679,7 @@ test("5 consecutive block edits and autosaves trigger zero full catalog reloads 
 });
 
 test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update catalog and explorer with zero full reloads", async () => {
-    const harness = createCountingReactiveHarness();
+    const harness = createCountingReactiveHarness({ useVirtualClock: true });
     const app = mountApp({
         autoSaveDebounceMs: 5000,
         documentObject: harness.doc,
@@ -691,7 +733,7 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
         );
         harness.entitiesById.get(WELCOME_ENTITY_ID).relativePath = "notes/Welcome Renamed.nom";
         harness.entitiesById.get(WELCOME_ENTITY_ID).title = "Welcome Renamed";
-        await new Promise((resolve) => setTimeout(resolve, 90));
+        harness.clock.advance(100);
         await flushMicrotasks();
 
         assert.ok(
@@ -717,7 +759,7 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
             },
             "mcp"
         );
-        await new Promise((resolve) => setTimeout(resolve, 90));
+        harness.clock.advance(100);
         await flushMicrotasks();
         assert.ok(
             treeEl.textContent.includes("archive") &&
@@ -771,7 +813,7 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
             "deleted folder must be removed from explorer tree"
         );
 
-        await new Promise((resolve) => setTimeout(resolve, 90));
+        harness.clock.advance(100);
         await flushMicrotasks();
 
         assert.deepEqual(
@@ -836,7 +878,10 @@ test("controlled resync executes exactly once on sequence gap (seq 5 -> seq 8) a
             "api",
             8
         );
-        await new Promise((resolve) => setTimeout(resolve, 120));
+        await waitForCondition(() => harness.listCounts.listVaultFiles >= 2, {
+            intervalMs: 2,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
 
         assert.deepEqual(
@@ -904,7 +949,10 @@ test("controlled resync executes exactly once on sequence gap (seq 5 -> seq 8) a
             "core",
             11
         );
-        await new Promise((resolve) => setTimeout(resolve, 120));
+        await waitForCondition(() => harness.listCounts.listVaultFiles >= 3, {
+            intervalMs: 2,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
 
         assert.deepEqual(
@@ -978,7 +1026,7 @@ test("SSE reconnect emits synthetic resync_required and coalesces into one contr
         handler: (envelope) => {
             received.push(envelope);
         },
-        options: { retryDelayMs: 10, since: 2 },
+        options: { retryDelayMs: 2, since: 2 },
     });
 
     try {
@@ -990,7 +1038,7 @@ test("SSE reconnect emits synthetic resync_required and coalesces into one contr
                         entry?.event?.type === "resync_required" &&
                         entry?.event?.reason === "sse_reconnected"
                 ),
-            { intervalMs: 5, timeoutMs: 300 }
+            { intervalMs: 2, timeoutMs: 300 }
         );
     } finally {
         unsubscribe();
@@ -1025,9 +1073,9 @@ test("SSE reconnect emits synthetic resync_required and coalesces into one contr
 
         harness.emitCoreEvent({ reason: "sse_reconnected", type: "resync_required" }, "core", 1);
         harness.emitCoreEvent({ reason: "event_buffer_lagged", type: "resync_required" }, "core", 1);
-        await waitForCondition(() => harness.listCounts.listEntities >= 2, {
-            intervalMs: 5,
-            timeoutMs: 400,
+        await waitForCondition(() => harness.listCounts.listVaultFiles >= 2, {
+            intervalMs: 2,
+            timeoutMs: 300,
         });
         await flushMicrotasks();
 
@@ -1042,7 +1090,7 @@ test("SSE reconnect emits synthetic resync_required and coalesces into one contr
 });
 
 test("duplicate and same-revision events are idempotent and never corrupt catalog or trigger reloads", async () => {
-    const harness = createCountingReactiveHarness();
+    const harness = createCountingReactiveHarness({ useVirtualClock: true });
     const app = mountApp({
         autoSaveDebounceMs: 5000,
         documentObject: harness.doc,
@@ -1088,7 +1136,7 @@ test("duplicate and same-revision events are idempotent and never corrupt catalo
         };
         harness.emitCoreEvent(updatePayload, "api", 4);
         harness.emitCoreEvent(updatePayload, "api", 5);
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        harness.clock.advance(100);
         await flushMicrotasks();
 
         const matches = harness.doc

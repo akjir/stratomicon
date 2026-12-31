@@ -48,8 +48,8 @@ pub use crate::package::{
 };
 pub use crate::registry::{
     ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport,
-    IgnoredOlderPluginCandidate, PluginDescriptor, PluginRegistry, PreparedWasmInvocation,
-    ResolvedPluginAsset, SkippedPluginCandidate, StagedExternalPlugins,
+    IgnoredOlderPluginCandidate, PluginDescriptor, PluginRegistry, PreparedCorePluginsReload,
+    PreparedWasmInvocation, ResolvedPluginAsset, SkippedPluginCandidate, StagedExternalPlugins,
     EXCLUDE_REQUIRED_CORE_PLUGINS, MAX_REGISTERED_PLUGINS,
 };
 pub use crate::routing::classifier::{

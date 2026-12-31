@@ -7,6 +7,7 @@
  */
 
 import { logWindowIpcError } from "./chrome_bindings.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 import {
     advanceVaultTransitionGeneration,
     deriveExternalPluginsPath,
@@ -130,8 +131,8 @@ export function createShellVaultLifecycle(context) {
             let plugins = [];
             try {
                 [latestRuntime, config, , plugins] = await Promise.all([
-                    fetchOptionalRuntimeStatus(state.transport),
-                    fetchOptionalConfigSnapshot(state.transport),
+                    fetchOptionalRuntimeStatus(state),
+                    fetchOptionalConfigSnapshot(state),
                     vaultController.refreshVaults(),
                     settingsController.refreshPluginsList(),
                     settingsController.refreshFileHandlers(),
@@ -289,6 +290,14 @@ export function createShellVaultLifecycle(context) {
             return await activateVaultSnapshot(snapshot);
         } catch (error) {
             if (!isStaleVaultTransition(state, transitionGeneration)) {
+                logShellDiagnostic(
+                    state,
+                    "error",
+                    "core",
+                    "shell.vault.open_failed",
+                    { error: formatShellError(error) },
+                    null
+                );
                 notify(formatShellError(error), "error");
             }
             if (openOptions.throwOnError) {
@@ -405,7 +414,15 @@ export function createShellVaultLifecycle(context) {
                                 ? snapshot.vaultPath
                                 : state.vaultSnapshot.vaultPath,
                     };
-                } catch {
+                } catch (error) {
+                    logShellDiagnostic(
+                        state,
+                        "warn",
+                        "index",
+                        "shell.index.snapshot_refresh_failed",
+                        { error: formatShellError(error) },
+                        null
+                    );
                     // Retain rebuilt stats when snapshot refresh fails transiently.
                 }
             }
@@ -422,6 +439,14 @@ export function createShellVaultLifecycle(context) {
             return stats;
         } catch (error) {
             if (!isStale()) {
+                logShellDiagnostic(
+                    state,
+                    "error",
+                    "index",
+                    "shell.index.rebuild_failed",
+                    { error: formatShellError(error) },
+                    null
+                );
                 notify(formatShellError(error), "error");
             }
             return null;
@@ -479,6 +504,14 @@ export function createShellVaultLifecycle(context) {
             }
         } catch (error) {
             if (!isStale()) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.workspace_state.toggle_failed",
+                    { enabled: normalized, error: formatShellError(error) },
+                    null
+                );
                 settingsController?.setRestoreWorkspaceState?.(
                     state.restoreWorkspaceState,
                     state.vaultSnapshot !== null
@@ -500,6 +533,14 @@ export function createShellVaultLifecycle(context) {
             }
         } catch (error) {
             if (!state.disposed) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.workspace_state.reset_failed",
+                    { error: formatShellError(error) },
+                    null
+                );
                 notify(formatShellError(error), "error");
             }
         }
@@ -584,25 +625,43 @@ export async function resolveStartupVaultTarget(runtime, vaultController) {
     return null;
 }
 
-async function fetchOptionalConfigSnapshot(transport) {
+async function fetchOptionalConfigSnapshot(state) {
+    const transport = state.transport;
     if (typeof transport?.getSettings !== "function") {
         return null;
     }
     try {
         return await transport.getSettings();
-    } catch {
+    } catch (error) {
+        logShellDiagnostic(
+            state,
+            "warn",
+            "ui",
+            "shell.vault.bootstrap_fetch_failed",
+            { error: formatShellError(error), resource: "settings" },
+            null
+        );
         // Keep existing settings snapshot on transient fetch error.
         return null;
     }
 }
 
-async function fetchOptionalRuntimeStatus(transport) {
+async function fetchOptionalRuntimeStatus(state) {
+    const transport = state.transport;
     if (typeof transport?.getRuntimeStatus !== "function") {
         return null;
     }
     try {
         return await transport.getRuntimeStatus();
-    } catch {
+    } catch (error) {
+        logShellDiagnostic(
+            state,
+            "warn",
+            "ui",
+            "shell.vault.bootstrap_fetch_failed",
+            { error: formatShellError(error), resource: "runtime_status" },
+            null
+        );
         // Retain existing epoch and event sequence on transient runtime status lookup error.
         return null;
     }

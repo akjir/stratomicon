@@ -51,10 +51,12 @@ export async function activate(context) {
             runtime.handleUpdateLoggingOption(key, value, message),
         onUpdatePreference: (key, value, message) =>
             runtime.handleUpdateViewerPreference(key, value, message),
+        ui: context.ui ?? null,
     });
 
     const viewerController = createLogViewerController({
         documentObject,
+        getDiagnosticsProbeErrors: () => runtime.getDiagnosticsProbeErrors(),
         getIndexHealth: () => runtime.getIndexHealth(),
         getKnownPlugins: () => runtime.getKnownPlugins(),
         getLockTelemetry: () => runtime.getLockTelemetry(),

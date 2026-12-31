@@ -198,7 +198,9 @@ impl DeviceWatchRegistry {
         Ok(existed)
     }
 
-    /// Registers one plugin device-inventory watch and lazily starts the shared background monitor.
+    /// Registers one plugin device-inventory watch and lazily starts the shared background monitor,
+    /// capturing the initial OS device snapshot strictly off `self.monitor` and `self.watches`
+    /// locks so slow UDisks2/Win32 volume scans never stall revocation or app shutdown.
     ///
     /// # Errors
     ///
@@ -210,6 +212,35 @@ impl DeviceWatchRegistry {
     ) -> Result<String, IpcError> {
         let sequence = self.watch_counter.fetch_add(1, Ordering::Relaxed);
         let watch_id = format!("sysdev-watch-{sequence}");
+
+        // Fast path: when the shared monitor is already running, insert without re-scanning OS devices.
+        {
+            let monitor_guard = self
+                .monitor
+                .lock()
+                .map_err(|_| IpcError::StateUnavailable)?;
+            let mut table = self
+                .watches
+                .lock()
+                .map_err(|_| IpcError::StateUnavailable)?;
+            if table.by_id.len() >= MAX_ACTIVE_DEVICE_WATCHES {
+                return Err(IpcError::SystemFsOperationFailed);
+            }
+            if monitor_guard.is_some() {
+                table.by_id.insert(
+                    watch_id.clone(),
+                    ActiveDeviceWatch {
+                        core,
+                        plugin_id: plugin_id.to_owned(),
+                        watch_id: watch_id.clone(),
+                    },
+                );
+                return Ok(watch_id);
+            }
+        }
+
+        // Capture initial baseline snapshot strictly off all registry locks.
+        let initial_snapshot = (self.snapshot_provider)();
 
         let mut monitor_guard = self
             .monitor
@@ -234,7 +265,6 @@ impl DeviceWatchRegistry {
         }
 
         if monitor_guard.is_none() {
-            let initial_snapshot = (self.snapshot_provider)();
             let handle = spawn_device_monitor_thread(
                 Arc::downgrade(&self.watches),
                 Arc::clone(&self.revocation_signal),
@@ -875,5 +905,72 @@ mod tests {
             .expect("unwatch beta"));
         assert!(!registry.has_active_watches());
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn watch_devices_captures_initial_snapshot_off_monitor_lock_without_stalling_reconcile_or_unwatch(
+    ) {
+        use std::sync::mpsc;
+
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+
+        let registry = Arc::new(DeviceWatchRegistry::with_provider_for_tests(
+            Arc::new(move || {
+                if let Some(sender) = entered_slot.lock().expect("entered slot").take() {
+                    let _ = sender.send(());
+                }
+                if let Some(receiver) = release_slot.lock().expect("release slot").take() {
+                    let _ = receiver.recv_timeout(Duration::from_secs(5));
+                }
+                Vec::new()
+            }),
+            Duration::from_millis(25),
+        ));
+
+        let watch_registry = Arc::clone(&registry);
+        let watch_core = Arc::clone(&core);
+        let watcher_thread =
+            thread::spawn(move || watch_registry.watch_devices("dev-alpha", watch_core));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("snapshot_provider must enter initial scan");
+
+        // While initial snapshot scan is blocked, both reconcile under CoreApi lock and unwatch_all
+        // must complete promptly without blocking on self.monitor.
+        let reconcile_started = Instant::now();
+        {
+            let core_guard = core.lock().expect("lock core");
+            let stopped = reconcile_device_watches_under_core_lock(
+                &core_guard,
+                &registry.monitor,
+                &registry.watches,
+            );
+            assert!(stopped.is_none());
+        }
+        assert!(
+            reconcile_started.elapsed() < Duration::from_millis(250),
+            "reconcile_device_watches_under_core_lock stalled during slow initial snapshot scan"
+        );
+
+        let unwatch_started = Instant::now();
+        registry.unwatch_all();
+        assert!(
+            unwatch_started.elapsed() < Duration::from_millis(250),
+            "unwatch_all stalled during slow initial snapshot scan"
+        );
+
+        let _ = release_tx.send(());
+        let watch_id = watcher_thread
+            .join()
+            .expect("join watch_devices thread")
+            .expect("watch_devices must finish cleanly after scan completes");
+        assert!(registry.has_active_watch(&watch_id));
+        registry.unwatch_all();
+        assert!(!registry.has_active_watches());
     }
 }

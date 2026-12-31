@@ -52,7 +52,7 @@ function createClipboardGlobal(selectionRef = { text: "" }) {
     };
 }
 
-test("existing documents open in read-only Display mode with single Display/Edit toggle, persistent Delete, and interactive checkboxes", async () => {
+test("existing documents open in read-only Display mode with minimalist header chrome, promoted WindowShell actions, More popover Delete, and interactive checkboxes", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const { globalObject } = createClipboardGlobal();
@@ -124,17 +124,50 @@ test("existing documents open in read-only Display mode with single Display/Edit
             0,
             "Display mode must not render block drag handles"
         );
+        // Minimalist header chrome: window-level actions promote into WindowShell header,
+        // redundant path chip demotes when matching subtitle, and destructive Delete stays in More popover.
+        const firstTileWindow = documentObject.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+        const headerActionsSlot = firstTileWindow?.querySelector(".tile-window-plugin-actions") ?? null;
+        assert.equal(Boolean(headerActionsSlot), true, "WindowShell header actions slot must exist");
+        assert.equal(
+            Boolean(headerActionsSlot?.querySelector("#history-back-button")),
+            true,
+            "Back button must be promoted into WindowShell header actions"
+        );
+        assert.equal(
+            Boolean(headerActionsSlot?.querySelector("#history-forward-button")),
+            true,
+            "Forward button must be promoted into WindowShell header actions"
+        );
+        assert.equal(
+            Boolean(headerActionsSlot?.querySelector("#bookmark-toggle-button")),
+            true,
+            "Bookmark button must be promoted into WindowShell header actions"
+        );
+        assert.equal(
+            Boolean(headerActionsSlot?.querySelector("#split-viewport-button")),
+            true,
+            "Split right button must be promoted into WindowShell header actions"
+        );
+        const moreButton = headerActionsSlot?.querySelector("#doc-more-actions-button") ?? null;
+        assert.equal(Boolean(moreButton), true, "More overflow button must be promoted into WindowShell header actions");
         assert.equal(
             documentObject.getElementById("workspace-actions").hidden,
-            false,
-            "Delete button must always be visible in Display mode"
+            true,
+            "Inline delete confirmation bar must stay hidden at rest instead of exposing a permanent red Delete button"
         );
         assert.equal(
-            documentObject.getElementById("delete-doc-button").hidden,
-            false,
-            "Delete button must remain visible in Display mode"
+            documentObject.getElementById("doc-more-popover").hidden,
+            true,
+            "More popover must remain closed at rest"
         );
         const docPathButton = documentObject.getElementById("doc-path-button");
+        assert.equal(
+            docPathButton.dataset.demotedBySubtitle,
+            "true",
+            "Redundant path chip must demote when identical to WindowShell subtitle"
+        );
+        assert.equal(docPathButton.hidden, true, "Demoted path chip must be hidden");
         assert.equal(docPathButton.disabled, true, "Display mode path chip must be read-only");
         docPathButton.dispatchEvent({ type: "click" });
         assert.equal(
@@ -236,9 +269,28 @@ test("existing documents open in read-only Display mode with single Display/Edit
             displayBlocks.querySelectorAll(".block-card")[1].classList.contains("block-card-text"),
             true
         );
-        assert.equal(documentObject.getElementById("workspace-actions").hidden, false);
+        assert.equal(
+            documentObject.getElementById("workspace-actions").hidden,
+            true,
+            "Edit mode must keep destructive Delete tucked inside More popover at rest"
+        );
         assert.equal(docPathButton.disabled, false);
         assert.equal(displayBlocks.querySelector('input[type="checkbox"]').disabled, false);
+
+        // Opening More popover in Edit mode exposes Rename / move and Delete, and Escape dismisses it cleanly.
+        moreButton.dispatchEvent({ type: "click" });
+        assert.equal(documentObject.getElementById("doc-more-popover").hidden, false);
+        assert.equal(documentObject.getElementById("rename-doc-button").disabled, false);
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(documentObject.getElementById("doc-more-popover").hidden, true);
+
+        // Clicking Rename / move inside More opens #move-file-form and closes popover.
+        moreButton.dispatchEvent({ type: "click" });
+        documentObject.getElementById("rename-doc-button").dispatchEvent({ type: "click" });
+        assert.equal(documentObject.getElementById("doc-more-popover").hidden, true);
+        assert.equal(documentObject.getElementById("move-file-form").hidden, false);
+        documentObject.getElementById("cancel-move-button").dispatchEvent({ type: "click" });
+        assert.equal(documentObject.getElementById("move-file-form").hidden, true);
     } finally {
         app.dispose();
     }
@@ -683,18 +735,28 @@ test("switching Edit -> Display saves dirty inline edits, guards validation erro
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
         assert.equal(documentObject.getElementById("raw-nom-editor").readOnly, false);
 
-        // 5. Two-step Delete works directly in Display mode too
+        // 5. Two-step Delete works directly from More popover in Display mode too
         modeRawButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(modeToggleButton.textContent, "Edit");
         assert.equal(modeToggleButton.dataset.mode, "display");
-        assert.equal(documentObject.getElementById("workspace-actions").hidden, false);
+        assert.equal(documentObject.getElementById("workspace-actions").hidden, true);
+        documentObject.getElementById("doc-more-actions-button").dispatchEvent({ type: "click" });
+        assert.equal(documentObject.getElementById("doc-more-popover").hidden, false);
+        assert.equal(
+            documentObject.getElementById("rename-doc-button").disabled,
+            true,
+            "Rename / move inside More popover must be disabled in Display mode"
+        );
         documentObject.getElementById("delete-doc-button").dispatchEvent({ type: "click" });
+        assert.equal(documentObject.getElementById("doc-more-popover").hidden, true);
+        assert.equal(documentObject.getElementById("workspace-actions").hidden, false);
         assert.equal(documentObject.getElementById("delete-confirm-group").hidden, false);
         documentObject.getElementById("cancel-delete-button").dispatchEvent({ type: "click" });
         assert.equal(documentObject.getElementById("delete-confirm-group").hidden, true);
+        assert.equal(documentObject.getElementById("workspace-actions").hidden, true);
     } finally {
         app.dispose();
     }

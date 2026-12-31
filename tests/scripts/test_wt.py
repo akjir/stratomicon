@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -142,7 +144,11 @@ class MockConversationServer:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.address = f"127.0.0.1:{self._server.server_port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.005},
+            daemon=True,
+        )
         self._thread.start()
 
     def env_for(self, conversation_id: str) -> dict[str, str]:
@@ -161,32 +167,51 @@ class MockConversationServer:
 class WorktreeScriptTests(unittest.TestCase):
     """Verifies scripts/wt.sh create, list, status, merge-squash, rollback, cleanup, and discard."""
 
-    def setUp(self) -> None:
-        self._temp_dir = tempfile.TemporaryDirectory(prefix="stratomicon-wt-test-")
-        self.base_dir = pathlib.Path(self._temp_dir.name).resolve()
-        self.repo_dir = self.base_dir / "demo-repo"
-        self.repo_dir.mkdir(parents=True, exist_ok=True)
-        self.wt_base = self.base_dir / "demo-repo-wt"
+    _template_temp_dir: tempfile.TemporaryDirectory[str]
+    _template_repo_dir: pathlib.Path
 
-        run_cmd(["git", "init", "-b", "main"], cwd=self.repo_dir)
-        run_cmd(["git", "config", "user.name", "Test User"], cwd=self.repo_dir)
-        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=self.repo_dir)
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_temp_dir = tempfile.TemporaryDirectory(prefix="stratomicon-wt-tpl-")
+        template_repo = pathlib.Path(cls._template_temp_dir.name).resolve() / "demo-repo"
+        template_repo.mkdir(parents=True, exist_ok=True)
+        cls._template_repo_dir = template_repo
 
-        (self.repo_dir / ".gitignore").write_text(
+        run_cmd(["git", "init", "-b", "main"], cwd=template_repo)
+        run_cmd(["git", "config", "user.name", "Test User"], cwd=template_repo)
+        run_cmd(["git", "config", "user.email", "test@example.com"], cwd=template_repo)
+
+        (template_repo / ".gitignore").write_text(
             "/build\n/target\n",
             encoding="utf-8",
             newline="\n",
         )
-        (self.repo_dir / "shared.txt").write_text(
+        (template_repo / "shared.txt").write_text(
             "line 1\n",
             encoding="utf-8",
             newline="\n",
         )
-        run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
-        run_cmd(["git", "commit", "-m", "Initial commit"], cwd=self.repo_dir)
+        run_cmd(["git", "add", "-A"], cwd=template_repo)
+        run_cmd(["git", "commit", "-m", "Initial commit"], cwd=template_repo)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_temp_dir.cleanup()
+
+    def setUp(self) -> None:
+        self._temp_dir = tempfile.TemporaryDirectory(prefix="stratomicon-wt-test-")
+        self.base_dir = pathlib.Path(self._temp_dir.name).resolve()
+        self.repo_dir = self._clone_template_repo("demo-repo")
+        self.wt_base = self.base_dir / "demo-repo-wt"
 
     def tearDown(self) -> None:
         self._temp_dir.cleanup()
+
+    def _clone_template_repo(self, name: str) -> pathlib.Path:
+        """Copies the initialized template Git repo into an isolated sibling directory."""
+        target = self.base_dir / name
+        shutil.copytree(self._template_repo_dir, target)
+        return target
 
     def run_wt(
         self,
@@ -613,68 +638,85 @@ class WorktreeScriptTests(unittest.TestCase):
         )
         self.addCleanup(server.close)
 
-        # active prefixes an existing title even before any worktree exists.
-        self.run_wt("title", "active", env=server.env_for("conv-a"))
-        self.assertEqual(server.titles["conv-a"], "WT: Aufgabe A")
+        def count_updates(conv_id: str) -> int:
+            with server._lock:
+                return sum(
+                    1
+                    for path, payload in server.requests
+                    if path.endswith("/UpdateConversation")
+                    and payload.get("conversationId") == conv_id
+                )
 
-        # Repeated active is idempotent and avoids redundant UpdateConversation calls.
-        updates_before = sum(
-            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
-        )
-        self.run_wt("title", "active", env=server.env_for("conv-a"))
-        updates_after = sum(
-            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
-        )
-        self.assertEqual(updates_before, updates_after)
+        def run_conv_a() -> None:
+            # active prefixes an existing title even before any worktree exists.
+            self.run_wt("title", "active", env=server.env_for("conv-a"))
+            self.assertEqual(server.titles["conv-a"], "WT: Aufgabe A")
 
-        # ready switches WT: -> WT: MERGE:, merging -> WT: MERGE: RUN:, active -> WT:.
-        self.run_wt("title", "ready", env=server.env_for("conv-a"))
-        self.assertEqual(server.titles["conv-a"], "WT: MERGE: Aufgabe A")
-        self.run_wt("title", "merging", env=server.env_for("conv-a"))
-        self.assertEqual(server.titles["conv-a"], "WT: MERGE: RUN: Aufgabe A")
-        self.run_wt("title", "active", env=server.env_for("conv-a"))
-        self.assertEqual(server.titles["conv-a"], "WT: Aufgabe A")
+            # Repeated active is idempotent and avoids redundant UpdateConversation calls.
+            updates_before = count_updates("conv-a")
+            self.run_wt("title", "active", env=server.env_for("conv-a"))
+            self.assertEqual(updates_before, count_updates("conv-a"))
 
-        # clear strips WT:, WT: MERGE:, or WT: MERGE: RUN: back to base title.
-        self.run_wt("title", "merging", env=server.env_for("conv-a"))
-        self.assertEqual(server.titles["conv-a"], "WT: MERGE: RUN: Aufgabe A")
-        self.run_wt("title", "clear", env=server.env_for("conv-a"))
-        self.assertEqual(server.titles["conv-a"], "Aufgabe A")
+            # ready switches WT: -> WT: MERGE:, merging -> WT: MERGE: RUN:, active -> WT:.
+            self.run_wt("title", "ready", env=server.env_for("conv-a"))
+            self.assertEqual(server.titles["conv-a"], "WT: MERGE: Aufgabe A")
+            self.run_wt("title", "merging", env=server.env_for("conv-a"))
+            self.assertEqual(server.titles["conv-a"], "WT: MERGE: RUN: Aufgabe A")
+            self.run_wt("title", "active", env=server.env_for("conv-a"))
+            self.assertEqual(server.titles["conv-a"], "WT: Aufgabe A")
 
-        # clear leaves unrelated titles completely untouched.
-        updates_before_plain = sum(
-            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
-        )
-        self.run_wt("title", "clear", env=server.env_for("conv-plain"))
-        updates_after_plain = sum(
-            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
-        )
-        self.assertEqual(server.titles["conv-plain"], "Regular chat")
-        self.assertEqual(updates_before_plain, updates_after_plain)
+            # clear strips WT:, WT: MERGE:, or WT: MERGE: RUN: back to base title.
+            self.run_wt("title", "merging", env=server.env_for("conv-a"))
+            self.assertEqual(server.titles["conv-a"], "WT: MERGE: RUN: Aufgabe A")
+            self.run_wt("title", "clear", env=server.env_for("conv-a"))
+            self.assertEqual(server.titles["conv-a"], "Aufgabe A")
 
-        # Empty title uses --fallback (stripping any accidental prefix in fallback).
-        self.run_wt(
-            "title",
-            "active",
-            "--fallback",
-            "WT: Neue Aufgabe",
-            env=server.env_for("conv-empty"),
-        )
-        self.assertEqual(server.titles["conv-empty"], "WT: Neue Aufgabe")
+        def run_conv_plain() -> None:
+            updates_before_plain = count_updates("conv-plain")
+            self.run_wt("title", "clear", env=server.env_for("conv-plain"))
+            self.assertEqual(server.titles["conv-plain"], "Regular chat")
+            self.assertEqual(updates_before_plain, count_updates("conv-plain"))
 
-        # UTF-8 titles round-trip losslessly.
-        self.run_wt("title", "active", env=server.env_for("conv-utf8"))
-        self.assertEqual(server.titles["conv-utf8"], "WT: Umlaut-Änderung für Prüfung")
-        self.run_wt("title", "ready", env=server.env_for("conv-utf8"))
-        self.assertEqual(server.titles["conv-utf8"], "WT: MERGE: Umlaut-Änderung für Prüfung")
-        self.run_wt("title", "clear", env=server.env_for("conv-utf8"))
-        self.assertEqual(server.titles["conv-utf8"], "Umlaut-Änderung für Prüfung")
+        def run_conv_empty() -> None:
+            self.run_wt(
+                "title",
+                "active",
+                "--fallback",
+                "WT: Neue Aufgabe",
+                env=server.env_for("conv-empty"),
+            )
+            self.assertEqual(server.titles["conv-empty"], "WT: Neue Aufgabe")
 
-        # Repeated or irregularly spaced prefixes normalize cleanly, and prefix-only titles are never blanked.
-        self.run_wt("title", "clear", env=server.env_for("conv-spaced"))
-        self.assertEqual(server.titles["conv-spaced"], "Aufgabe B")
-        self.run_wt("title", "clear", env=server.env_for("conv-prefix-only"))
-        self.assertEqual(server.titles["conv-prefix-only"], "WT: MERGE: RUN:   ")
+        def run_conv_utf8() -> None:
+            self.run_wt("title", "active", env=server.env_for("conv-utf8"))
+            self.assertEqual(server.titles["conv-utf8"], "WT: Umlaut-Änderung für Prüfung")
+            self.run_wt("title", "ready", env=server.env_for("conv-utf8"))
+            self.assertEqual(server.titles["conv-utf8"], "WT: MERGE: Umlaut-Änderung für Prüfung")
+            self.run_wt("title", "clear", env=server.env_for("conv-utf8"))
+            self.assertEqual(server.titles["conv-utf8"], "Umlaut-Änderung für Prüfung")
+
+        def run_conv_spaced() -> None:
+            self.run_wt("title", "clear", env=server.env_for("conv-spaced"))
+            self.assertEqual(server.titles["conv-spaced"], "Aufgabe B")
+
+        def run_conv_prefix_only() -> None:
+            self.run_wt("title", "clear", env=server.env_for("conv-prefix-only"))
+            self.assertEqual(server.titles["conv-prefix-only"], "WT: MERGE: RUN:   ")
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [
+                pool.submit(fn)
+                for fn in (
+                    run_conv_a,
+                    run_conv_plain,
+                    run_conv_empty,
+                    run_conv_utf8,
+                    run_conv_spaced,
+                    run_conv_prefix_only,
+                )
+            ]
+            for fut in futures:
+                fut.result()
 
     def test_worktree_lifecycle_hooks_sync_and_restore_titles_across_conversations(self) -> None:
         """create/ready/cleanup/discard sync titles in same and cross-conversation flows without breaking on errors."""
@@ -687,57 +729,69 @@ class WorktreeScriptTests(unittest.TestCase):
         )
         self.addCleanup(server.close)
 
-        # Task conversation creates worktree -> title becomes WT: Aufgabe A and branch binds conv-task.
-        created = parse_kv(
-            self.run_wt("create", "task-a", env=server.env_for("conv-task")).stdout
-        )
-        wt_path = pathlib.Path(created["worktree"])
-        self.assertEqual(server.titles["conv-task"], "WT: Aufgabe A")
+        discard_repo = self._clone_template_repo("demo-repo-discard")
+        offline_repo = self._clone_template_repo("demo-repo-offline")
 
-        # Commit in worktree and mark ready for merge.
-        (wt_path / "feature.txt").write_text("done\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_path)
-        run_cmd(["git", "commit", "-m", "Implement task A"], cwd=wt_path)
-        self.run_wt("title", "ready", "--slug", "task-a", env=server.env_for("conv-task"))
-        self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
+        def run_task_a_flow() -> None:
+            # Task conversation creates worktree -> title becomes WT: Aufgabe A and branch binds conv-task.
+            created = parse_kv(
+                self.run_wt("create", "task-a", env=server.env_for("conv-task")).stdout
+            )
+            wt_path = pathlib.Path(created["worktree"])
+            self.assertEqual(server.titles["conv-task"], "WT: Aufgabe A")
 
-        # Starting merge marks both running merge conversation and originating task conversation WT: MERGE: RUN:.
-        self.run_wt("title", "merging", "--slug", "task-a", env=server.env_for("conv-merge"))
-        self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
-        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
+            # Commit in worktree and mark ready for merge.
+            (wt_path / "feature.txt").write_text("done\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_path)
+            run_cmd(["git", "commit", "-m", "Implement task A"], cwd=wt_path)
+            self.run_wt("title", "ready", "--slug", "task-a", env=server.env_for("conv-task"))
+            self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
 
-        # Rollback returns originating task to WT: MERGE: when downgraded via ready, without clearing to base.
-        self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
-        self.run_wt("rollback-main", env=server.env_for("conv-merge"))
-        self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
-        self.run_wt("title", "ready", "--slug", "task-a", env=server.env_for("conv-task"))
-        self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
+            # Starting merge marks both running merge conversation and originating task conversation WT: MERGE: RUN:.
+            self.run_wt("title", "merging", "--slug", "task-a", env=server.env_for("conv-merge"))
+            self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
+            self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
 
-        # Successful merge + cleanup from separate conversation restores both conversations to base titles.
-        self.run_wt("title", "merging", "--slug", "task-a", env=server.env_for("conv-merge"))
-        self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
-        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
-        self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
-        run_cmd(["git", "commit", "-m", "Land task A"], cwd=self.repo_dir)
-        self.run_wt("cleanup", "task-a", env=server.env_for("conv-merge"))
-        self.assertEqual(server.titles["conv-task"], "Aufgabe A")
-        self.assertEqual(server.titles["conv-merge"], "Merge runner")
+            # Rollback returns originating task to WT: MERGE: when downgraded via ready, without clearing to base.
+            self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
+            self.run_wt("rollback-main", env=server.env_for("conv-merge"))
+            self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
+            self.run_wt("title", "ready", "--slug", "task-a", env=server.env_for("conv-task"))
+            self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
 
-        # Discard clears WT: prefix back to base title.
-        self.run_wt("create", "discard-a", env=server.env_for("conv-discard"))
-        self.assertEqual(server.titles["conv-discard"], "WT: Aborted task")
-        self.run_wt("discard", "discard-a", env=server.env_for("conv-discard"))
-        self.assertEqual(server.titles["conv-discard"], "Aborted task")
+            # Successful merge + cleanup from separate conversation restores both conversations to base titles.
+            self.run_wt("title", "merging", "--slug", "task-a", env=server.env_for("conv-merge"))
+            self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
+            self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
+            self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
+            run_cmd(["git", "commit", "-m", "Land task A"], cwd=self.repo_dir)
+            self.run_wt("cleanup", "task-a", env=server.env_for("conv-merge"))
+            self.assertEqual(server.titles["conv-task"], "Aufgabe A")
+            self.assertEqual(server.titles["conv-merge"], "Merge runner")
 
-        # Unreachable Antigravity server never fails worktree operations.
-        dead_env = {
-            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
-            "ANTIGRAVITY_CSRF_TOKEN": "dead",
-            "ANTIGRAVITY_CONVERSATION_ID": "conv-dead",
-        }
-        self.assertEqual(self.run_wt("title", "active", env=dead_env).returncode, 0)
-        self.assertEqual(self.run_wt("create", "offline-wt", env=dead_env).returncode, 0)
-        self.assertEqual(self.run_wt("discard", "offline-wt", env=dead_env).returncode, 0)
+        def run_discard_flow() -> None:
+            self.run_wt("create", "discard-a", cwd=discard_repo, env=server.env_for("conv-discard"))
+            self.assertEqual(server.titles["conv-discard"], "WT: Aborted task")
+            self.run_wt("discard", "discard-a", cwd=discard_repo, env=server.env_for("conv-discard"))
+            self.assertEqual(server.titles["conv-discard"], "Aborted task")
+
+        def run_offline_flow() -> None:
+            dead_env = {
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+                "ANTIGRAVITY_CSRF_TOKEN": "dead",
+                "ANTIGRAVITY_CONVERSATION_ID": "conv-dead",
+            }
+            self.assertEqual(self.run_wt("title", "active", cwd=offline_repo, env=dead_env).returncode, 0)
+            self.assertEqual(self.run_wt("create", "offline-wt", cwd=offline_repo, env=dead_env).returncode, 0)
+            self.assertEqual(self.run_wt("discard", "offline-wt", cwd=offline_repo, env=dead_env).returncode, 0)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for fut in (
+                pool.submit(run_task_a_flow),
+                pool.submit(run_discard_flow),
+                pool.submit(run_offline_flow),
+            ):
+                fut.result()
 
     def test_title_command_wtc_prefix_transitions_escalation_and_validation(self) -> None:
         """title --prefix WTC handles full lifecycle, escalation, UTF-8, fallback stripping, and validation."""
@@ -754,144 +808,174 @@ class WorktreeScriptTests(unittest.TestCase):
         )
         self.addCleanup(server.close)
 
-        # Explicit --prefix WTC sets WTC: and subsequent implicit transitions preserve WTC:.
-        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "WTC: Kampagne A")
+        def count_updates(conv_id: str) -> int:
+            with server._lock:
+                return sum(
+                    1
+                    for path, payload in server.requests
+                    if path.endswith("/UpdateConversation")
+                    and payload.get("conversationId") == conv_id
+                )
 
-        updates_before = sum(
-            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
-        )
-        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
-        self.run_wt("title", "active", env=server.env_for("conv-campaign"))
-        updates_after = sum(
-            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
-        )
-        self.assertEqual(updates_before, updates_after)
+        def run_campaign() -> None:
+            self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+            self.assertEqual(server.titles["conv-campaign"], "WTC: Kampagne A")
 
-        self.run_wt("title", "ready", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Kampagne A")
-        self.run_wt("title", "merging", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Kampagne A")
-        self.run_wt("title", "active", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "WTC: Kampagne A")
+            updates_before = count_updates("conv-campaign")
+            self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+            self.run_wt("title", "active", env=server.env_for("conv-campaign"))
+            self.assertEqual(updates_before, count_updates("conv-campaign"))
 
-        self.run_wt("title", "merging", "--prefix", "WTC", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Kampagne A")
-        self.run_wt("title", "clear", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "Kampagne A")
+            self.run_wt("title", "ready", env=server.env_for("conv-campaign"))
+            self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Kampagne A")
+            self.run_wt("title", "merging", env=server.env_for("conv-campaign"))
+            self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Kampagne A")
+            self.run_wt("title", "active", env=server.env_for("conv-campaign"))
+            self.assertEqual(server.titles["conv-campaign"], "WTC: Kampagne A")
 
-        # Escalation from WT: to WTC: and explicit switch back to WT:.
-        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-escalate"))
-        self.assertEqual(server.titles["conv-escalate"], "WTC: Escalated task")
-        self.run_wt("title", "active", "--prefix", "WT", env=server.env_for("conv-escalate"))
-        self.assertEqual(server.titles["conv-escalate"], "WT: Escalated task")
+            self.run_wt("title", "merging", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+            self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Kampagne A")
+            self.run_wt("title", "clear", env=server.env_for("conv-campaign"))
+            self.assertEqual(server.titles["conv-campaign"], "Kampagne A")
 
-        # Empty title uses --fallback while stripping any accidental WTC: MERGE: prefix.
-        self.run_wt(
-            "title",
-            "active",
-            "--prefix",
-            "WTC",
-            "--fallback",
-            "WTC: MERGE: Neue Kampagne",
-            env=server.env_for("conv-empty"),
-        )
-        self.assertEqual(server.titles["conv-empty"], "WTC: Neue Kampagne")
+        def run_escalate() -> None:
+            self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-escalate"))
+            self.assertEqual(server.titles["conv-escalate"], "WTC: Escalated task")
+            self.run_wt("title", "active", "--prefix", "WT", env=server.env_for("conv-escalate"))
+            self.assertEqual(server.titles["conv-escalate"], "WT: Escalated task")
 
-        # UTF-8 titles round-trip losslessly with WTC:.
-        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-utf8"))
-        self.assertEqual(server.titles["conv-utf8"], "WTC: Umlaut-Änderung für Prüfung")
-        self.run_wt("title", "ready", "--prefix", "WTC", env=server.env_for("conv-utf8"))
-        self.assertEqual(server.titles["conv-utf8"], "WTC: MERGE: Umlaut-Änderung für Prüfung")
-        self.run_wt("title", "clear", "--prefix", "WTC", env=server.env_for("conv-utf8"))
-        self.assertEqual(server.titles["conv-utf8"], "Umlaut-Änderung für Prüfung")
+        def run_empty() -> None:
+            self.run_wt(
+                "title",
+                "active",
+                "--prefix",
+                "WTC",
+                "--fallback",
+                "WTC: MERGE: Neue Kampagne",
+                env=server.env_for("conv-empty"),
+            )
+            self.assertEqual(server.titles["conv-empty"], "WTC: Neue Kampagne")
 
-        # Titles merely starting with word "WTC" without colon are untouched on clear.
-        self.run_wt("title", "clear", env=server.env_for("conv-unprefixed-word"))
-        self.assertEqual(server.titles["conv-unprefixed-word"], "WTC migration plan")
+        def run_utf8() -> None:
+            self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-utf8"))
+            self.assertEqual(server.titles["conv-utf8"], "WTC: Umlaut-Änderung für Prüfung")
+            self.run_wt("title", "ready", "--prefix", "WTC", env=server.env_for("conv-utf8"))
+            self.assertEqual(server.titles["conv-utf8"], "WTC: MERGE: Umlaut-Änderung für Prüfung")
+            self.run_wt("title", "clear", "--prefix", "WTC", env=server.env_for("conv-utf8"))
+            self.assertEqual(server.titles["conv-utf8"], "Umlaut-Änderung für Prüfung")
 
-        # Mixed irregular prefixes strip cleanly and prefix-only titles are never blanked.
-        self.run_wt("title", "clear", env=server.env_for("conv-mixed"))
-        self.assertEqual(server.titles["conv-mixed"], "Aufgabe C")
-        self.run_wt("title", "clear", env=server.env_for("conv-prefix-only"))
-        self.assertEqual(server.titles["conv-prefix-only"], "WTC: MERGE: RUN:   ")
+        def run_edge_titles() -> None:
+            self.run_wt("title", "clear", env=server.env_for("conv-unprefixed-word"))
+            self.assertEqual(server.titles["conv-unprefixed-word"], "WTC migration plan")
+            self.run_wt("title", "clear", env=server.env_for("conv-mixed"))
+            self.assertEqual(server.titles["conv-mixed"], "Aufgabe C")
+            self.run_wt("title", "clear", env=server.env_for("conv-prefix-only"))
+            self.assertEqual(server.titles["conv-prefix-only"], "WTC: MERGE: RUN:   ")
 
-        # Invalid --prefix values fail closed on both title and create.
-        for bad_prefix in ("FOO", "wtc", "WTC:", "WTCC"):
-            bad_title = self.run_wt("title", "active", "--prefix", bad_prefix, check=False)
-            self.assertNotEqual(bad_title.returncode, 0, f"Expected title rejection for {bad_prefix!r}")
-            bad_create = self.run_wt("create", "bad-prefix-wt", "--prefix", bad_prefix, check=False)
-            self.assertNotEqual(bad_create.returncode, 0, f"Expected create rejection for {bad_prefix!r}")
+        def run_bad_prefixes() -> None:
+            for bad_prefix in ("FOO", "wtc", "WTC:", "WTCC"):
+                bad_title = self.run_wt("title", "active", "--prefix", bad_prefix, check=False)
+                self.assertNotEqual(bad_title.returncode, 0, f"Expected title rejection for {bad_prefix!r}")
+                bad_create = self.run_wt("create", "bad-prefix-wt", "--prefix", bad_prefix, check=False)
+                self.assertNotEqual(bad_create.returncode, 0, f"Expected create rejection for {bad_prefix!r}")
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for fut in (
+                pool.submit(run_campaign),
+                pool.submit(run_escalate),
+                pool.submit(run_empty),
+                pool.submit(run_utf8),
+                pool.submit(run_edge_titles),
+                pool.submit(run_bad_prefixes),
+            ):
+                fut.result()
 
     def test_campaign_wtc_lifecycle_preservation_and_cross_conversation_merge(self) -> None:
         """WTC: survives create/ready/merging/rollback across same and separate merge conversations."""
         server = MockConversationServer(
             {
                 "conv-campaign": "Big Campaign",
+                "conv-campaign-pkg2": "Big Campaign",
+                "conv-campaign-iso": "Big Campaign",
                 "conv-merge": "Merge runner",
                 "conv-wt-task": "WT: Standalone task",
             }
         )
         self.addCleanup(server.close)
 
-        # Setting WTC: before create keeps WTC: even when create omits --prefix.
-        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
-        created = parse_kv(
-            self.run_wt("create", "pkg-1", env=server.env_for("conv-campaign")).stdout
-        )
-        wt_path = pathlib.Path(created["worktree"])
-        self.assertEqual(server.titles["conv-campaign"], "WTC: Big Campaign")
+        pkg2_repo = self._clone_template_repo("demo-repo-pkg2")
+        iso_repo = self._clone_template_repo("demo-repo-iso")
 
-        (wt_path / "pkg1.txt").write_text("pkg1\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_path)
-        run_cmd(["git", "commit", "-m", "Implement pkg 1"], cwd=wt_path)
+        def run_pkg1() -> None:
+            # Setting WTC: before create keeps WTC: even when create omits --prefix.
+            self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+            created = parse_kv(
+                self.run_wt("create", "pkg-1", env=server.env_for("conv-campaign")).stdout
+            )
+            wt_path = pathlib.Path(created["worktree"])
+            self.assertEqual(server.titles["conv-campaign"], "WTC: Big Campaign")
 
-        # Ready preserves WTC:.
-        self.run_wt("title", "ready", "--slug", "pkg-1", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
+            (wt_path / "pkg1.txt").write_text("pkg1\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_path)
+            run_cmd(["git", "commit", "-m", "Implement pkg 1"], cwd=wt_path)
 
-        # Separate /wt-merge conversation gets WT: MERGE: RUN: while originating /wt-campaign stays WTC: MERGE: RUN:.
-        self.run_wt("title", "merging", "--slug", "pkg-1", env=server.env_for("conv-merge"))
-        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
-        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Big Campaign")
+            # Ready preserves WTC:.
+            self.run_wt("title", "ready", "--slug", "pkg-1", env=server.env_for("conv-campaign"))
+            self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
 
-        # Rollback + ready restores each conversation with its own root prefix.
-        self.run_wt("merge-squash", "pkg-1", env=server.env_for("conv-merge"))
-        self.run_wt("rollback-main", env=server.env_for("conv-merge"))
-        self.run_wt("title", "ready", "--slug", "pkg-1", env=server.env_for("conv-merge"))
-        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: Merge runner")
-        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
+            # Separate /wt-merge conversation gets WT: MERGE: RUN: while originating /wt-campaign stays WTC: MERGE: RUN:.
+            self.run_wt("title", "merging", "--slug", "pkg-1", env=server.env_for("conv-merge"))
+            self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
+            self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Big Campaign")
 
-        # Final merge + cleanup restores both conversations to plain base titles.
-        self.run_wt("title", "merging", "--slug", "pkg-1", env=server.env_for("conv-merge"))
-        self.run_wt("merge-squash", "pkg-1", env=server.env_for("conv-merge"))
-        run_cmd(["git", "commit", "-m", "Land pkg 1"], cwd=self.repo_dir)
-        self.run_wt("cleanup", "pkg-1", env=server.env_for("conv-merge"))
-        self.assertEqual(server.titles["conv-campaign"], "Big Campaign")
-        self.assertEqual(server.titles["conv-merge"], "Merge runner")
+            # Rollback + ready restores each conversation with its own root prefix.
+            self.run_wt("merge-squash", "pkg-1", env=server.env_for("conv-merge"))
+            self.run_wt("rollback-main", env=server.env_for("conv-merge"))
+            self.run_wt("title", "ready", "--slug", "pkg-1", env=server.env_for("conv-merge"))
+            self.assertEqual(server.titles["conv-merge"], "WT: MERGE: Merge runner")
+            self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
 
-        # create --prefix WTC sets WTC: directly from an unprefixed title, and discard clears it.
-        self.run_wt("create", "pkg-2", "--prefix", "WTC", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "WTC: Big Campaign")
-        self.run_wt("discard", "pkg-2", env=server.env_for("conv-campaign"))
-        self.assertEqual(server.titles["conv-campaign"], "Big Campaign")
+            # Final merge + cleanup restores both conversations to plain base titles.
+            self.run_wt("title", "merging", "--slug", "pkg-1", env=server.env_for("conv-merge"))
+            self.run_wt("merge-squash", "pkg-1", env=server.env_for("conv-merge"))
+            run_cmd(["git", "commit", "-m", "Land pkg 1"], cwd=self.repo_dir)
+            self.run_wt("cleanup", "pkg-1", env=server.env_for("conv-merge"))
+            self.assertEqual(server.titles["conv-campaign"], "Big Campaign")
+            self.assertEqual(server.titles["conv-merge"], "Merge runner")
 
-        # Caller passing --prefix WTC never overwrites an extra WT: conversation's root prefix.
-        self.run_wt("create", "wt-owned", env=server.env_for("conv-wt-task"))
-        self.assertEqual(server.titles["conv-wt-task"], "WT: Standalone task")
-        self.run_wt(
-            "title",
-            "ready",
-            "--prefix",
-            "WTC",
-            "--slug",
-            "wt-owned",
-            env=server.env_for("conv-campaign"),
-        )
-        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
-        self.assertEqual(server.titles["conv-wt-task"], "WT: MERGE: Standalone task")
-        self.run_wt("discard", "wt-owned", env=server.env_for("conv-wt-task"))
-        self.assertEqual(server.titles["conv-wt-task"], "Standalone task")
+        def run_pkg2() -> None:
+            # create --prefix WTC sets WTC: directly from an unprefixed title, and discard clears it.
+            self.run_wt("create", "pkg-2", "--prefix", "WTC", cwd=pkg2_repo, env=server.env_for("conv-campaign-pkg2"))
+            self.assertEqual(server.titles["conv-campaign-pkg2"], "WTC: Big Campaign")
+            self.run_wt("discard", "pkg-2", cwd=pkg2_repo, env=server.env_for("conv-campaign-pkg2"))
+            self.assertEqual(server.titles["conv-campaign-pkg2"], "Big Campaign")
+
+        def run_wt_owned_isolation() -> None:
+            # Caller passing --prefix WTC never overwrites an extra WT: conversation's root prefix.
+            self.run_wt("create", "wt-owned", cwd=iso_repo, env=server.env_for("conv-wt-task"))
+            self.assertEqual(server.titles["conv-wt-task"], "WT: Standalone task")
+            self.run_wt(
+                "title",
+                "ready",
+                "--prefix",
+                "WTC",
+                "--slug",
+                "wt-owned",
+                cwd=iso_repo,
+                env=server.env_for("conv-campaign-iso"),
+            )
+            self.assertEqual(server.titles["conv-campaign-iso"], "WTC: MERGE: Big Campaign")
+            self.assertEqual(server.titles["conv-wt-task"], "WT: MERGE: Standalone task")
+            self.run_wt("discard", "wt-owned", cwd=iso_repo, env=server.env_for("conv-wt-task"))
+            self.assertEqual(server.titles["conv-wt-task"], "Standalone task")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for fut in (
+                pool.submit(run_pkg1),
+                pool.submit(run_pkg2),
+                pool.submit(run_wt_owned_isolation),
+            ):
+                fut.result()
 
     def test_install_hooks_blocks_wt_push_and_gc_prunes_stale_target_entries(self) -> None:
         """install-hooks installs pre-push rejecting wt/* pushes, and gc prunes stale Cargo dirs."""
@@ -959,81 +1043,91 @@ class WorktreeScriptTests(unittest.TestCase):
         )
         self.addCleanup(server.close)
 
-        # --origin-only requires --slug and fails closed without it.
-        missing_slug = self.run_wt(
-            "title",
-            "merging",
-            "--origin-only",
-            env=server.env_for("conv-batch"),
-            check=False,
-        )
-        self.assertNotEqual(missing_slug.returncode, 0)
+        self_repo = self._clone_template_repo("demo-repo-self")
 
-        # Prepare WT and WTC worktrees from their own conversations.
-        wt_a = pathlib.Path(
-            parse_kv(self.run_wt("create", "task-alpha", env=server.env_for("conv-wt")).stdout)["worktree"]
-        )
-        (wt_a / "alpha.txt").write_text("alpha\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_a)
-        run_cmd(["git", "commit", "-m", "Add alpha"], cwd=wt_a)
-        self.run_wt("title", "ready", "--slug", "task-alpha", env=server.env_for("conv-wt"))
+        def run_batch_flow() -> None:
+            # --origin-only requires --slug and fails closed without it.
+            missing_slug = self.run_wt(
+                "title",
+                "merging",
+                "--origin-only",
+                env=server.env_for("conv-batch"),
+                check=False,
+            )
+            self.assertNotEqual(missing_slug.returncode, 0)
 
-        wt_b = pathlib.Path(
-            parse_kv(
-                self.run_wt(
-                    "create", "camp-beta", "--prefix", "WTC", env=server.env_for("conv-wtc")
-                ).stdout
-            )["worktree"]
-        )
-        (wt_b / "beta.txt").write_text("beta\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_b)
-        run_cmd(["git", "commit", "-m", "Add beta"], cwd=wt_b)
-        self.run_wt("title", "ready", "--prefix", "WTC", "--slug", "camp-beta", env=server.env_for("conv-wtc"))
+            # Prepare WT and WTC worktrees from their own conversations.
+            wt_a = pathlib.Path(
+                parse_kv(self.run_wt("create", "task-alpha", env=server.env_for("conv-wt")).stdout)["worktree"]
+            )
+            (wt_a / "alpha.txt").write_text("alpha\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_a)
+            run_cmd(["git", "commit", "-m", "Add alpha"], cwd=wt_a)
+            self.run_wt("title", "ready", "--slug", "task-alpha", env=server.env_for("conv-wt"))
 
-        # Batch runner starts and marks itself WT: MERGE: RUN:.
-        self.run_wt("title", "merging", env=server.env_for("conv-batch"))
-        self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
+            wt_b = pathlib.Path(
+                parse_kv(
+                    self.run_wt(
+                        "create", "camp-beta", "--prefix", "WTC", env=server.env_for("conv-wtc")
+                    ).stdout
+                )["worktree"]
+            )
+            (wt_b / "beta.txt").write_text("beta\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_b)
+            run_cmd(["git", "commit", "-m", "Add beta"], cwd=wt_b)
+            self.run_wt("title", "ready", "--prefix", "WTC", "--slug", "camp-beta", env=server.env_for("conv-wtc"))
 
-        # Per-item --origin-only transitions only task-alpha and never records conv-batch on branch config.
-        self.run_wt("title", "merging", "--slug", "task-alpha", "--origin-only", env=server.env_for("conv-batch"))
-        self.assertEqual(server.titles["conv-wt"], "WT: MERGE: RUN: Task Alpha")
-        self.assertEqual(server.titles["conv-wtc"], "WTC: MERGE: Campaign Beta")
-        self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
+            # Batch runner starts and marks itself WT: MERGE: RUN:.
+            self.run_wt("title", "merging", env=server.env_for("conv-batch"))
+            self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
 
-        recorded_alpha = run_cmd(
-            ["git", "config", "--get-all", "branch.wt/task-alpha.antigravityConversationId"],
-            cwd=self.repo_dir,
-        ).stdout.splitlines()
-        self.assertEqual(recorded_alpha, ["conv-wt"])
+            # Per-item --origin-only transitions only task-alpha and never records conv-batch on branch config.
+            self.run_wt("title", "merging", "--slug", "task-alpha", "--origin-only", env=server.env_for("conv-batch"))
+            self.assertEqual(server.titles["conv-wt"], "WT: MERGE: RUN: Task Alpha")
+            self.assertEqual(server.titles["conv-wtc"], "WTC: MERGE: Campaign Beta")
+            self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
 
-        # Per-item ready rollback restores only task-alpha while keeping batch runner running.
-        self.run_wt("title", "ready", "--slug", "task-alpha", "--origin-only", env=server.env_for("conv-batch"))
-        self.assertEqual(server.titles["conv-wt"], "WT: MERGE: Task Alpha")
-        self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
+            recorded_alpha = run_cmd(
+                ["git", "config", "--get-all", "branch.wt/task-alpha.antigravityConversationId"],
+                cwd=self.repo_dir,
+            ).stdout.splitlines()
+            self.assertEqual(recorded_alpha, ["conv-wt"])
 
-        # Per-item cleanup --origin-only strips WTC origin back to plain title while keeping batch runner running.
-        self.run_wt("title", "merging", "--slug", "camp-beta", "--origin-only", env=server.env_for("conv-batch"))
-        self.assertEqual(server.titles["conv-wtc"], "WTC: MERGE: RUN: Campaign Beta")
-        self.run_wt("merge-squash", "camp-beta", env=server.env_for("conv-batch"))
-        run_cmd(["git", "commit", "-m", "Land camp beta"], cwd=self.repo_dir)
-        self.run_wt("cleanup", "camp-beta", "--origin-only", env=server.env_for("conv-batch"))
-        self.assertEqual(server.titles["conv-wtc"], "Campaign Beta")
-        self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
+            # Per-item ready rollback restores only task-alpha while keeping batch runner running.
+            self.run_wt("title", "ready", "--slug", "task-alpha", "--origin-only", env=server.env_for("conv-batch"))
+            self.assertEqual(server.titles["conv-wt"], "WT: MERGE: Task Alpha")
+            self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
 
-        # Self-owned branch guard: even when current_conversation_id IS bound to the branch,
-        # --origin-only never modifies current_conversation_id mid-batch.
-        wt_self = pathlib.Path(
-            parse_kv(self.run_wt("create", "self-task", env=server.env_for("conv-self")).stdout)["worktree"]
-        )
-        (wt_self / "self.txt").write_text("self\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_self)
-        run_cmd(["git", "commit", "-m", "Add self"], cwd=wt_self)
-        self.run_wt("title", "merging", "--slug", "self-task", env=server.env_for("conv-self"))
-        self.assertEqual(server.titles["conv-self"], "WT: MERGE: RUN: Self Owned Task")
-        self.run_wt("merge-squash", "self-task", env=server.env_for("conv-self"))
-        run_cmd(["git", "commit", "-m", "Land self task"], cwd=self.repo_dir)
-        self.run_wt("cleanup", "self-task", "--origin-only", env=server.env_for("conv-self"))
-        self.assertEqual(server.titles["conv-self"], "WT: MERGE: RUN: Self Owned Task")
+            # Per-item cleanup --origin-only strips WTC origin back to plain title while keeping batch runner running.
+            self.run_wt("title", "merging", "--slug", "camp-beta", "--origin-only", env=server.env_for("conv-batch"))
+            self.assertEqual(server.titles["conv-wtc"], "WTC: MERGE: RUN: Campaign Beta")
+            self.run_wt("merge-squash", "camp-beta", env=server.env_for("conv-batch"))
+            run_cmd(["git", "commit", "-m", "Land camp beta"], cwd=self.repo_dir)
+            self.run_wt("cleanup", "camp-beta", "--origin-only", env=server.env_for("conv-batch"))
+            self.assertEqual(server.titles["conv-wtc"], "Campaign Beta")
+            self.assertEqual(server.titles["conv-batch"], "WT: MERGE: RUN: Batch Merge Runner")
+
+        def run_self_owned_flow() -> None:
+            # Self-owned branch guard: even when current_conversation_id IS bound to the branch,
+            # --origin-only never modifies current_conversation_id mid-batch.
+            wt_self = pathlib.Path(
+                parse_kv(
+                    self.run_wt("create", "self-task", cwd=self_repo, env=server.env_for("conv-self")).stdout
+                )["worktree"]
+            )
+            (wt_self / "self.txt").write_text("self\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_self)
+            run_cmd(["git", "commit", "-m", "Add self"], cwd=wt_self)
+            self.run_wt("title", "merging", "--slug", "self-task", cwd=self_repo, env=server.env_for("conv-self"))
+            self.assertEqual(server.titles["conv-self"], "WT: MERGE: RUN: Self Owned Task")
+            self.run_wt("merge-squash", "self-task", cwd=self_repo, env=server.env_for("conv-self"))
+            run_cmd(["git", "commit", "-m", "Land self task"], cwd=self_repo)
+            self.run_wt("cleanup", "self-task", "--origin-only", cwd=self_repo, env=server.env_for("conv-self"))
+            self.assertEqual(server.titles["conv-self"], "WT: MERGE: RUN: Self Owned Task")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for fut in (pool.submit(run_batch_flow), pool.submit(run_self_owned_flow)):
+                fut.result()
 
     def test_ready_list_fail_closed_classification_ordering_and_recheck(self) -> None:
         """ready-list classifies all skip conditions fail-closed, orders ready items oldest-first, and supports --slug."""
@@ -1064,9 +1158,23 @@ class WorktreeScriptTests(unittest.TestCase):
         )
         self.addCleanup(server.close)
 
-        def make_committed_wt(slug: str, conv_id: str | None, filename: str, commit_date: str) -> pathlib.Path:
-            env = server.env_for(conv_id) if conv_id else {}
-            wt_path = pathlib.Path(parse_kv(self.run_wt("create", slug, env=env).stdout)["worktree"])
+        self_owned_repo = self._clone_template_repo("demo-repo-self-owned")
+
+        def make_committed_wt(
+            slug: str,
+            conv_id: str | None,
+            filename: str,
+            commit_date: str,
+            repo: pathlib.Path | None = None,
+        ) -> pathlib.Path:
+            env = {
+                **(server.env_for(conv_id) if conv_id else {}),
+                "STRATOMICON_WT_DISABLE_TITLE": "1",
+                "STRATOMICON_WT_DISABLE_HOOKS": "1",
+            }
+            wt_path = pathlib.Path(
+                parse_kv(self.run_wt("create", slug, cwd=repo, env=env).stdout)["worktree"]
+            )
             (wt_path / filename).write_text(f"{slug}\n", encoding="utf-8", newline="\n")
             run_cmd(["git", "add", "-A"], cwd=wt_path)
             run_cmd(
@@ -1079,149 +1187,192 @@ class WorktreeScriptTests(unittest.TestCase):
             )
             return wt_path
 
-        # Ready worktrees (strictly WT: MERGE:; older tip timestamp must sort before newer tip timestamp).
-        make_committed_wt("ready-new", "conv-ready-new", "new.txt", "2026-12-30T12:00:00Z")
-        make_committed_wt("ready-old", "conv-ready-old", "old.txt", "2026-12-30T10:00:00Z")
-        server.titles["conv-ready-old"] = "WT: MERGE: Older Task"
-        server.titles["conv-ready-new"] = "WT: MERGE: Newer Task"
+        def run_self_owned_checks() -> None:
+            # Self-owned WT: MERGE: conversation is recognized as ready even though its own runState is RUNNING,
+            # and passes re-check with --allow-current-merging after switching itself to WT: MERGE: RUN:.
+            make_committed_wt(
+                "self-owned",
+                "conv-self-owned",
+                "owned.txt",
+                "2026-12-30T09:00:00Z",
+                repo=self_owned_repo,
+            )
+            self_initial = self.run_wt(
+                "ready-list",
+                "--slug",
+                "self-owned",
+                "--porcelain",
+                cwd=self_owned_repo,
+                env=server.env_for("conv-self-owned"),
+            ).stdout.strip().split("\t")
+            self.assertEqual((self_initial[0], self_initial[1]), ("ready", "ready"))
 
-        # WTC: MERGE: campaign worktrees and empty-base "WT: MERGE:   " titles must be excluded.
-        make_committed_wt("skip-campaign", "conv-wtc-ready", "cmp.txt", "2026-12-30T10:30:00Z")
-        server.titles["conv-wtc-ready"] = "WTC: MERGE: Paused Campaign"
+            server.titles["conv-self-owned"] = "WT: MERGE: RUN: Self Owned"
+            with ThreadPoolExecutor(max_workers=2) as sub_pool:
+                fut_strict = sub_pool.submit(
+                    self.run_wt,
+                    "ready-list",
+                    "--slug",
+                    "self-owned",
+                    "--porcelain",
+                    cwd=self_owned_repo,
+                    env=server.env_for("conv-self-owned"),
+                )
+                fut_recheck = sub_pool.submit(
+                    self.run_wt,
+                    "ready-list",
+                    "--slug",
+                    "self-owned",
+                    "--allow-current-merging",
+                    "--porcelain",
+                    cwd=self_owned_repo,
+                    env=server.env_for("conv-self-owned"),
+                )
+                self_strict = fut_strict.result().stdout.strip().split("\t")
+                self_recheck = fut_recheck.result().stdout.strip().split("\t")
+            self.assertEqual((self_strict[0], self_strict[1]), ("skip", "conversation_merging"))
+            self.assertEqual((self_recheck[0], self_recheck[1]), ("ready", "ready"))
 
-        make_committed_wt("skip-prefix-only", "conv-prefix-only", "pfx.txt", "2026-12-30T10:45:00Z")
-        server.titles["conv-prefix-only"] = "WT: MERGE:   "
+        def run_main_classification() -> None:
+            # Ready worktrees (strictly WT: MERGE:; older tip timestamp must sort before newer tip timestamp).
+            make_committed_wt("ready-new", "conv-ready-new", "new.txt", "2026-12-30T12:00:00Z")
+            make_committed_wt("ready-old", "conv-ready-old", "old.txt", "2026-12-30T10:00:00Z")
 
-        # Conversation-state skip cases.
-        make_committed_wt("skip-running", "conv-running", "run.txt", "2026-12-30T11:00:00Z")
-        server.titles["conv-running"] = "WT: MERGE: Still Running"
+            # WTC: MERGE: campaign worktrees and empty-base "WT: MERGE:   " titles must be excluded.
+            make_committed_wt("skip-campaign", "conv-wtc-ready", "cmp.txt", "2026-12-30T10:30:00Z")
+            make_committed_wt("skip-prefix-only", "conv-prefix-only", "pfx.txt", "2026-12-30T10:45:00Z")
 
-        make_committed_wt("skip-active", "conv-active", "act.txt", "2026-12-30T11:00:00Z")
-        server.titles["conv-active"] = "WT: In Progress Task"
+            # Conversation-state skip cases.
+            make_committed_wt("skip-running", "conv-running", "run.txt", "2026-12-30T11:00:00Z")
+            make_committed_wt("skip-active", "conv-active", "act.txt", "2026-12-30T11:00:00Z")
+            make_committed_wt("skip-merging", "conv-merging", "mrg.txt", "2026-12-30T11:00:00Z")
+            make_committed_wt("skip-unmarked", "conv-unmarked", "unm.txt", "2026-12-30T11:00:00Z")
+            make_committed_wt("skip-oversized", "conv-oversized", "ovs.txt", "2026-12-30T11:00:00Z")
+            make_committed_wt("skip-unbound", None, "unb.txt", "2026-12-30T11:00:00Z")
 
-        make_committed_wt("skip-merging", "conv-merging", "mrg.txt", "2026-12-30T11:00:00Z")
-        server.titles["conv-merging"] = "WT: MERGE: RUN: Active Or Stale Merge"
+            # Deleted / 404 conversation binding.
+            make_committed_wt("skip-missing-conv", None, "mis.txt", "2026-12-30T11:00:00Z")
+            run_cmd(
+                ["git", "config", "--add", "branch.wt/skip-missing-conv.antigravityConversationId", "conv-404"],
+                cwd=self.repo_dir,
+            )
 
-        make_committed_wt("skip-unmarked", "conv-unmarked", "unm.txt", "2026-12-30T11:00:00Z")
-        server.titles["conv-unmarked"] = "Plain Conversation"
+            # Git-state skip cases.
+            self.run_wt(
+                "create",
+                "skip-zero",
+                env={
+                    **server.env_for("conv-zero"),
+                    "STRATOMICON_WT_DISABLE_TITLE": "1",
+                    "STRATOMICON_WT_DISABLE_HOOKS": "1",
+                },
+            )
 
-        make_committed_wt("skip-oversized", "conv-oversized", "ovs.txt", "2026-12-30T11:00:00Z")
+            wt_dirty = make_committed_wt("skip-dirty", "conv-dirty", "dir.txt", "2026-12-30T11:00:00Z")
+            (wt_dirty / "untracked.txt").write_text("wip\n", encoding="utf-8", newline="\n")
 
-        make_committed_wt("skip-unbound", None, "unb.txt", "2026-12-30T11:00:00Z")
+            make_committed_wt("skip-upstream", "conv-upstream", "ups.txt", "2026-12-30T11:00:00Z")
+            run_cmd(["git", "config", "branch.wt/skip-upstream.remote", "."], cwd=self.repo_dir)
+            run_cmd(["git", "config", "branch.wt/skip-upstream.merge", "refs/heads/main"], cwd=self.repo_dir)
 
-        # Deleted / 404 conversation binding.
-        make_committed_wt("skip-missing-conv", None, "mis.txt", "2026-12-30T11:00:00Z")
-        run_cmd(
-            ["git", "config", "--add", "branch.wt/skip-missing-conv.antigravityConversationId", "conv-404"],
-            cwd=self.repo_dir,
-        )
+            wt_rebase = pathlib.Path(
+                parse_kv(
+                    self.run_wt(
+                        "create",
+                        "skip-rebasing",
+                        env={
+                            **server.env_for("conv-rebasing"),
+                            "STRATOMICON_WT_DISABLE_TITLE": "1",
+                            "STRATOMICON_WT_DISABLE_HOOKS": "1",
+                        },
+                    ).stdout
+                )["worktree"]
+            )
+            (wt_rebase / "shared.txt").write_text("rebase branch\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_rebase)
+            run_cmd(["git", "commit", "-m", "Edit shared for rebase"], cwd=wt_rebase)
+            (self.repo_dir / "shared.txt").write_text("main edit\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
+            run_cmd(["git", "commit", "-m", "Main conflict"], cwd=self.repo_dir)
+            rebase_proc = run_cmd(["git", "rebase", "main"], cwd=wt_rebase, check=False)
+            self.assertNotEqual(rebase_proc.returncode, 0)
 
-        # Git-state skip cases.
-        self.run_wt("create", "skip-zero", env=server.env_for("conv-zero"))
-        server.titles["conv-zero"] = "WT: MERGE: Zero Commits"
+            # Query read-only ready-list snapshots concurrently before mutating conv-ready-old.
+            with ThreadPoolExecutor(max_workers=4) as query_pool:
+                fut_porcelain = query_pool.submit(
+                    self.run_wt, "ready-list", "--porcelain", env=server.env_for("conv-runner")
+                )
+                fut_table = query_pool.submit(
+                    self.run_wt, "ready-list", env=server.env_for("conv-runner")
+                )
+                fut_offline = query_pool.submit(
+                    self.run_wt, "ready-list", "--slug", "ready-old", "--porcelain"
+                )
+                fut_check_before = query_pool.submit(
+                    self.run_wt,
+                    "ready-list",
+                    "--slug",
+                    "ready-old",
+                    "--porcelain",
+                    env=server.env_for("conv-runner"),
+                )
+                porcelain = fut_porcelain.result()
+                table = fut_table.result().stdout
+                offline = fut_offline.result()
+                check_before = fut_check_before.result().stdout.strip().split("\t")
 
-        wt_dirty = make_committed_wt("skip-dirty", "conv-dirty", "dir.txt", "2026-12-30T11:00:00Z")
-        server.titles["conv-dirty"] = "WT: MERGE: Dirty Tree"
-        (wt_dirty / "untracked.txt").write_text("wip\n", encoding="utf-8", newline="\n")
+            rows = [line.split("\t") for line in porcelain.stdout.splitlines() if line.strip()]
+            by_slug = {row[2]: (row[0], row[1], row) for row in rows}
 
-        make_committed_wt("skip-upstream", "conv-upstream", "ups.txt", "2026-12-30T11:00:00Z")
-        server.titles["conv-upstream"] = "WT: MERGE: Has Upstream"
-        run_cmd(["git", "config", "branch.wt/skip-upstream.remote", "."], cwd=self.repo_dir)
-        run_cmd(["git", "config", "branch.wt/skip-upstream.merge", "refs/heads/main"], cwd=self.repo_dir)
+            # Ready rows come first and are sorted oldest-tip-first.
+            ready_slugs = [row[2] for row in rows if row[0] == "ready"]
+            self.assertEqual(ready_slugs, ["ready-old", "ready-new"])
+            self.assertEqual(rows[0][2], "ready-old")
+            self.assertEqual(rows[1][2], "ready-new")
 
-        wt_rebase = pathlib.Path(
-            parse_kv(self.run_wt("create", "skip-rebasing", env=server.env_for("conv-rebasing")).stdout)["worktree"]
-        )
-        server.titles["conv-rebasing"] = "WT: MERGE: Mid Rebase"
-        (wt_rebase / "shared.txt").write_text("rebase branch\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_rebase)
-        run_cmd(["git", "commit", "-m", "Edit shared for rebase"], cwd=wt_rebase)
-        (self.repo_dir / "shared.txt").write_text("main edit\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
-        run_cmd(["git", "commit", "-m", "Main conflict"], cwd=self.repo_dir)
-        rebase_proc = run_cmd(["git", "rebase", "main"], cwd=wt_rebase, check=False)
-        self.assertNotEqual(rebase_proc.returncode, 0)
+            # Every skip reason matches fail-closed expectations.
+            expected_reasons = {
+                "ready-old": ("ready", "ready"),
+                "ready-new": ("ready", "ready"),
+                "skip-campaign": ("skip", "conversation_campaign"),
+                "skip-prefix-only": ("skip", "conversation_unmarked"),
+                "skip-running": ("skip", "conversation_running"),
+                "skip-active": ("skip", "conversation_active"),
+                "skip-merging": ("skip", "conversation_merging"),
+                "skip-unmarked": ("skip", "conversation_unmarked"),
+                "skip-oversized": ("skip", "conversation_unavailable"),
+                "skip-unbound": ("skip", "no_conversation_binding"),
+                "skip-missing-conv": ("skip", "conversation_unavailable"),
+                "skip-zero": ("skip", "zero_commits"),
+                "skip-dirty": ("skip", "dirty"),
+                "skip-upstream": ("skip", "has_upstream"),
+                "skip-rebasing": ("skip", "rebasing"),
+            }
+            for slug, (exp_status, exp_reason) in expected_reasons.items():
+                self.assertIn(slug, by_slug, f"Missing slug {slug} in ready-list output")
+                actual_status, actual_reason, _ = by_slug[slug]
+                self.assertEqual((actual_status, actual_reason), (exp_status, exp_reason), f"Mismatch for {slug}")
 
-        # Query full ready-list from separate batch runner conversation.
-        porcelain = self.run_wt("ready-list", "--porcelain", env=server.env_for("conv-runner"))
-        rows = [line.split("\t") for line in porcelain.stdout.splitlines() if line.strip()]
-        by_slug = {row[2]: (row[0], row[1], row) for row in rows}
+            # Human-readable table includes headers and slugs.
+            self.assertIn("STATUS", table)
+            self.assertIn("ready-old", table)
+            self.assertIn("conversation_running", table)
 
-        # Ready rows come first and are sorted oldest-tip-first.
-        ready_slugs = [row[2] for row in rows if row[0] == "ready"]
-        self.assertEqual(ready_slugs, ["ready-old", "ready-new"])
-        self.assertEqual(rows[0][2], "ready-old")
-        self.assertEqual(rows[1][2], "ready-new")
+            # Without Antigravity API env, clean committed worktrees fail closed as title_api_unavailable.
+            offline_fields = offline.stdout.strip().split("\t")
+            self.assertEqual((offline_fields[0], offline_fields[1]), ("skip", "title_api_unavailable"))
 
-        # Every skip reason matches fail-closed expectations.
-        expected_reasons = {
-            "ready-old": ("ready", "ready"),
-            "ready-new": ("ready", "ready"),
-            "skip-campaign": ("skip", "conversation_campaign"),
-            "skip-prefix-only": ("skip", "conversation_unmarked"),
-            "skip-running": ("skip", "conversation_running"),
-            "skip-active": ("skip", "conversation_active"),
-            "skip-merging": ("skip", "conversation_merging"),
-            "skip-unmarked": ("skip", "conversation_unmarked"),
-            "skip-oversized": ("skip", "conversation_unavailable"),
-            "skip-unbound": ("skip", "no_conversation_binding"),
-            "skip-missing-conv": ("skip", "conversation_unavailable"),
-            "skip-zero": ("skip", "zero_commits"),
-            "skip-dirty": ("skip", "dirty"),
-            "skip-upstream": ("skip", "has_upstream"),
-            "skip-rebasing": ("skip", "rebasing"),
-        }
-        for slug, (exp_status, exp_reason) in expected_reasons.items():
-            self.assertIn(slug, by_slug, f"Missing slug {slug} in ready-list output")
-            actual_status, actual_reason, _ = by_slug[slug]
-            self.assertEqual((actual_status, actual_reason), (exp_status, exp_reason), f"Mismatch for {slug}")
+            # Single-item TOCTOU re-check catches a concurrent /wt-task continue flipping ready -> active.
+            self.assertEqual((check_before[0], check_before[1]), ("ready", "ready"))
+            server.titles["conv-ready-old"] = "WT: Older Task"
+            check_after = self.run_wt(
+                "ready-list", "--slug", "ready-old", "--porcelain", env=server.env_for("conv-runner")
+            ).stdout.strip().split("\t")
+            self.assertEqual((check_after[0], check_after[1]), ("skip", "conversation_active"))
 
-        # Human-readable table includes headers and slugs.
-        table = self.run_wt("ready-list", env=server.env_for("conv-runner")).stdout
-        self.assertIn("STATUS", table)
-        self.assertIn("ready-old", table)
-        self.assertIn("conversation_running", table)
-
-        # Without Antigravity API env, clean committed worktrees fail closed as title_api_unavailable.
-        offline = self.run_wt("ready-list", "--slug", "ready-old", "--porcelain")
-        offline_fields = offline.stdout.strip().split("\t")
-        self.assertEqual((offline_fields[0], offline_fields[1]), ("skip", "title_api_unavailable"))
-
-        # Single-item TOCTOU re-check catches a concurrent /wt-task continue flipping ready -> active.
-        check_before = self.run_wt(
-            "ready-list", "--slug", "ready-old", "--porcelain", env=server.env_for("conv-runner")
-        ).stdout.strip().split("\t")
-        self.assertEqual((check_before[0], check_before[1]), ("ready", "ready"))
-        server.titles["conv-ready-old"] = "WT: Older Task"
-        check_after = self.run_wt(
-            "ready-list", "--slug", "ready-old", "--porcelain", env=server.env_for("conv-runner")
-        ).stdout.strip().split("\t")
-        self.assertEqual((check_after[0], check_after[1]), ("skip", "conversation_active"))
-
-        # Self-owned WT: MERGE: conversation is recognized as ready even though its own runState is RUNNING,
-        # and passes re-check with --allow-current-merging after switching itself to WT: MERGE: RUN:.
-        make_committed_wt("self-owned", "conv-self-owned", "owned.txt", "2026-12-30T09:00:00Z")
-        server.titles["conv-self-owned"] = "WT: MERGE: Self Owned"
-        self_initial = self.run_wt(
-            "ready-list", "--slug", "self-owned", "--porcelain", env=server.env_for("conv-self-owned")
-        ).stdout.strip().split("\t")
-        self.assertEqual((self_initial[0], self_initial[1]), ("ready", "ready"))
-
-        server.titles["conv-self-owned"] = "WT: MERGE: RUN: Self Owned"
-        self_strict = self.run_wt(
-            "ready-list", "--slug", "self-owned", "--porcelain", env=server.env_for("conv-self-owned")
-        ).stdout.strip().split("\t")
-        self.assertEqual((self_strict[0], self_strict[1]), ("skip", "conversation_merging"))
-
-        self_recheck = self.run_wt(
-            "ready-list",
-            "--slug",
-            "self-owned",
-            "--allow-current-merging",
-            "--porcelain",
-            env=server.env_for("conv-self-owned"),
-        ).stdout.strip().split("\t")
-        self.assertEqual((self_recheck[0], self_recheck[1]), ("ready", "ready"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for fut in (pool.submit(run_main_classification), pool.submit(run_self_owned_checks)):
+                fut.result()
 
     def test_batch_merge_all_end_to_end_lifecycle_and_partial_blocker_isolation(self) -> None:
         """Simulated /wt-merge all lands only WT: MERGE: items, skips WTC: MERGE:, and isolates partial blockers."""
@@ -1238,7 +1389,13 @@ class WorktreeScriptTests(unittest.TestCase):
         self.addCleanup(server.close)
 
         # Create 3 WT: MERGE: worktrees (2 succeed, 1 blocked) plus 1 WTC: MERGE: campaign (must stay skipped).
-        wt1 = pathlib.Path(parse_kv(self.run_wt("create", "wt-one", env=server.env_for("conv-one")).stdout)["worktree"])
+        no_title_hooks = {
+            "STRATOMICON_WT_DISABLE_TITLE": "1",
+            "STRATOMICON_WT_DISABLE_HOOKS": "1",
+        }
+        wt1 = pathlib.Path(
+            parse_kv(self.run_wt("create", "wt-one", env={**server.env_for("conv-one"), **no_title_hooks}).stdout)["worktree"]
+        )
         (wt1 / "one.txt").write_text("one\n", encoding="utf-8", newline="\n")
         run_cmd(["git", "add", "-A"], cwd=wt1)
         run_cmd(
@@ -1246,9 +1403,10 @@ class WorktreeScriptTests(unittest.TestCase):
             cwd=wt1,
             env={"GIT_AUTHOR_DATE": "2026-12-30T10:00:00Z", "GIT_COMMITTER_DATE": "2026-12-30T10:00:00Z"},
         )
-        self.run_wt("title", "ready", "--slug", "wt-one", env=server.env_for("conv-one"))
 
-        wt2 = pathlib.Path(parse_kv(self.run_wt("create", "wt-two", env=server.env_for("conv-two")).stdout)["worktree"])
+        wt2 = pathlib.Path(
+            parse_kv(self.run_wt("create", "wt-two", env={**server.env_for("conv-two"), **no_title_hooks}).stdout)["worktree"]
+        )
         (wt2 / "two.txt").write_text("two\n", encoding="utf-8", newline="\n")
         run_cmd(["git", "add", "-A"], cwd=wt2)
         run_cmd(
@@ -1256,10 +1414,11 @@ class WorktreeScriptTests(unittest.TestCase):
             cwd=wt2,
             env={"GIT_AUTHOR_DATE": "2026-12-30T11:00:00Z", "GIT_COMMITTER_DATE": "2026-12-30T11:00:00Z"},
         )
-        self.run_wt("title", "ready", "--slug", "wt-two", env=server.env_for("conv-two"))
 
         wt3 = pathlib.Path(
-            parse_kv(self.run_wt("create", "wt-three", env=server.env_for("conv-three")).stdout)["worktree"]
+            parse_kv(
+                self.run_wt("create", "wt-three", env={**server.env_for("conv-three"), **no_title_hooks}).stdout
+            )["worktree"]
         )
         (wt3 / "three.txt").write_text("three\n", encoding="utf-8", newline="\n")
         run_cmd(["git", "add", "-A"], cwd=wt3)
@@ -1268,11 +1427,12 @@ class WorktreeScriptTests(unittest.TestCase):
             cwd=wt3,
             env={"GIT_AUTHOR_DATE": "2026-12-30T12:00:00Z", "GIT_COMMITTER_DATE": "2026-12-30T12:00:00Z"},
         )
-        self.run_wt("title", "ready", "--slug", "wt-three", env=server.env_for("conv-three"))
 
         wt4 = pathlib.Path(
             parse_kv(
-                self.run_wt("create", "wt-four-camp", "--prefix", "WTC", env=server.env_for("conv-campaign")).stdout
+                self.run_wt(
+                    "create", "wt-four-camp", "--prefix", "WTC", env={**server.env_for("conv-campaign"), **no_title_hooks}
+                ).stdout
             )["worktree"]
         )
         (wt4 / "four.txt").write_text("four\n", encoding="utf-8", newline="\n")
@@ -1282,7 +1442,15 @@ class WorktreeScriptTests(unittest.TestCase):
             cwd=wt4,
             env={"GIT_AUTHOR_DATE": "2026-12-30T09:00:00Z", "GIT_COMMITTER_DATE": "2026-12-30T09:00:00Z"},
         )
-        self.run_wt("title", "ready", "--prefix", "WTC", "--slug", "wt-four-camp", env=server.env_for("conv-campaign"))
+
+        with ThreadPoolExecutor(max_workers=4) as ready_pool:
+            for fut in (
+                ready_pool.submit(self.run_wt, "title", "ready", env=server.env_for("conv-one")),
+                ready_pool.submit(self.run_wt, "title", "ready", env=server.env_for("conv-two")),
+                ready_pool.submit(self.run_wt, "title", "ready", env=server.env_for("conv-three")),
+                ready_pool.submit(self.run_wt, "title", "ready", "--prefix", "WTC", env=server.env_for("conv-campaign")),
+            ):
+                fut.result()
 
         # Batch step 1: snapshot queue -> only WT: MERGE: items [wt-one, wt-two, wt-three]; wt-four-camp is skipped.
         queue_rows = [
@@ -1340,6 +1508,7 @@ class WorktreeScriptTests(unittest.TestCase):
             initial_titles={
                 "conv-runner": "Batch Runner",
                 "conv-ready": "WT: MERGE: Ready Task",
+                "conv-ready-partial": "WT: MERGE: Ready Task",
                 "conv-wtc-ready": "WTC: MERGE: Paused Campaign",
                 "conv-active": "WT: Continued Task",
                 "conv-plain": "Cleared Old Merge",
@@ -1351,146 +1520,177 @@ class WorktreeScriptTests(unittest.TestCase):
         self.addCleanup(server.close)
 
         wt_title_script = REPO_ROOT / "scripts" / "wt-title.py"
-        inspect_ok = run_cmd(
-            [
-                sys.executable,
-                str(wt_title_script),
-                "inspect",
-                "--conversation-id",
-                "conv-ready",
-                "--conversation-id",
-                "conv-404",
-                "--conversation-id",
-                "conv-oversized",
-            ],
-            cwd=self.repo_dir,
-            env=server.env_for("conv-runner"),
-        )
-        payload = json.loads(inspect_ok.stdout)
-        self.assertTrue(payload["available"])
-        self.assertEqual(payload["conversations"]["conv-ready"]["state"], "ready")
-        self.assertEqual(payload["conversations"]["conv-ready"]["prefix"], "WT")
-        self.assertEqual(payload["conversations"]["conv-ready"]["run_state"], "RUN_STATE_IDLE")
-        self.assertFalse(payload["conversations"]["conv-404"]["found"])
-        self.assertEqual(payload["conversations"]["conv-404"]["error"], "not_found")
-        self.assertFalse(payload["conversations"]["conv-oversized"]["found"])
-        self.assertEqual(payload["conversations"]["conv-oversized"]["error"], "request_failed")
-
-        inspect_disabled = run_cmd(
-            [sys.executable, str(wt_title_script), "inspect", "--conversation-id", "conv-ready"],
-            cwd=self.repo_dir,
-            env={**server.env_for("conv-runner"), "STRATOMICON_WT_DISABLE_TITLE": "1"},
-        )
-        disabled_payload = json.loads(inspect_disabled.stdout)
-        self.assertFalse(disabled_payload["available"])
-        self.assertEqual(disabled_payload["reason"], "disabled")
-
-        # Multi-conversation precedence:
-        # 1) [conv-plain (unmarked), conv-ready (ready)] -> ready.
-        wt_mixed_ready = pathlib.Path(
-            parse_kv(self.run_wt("create", "mixed-ready", env=server.env_for("conv-plain")).stdout)["worktree"]
-        )
-        server.titles["conv-plain"] = "Cleared Old Merge"
-        (wt_mixed_ready / "m1.txt").write_text("m1\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_mixed_ready)
-        run_cmd(["git", "commit", "-m", "Commit mixed ready"], cwd=wt_mixed_ready)
-        run_cmd(
-            ["git", "config", "--add", "branch.wt/mixed-ready.antigravityConversationId", "conv-ready"],
-            cwd=self.repo_dir,
-        )
-        mixed_ready_row = self.run_wt(
-            "ready-list", "--slug", "mixed-ready", "--porcelain", env=server.env_for("conv-runner")
-        ).stdout.strip().split("\t")
-        self.assertEqual((mixed_ready_row[0], mixed_ready_row[1]), ("ready", "ready"))
-
-        # 2) [conv-ready (WT: MERGE:), conv-wtc-ready (WTC: MERGE:)] -> skip (conversation_campaign wins).
-        wt_mixed_camp = pathlib.Path(
-            parse_kv(self.run_wt("create", "mixed-campaign", env=server.env_for("conv-ready")).stdout)["worktree"]
-        )
-        server.titles["conv-ready"] = "WT: MERGE: Ready Task"
-        (wt_mixed_camp / "mc.txt").write_text("mc\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_mixed_camp)
-        run_cmd(["git", "commit", "-m", "Commit mixed campaign"], cwd=wt_mixed_camp)
-        run_cmd(
-            ["git", "config", "--add", "branch.wt/mixed-campaign.antigravityConversationId", "conv-wtc-ready"],
-            cwd=self.repo_dir,
-        )
-        mixed_camp_row = self.run_wt(
-            "ready-list", "--slug", "mixed-campaign", "--porcelain", env=server.env_for("conv-runner")
-        ).stdout.strip().split("\t")
-        self.assertEqual((mixed_camp_row[0], mixed_camp_row[1]), ("skip", "conversation_campaign"))
-
-        # 3) [conv-ready (ready), conv-active (active)] -> skip (conversation_active wins over ready).
-        run_cmd(
-            ["git", "config", "--add", "branch.wt/mixed-ready.antigravityConversationId", "conv-active"],
-            cwd=self.repo_dir,
-        )
-        mixed_active_row = self.run_wt(
-            "ready-list", "--slug", "mixed-ready", "--porcelain", env=server.env_for("conv-runner")
-        ).stdout.strip().split("\t")
-        self.assertEqual((mixed_active_row[0], mixed_active_row[1]), ("skip", "conversation_active"))
-
-        # 3) Deleted 404 sibling is ignored when a live ready conversation exists,
-        #    while request_failed (oversized/5xx) fails closed as conversation_unavailable.
-        wt_partial = pathlib.Path(
-            parse_kv(self.run_wt("create", "partial-conv", env=server.env_for("conv-ready")).stdout)["worktree"]
-        )
-        server.titles["conv-ready"] = "WT: MERGE: Ready Task"
-        (wt_partial / "p1.txt").write_text("p1\n", encoding="utf-8", newline="\n")
-        run_cmd(["git", "add", "-A"], cwd=wt_partial)
-        run_cmd(["git", "commit", "-m", "Commit partial"], cwd=wt_partial)
-        run_cmd(
-            ["git", "config", "--add", "branch.wt/partial-conv.antigravityConversationId", "conv-404"],
-            cwd=self.repo_dir,
-        )
-        partial_404_row = self.run_wt(
-            "ready-list", "--slug", "partial-conv", "--porcelain", env=server.env_for("conv-runner")
-        ).stdout.strip().split("\t")
-        self.assertEqual((partial_404_row[0], partial_404_row[1]), ("ready", "ready"))
-
-        run_cmd(
-            ["git", "config", "--add", "branch.wt/partial-conv.antigravityConversationId", "conv-oversized"],
-            cwd=self.repo_dir,
-        )
-        partial_err_row = self.run_wt(
-            "ready-list", "--slug", "partial-conv", "--porcelain", env=server.env_for("conv-runner")
-        ).stdout.strip().split("\t")
-        self.assertEqual((partial_err_row[0], partial_err_row[1]), ("skip", "conversation_unavailable"))
-
-        # 4) --origin-only with mode=active updates only originating conversation, not caller.
-        self.run_wt("title", "merging", env=server.env_for("conv-runner"))
-        self.run_wt("title", "active", "--slug", "partial-conv", "--origin-only", env=server.env_for("conv-runner"))
-        self.assertEqual(server.titles["conv-ready"], "WT: Ready Task")
-        self.assertEqual(server.titles["conv-runner"], "WT: MERGE: RUN: Batch Runner")
-
-        # 5) Unreachable ConversationService trips transport circuit breaker and fails closed.
-        dead_env = {
-            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
-            "ANTIGRAVITY_CSRF_TOKEN": "dead",
-            "ANTIGRAVITY_CONVERSATION_ID": "conv-runner",
+        no_title_hooks = {
+            "STRATOMICON_WT_DISABLE_TITLE": "1",
+            "STRATOMICON_WT_DISABLE_HOOKS": "1",
         }
-        dead_inspect = run_cmd(
-            [
-                sys.executable,
-                str(wt_title_script),
-                "inspect",
-                "--conversation-id",
-                "conv-a",
-                "--conversation-id",
-                "conv-b",
-                "--conversation-id",
-                "conv-c",
-                "--timeout",
-                "1.0",
-            ],
-            cwd=self.repo_dir,
-            env=dead_env,
-        )
-        dead_payload = json.loads(dead_inspect.stdout)
-        self.assertTrue(dead_payload["available"])
-        for cid in ("conv-a", "conv-b", "conv-c"):
-            self.assertFalse(dead_payload["conversations"][cid]["found"])
-            self.assertEqual(dead_payload["conversations"][cid]["error"], "request_failed")
+        camp_repo = self._clone_template_repo("demo-repo-mixed-camp")
+        partial_repo = self._clone_template_repo("demo-repo-partial")
+
+        def run_inspect_checks() -> None:
+            inspect_ok = run_cmd(
+                [
+                    sys.executable,
+                    str(wt_title_script),
+                    "inspect",
+                    "--conversation-id",
+                    "conv-ready",
+                    "--conversation-id",
+                    "conv-404",
+                    "--conversation-id",
+                    "conv-oversized",
+                ],
+                cwd=self.repo_dir,
+                env=server.env_for("conv-runner"),
+            )
+            payload = json.loads(inspect_ok.stdout)
+            self.assertTrue(payload["available"])
+            self.assertEqual(payload["conversations"]["conv-ready"]["state"], "ready")
+            self.assertEqual(payload["conversations"]["conv-ready"]["prefix"], "WT")
+            self.assertEqual(payload["conversations"]["conv-ready"]["run_state"], "RUN_STATE_IDLE")
+            self.assertFalse(payload["conversations"]["conv-404"]["found"])
+            self.assertEqual(payload["conversations"]["conv-404"]["error"], "not_found")
+            self.assertFalse(payload["conversations"]["conv-oversized"]["found"])
+            self.assertEqual(payload["conversations"]["conv-oversized"]["error"], "request_failed")
+
+        def run_inspect_disabled() -> None:
+            inspect_disabled = run_cmd(
+                [sys.executable, str(wt_title_script), "inspect", "--conversation-id", "conv-ready"],
+                cwd=self.repo_dir,
+                env={**server.env_for("conv-runner"), "STRATOMICON_WT_DISABLE_TITLE": "1"},
+            )
+            disabled_payload = json.loads(inspect_disabled.stdout)
+            self.assertFalse(disabled_payload["available"])
+            self.assertEqual(disabled_payload["reason"], "disabled")
+
+        def run_dead_inspect() -> None:
+            dead_env = {
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+                "ANTIGRAVITY_CSRF_TOKEN": "dead",
+                "ANTIGRAVITY_CONVERSATION_ID": "conv-runner",
+            }
+            dead_inspect = run_cmd(
+                [
+                    sys.executable,
+                    str(wt_title_script),
+                    "inspect",
+                    "--conversation-id",
+                    "conv-a",
+                    "--conversation-id",
+                    "conv-b",
+                    "--conversation-id",
+                    "conv-c",
+                    "--timeout",
+                    "1.0",
+                ],
+                cwd=self.repo_dir,
+                env=dead_env,
+            )
+            dead_payload = json.loads(dead_inspect.stdout)
+            self.assertTrue(dead_payload["available"])
+            for cid in ("conv-a", "conv-b", "conv-c"):
+                self.assertFalse(dead_payload["conversations"][cid]["found"])
+                self.assertEqual(dead_payload["conversations"][cid]["error"], "request_failed")
+
+        def run_mixed_ready_and_active() -> None:
+            # 1) [conv-plain (unmarked), conv-ready (ready)] -> ready.
+            wt_mixed_ready = pathlib.Path(
+                parse_kv(
+                    self.run_wt("create", "mixed-ready", env={**server.env_for("conv-plain"), **no_title_hooks}).stdout
+                )["worktree"]
+            )
+            (wt_mixed_ready / "m1.txt").write_text("m1\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_mixed_ready)
+            run_cmd(["git", "commit", "-m", "Commit mixed ready"], cwd=wt_mixed_ready)
+            run_cmd(
+                ["git", "config", "--add", "branch.wt/mixed-ready.antigravityConversationId", "conv-ready"],
+                cwd=self.repo_dir,
+            )
+            mixed_ready_row = self.run_wt(
+                "ready-list", "--slug", "mixed-ready", "--porcelain", env=server.env_for("conv-runner")
+            ).stdout.strip().split("\t")
+            self.assertEqual((mixed_ready_row[0], mixed_ready_row[1]), ("ready", "ready"))
+
+            # 3) [conv-ready (ready), conv-active (active)] -> skip (conversation_active wins over ready).
+            run_cmd(
+                ["git", "config", "--add", "branch.wt/mixed-ready.antigravityConversationId", "conv-active"],
+                cwd=self.repo_dir,
+            )
+            mixed_active_row = self.run_wt(
+                "ready-list", "--slug", "mixed-ready", "--porcelain", env=server.env_for("conv-runner")
+            ).stdout.strip().split("\t")
+            self.assertEqual((mixed_active_row[0], mixed_active_row[1]), ("skip", "conversation_active"))
+
+        def run_mixed_campaign() -> None:
+            # 2) [conv-ready (WT: MERGE:), conv-wtc-ready (WTC: MERGE:)] -> skip (conversation_campaign wins).
+            wt_mixed_camp = pathlib.Path(
+                parse_kv(
+                    self.run_wt(
+                        "create", "mixed-campaign", cwd=camp_repo, env={**server.env_for("conv-ready"), **no_title_hooks}
+                    ).stdout
+                )["worktree"]
+            )
+            (wt_mixed_camp / "mc.txt").write_text("mc\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_mixed_camp)
+            run_cmd(["git", "commit", "-m", "Commit mixed campaign"], cwd=wt_mixed_camp)
+            run_cmd(
+                ["git", "config", "--add", "branch.wt/mixed-campaign.antigravityConversationId", "conv-wtc-ready"],
+                cwd=camp_repo,
+            )
+            mixed_camp_row = self.run_wt(
+                "ready-list", "--slug", "mixed-campaign", "--porcelain", cwd=camp_repo, env=server.env_for("conv-runner")
+            ).stdout.strip().split("\t")
+            self.assertEqual((mixed_camp_row[0], mixed_camp_row[1]), ("skip", "conversation_campaign"))
+
+        def run_partial_conv() -> None:
+            # 3) Deleted 404 sibling is ignored when a live ready conversation exists,
+            #    while request_failed (oversized/5xx) fails closed as conversation_unavailable.
+            wt_partial = pathlib.Path(
+                parse_kv(
+                    self.run_wt(
+                        "create", "partial-conv", cwd=partial_repo, env={**server.env_for("conv-ready-partial"), **no_title_hooks}
+                    ).stdout
+                )["worktree"]
+            )
+            (wt_partial / "p1.txt").write_text("p1\n", encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "-A"], cwd=wt_partial)
+            run_cmd(["git", "commit", "-m", "Commit partial"], cwd=wt_partial)
+            run_cmd(
+                ["git", "config", "--add", "branch.wt/partial-conv.antigravityConversationId", "conv-404"],
+                cwd=partial_repo,
+            )
+            partial_404_row = self.run_wt(
+                "ready-list", "--slug", "partial-conv", "--porcelain", cwd=partial_repo, env=server.env_for("conv-runner")
+            ).stdout.strip().split("\t")
+            self.assertEqual((partial_404_row[0], partial_404_row[1]), ("ready", "ready"))
+
+            run_cmd(
+                ["git", "config", "--add", "branch.wt/partial-conv.antigravityConversationId", "conv-oversized"],
+                cwd=partial_repo,
+            )
+            partial_err_row = self.run_wt(
+                "ready-list", "--slug", "partial-conv", "--porcelain", cwd=partial_repo, env=server.env_for("conv-runner")
+            ).stdout.strip().split("\t")
+            self.assertEqual((partial_err_row[0], partial_err_row[1]), ("skip", "conversation_unavailable"))
+
+            # 4) --origin-only with mode=active updates only originating conversation, not caller.
+            self.run_wt("title", "merging", cwd=partial_repo, env=server.env_for("conv-runner"))
+            self.run_wt(
+                "title", "active", "--slug", "partial-conv", "--origin-only", cwd=partial_repo, env=server.env_for("conv-runner")
+            )
+            self.assertEqual(server.titles["conv-ready-partial"], "WT: Ready Task")
+            self.assertEqual(server.titles["conv-runner"], "WT: MERGE: RUN: Batch Runner")
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for fut in (
+                pool.submit(run_inspect_checks),
+                pool.submit(run_inspect_disabled),
+                pool.submit(run_dead_inspect),
+                pool.submit(run_mixed_ready_and_active),
+                pool.submit(run_mixed_campaign),
+                pool.submit(run_partial_conv),
+            ):
+                fut.result()
 
 
 if __name__ == "__main__":

@@ -3,7 +3,8 @@
 
 /**
  * Safe-DOM `Settings -> Graph` view controller persisting device-local `app-graph`
- * default mode, local hop depth, color grouping, and display preferences in `config.nom`.
+ * default mode, local hop depth, color grouping, physics, and display preferences in the
+ * device-local settings store (`settings.json`).
  */
 
 import {
@@ -27,38 +28,41 @@ import {
     normalizeGraphPreferences,
 } from "./graph_model.js";
 
-/** @type {ReadonlyArray<readonly [string, string]>} */
-const MODE_OPTIONS = Object.freeze([
-    ["global", "Global vault graph"],
-    ["local", "Local neighborhood"],
-]);
-
-/** @type {ReadonlyArray<readonly [string, string]>} */
-const LAYOUT_OPTIONS = Object.freeze([
-    ["force", "Force-directed"],
-    ["clustered", "Clustered by group"],
-    ["radial", "Radial rings"],
-    ["hierarchical", "Hierarchical DAG"],
-]);
-
-/** @type {ReadonlyArray<readonly [string, string]>} */
+/** @type {ReadonlyArray<UiSelectOption>} */
 const COLOR_BY_OPTIONS = Object.freeze([
-    ["custom", "Neutral (custom groups)"],
-    ["directive", "Directive"],
-    ["tag", "Tag"],
-    ["folder", "Folder"],
-    ["field", "Entity field"],
-    ["recency", "Recency"],
-    ["validation", "Validation"],
+    Object.freeze({ label: "Neutral (custom groups)", value: "custom" }),
+    Object.freeze({ label: "Directive", value: "directive" }),
+    Object.freeze({ label: "Tag", value: "tag" }),
+    Object.freeze({ label: "Folder", value: "folder" }),
+    Object.freeze({ label: "Entity field", value: "field" }),
+    Object.freeze({ label: "Recency", value: "recency" }),
+    Object.freeze({ label: "Validation", value: "validation" }),
 ]);
 
-/** @type {ReadonlyArray<readonly [string, string]>} */
+/** @type {ReadonlyArray<UiSelectOption>} */
 const HOP_OPTIONS = Object.freeze(
     Array.from({ length: MAX_LOCAL_HOPS - MIN_LOCAL_HOPS + 1 }, (_, index) => {
         const hops = MIN_LOCAL_HOPS + index;
-        return /** @type {const} */ ([String(hops), hops === 1 ? "1 hop" : `${hops} hops`]);
+        return Object.freeze({
+            label: hops === 1 ? "1 hop" : `${hops} hops`,
+            value: String(hops),
+        });
     })
 );
+
+/** @type {ReadonlyArray<UiSelectOption>} */
+const LAYOUT_OPTIONS = Object.freeze([
+    Object.freeze({ label: "Force-directed", value: "force" }),
+    Object.freeze({ label: "Clustered by group", value: "clustered" }),
+    Object.freeze({ label: "Radial rings", value: "radial" }),
+    Object.freeze({ label: "Hierarchical DAG", value: "hierarchical" }),
+]);
+
+/** @type {ReadonlyArray<UiSelectOption>} */
+const MODE_OPTIONS = Object.freeze([
+    Object.freeze({ label: "Global vault graph", value: "global" }),
+    Object.freeze({ label: "Local neighborhood", value: "local" }),
+]);
 
 /**
  * Creates the mount and sync controller for the `Settings -> Graph` section.
@@ -84,12 +88,11 @@ export function createGraphSettingsController(options) {
      *   maxNodesInput: HTMLInputElement,
      *   modeSelect: HTMLSelectElement,
      *   nodeScaleInput: HTMLInputElement,
-     *   openButton: HTMLButtonElement,
      *   repulsionInput: HTMLInputElement,
-     *   showArrowsCheckbox: HTMLInputElement,
-     *   showLabelsCheckbox: HTMLInputElement,
-     *   showOrphansCheckbox: HTMLInputElement,
-     *   showStubsCheckbox: HTMLInputElement,
+     *   showArrowsToggle: UiToggleHandle,
+     *   showLabelsToggle: UiToggleHandle,
+     *   showOrphansToggle: UiToggleHandle,
+     *   showStubsToggle: UiToggleHandle,
      * } | null}
      */
     let activeElements = null;
@@ -110,10 +113,10 @@ export function createGraphSettingsController(options) {
         elements.nodeScaleInput.value = String(preferences.nodeScalePct);
         elements.labelZoomInput.value = String(preferences.labelZoomPct);
         elements.edgeOpacityInput.value = String(preferences.edgeOpacityPct);
-        elements.showOrphansCheckbox.checked = preferences.showOrphans;
-        elements.showStubsCheckbox.checked = preferences.showStubs;
-        elements.showArrowsCheckbox.checked = preferences.showArrows;
-        elements.showLabelsCheckbox.checked = preferences.showLabels;
+        elements.showOrphansToggle.setChecked(preferences.showOrphans);
+        elements.showStubsToggle.setChecked(preferences.showStubs);
+        elements.showArrowsToggle.setChecked(preferences.showArrows);
+        elements.showLabelsToggle.setChecked(preferences.showLabels);
     };
 
     const sync = () => {
@@ -121,273 +124,278 @@ export function createGraphSettingsController(options) {
     };
 
     const mount = (container) => {
+        const ui = options.ui ?? null;
         const scope =
-            typeof options.ui?.dom?.createDisposableScope === "function"
-                ? options.ui.dom.createDisposableScope()
+            typeof ui?.dom?.createDisposableScope === "function"
+                ? ui.dom.createDisposableScope()
                 : createFallbackSettingsScope();
         const documentObject = options.documentObject;
         const root = documentObject.createElement("div");
         root.className = "app-graph-settings-root";
 
-        const scopeHeader = buildScopeHeader(documentObject);
-        const modeRow = buildSelectRow(documentObject, {
+        const scopeBadge = buildBadgeControl(documentObject, ui, {
+            attrs: { "data-settings-scope-badge": "device" },
+            className: "settings-scope-badge",
+            label: "This device",
+            tone: "neutral",
+        });
+
+        const modeField = buildSelectField(documentObject, ui, scope.signal, {
             description: "Initial mode when opening a new Graph window.",
             id: "settings-graph-default-mode",
+            onChange: (value) => {
+                void options.onUpdatePreference(
+                    "default_mode",
+                    value,
+                    "Updated default graph mode."
+                );
+            },
             options: MODE_OPTIONS,
             title: "Default graph mode",
         });
-        const layoutRow = buildSelectRow(documentObject, {
+        const layoutField = buildSelectField(documentObject, ui, scope.signal, {
             description: "Default spatial layout algorithm for new Graph windows.",
             id: "settings-graph-default-layout",
+            onChange: (value) => {
+                void options.onUpdatePreference(
+                    "default_layout_mode",
+                    value,
+                    "Updated default graph layout mode."
+                );
+            },
             options: LAYOUT_OPTIONS,
             title: "Default layout mode",
         });
-        const hopsRow = buildSelectRow(documentObject, {
+        const hopsField = buildSelectField(documentObject, ui, scope.signal, {
             description: "Default hop distance used in Local neighborhood mode.",
             id: "settings-graph-default-hops",
+            onChange: (value) => {
+                void options.onUpdatePreference(
+                    "default_local_hops",
+                    Number(value),
+                    "Updated default local hop depth."
+                );
+            },
             options: HOP_OPTIONS,
             title: "Default local hop depth",
         });
-        const colorByRow = buildSelectRow(documentObject, {
+        const colorByField = buildSelectField(documentObject, ui, scope.signal, {
             description: "Default node color grouping strategy for new Graph windows.",
             id: "settings-graph-color-by",
+            onChange: (value) => {
+                void options.onUpdatePreference(
+                    "color_by",
+                    value,
+                    "Updated default graph color grouping."
+                );
+            },
             options: COLOR_BY_OPTIONS,
             title: "Default color grouping",
         });
-        const maxNodesRow = buildNumberRow(documentObject, {
+
+        const modeAndLayoutSection = buildSectionContainer(documentObject, ui, {
+            actions: scopeBadge,
+            children: [modeField.root, layoutField.root, hopsField.root, colorByField.root],
+            className: "app-graph-settings-section",
+            description:
+                "Default mode, layout, physics, and display options apply to this device. Saved color-group presets sync with the active vault.",
+            title: "Mode and layout",
+        });
+
+        const maxNodesField = buildNumberField(documentObject, ui, scope.signal, {
             description: "Maximum indexed documents loaded into a single graph view (100 to 5000).",
-            id: "settings-graph-max-nodes",
-            max: MAX_MAX_NODES,
-            min: MIN_MAX_NODES,
-            step: 100,
-            title: "Default max nodes",
-        });
-        const repulsionRow = buildNumberRow(documentObject, {
-            description: "Default node repulsion force percentage (25 to 250).",
-            id: "settings-graph-repulsion-pct",
-            max: MAX_REPULSION_PCT,
-            min: MIN_REPULSION_PCT,
-            step: 5,
-            title: "Default repulsion (%)",
-        });
-        const linkDistanceRow = buildNumberRow(documentObject, {
-            description: "Default target edge spacing in world units (30 to 160).",
-            id: "settings-graph-link-distance",
-            max: MAX_LINK_DISTANCE,
-            min: MIN_LINK_DISTANCE,
-            step: 2,
-            title: "Default link distance",
-        });
-        const centerGravityRow = buildNumberRow(documentObject, {
-            description: "Default centering force percentage pulling components inward (10 to 250).",
-            id: "settings-graph-center-gravity-pct",
-            max: MAX_CENTER_GRAVITY_PCT,
-            min: MIN_CENTER_GRAVITY_PCT,
-            step: 5,
-            title: "Default center gravity (%)",
-        });
-        const nodeScaleRow = buildNumberRow(documentObject, {
-            description: "Default node circle size multiplier percentage (60 to 160).",
-            id: "settings-graph-node-scale-pct",
-            max: MAX_NODE_SCALE_PCT,
-            min: MIN_NODE_SCALE_PCT,
-            step: 5,
-            title: "Default node scale (%)",
-        });
-        const labelZoomRow = buildNumberRow(documentObject, {
-            description: "Default zoom percentage where non-hub node labels begin to appear (20 to 150).",
-            id: "settings-graph-label-zoom-pct",
-            max: MAX_LABEL_ZOOM_PCT,
-            min: MIN_LABEL_ZOOM_PCT,
-            step: 5,
-            title: "Default label fade zoom (%)",
-        });
-        const edgeOpacityRow = buildNumberRow(documentObject, {
-            description: "Default opacity percentage for normal graph edges (15 to 100).",
-            id: "settings-graph-edge-opacity-pct",
-            max: MAX_EDGE_OPACITY_PCT,
-            min: MIN_EDGE_OPACITY_PCT,
-            step: 5,
-            title: "Default edge opacity (%)",
-        });
-        const orphansRow = buildCheckboxRow(documentObject, {
-            description: "Include documents with zero resolved inter-document links by default.",
-            id: "settings-graph-show-orphans",
-            title: "Show orphans by default",
-        });
-        const stubsRow = buildCheckboxRow(documentObject, {
-            description: "Include canonical stub documents (block count is 0) by default.",
-            id: "settings-graph-show-stubs",
-            title: "Show stubs by default",
-        });
-        const arrowsRow = buildCheckboxRow(documentObject, {
-            description: "Draw directional arrowheads on link edges by default.",
-            id: "settings-graph-show-arrows",
-            title: "Show directional arrows by default",
-        });
-        const labelsRow = buildCheckboxRow(documentObject, {
-            description: "Display decluttered node title labels on the graph canvas by default.",
-            id: "settings-graph-show-labels",
-            title: "Show node labels by default",
-        });
-        const footerRow = buildFooterRow(documentObject);
-
-        root.append(
-            scopeHeader,
-            modeRow.row,
-            layoutRow.row,
-            hopsRow.row,
-            colorByRow.row,
-            maxNodesRow.row,
-            repulsionRow.row,
-            linkDistanceRow.row,
-            centerGravityRow.row,
-            nodeScaleRow.row,
-            labelZoomRow.row,
-            edgeOpacityRow.row,
-            orphansRow.row,
-            stubsRow.row,
-            arrowsRow.row,
-            labelsRow.row,
-            footerRow.row
-        );
-        container.replaceChildren(root);
-
-        const mountedElements = {
-            centerGravityInput: centerGravityRow.input,
-            colorBySelect: colorByRow.select,
-            edgeOpacityInput: edgeOpacityRow.input,
-            hopsSelect: hopsRow.select,
-            labelZoomInput: labelZoomRow.input,
-            layoutSelect: layoutRow.select,
-            linkDistanceInput: linkDistanceRow.input,
-            maxNodesInput: maxNodesRow.input,
-            modeSelect: modeRow.select,
-            nodeScaleInput: nodeScaleRow.input,
-            openButton: footerRow.openButton,
-            repulsionInput: repulsionRow.input,
-            showArrowsCheckbox: arrowsRow.checkbox,
-            showLabelsCheckbox: labelsRow.checkbox,
-            showOrphansCheckbox: orphansRow.checkbox,
-            showStubsCheckbox: stubsRow.checkbox,
-        };
-        activeElements = mountedElements;
-
-        scope.on(mountedElements.modeSelect, "change", () => {
-            void options.onUpdatePreference(
-                "default_mode",
-                mountedElements.modeSelect.value,
-                "Updated default graph mode."
-            );
-        });
-        scope.on(mountedElements.layoutSelect, "change", () => {
-            void options.onUpdatePreference(
-                "default_layout_mode",
-                mountedElements.layoutSelect.value,
-                "Updated default graph layout mode."
-            );
-        });
-        scope.on(mountedElements.hopsSelect, "change", () => {
-            void options.onUpdatePreference(
-                "default_local_hops",
-                Number(mountedElements.hopsSelect.value),
-                "Updated default local hop depth."
-            );
-        });
-        scope.on(mountedElements.colorBySelect, "change", () => {
-            void options.onUpdatePreference(
-                "color_by",
-                mountedElements.colorBySelect.value,
-                "Updated default graph color grouping."
-            );
-        });
-        bindIntegerInputPreference(scope, mountedElements.maxNodesInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).maxNodes,
+            id: "settings-graph-max-nodes",
             key: "max_nodes",
             max: MAX_MAX_NODES,
             message: "Updated default max nodes.",
             min: MIN_MAX_NODES,
             onUpdatePreference: options.onUpdatePreference,
+            step: 100,
+            title: "Default max nodes",
         });
-        bindIntegerInputPreference(scope, mountedElements.repulsionInput, {
+        const repulsionField = buildNumberField(documentObject, ui, scope.signal, {
+            description: "Default node repulsion force percentage (25 to 250).",
             fallback: () => normalizeGraphPreferences(options.getPreferences()).repulsionPct,
+            id: "settings-graph-repulsion-pct",
             key: "repulsion_pct",
             max: MAX_REPULSION_PCT,
             message: "Updated default graph repulsion.",
             min: MIN_REPULSION_PCT,
             onUpdatePreference: options.onUpdatePreference,
+            step: 5,
+            title: "Default repulsion (%)",
         });
-        bindIntegerInputPreference(scope, mountedElements.linkDistanceInput, {
+        const linkDistanceField = buildNumberField(documentObject, ui, scope.signal, {
+            description: "Default target edge spacing in world units (30 to 160).",
             fallback: () => normalizeGraphPreferences(options.getPreferences()).linkDistance,
+            id: "settings-graph-link-distance",
             key: "link_distance",
             max: MAX_LINK_DISTANCE,
             message: "Updated default link distance.",
             min: MIN_LINK_DISTANCE,
             onUpdatePreference: options.onUpdatePreference,
+            step: 2,
+            title: "Default link distance",
         });
-        bindIntegerInputPreference(scope, mountedElements.centerGravityInput, {
+        const centerGravityField = buildNumberField(documentObject, ui, scope.signal, {
+            description: "Default centering force percentage pulling components inward (10 to 250).",
             fallback: () => normalizeGraphPreferences(options.getPreferences()).centerGravityPct,
+            id: "settings-graph-center-gravity-pct",
             key: "center_gravity_pct",
             max: MAX_CENTER_GRAVITY_PCT,
             message: "Updated default center gravity.",
             min: MIN_CENTER_GRAVITY_PCT,
             onUpdatePreference: options.onUpdatePreference,
+            step: 5,
+            title: "Default center gravity (%)",
         });
-        bindIntegerInputPreference(scope, mountedElements.nodeScaleInput, {
+        const nodeScaleField = buildNumberField(documentObject, ui, scope.signal, {
+            description: "Default node circle size multiplier percentage (60 to 160).",
             fallback: () => normalizeGraphPreferences(options.getPreferences()).nodeScalePct,
+            id: "settings-graph-node-scale-pct",
             key: "node_scale_pct",
             max: MAX_NODE_SCALE_PCT,
             message: "Updated default node scale.",
             min: MIN_NODE_SCALE_PCT,
             onUpdatePreference: options.onUpdatePreference,
+            step: 5,
+            title: "Default node scale (%)",
         });
-        bindIntegerInputPreference(scope, mountedElements.labelZoomInput, {
+        const labelZoomField = buildNumberField(documentObject, ui, scope.signal, {
+            description:
+                "Default zoom percentage where non-hub node labels begin to appear (20 to 150).",
             fallback: () => normalizeGraphPreferences(options.getPreferences()).labelZoomPct,
+            id: "settings-graph-label-zoom-pct",
             key: "label_zoom_pct",
             max: MAX_LABEL_ZOOM_PCT,
             message: "Updated default label fade zoom.",
             min: MIN_LABEL_ZOOM_PCT,
             onUpdatePreference: options.onUpdatePreference,
+            step: 5,
+            title: "Default label fade zoom (%)",
         });
-        bindIntegerInputPreference(scope, mountedElements.edgeOpacityInput, {
+        const edgeOpacityField = buildNumberField(documentObject, ui, scope.signal, {
+            description: "Default opacity percentage for normal graph edges (15 to 100).",
             fallback: () => normalizeGraphPreferences(options.getPreferences()).edgeOpacityPct,
+            id: "settings-graph-edge-opacity-pct",
             key: "edge_opacity_pct",
             max: MAX_EDGE_OPACITY_PCT,
             message: "Updated default edge opacity.",
             min: MIN_EDGE_OPACITY_PCT,
             onUpdatePreference: options.onUpdatePreference,
+            step: 5,
+            title: "Default edge opacity (%)",
         });
-        scope.on(mountedElements.showOrphansCheckbox, "change", () => {
-            void options.onUpdatePreference(
-                "show_orphans",
-                mountedElements.showOrphansCheckbox.checked,
-                "Updated default orphan visibility."
-            );
+
+        const physicsAndCanvasSection = buildSectionContainer(documentObject, ui, {
+            children: [
+                maxNodesField.root,
+                repulsionField.root,
+                linkDistanceField.root,
+                centerGravityField.root,
+                nodeScaleField.root,
+                labelZoomField.root,
+                edgeOpacityField.root,
+            ],
+            className: "app-graph-settings-section",
+            description: "Force-simulation bounds, node sizing, and canvas density defaults.",
+            title: "Physics and canvas",
         });
-        scope.on(mountedElements.showStubsCheckbox, "change", () => {
-            void options.onUpdatePreference(
-                "show_stubs",
-                mountedElements.showStubsCheckbox.checked,
-                "Updated default stub visibility."
-            );
+
+        const showOrphansToggle = buildToggleControl(documentObject, ui, scope.signal, {
+            description: "Include documents with zero resolved inter-document links by default.",
+            id: "settings-graph-show-orphans",
+            label: "Show orphans by default",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "show_orphans",
+                    checked,
+                    "Updated default orphan visibility."
+                );
+            },
         });
-        scope.on(mountedElements.showArrowsCheckbox, "change", () => {
-            void options.onUpdatePreference(
-                "show_arrows",
-                mountedElements.showArrowsCheckbox.checked,
-                "Updated default directional arrows setting."
-            );
+        const showStubsToggle = buildToggleControl(documentObject, ui, scope.signal, {
+            description: "Include canonical stub documents (block count is 0) by default.",
+            id: "settings-graph-show-stubs",
+            label: "Show stubs by default",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "show_stubs",
+                    checked,
+                    "Updated default stub visibility."
+                );
+            },
         });
-        scope.on(mountedElements.showLabelsCheckbox, "change", () => {
-            void options.onUpdatePreference(
-                "show_labels",
-                mountedElements.showLabelsCheckbox.checked,
-                "Updated default node labels setting."
-            );
+        const showArrowsToggle = buildToggleControl(documentObject, ui, scope.signal, {
+            description: "Draw directional arrowheads on link edges by default.",
+            id: "settings-graph-show-arrows",
+            label: "Show directional arrows by default",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "show_arrows",
+                    checked,
+                    "Updated default directional arrows setting."
+                );
+            },
         });
-        scope.on(mountedElements.openButton, "click", () => {
-            options.onOpenGraph();
+        const showLabelsToggle = buildToggleControl(documentObject, ui, scope.signal, {
+            description: "Display decluttered node title labels on the graph canvas by default.",
+            id: "settings-graph-show-labels",
+            label: "Show node labels by default",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "show_labels",
+                    checked,
+                    "Updated default node labels setting."
+                );
+            },
         });
+
+        const openButton = buildActionButton(documentObject, ui, scope.signal, {
+            label: "Open Graph",
+            onClick: () => options.onOpenGraph(),
+            size: "xs",
+        });
+
+        const visibilitySection = buildSectionContainer(documentObject, ui, {
+            actions: openButton,
+            children: [
+                showOrphansToggle.root,
+                showStubsToggle.root,
+                showArrowsToggle.root,
+                showLabelsToggle.root,
+            ],
+            className: "app-graph-settings-section",
+            description: "Default graph node and edge visibility flags for new windows.",
+            title: "Visibility",
+        });
+
+        root.append(
+            modeAndLayoutSection.root,
+            physicsAndCanvasSection.root,
+            visibilitySection.root
+        );
+        container.replaceChildren(root);
+
+        const mountedElements = {
+            centerGravityInput: centerGravityField.input,
+            colorBySelect: colorByField.select,
+            edgeOpacityInput: edgeOpacityField.input,
+            hopsSelect: hopsField.select,
+            labelZoomInput: labelZoomField.input,
+            layoutSelect: layoutField.select,
+            linkDistanceInput: linkDistanceField.input,
+            maxNodesInput: maxNodesField.input,
+            modeSelect: modeField.select,
+            nodeScaleInput: nodeScaleField.input,
+            repulsionInput: repulsionField.input,
+            showArrowsToggle,
+            showLabelsToggle,
+            showOrphansToggle,
+            showStubsToggle,
+        };
+        activeElements = mountedElements;
 
         syncTarget(mountedElements);
         return () => {
@@ -401,169 +409,212 @@ export function createGraphSettingsController(options) {
     return { mount, sync };
 }
 
-function bindIntegerInputPreference(scope, inputElement, spec) {
-    scope.on(inputElement, "change", () => {
-        const clamped = clampGraphInt(
-            inputElement.value,
-            spec.min,
-            spec.max,
-            spec.fallback()
-        );
-        inputElement.value = String(clamped);
-        void spec.onUpdatePreference(spec.key, clamped, spec.message);
-    });
+function buildActionButton(documentObject, ui, signal, spec) {
+    if (typeof ui?.components?.createButton === "function") {
+        return ui.components.createButton(documentObject, {
+            label: spec.label,
+            onClick: spec.onClick,
+            signal,
+            size: spec.size,
+        });
+    }
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = spec.size === "xs" ? "btn btn-xs" : "btn";
+    button.textContent = spec.label;
+    button.addEventListener("click", spec.onClick, signal ? { signal } : undefined);
+    return button;
 }
 
-/**
- * Builds one checkbox preference row inside `Settings -> Graph`.
- * @param {Document} documentObject DOM factory.
- * @param {{ description: string, id: string, title: string }} descriptor Row metadata.
- * @returns {{ checkbox: HTMLInputElement, row: HTMLDivElement }}
- */
-function buildCheckboxRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
+function buildBadgeControl(documentObject, ui, options) {
+    if (typeof ui?.components?.createBadge === "function") {
+        return ui.components.createBadge(documentObject, options);
+    }
+    const badge = documentObject.createElement("span");
+    badge.className = String(options.className ?? "settings-scope-badge");
+    for (const [key, value] of Object.entries(options.attrs ?? {})) {
+        if (typeof value === "string") {
+            badge.setAttribute(key, value);
+        }
+    }
+    badge.textContent = options.label;
+    return badge;
+}
+
+function buildNumberField(documentObject, ui, signal, descriptor) {
+    const handleChange = (rawValue, inputElement) => {
+        const clamped = clampGraphInt(
+            rawValue,
+            descriptor.min,
+            descriptor.max,
+            descriptor.fallback()
+        );
+        inputElement.value = String(clamped);
+        void descriptor.onUpdatePreference(descriptor.key, clamped, descriptor.message);
+    };
+
+    /** @type {HTMLInputElement} */
+    let input;
+    if (typeof ui?.components?.createInput === "function") {
+        input = ui.components.createInput(documentObject, {
+            ariaLabel: descriptor.title,
+            attrs: {
+                id: descriptor.id,
+                max: String(descriptor.max),
+                min: String(descriptor.min),
+                step: String(descriptor.step),
+            },
+            className: "app-graph-settings-number",
+            onChange: (value) => handleChange(value, input),
+            signal,
+            size: "sm",
+            type: "number",
+        });
+    } else {
+        input = documentObject.createElement("input");
+        input.type = "number";
+        input.id = descriptor.id;
+        input.className = "text-input app-graph-settings-number";
+        input.min = String(descriptor.min);
+        input.max = String(descriptor.max);
+        input.step = String(descriptor.step);
+        input.setAttribute("aria-label", descriptor.title);
+        input.addEventListener("change", () => handleChange(input.value, input), { signal });
+    }
+
+    const field = buildFieldWrapper(documentObject, ui, {
+        control: input,
+        hint: descriptor.description,
+        id: descriptor.id,
+        label: descriptor.title,
+    });
+    return { input, root: field.root };
+}
+
+function buildFieldWrapper(documentObject, ui, options) {
+    if (typeof ui?.components?.createField === "function") {
+        return ui.components.createField(documentObject, options);
+    }
+    const root = documentObject.createElement("div");
+    root.className = "settings-row";
+    const info = documentObject.createElement("div");
+    info.className = "settings-row-info";
+    const labelNode = documentObject.createElement("label");
+    labelNode.className = "settings-label";
+    labelNode.textContent = options.label;
+    if (options.id) {
+        labelNode.setAttribute("for", options.id);
+    }
+    info.appendChild(labelNode);
+    if (options.hint) {
+        const note = documentObject.createElement("p");
+        note.className = "muted-note";
+        note.textContent = options.hint;
+        info.appendChild(note);
+    }
+    root.append(info, options.control);
+    return { root };
+}
+
+function buildSectionContainer(documentObject, ui, options) {
+    if (typeof ui?.components?.createSection === "function") {
+        return ui.components.createSection(documentObject, options);
+    }
+    const root = documentObject.createElement("section");
+    root.className = String(options.className ?? "app-graph-settings-section");
+    if (options.title) {
+        const heading = documentObject.createElement("h3");
+        heading.textContent = options.title;
+        root.appendChild(heading);
+    }
+    if (options.actions) {
+        root.appendChild(options.actions);
+    }
+    for (const child of Array.isArray(options.children) ? options.children : []) {
+        root.appendChild(child);
+    }
+    return { root };
+}
+
+function buildSelectField(documentObject, ui, signal, descriptor) {
+    /** @type {HTMLSelectElement} */
+    let select;
+    if (typeof ui?.components?.createSelect === "function") {
+        select = ui.components.createSelect(documentObject, {
+            ariaLabel: descriptor.title,
+            attrs: { id: descriptor.id },
+            onChange: (value) => descriptor.onChange(value),
+            options: descriptor.options,
+            signal,
+            size: "sm",
+        });
+    } else {
+        select = documentObject.createElement("select");
+        select.id = descriptor.id;
+        select.className = "select-input";
+        select.setAttribute("aria-label", descriptor.title);
+        for (const optionItem of descriptor.options) {
+            const optionElement = documentObject.createElement("option");
+            optionElement.value = optionItem.value;
+            optionElement.textContent = optionItem.label;
+            select.appendChild(optionElement);
+        }
+        select.addEventListener("change", () => descriptor.onChange(select.value), { signal });
+    }
+
+    const field = buildFieldWrapper(documentObject, ui, {
+        control: select,
+        hint: descriptor.description,
+        id: descriptor.id,
+        label: descriptor.title,
+    });
+    return { root: field.root, select };
+}
+
+function buildToggleControl(documentObject, ui, signal, descriptor) {
+    if (typeof ui?.components?.createToggle === "function") {
+        const handle = ui.components.createToggle(documentObject, {
+            ariaLabel: descriptor.label,
+            description: descriptor.description,
+            label: descriptor.label,
+            onChange: descriptor.onChange,
+            signal,
+        });
+        handle.button.id = descriptor.id;
+        return handle;
+    }
+    const root = documentObject.createElement("div");
+    root.className = "settings-row";
     const checkbox = documentObject.createElement("input");
     checkbox.type = "checkbox";
     checkbox.id = descriptor.id;
-    checkbox.setAttribute("aria-label", descriptor.title);
-    row.appendChild(checkbox);
-    return { checkbox, row };
-}
-
-/**
- * Builds the launcher footer row inside `Settings -> Graph`.
- * @param {Document} documentObject DOM factory.
- * @returns {{ openButton: HTMLButtonElement, row: HTMLDivElement }}
- */
-function buildFooterRow(documentObject) {
-    const row = buildSettingsRowShell(
-        documentObject,
-        "Graph workspace",
-        "Open a new interactive Graph window for the active vault."
+    checkbox.setAttribute("aria-label", descriptor.label);
+    checkbox.addEventListener("change", () => descriptor.onChange(checkbox.checked), { signal });
+    root.appendChild(checkbox);
+    return /** @type {UiToggleHandle} */ (
+        /** @type {unknown} */ ({
+            button: checkbox,
+            isChecked: () => checkbox.checked,
+            root,
+            setChecked(next) {
+                checkbox.checked = Boolean(next);
+            },
+            setDisabled(next) {
+                checkbox.disabled = Boolean(next);
+            },
+        })
     );
-    const openButton = documentObject.createElement("button");
-    openButton.type = "button";
-    openButton.className = "btn btn-xs";
-    openButton.textContent = "Open Graph";
-    row.appendChild(openButton);
-    return { openButton, row };
-}
-
-function buildNumberRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
-    const input = documentObject.createElement("input");
-    input.type = "number";
-    input.id = descriptor.id;
-    input.className = "text-input app-graph-settings-number";
-    input.min = String(descriptor.min);
-    input.max = String(descriptor.max);
-    input.step = String(descriptor.step);
-    input.setAttribute("aria-label", descriptor.title);
-    row.appendChild(input);
-    return { input, row };
-}
-
-/**
- * Builds the top scope indicator header for `Settings -> Graph`.
- * @param {Document} documentObject DOM factory.
- * @returns {HTMLDivElement}
- */
-function buildScopeHeader(documentObject) {
-    const row = documentObject.createElement("div");
-    row.className = "settings-row";
-
-    const info = documentObject.createElement("div");
-    info.className = "settings-row-info";
-
-    const labelRow = documentObject.createElement("div");
-    labelRow.className = "settings-label-row";
-
-    const heading = documentObject.createElement("div");
-    heading.className = "settings-label";
-    heading.textContent = "Default graph settings";
-
-    const scopeBadge = documentObject.createElement("span");
-    scopeBadge.className = "settings-scope-badge";
-    scopeBadge.setAttribute("data-settings-scope-badge", "device");
-    scopeBadge.textContent = "This device";
-
-    labelRow.append(heading, scopeBadge);
-
-    const note = documentObject.createElement("p");
-    note.className = "muted-note";
-    note.textContent =
-        "Default mode, layout, physics, and display options apply to this device. Saved color-group presets sync with the active vault.";
-
-    info.append(labelRow, note);
-    row.appendChild(info);
-    return row;
-}
-
-/**
- * Builds one `<select>` preference row inside `Settings -> Graph`.
- * @param {Document} documentObject DOM factory.
- * @param {{ description: string, id: string, options: ReadonlyArray<readonly [string, string]>, title: string }} descriptor Row metadata.
- * @returns {{ row: HTMLDivElement, select: HTMLSelectElement }}
- */
-function buildSelectRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
-    const select = documentObject.createElement("select");
-    select.id = descriptor.id;
-    select.className = "select-input";
-    select.setAttribute("aria-label", descriptor.title);
-    for (const [value, label] of descriptor.options) {
-        const optionElement = documentObject.createElement("option");
-        optionElement.value = value;
-        optionElement.textContent = label;
-        select.appendChild(optionElement);
-    }
-    row.appendChild(select);
-    return { row, select };
-}
-
-/**
- * Builds the shared two-column settings row wrapper.
- * @param {Document} documentObject DOM factory.
- * @param {string} title Row heading.
- * @param {string} description Concise explanation text.
- * @returns {HTMLDivElement}
- */
-function buildSettingsRowShell(documentObject, title, description) {
-    const row = documentObject.createElement("div");
-    row.className = "settings-row";
-
-    const info = documentObject.createElement("div");
-    info.className = "settings-row-info";
-
-    const heading = documentObject.createElement("div");
-    heading.className = "settings-label";
-    heading.textContent = title;
-
-    const note = documentObject.createElement("p");
-    note.className = "muted-note";
-    note.textContent = description;
-
-    info.append(heading, note);
-    row.appendChild(info);
-    return row;
 }
 
 /**
  * Minimal fallback listener scope when a bare test caller omits `ui.dom.createDisposableScope`.
  */
 function createFallbackSettingsScope() {
-    /** @type {Array<() => void>} */
-    const cleanups = [];
+    const controller = new AbortController();
     return {
         dispose() {
-            for (const cleanup of [...cleanups].reverse()) {
-                cleanup();
-            }
-            cleanups.length = 0;
+            controller.abort();
         },
-        on(target, eventType, listener) {
-            target.addEventListener(eventType, listener);
-            cleanups.push(() => target.removeEventListener(eventType, listener));
-        },
+        signal: controller.signal,
     };
 }

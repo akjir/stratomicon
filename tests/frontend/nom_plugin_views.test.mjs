@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createPluginBridgeDiagnosticsCollector } from "../../frontend/plugin-host/bridge_diagnostics.js";
 import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import {
     disposeAllLazyPluginRuntimes,
@@ -1551,6 +1552,269 @@ test("mountNomPluginElement mounts cached Core Web Components synchronously and 
         documentObject.head.querySelector('[data-plugin-style="core-sync-fastpath"]'),
         null,
         "link with zero refs must be removed synchronously when retention scope exits"
+    );
+    disposeAllLazyPluginRuntimes();
+});
+
+test("nom_views and file_views guard read-only mutations, forward bridge diagnostics/isModalOpen, dispose media Blob URLs, and log Core errors", async (t) => {
+    const documentObject = createMockDocument();
+    const loggedErrors = [];
+    const baseTransport = {
+        kind: "tauri",
+        async pluginLogEvent(pluginId, level, event, fields, message) {
+            loggedErrors.push({ event, fields, level, message, pluginId });
+            return { recorded: true };
+        },
+        async pluginReadVaultFileBase64() {
+            return {
+                bytesBase64: "iVBORw0KGgo=",
+                mimeType: "image/png",
+                sizeBytes: 8,
+            };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+
+    // 1. Core nom_views import failure logs structured error via createPluginLogApi.
+    const coreMatch = {
+        handler: { appliesTo: ["*"], directive: "demo::broken", priority: 100, tagName: "demo-broken-block" },
+        matchedWildcard: true,
+        plugin: makePlugin("app-core-broken", { origin: "core", ui: { entry: "ui/broken.js", styles: null } }),
+    };
+    const importFailResult = await mountNomPluginElement(
+        documentObject.createElement("div"),
+        coreMatch,
+        { block: { children: [], directive: "demo::broken", id: "b1" }, readOnly: false },
+        {
+            globalObject: { HTMLElement: MockElement, customElements: documentObject.customElements },
+            importModule: async () => {
+                throw new Error("Syntax failure in core module");
+            },
+            transport: /** @type {any} */ (baseTransport),
+        }
+    );
+    assert.equal(importFailResult, null);
+    assert.equal(
+        loggedErrors.some((entry) => entry.event === "nom_view.import_failed" && entry.level === "error"),
+        true,
+        "Core nom_views import failure must log nom_view.import_failed"
+    );
+
+    // 2. Core nom_views mount failure logs structured error and rethrows.
+    const mountFailMatch = {
+        handler: { appliesTo: ["*"], directive: "demo::throw", priority: 100, tagName: "demo-throw-block" },
+        matchedWildcard: true,
+        plugin: makePlugin("app-core-throw", { origin: "core", ui: { entry: "ui/throw.js", styles: null } }),
+    };
+    await assert.rejects(
+        () =>
+            mountNomPluginElement(
+                documentObject.createElement("div"),
+                mountFailMatch,
+                { block: { children: [], directive: "demo::throw", id: "b2" }, readOnly: false },
+                {
+                    globalObject: { HTMLElement: MockElement, customElements: documentObject.customElements },
+                    importModule: async () => ({
+                        registerNomComponents() {
+                            throw new Error("Custom element registration crashed");
+                        },
+                    }),
+                    transport: /** @type {any} */ (baseTransport),
+                }
+            ),
+        /Custom element registration crashed/
+    );
+    assert.equal(
+        loggedErrors.some((entry) => entry.event === "nom_view.mount_failed" && entry.level === "error"),
+        true,
+        "Core nom_views mount failure must log nom_view.mount_failed"
+    );
+
+    // 3. Core file_views passes { globalObject, signal } to createScopedPluginFilesApi so media Blob URLs
+    //    are revoked on dispose(), and logs Core mount/import errors.
+    const createdBlobUrls = [];
+    const revokedBlobUrls = [];
+    let blobSeq = 0;
+    const fileGlobal = {
+        Blob: class FakeBlob {
+            constructor(parts, options) {
+                this.parts = parts;
+                this.type = options?.type ?? "";
+            }
+        },
+        HTMLElement: MockElement,
+        URL: {
+            createObjectURL() {
+                blobSeq += 1;
+                const url = `blob:file-view-media-${blobSeq}`;
+                createdBlobUrls.push(url);
+                return url;
+            },
+            revokeObjectURL(url) {
+                revokedBlobUrls.push(url);
+            },
+        },
+        atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+        customElements: documentObject.customElements,
+    };
+    let capturedFilesApi = null;
+    if (!documentObject.customElements.get("core-media-blob-viewer")) {
+        class CoreMediaBlobViewer extends MockElement {
+            setPluginContext(ctx) {
+                capturedFilesApi = ctx.files;
+            }
+        }
+        documentObject.customElements.define("core-media-blob-viewer", CoreMediaBlobViewer);
+    }
+    const fileHandle = await mountPluginHostView(
+        documentObject.createElement("div"),
+        /** @type {any} */ ({
+            fileName: "sample.png",
+            handler: { extensions: [".png"], mimeTypes: ["image/png"], mode: "view", priority: 100 },
+            hasWasm: false,
+            kind: "plugin_handled",
+            pluginId: "app-core-media-blob",
+            relativePath: "assets/sample.png",
+            sizeBytes: 8,
+            uiEntry: "ui/viewer.js",
+            uiTagName: "core-media-blob-viewer",
+            wasmEnabled: false,
+        }),
+        {
+            globalObject: /** @type {any} */ (fileGlobal),
+            importModule: async () => ({}),
+            plugin: makePlugin("app-core-media-blob", {
+                origin: "core",
+                permissions: ["file:read"],
+                ui: { entry: "ui/viewer.js", styles: null },
+            }),
+            transport: /** @type {any} */ (baseTransport),
+        }
+    );
+    assert.equal(capturedFilesApi !== null, true);
+    const mediaPool = capturedFilesApi.createMediaUrlPool();
+    const resolvedMedia = await mediaPool.acquire({
+        kind: "vault",
+        relativePath: "assets/sample.png",
+    });
+    assert.equal(typeof resolvedMedia?.url, "string");
+    assert.equal(createdBlobUrls.length, 1);
+    fileHandle.dispose();
+    assert.deepEqual(
+        revokedBlobUrls,
+        createdBlobUrls,
+        "disposing file_views mount must abort files signal and revoke media Blob URLs"
+    );
+
+    const fileFailHandle = await mountPluginHostView(
+        documentObject.createElement("div"),
+        /** @type {any} */ ({
+            fileName: "bad.png",
+            handler: { extensions: [".png"], mimeTypes: ["image/png"], mode: "view", priority: 100 },
+            hasWasm: false,
+            kind: "plugin_handled",
+            pluginId: "app-core-file-fail",
+            relativePath: "assets/bad.png",
+            sizeBytes: 8,
+            uiEntry: "ui/bad.js",
+            uiTagName: "core-media-blob-viewer",
+            wasmEnabled: false,
+        }),
+        {
+            globalObject: /** @type {any} */ (fileGlobal),
+            importModule: async () => {
+                throw new Error("Core file viewer import failed");
+            },
+            plugin: makePlugin("app-core-file-fail", {
+                origin: "core",
+                permissions: ["file:read"],
+                ui: { entry: "ui/bad.js", styles: null },
+            }),
+            transport: /** @type {any} */ (baseTransport),
+        }
+    );
+    fileFailHandle.dispose();
+    assert.equal(
+        loggedErrors.some((entry) => entry.event === "file_view.mount_failed" && entry.level === "error"),
+        true,
+        "Core file_views import/mount failure must log file_view.mount_failed"
+    );
+
+    // 4. External sandboxed nom_entity rejects onMutateFile in readOnly mode with permission_denied
+    //    and reports denials through forwarded onBridgeDiagnostic + respects forwarded isModalOpen.
+    let capturedExternalNom = null;
+    let fileMutateCalls = 0;
+    const bridgeDiagnostics = createPluginBridgeDiagnosticsCollector();
+    const harness = createSandboxTestHarness({
+        resolveModule() {
+            return {
+                registerNomComponents(win) {
+                    if (!win.customElements.get("ext-ro-entity")) {
+                        class ExtRoEntity extends win.HTMLElement {
+                            setPluginContext(ctx) {
+                                capturedExternalNom = ctx.nom;
+                            }
+                        }
+                        win.customElements.define("ext-ro-entity", ExtRoEntity);
+                    }
+                },
+            };
+        },
+        testContext: t,
+    });
+    const extEntityMatch = {
+        handler: { directive: "ext-ro::board", priority: 100, tagName: "ext-ro-entity" },
+        plugin: makePlugin("ext-ro", {
+            origin: "external",
+            permissions: [],
+            ui: { entry: "ui/ext-ro.js", styles: null },
+        }),
+    };
+    const extContainer = documentObject.createElement("div");
+    documentObject.body.appendChild(extContainer);
+    const extHandle = await mountNomPluginElement(
+        extContainer,
+        extEntityMatch,
+        /** @type {any} */ ({
+            file: { deleted: [], entity: { blocks: [], directive: "ext-ro::board", fields: [], id: "1bOaRdRo01" }, nomVersion: "1.0.0" },
+            onMutateFile: () => {
+                fileMutateCalls += 1;
+                return true;
+            },
+            readOnly: true,
+        }),
+        {
+            fetchAssetText: async () => "export function registerNomComponents() {}",
+            globalObject: harness.globalObject,
+            isModalOpen: () => true,
+            onBridgeDiagnostic: bridgeDiagnostics,
+            onIframeMounted: harness.onSandboxIframeMounted,
+            transport: /** @type {any} */ (baseTransport),
+        }
+    );
+    assert.ok(extHandle);
+    t.after(() => extHandle.dispose());
+    await settleSandboxMessages();
+    assert.ok(capturedExternalNom);
+
+    await assert.rejects(
+        () =>
+            capturedExternalNom.onMutateFile({
+                deleted: [],
+                entity: { blocks: [], directive: "ext-ro::board", fields: [], id: "1bOaRdRo01" },
+                nomVersion: "1.0.0",
+            }),
+        (error) => error?.code === "permission_denied",
+        "nom.mutateFile must reject with permission_denied when readOnly is true"
+    );
+    assert.equal(fileMutateCalls, 0);
+    const diagSnap = bridgeDiagnostics.getSnapshot();
+    assert.equal(
+        diagSnap.entries.some((entry) => entry.method === "nom.mutateFile" && entry.status === "denied"),
+        true,
+        "nom_views must forward onBridgeDiagnostic into external sandbox dispatcher"
     );
     disposeAllLazyPluginRuntimes();
 });

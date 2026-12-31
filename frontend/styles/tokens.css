@@ -49,7 +49,7 @@ html[data-theme="light"] {
     --on-accent: #ffffff;
     --success: #157347;
     --success-soft: rgba(21, 115, 71, 0.11);
-    --danger: #c63939;
+    --danger: #b42c2c;
     --danger-soft: rgba(198, 57, 57, 0.11);
     --on-danger: #ffffff;
     --warn: #8f5808;
@@ -84,65 +84,19 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    html:not([data-motion="no-preference"]) .tile-os-ctrl-btn,
-    html:not([data-motion="no-preference"]) .tile-ws-pill,
-    html:not([data-motion="no-preference"]) .tile-ws-add-btn,
-    html:not([data-motion="no-preference"]) .tile-topbar-icon-btn,
-    html:not([data-motion="no-preference"]) .tile-mobile-cycle-btn,
-    html:not([data-motion="no-preference"]) .tile-connection-pill,
-    html:not([data-motion="no-preference"]) .tile-ribbon-btn,
-    html:not([data-motion="no-preference"]) .tile-window,
-    html:not([data-motion="no-preference"]) .tile-window-header,
-    html:not([data-motion="no-preference"]) .tile-window[data-header-mode="hover-reveal"] .tile-window-header,
-    html:not([data-motion="no-preference"]) .tile-win-btn,
-    html:not([data-motion="no-preference"]) .tile-drawer-tab,
-    html:not([data-motion="no-preference"]) .tile-split-gutter::after,
-    html:not([data-motion="no-preference"]) .tile-drawer-resize-handle::after,
-    html:not([data-motion="no-preference"]) .tile-drop-preview,
-    html:not([data-motion="no-preference"]) .tile-empty-card,
-    html:not([data-motion="no-preference"]) .icon-btn,
-    html:not([data-motion="no-preference"]) .btn,
-    html:not([data-motion="no-preference"]) .context-menu-item,
-    html:not([data-motion="no-preference"]) .radial-menu-wedge,
-    html:not([data-motion="no-preference"]) .radial-menu-center,
-    html:not([data-motion="no-preference"]) .radial-menu-node,
-    html:not([data-motion="no-preference"]) .vault-switcher-item,
-    html:not([data-motion="no-preference"]) .vault-list-row,
-    html:not([data-motion="no-preference"]) .toggle-switch,
-    html:not([data-motion="no-preference"]) .toggle-switch-thumb,
-    html:not([data-motion="no-preference"]) .vault-exclusions-chevron,
-    html:not([data-motion="no-preference"]) .plugin-row-card {
-        transition: none;
+    html:not([data-motion="no-preference"]) *,
+    html:not([data-motion="no-preference"]) *::before,
+    html:not([data-motion="no-preference"]) *::after {
+        transition: none !important;
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
     }
 }
 
-html[data-motion="reduce"] .tile-os-ctrl-btn,
-html[data-motion="reduce"] .tile-ws-pill,
-html[data-motion="reduce"] .tile-ws-add-btn,
-html[data-motion="reduce"] .tile-topbar-icon-btn,
-html[data-motion="reduce"] .tile-mobile-cycle-btn,
-html[data-motion="reduce"] .tile-connection-pill,
-html[data-motion="reduce"] .tile-ribbon-btn,
-html[data-motion="reduce"] .tile-window,
-html[data-motion="reduce"] .tile-window-header,
-html[data-motion="reduce"] .tile-window[data-header-mode="hover-reveal"] .tile-window-header,
-html[data-motion="reduce"] .tile-win-btn,
-html[data-motion="reduce"] .tile-drawer-tab,
-html[data-motion="reduce"] .tile-split-gutter::after,
-html[data-motion="reduce"] .tile-drawer-resize-handle::after,
-html[data-motion="reduce"] .tile-drop-preview,
-html[data-motion="reduce"] .tile-empty-card,
-html[data-motion="reduce"] .icon-btn,
-html[data-motion="reduce"] .btn,
-html[data-motion="reduce"] .context-menu-item,
-html[data-motion="reduce"] .radial-menu-wedge,
-html[data-motion="reduce"] .radial-menu-center,
-html[data-motion="reduce"] .radial-menu-node,
-html[data-motion="reduce"] .vault-switcher-item,
-html[data-motion="reduce"] .vault-list-row,
-html[data-motion="reduce"] .toggle-switch,
-html[data-motion="reduce"] .toggle-switch-thumb,
-html[data-motion="reduce"] .vault-exclusions-chevron,
-html[data-motion="reduce"] .plugin-row-card {
-    transition: none;
+html[data-motion="reduce"] *,
+html[data-motion="reduce"] *::before,
+html[data-motion="reduce"] *::after {
+    transition: none !important;
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
 }

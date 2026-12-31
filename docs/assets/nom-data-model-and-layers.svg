@@ -93,7 +93,7 @@
 
   <!-- Plugin Block -->
   <rect x="40" y="422" width="548" height="72" rx="5" class="band-purple" />
-  <text x="64" y="442" class="mono-purple">app-images::image b7iMg1 2026-12-06T12:00:00Z {</text>
+  <text x="64" y="442" class="mono-purple">app-media::image b7iMg1 2026-12-06T12:00:00Z {</text>
   <text x="80" y="458" class="mono-muted">src "media/diagram.png"  |  alt "Overview"</text>
   <text x="64" y="474" class="mono-purple">}</text>
   <text x="364" y="442" class="label-md">Opt Core / Ext (&lt;id&gt;::&lt;noun&gt;)</text>

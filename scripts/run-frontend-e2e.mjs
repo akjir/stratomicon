@@ -40,6 +40,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateRawSync } from "node:zlib";
 
+const CDP_POLL_INTERVAL_MS = 15;
 const CHROMIUM_CANDIDATES = [
     process.env.STRATOMICON_CHROMIUM_BIN,
     ...(process.platform === "win32"
@@ -58,6 +59,8 @@ const DEFAULT_HTTP_FETCH_TIMEOUT_MS = 2_000;
 const DEFAULT_STEP_TIMEOUT_MS = 15_000;
 const DIAGNOSTIC_TIMEOUT_MS = 2_000;
 const FORCE_EXIT_GRACE_MS = 5_000;
+const FRAME_POLL_INTERVAL_MS = 20;
+const HTTP_POLL_INTERVAL_MS = 20;
 const PROCESS_KILL_TIMEOUT_MS = 1_000;
 const PROCESS_STOP_TIMEOUT_MS = 3_000;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -352,7 +355,7 @@ class CdpClient {
             if (lastValue) {
                 return lastValue;
             }
-            await delayMs(60);
+            await delayMs(CDP_POLL_INTERVAL_MS);
         }
         throw new Error(`Timed out waiting for ${description} (last=${JSON.stringify(lastValue)})`);
     }
@@ -580,12 +583,14 @@ async function main() {
             cpSync(mermaidNompPath, path.join(externalPluginsDir, path.basename(mermaidNompPath)));
         }
 
-        const serverPort = await allocateLoopbackPort();
-        const cdpPort = await allocateLoopbackPort();
+        const [serverPort, cdpPort] = await Promise.all([
+            allocateLoopbackPort(),
+            allocateLoopbackPort(),
+        ]);
         const baseUrl = `http://127.0.0.1:${serverPort}`;
 
         if (runAbortController.signal.aborted) {
-            throw new Error("E2E run aborted before starting stratomicon-server.");
+            throw new Error("E2E run aborted before starting stratomicon-server and Chromium.");
         }
         serverProcess = spawn(
             SERVER_BINARY,
@@ -611,33 +616,6 @@ async function main() {
         });
         serverProcess.stderr?.on("data", (chunk) => serverStderr.push(String(chunk)));
 
-        await waitForHttpOk(`${baseUrl}/health`, {
-            childProcess: serverProcess,
-            label: "stratomicon-server",
-            signal: runAbortController.signal,
-            spawnError: () => serverSpawnError,
-        });
-        logLine(`[e2e] stratomicon-server ready at ${baseUrl}`);
-
-        // Enable external plugins before opening the page so mock-external and task-tracker activate.
-        const enableResponse = await fetch(`${baseUrl}/api/plugins/external-allowed`, {
-            body: JSON.stringify({ allowed: true }),
-            headers: { "content-type": "application/json" },
-            method: "POST",
-            signal: AbortSignal.any([
-                runAbortController.signal,
-                AbortSignal.timeout(DEFAULT_COMMAND_TIMEOUT_MS),
-            ]),
-        });
-        assert.equal(
-            enableResponse.ok,
-            true,
-            `enabling allow_external via API must succeed (status=${enableResponse.status}, body=${await enableResponse.text()})`
-        );
-
-        if (runAbortController.signal.aborted) {
-            throw new Error("E2E run aborted before starting Chromium.");
-        }
         chromeProcess = spawn(
             chromiumBinary,
             [
@@ -658,11 +636,50 @@ async function main() {
         });
         chromeProcess.stderr?.on("data", (chunk) => chromeStderr.push(String(chunk)));
 
-        const pageTarget = await waitForCdpPageTarget(`http://127.0.0.1:${cdpPort}/json/list`, {
-            childProcess: chromeProcess,
-            signal: runAbortController.signal,
-            spawnError: () => chromeSpawnError,
-        });
+        const startupAbortController = new AbortController();
+        const startupSignal = AbortSignal.any([
+            runAbortController.signal,
+            startupAbortController.signal,
+        ]);
+        /** @type {{ type: string, webSocketDebuggerUrl: string }} */
+        let pageTarget;
+        try {
+            [, pageTarget] = await Promise.all([
+                (async () => {
+                    await waitForHttpOk(`${baseUrl}/health`, {
+                        childProcess: serverProcess,
+                        label: "stratomicon-server",
+                        signal: startupSignal,
+                        spawnError: () => serverSpawnError,
+                    });
+                    logLine(`[e2e] stratomicon-server ready at ${baseUrl}`);
+
+                    // Enable external plugins before opening the page so mock-external and task-tracker activate.
+                    const enableResponse = await fetch(`${baseUrl}/api/plugins/external-allowed`, {
+                        body: JSON.stringify({ allowed: true }),
+                        headers: { "content-type": "application/json" },
+                        method: "POST",
+                        signal: AbortSignal.any([
+                            startupSignal,
+                            AbortSignal.timeout(DEFAULT_COMMAND_TIMEOUT_MS),
+                        ]),
+                    });
+                    assert.equal(
+                        enableResponse.ok,
+                        true,
+                        `enabling allow_external via API must succeed (status=${enableResponse.status}, body=${await enableResponse.text()})`
+                    );
+                })(),
+                waitForCdpPageTarget(`http://127.0.0.1:${cdpPort}/json/list`, {
+                    childProcess: chromeProcess,
+                    signal: startupSignal,
+                    spawnError: () => chromeSpawnError,
+                }),
+            ]);
+        } catch (error) {
+            startupAbortController.abort(error);
+            throw error;
+        }
 
         cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
         await cdp.connect();
@@ -677,20 +694,6 @@ async function main() {
                 activeFrameSessions.delete(params.sessionId);
             }
         });
-        await cdp.send("Page.enable");
-        await cdp.send("Runtime.enable");
-        await cdp.send("Target.setAutoAttach", {
-            autoAttach: true,
-            flatten: true,
-            waitForDebuggerOnStart: false,
-        });
-        await cdp.send("Emulation.setDeviceMetricsOverride", {
-            deviceScaleFactor: 1,
-            height: 820,
-            mobile: false,
-            width: 1280,
-        });
-
         cdp.on("Runtime.exceptionThrown", (params) => {
             const detail =
                 params?.exceptionDetails?.exception?.description ??
@@ -706,6 +709,21 @@ async function main() {
                 consoleErrors.push(text);
             }
         });
+        await Promise.all([
+            cdp.send("Page.enable"),
+            cdp.send("Runtime.enable"),
+            cdp.send("Target.setAutoAttach", {
+                autoAttach: true,
+                flatten: true,
+                waitForDebuggerOnStart: false,
+            }),
+            cdp.send("Emulation.setDeviceMetricsOverride", {
+                deviceScaleFactor: 1,
+                height: 820,
+                mobile: false,
+                width: 1280,
+            }),
+        ]);
 
         // 1. Real page load and bootstrap verification.
         await cdp.send("Page.navigate", { url: `${baseUrl}/` });
@@ -1138,7 +1156,7 @@ async function main() {
                     // Retry if atomic rename is momentarily in progress.
                 }
             }
-            await delayMs(50, runAbortController.signal);
+            await delayMs(HTTP_POLL_INTERVAL_MS, runAbortController.signal);
         }
         assert.equal(
             existsSync(sharedConfigPath),
@@ -1179,7 +1197,7 @@ async function main() {
                     // Retry if atomic rename is momentarily in progress.
                 }
             }
-            await delayMs(50, runAbortController.signal);
+            await delayMs(HTTP_POLL_INTERVAL_MS, runAbortController.signal);
         }
         assert.equal(
             existsSync(settingsPath),
@@ -1380,7 +1398,7 @@ async function waitForMatchingFrameSession(
                 // Session may have detached or belong to another frame.
             }
         }
-        await delayMs(80);
+        await delayMs(FRAME_POLL_INTERVAL_MS);
     }
     throw new Error(`Timed out waiting for frame session: ${description}`);
 }
@@ -1651,8 +1669,13 @@ function seedMultiModuleBlockE2ePlugin(externalPluginsDir) {
             "                area.value = readBody(block);",
             '                area.addEventListener("input", () => {',
             "                    writeBody(block, area.value);",
-            "                    nom.onInputBlock?.(block);",
-            "                    nom.onDirtyChange?.();",
+            "                    const nextValue = area.value;",
+            "                    void Promise.all([",
+            "                        Promise.resolve(nom.onInputBlock?.(block)),",
+            "                        Promise.resolve(nom.onDirtyChange?.()),",
+            "                    ]).then(() => {",
+            "                        if (area.value === nextValue) { area.dataset.syncedValue = nextValue; }",
+            "                    });",
             "                });",
             "                wrap.appendChild(area);",
             "                this.replaceChildren(wrap);",
@@ -1755,7 +1778,12 @@ async function runExternalMultiModuleNomBlockCheck(deps) {
             return true;
         })()`
     );
-    await delayMs(120);
+    await waitForMatchingFrameSession(
+        cdp,
+        new Set([editFrame.sessionId]),
+        `document.querySelector("multi-block-e2e-view .mm-card-textarea")?.dataset?.syncedValue === "MultiModuleLiveValue"`,
+        "multi-block-e2e input RPC sync before clicking Done"
+    );
 
     // Click Done on the enclosing editing block card in the host DOM.
     await cdp.evaluate(`(() => {
@@ -2015,17 +2043,24 @@ async function runGalleryGridScalingCheck(cdp) {
         "app-gallery window mount with .app-gallery-layout"
     );
 
-    // Maximize Gallery first and wait for mount's initial async listVaultFiles() refresh to settle
-    // so it cannot overwrite the synthetic 48-card stress grid mid-measurement.
-    await cdp.evaluate(`(async () => {
+    // Maximize Gallery first and wait for mount's initial async vault refresh to render into DOM
+    // (updateRevision >= 2: 1 for synchronous mount + 1 for post-refresh updateItems) so it cannot
+    // overwrite the synthetic 48-card stress grid mid-measurement.
+    await cdp.evaluate(`(() => {
         document.querySelector('.tile-window[data-plugin-id="app-gallery"] .tile-window-max-btn')?.click();
-        await fetch('/api/files').then((response) => response.text()).catch(() => {});
-        await new Promise((resolve) => setTimeout(resolve, 120));
     })()`);
     await cdp.waitFor(
-        `document.getElementById("app-shell")?.dataset?.effectiveMode === "maximized-user"`,
-        "maximized Gallery tile for wide layout check"
+        `(() => {
+            if (document.getElementById("app-shell")?.dataset?.effectiveMode !== "maximized-user") {
+                return false;
+            }
+            const root = document.querySelector('.tile-window[data-plugin-id="app-gallery"] .app-gallery-root');
+            const revision = Number(root?.dataset?.updateRevision ?? 0);
+            return Number.isFinite(revision) && revision >= 2;
+        })()`,
+        "maximized Gallery tile and initial vault refresh settlement"
     );
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => resolve(true)))`);
 
     // Populate a 48-card grid using the exact DOM structure from gallery_view.js (without remote src
     // so minimal CI environments lacking OS thumbnailers stay at zero console errors).
@@ -2035,7 +2070,9 @@ async function runGalleryGridScalingCheck(cdp) {
         if (!layout) {
             return false;
         }
-        layout.querySelector('.app-gallery-empty-state')?.remove();
+        for (const emptyEl of layout.querySelectorAll('.app-gallery-empty-state, .skit-empty-state')) {
+            emptyEl.remove();
+        }
         layout.querySelector('.app-gallery-scroll')?.remove();
         const scroll = document.createElement('div');
         scroll.className = 'app-gallery-scroll';
@@ -2327,7 +2364,7 @@ async function waitForCdpPageTarget(url, options = {}) {
             }
             // Wait for Chromium DevTools page target startup.
         }
-        await delayMs(100, signal);
+        await delayMs(HTTP_POLL_INTERVAL_MS, signal);
     }
     throw new Error(
         `Timed out waiting for a Chromium CDP page target at ${url} (lastTargetsCount=${lastTargetsCount})`
@@ -2382,7 +2419,7 @@ async function waitForHttpOk(url, options = {}) {
             }
             // Wait for service startup.
         }
-        await delayMs(100, signal);
+        await delayMs(HTTP_POLL_INTERVAL_MS, signal);
     }
     throw new Error(`Timed out waiting for ${url}`);
 }

@@ -35,6 +35,7 @@ use self::cache_and_io::{
     persist_baseline_with_gc_warning, persist_cycle_conflicts, persist_partial_cycle_state,
     scan_local_vault_handles,
 };
+use self::rollback::record_rollback_detected_log;
 use self::shared_settings::{sync_shared_vault_settings_phase0, Phase0Context};
 use self::types::{index_local_entity_paths, SyncCycleRunner};
 
@@ -89,6 +90,16 @@ impl SyncEngine {
             observed_generation.unwrap_or(baseline_state.last_sync_generation);
         let generation_rollback_detected = observed_generation
             .is_some_and(|generation| generation < baseline_state.last_sync_generation);
+        if generation_rollback_detected {
+            record_rollback_detected_log(
+                core_access,
+                "sync_generation",
+                None,
+                None,
+                Some(baseline_state.last_sync_generation),
+                observed_generation,
+            )?;
+        }
 
         // Phase 0: Reconcile synced `<vault>/.stratomicon/config.nom` BEFORE Phase 1 vault sync so
         // freshly synced `core.excluded_paths` and `sync.tombstone_retention_days` take effect immediately.
@@ -234,6 +245,7 @@ impl SyncEngine {
         // Layer A (vault-wide sync_generation) + Layer B (per-file prior ETag ring) rollback check.
         let mut rollback_detected = generation_rollback_detected || phase0.rollback_detected;
         if !rollback_detected {
+            let mut prior_etag_trigger: Option<(String, Option<String>)> = None;
             for (path, entry) in &baseline_state.entries {
                 if path == SHARED_VAULT_CONFIG_REMOTE_PATH {
                     continue;
@@ -245,8 +257,30 @@ impl SyncEngine {
                 if let Some(meta) = remote_metas.get(remote_path) {
                     if entry.has_prior_etag(&meta.etag) {
                         rollback_detected = true;
+                        prior_etag_trigger =
+                            Some((remote_path.to_owned(), entry.entity_id.clone()));
                         break;
                     }
+                }
+            }
+            if let Some((trigger_path, trigger_entity_id)) = prior_etag_trigger {
+                if let Err(log_error) = record_rollback_detected_log(
+                    core_access,
+                    "prior_etag",
+                    Some(&trigger_path),
+                    trigger_entity_id.as_deref(),
+                    None,
+                    None,
+                ) {
+                    persist_partial_cycle_state(
+                        core_access,
+                        &log_error,
+                        phase0.baseline_dirty,
+                        &baseline_state,
+                        &initial_cleanly_synced,
+                        &initial_summary,
+                    );
+                    return Err(log_error);
                 }
             }
         }
@@ -424,9 +458,10 @@ mod tests {
     use stratomicon_library::nom_base::parse_nom_base_str;
     use stratomicon_library::{sha256_hex, NomUtcTimestamp, PathExclusionSet};
 
-    use crate::clock::SimulatedClock;
+    use crate::clock::{SimulatedClock, SyncClock};
     use crate::revision::Revision;
     use crate::runtime::RuntimeMode;
+    use crate::settings::{SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions};
     use crate::sync::handler::ExtraLocalFileWrite;
     use crate::sync::remote::{PutCondition, RemoteEtag};
     use crate::sync::simulated_remote::SimulatedRemote;
@@ -1040,6 +1075,211 @@ document 1234567890 2026-01-01T00:00:00Z {
                 "coexisting hard link on case-sensitive Unix must remain occupied"
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn enable_sync_warn_logging(core: &mut CoreApi) {
+        let logging_scope = SettingsScope::global("logging").expect("logging scope");
+        let opts = SettingsWriteOptions::new(SettingsBucket::Device);
+        let _ = core
+            .settings_set(&logging_scope, "enabled", SettingsValue::Bool(true), opts)
+            .expect("enable logging");
+        let _ = core
+            .settings_set(
+                &logging_scope,
+                "level",
+                SettingsValue::String("warn".to_owned()),
+                opts,
+            )
+            .expect("set warn log level");
+    }
+
+    #[test]
+    fn sync_engine_logs_rollback_layers_corrupt_nom_and_conflict_summary_without_raw_content() {
+        let sequence = ENGINE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-engine-warn-logs-{}-{sequence}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault_dir = root.join("vault");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(&app_dir).expect("create app dir");
+
+        let clock = Arc::new(SimulatedClock::new(utc("2026-06-10T10:00:00Z")));
+        let sync_clock: Arc<dyn SyncClock> = clock;
+        let mut core = CoreApi::with_clock(RuntimeMode::LocalVault, Arc::clone(&sync_clock));
+        let _ = core
+            .configure_settings_path(&app_dir.join("settings.json"))
+            .expect("configure settings");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        enable_sync_warn_logging(&mut core);
+
+        let remote = SimulatedRemote::new(Arc::clone(&sync_clock));
+        let engine = SyncEngine::new();
+        let private_body_sentinel = "SUPER_PRIVATE_BODY_DO_NOT_LOG_987654";
+
+        // 1. Sync a valid doc v1 -> capture backup snapshot -> sync v2 -> restore snapshot
+        //    to trigger Layer A (`sync_generation`) rollback + conflict summary.
+        let doc_v1 = format!(
+            "NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T10:00:00Z {{\n    text blk1 2026-06-10T10:00:00Z {{\n        body \"{private_body_sentinel} v1\"\n    }}\n}}\n"
+        );
+        fs::write(vault_dir.join("Note.nom"), doc_v1.as_bytes()).expect("write Note.nom v1");
+        let _ = engine.sync_once(&mut core, &remote).expect("sync v1");
+        let backup_snapshot = remote.capture_remote_snapshot().expect("capture backup");
+
+        let doc_v2 = format!(
+            "NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T10:05:00Z {{\n    text blk1 2026-06-10T10:05:00Z {{\n        body \"{private_body_sentinel} v2\"\n    }}\n}}\n"
+        );
+        fs::write(vault_dir.join("Note.nom"), doc_v2.as_bytes()).expect("write Note.nom v2");
+        let _ = engine.sync_once(&mut core, &remote).expect("sync v2");
+
+        // Corrupt remote .nom quarantine (`sync.remote.corrupt_nom`) + `sync.conflict.summary`.
+        let _ = core.clear_logs().expect("clear logs");
+        let corrupt_payload = format!("NOT VALID NOM {private_body_sentinel}");
+        let corrupt_etag = remote
+            .put_object(
+                "Corrupt.nom",
+                corrupt_payload.as_bytes(),
+                PutCondition::IfNoneMatch,
+            )
+            .expect("seed corrupt remote nom");
+        let corrupt_summary = engine.sync_once(&mut core, &remote).expect("sync corrupt");
+        assert_eq!(corrupt_summary.conflicts.len(), 1);
+        let corrupt_logs = core.get_log_snapshot();
+        assert!(
+            corrupt_logs.lines.iter().any(|line| {
+                line.text.contains("sync.remote.corrupt_nom")
+                    && line.text.contains("path=Corrupt.nom")
+            }),
+            "expected sync.remote.corrupt_nom warning: {:?}",
+            corrupt_logs.lines
+        );
+        assert!(
+            corrupt_logs.lines.iter().any(|line| {
+                line.text.contains("sync.conflict.summary")
+                    && line.text.contains("kind_corrupt_remote_file=1")
+                    && line.text.contains("cycle_count=1")
+            }),
+            "expected sync.conflict.summary breakdown: {:?}",
+            corrupt_logs.lines
+        );
+        assert!(
+            corrupt_logs
+                .lines
+                .iter()
+                .all(|line| !line.text.contains(private_body_sentinel)),
+            "logs must never expose raw .nom body content"
+        );
+        remote
+            .delete_object("Corrupt.nom", &corrupt_etag)
+            .expect("clean up corrupt remote object");
+        let _ = core
+            .clear_sync_conflict(&corrupt_summary.conflicts[0].conflict_id)
+            .expect("clear corrupt conflict");
+
+        // 2. Layer A (`sync_generation`) rollback via snapshot restore (after advancing generation).
+        let _ = core.clear_logs().expect("clear logs before layer A");
+        let mut baseline = core
+            .sync_store()
+            .expect("sync store")
+            .load_baseline_state()
+            .expect("load baseline");
+        baseline.last_sync_generation = 99;
+        core.sync_store()
+            .expect("sync store")
+            .save_baseline_state_without_gc(&baseline)
+            .expect("save inflated generation");
+        remote
+            .restore_remote_snapshot(&backup_snapshot)
+            .expect("restore backup");
+        let gen_summary = engine.sync_once(&mut core, &remote).expect("sync layer A");
+        assert_eq!(gen_summary.conflicts.len(), 1);
+        let gen_logs = core.get_log_snapshot();
+        assert!(
+            gen_logs.lines.iter().any(|line| {
+                line.text.contains("sync.rollback.detected")
+                    && line.text.contains("layer=sync_generation")
+            }),
+            "expected layer=sync_generation warning: {:?}",
+            gen_logs.lines
+        );
+        assert!(
+            gen_logs.lines.iter().any(|line| {
+                line.text.contains("sync.conflict.summary")
+                    && line.text.contains("kind_sync_generation_rollback=1")
+            }),
+            "expected sync.conflict.summary for rollback: {:?}",
+            gen_logs.lines
+        );
+
+        // 3. Layer B (`prior_etag`) rollback when generation is equal but remote ETag regresses.
+        for conflict in &gen_summary.conflicts {
+            let _ = core
+                .clear_sync_conflict(&conflict.conflict_id)
+                .expect("clear gen conflict");
+        }
+        let mut baseline = core
+            .sync_store()
+            .expect("sync store")
+            .load_baseline_state()
+            .expect("load baseline for layer B");
+        baseline.last_sync_generation = 0;
+        core.sync_store()
+            .expect("sync store")
+            .save_baseline_state_without_gc(&baseline)
+            .expect("reset generation to 0");
+        let _ = core.clear_logs().expect("clear logs before layer B");
+        let etag_summary = engine.sync_once(&mut core, &remote).expect("sync layer B");
+        assert_eq!(etag_summary.conflicts.len(), 1);
+        let etag_logs = core.get_log_snapshot();
+        assert!(
+            etag_logs.lines.iter().any(|line| {
+                line.text.contains("sync.rollback.detected")
+                    && line.text.contains("layer=prior_etag")
+            }),
+            "expected layer=prior_etag warning: {:?}",
+            etag_logs.lines
+        );
+
+        // 4. Layer C (`nom_timestamp`) rollback with a fresh unseen ETag and older .nom timestamp.
+        for conflict in &etag_summary.conflicts {
+            let _ = core
+                .clear_sync_conflict(&conflict.conflict_id)
+                .expect("clear etag conflict");
+        }
+        let fresh_remote = SimulatedRemote::new(Arc::clone(&sync_clock));
+        let older_nom = format!(
+            "NOM 1.0.0\n\ndocument a1b2c3d4e5 2026-06-10T09:00:00Z {{\n    text blk1 2026-06-10T09:00:00Z {{\n        body \"{private_body_sentinel} old\"\n    }}\n}}\n"
+        );
+        let _ = fresh_remote
+            .put_object("Note.nom", older_nom.as_bytes(), PutCondition::IfNoneMatch)
+            .expect("seed older nom with fresh etag");
+        let _ = core.clear_logs().expect("clear logs before layer C");
+        let ts_summary = engine
+            .sync_once(&mut core, &fresh_remote)
+            .expect("sync layer C");
+        assert_eq!(ts_summary.conflicts.len(), 1);
+        let ts_logs = core.get_log_snapshot();
+        assert!(
+            ts_logs.lines.iter().any(|line| {
+                line.text.contains("sync.rollback.detected")
+                    && line.text.contains("layer=nom_timestamp")
+            }),
+            "expected layer=nom_timestamp warning: {:?}",
+            ts_logs.lines
+        );
+        assert!(
+            ts_logs
+                .lines
+                .iter()
+                .all(|line| !line.text.contains(private_body_sentinel)),
+            "rollback logs must never expose raw .nom body content"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

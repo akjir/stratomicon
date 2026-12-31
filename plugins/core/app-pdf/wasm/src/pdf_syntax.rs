@@ -34,9 +34,9 @@ const PDF_DOC_ENCODING_80_9F: [char; 32] = [
 pub(crate) enum PdfValue {
     Array(Vec<Self>),
     Bool(bool),
-    Dict(Vec<(String, Self)>),
+    Dict(Vec<(Vec<u8>, Self)>),
     Int(i64),
-    Name(String),
+    Name(Vec<u8>),
     Null,
     Real(String),
     Ref(u32, u16),
@@ -46,7 +46,7 @@ pub(crate) enum PdfValue {
 impl PdfValue {
     /// Returns the dictionary entry slice when this value is [`Self::Dict`].
     #[must_use]
-    pub(crate) fn as_dict(&self) -> Option<&[(String, Self)]> {
+    pub(crate) fn as_dict(&self) -> Option<&[(Vec<u8>, Self)]> {
         match self {
             Self::Dict(entries) => Some(entries),
             _ => None,
@@ -81,11 +81,11 @@ impl PdfValue {
         }
     }
 
-    /// Returns the name string (without leading `/`) when this value is [`Self::Name`].
+    /// Returns the UTF-8 name string (without leading `/`) when this value is [`Self::Name`].
     #[must_use]
     pub(crate) fn as_name(&self) -> Option<&str> {
         match self {
-            Self::Name(name) => Some(name.as_str()),
+            Self::Name(name) => std::str::from_utf8(name).ok(),
             _ => None,
         }
     }
@@ -115,7 +115,7 @@ impl PdfValue {
         entries
             .iter()
             .rev()
-            .find(|(entry_key, _)| entry_key == key)
+            .find(|(entry_key, _)| entry_key.as_slice() == key.as_bytes())
             .map(|(_, value)| value)
     }
 
@@ -130,7 +130,7 @@ impl PdfValue {
             }
             Self::Dict(entries) => {
                 for (key, value) in entries {
-                    if skip_dict_key.is_some_and(|ignored| key == ignored) {
+                    if skip_dict_key.is_some_and(|ignored| key.as_slice() == ignored.as_bytes()) {
                         continue;
                     }
                     value.collect_refs(out, None);
@@ -388,8 +388,8 @@ impl<'a> PdfParser<'a> {
         None
     }
 
-    /// Parses a PDF name token `/Name#20With#20Hex` and returns the unescaped name without `/`.
-    fn parse_name(&mut self) -> Option<String> {
+    /// Parses a PDF name token `/Name#20With#20Hex` and returns the unescaped raw bytes without `/`.
+    fn parse_name(&mut self) -> Option<Vec<u8>> {
         self.skip_ws_and_comments();
         if self.bytes.get(self.offset) != Some(&b'/') {
             return None;
@@ -409,6 +409,9 @@ impl<'a> PdfParser<'a> {
                     {
                         raw.push((high << 4) | low);
                         self.offset += 3;
+                        if raw.len() > 256 {
+                            return None;
+                        }
                         continue;
                     }
                 }
@@ -419,7 +422,7 @@ impl<'a> PdfParser<'a> {
                 return None;
             }
         }
-        Some(String::from_utf8_lossy(&raw).into_owned())
+        Some(raw)
     }
 
     /// Parses a signed integer, real number, or indirect object reference (`N G R`).
@@ -596,6 +599,19 @@ pub(crate) fn serialize_pdf_value_ascii(
     }
 }
 
+/// Writes a PDF name token from raw bytes, escaping `#`, whitespace, delimiters, and non-ASCII or
+/// non-printable bytes as `#XX`.
+pub(crate) fn write_pdf_name_ascii(name: &[u8], output: &mut String) {
+    output.push('/');
+    for &byte in name {
+        if (0x21..=0x7E).contains(&byte) && byte != b'#' && !is_pdf_delimiter_or_whitespace(byte) {
+            output.push(char::from(byte));
+        } else {
+            let _ = write!(output, "#{byte:02X}");
+        }
+    }
+}
+
 /// Decodes one ASCII hex digit into its `0..=15` value.
 const fn decode_hex_nibble(byte: u8) -> Option<u8> {
     match byte {
@@ -690,18 +706,6 @@ fn write_pdf_bytes_ascii(bytes: &[u8], output: &mut String) {
     output.push('>');
 }
 
-/// Writes a PDF name token escaping `#`, whitespace, delimiters, and non-printable bytes as `#XX`.
-fn write_pdf_name_ascii(name: &str, output: &mut String) {
-    output.push('/');
-    for byte in name.bytes() {
-        if (0x21..=0x7E).contains(&byte) && byte != b'#' && !is_pdf_delimiter_or_whitespace(byte) {
-            output.push(char::from(byte));
-        } else {
-            let _ = write!(output, "#{byte:02X}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,12 +754,9 @@ mod tests {
     #[test]
     fn serialize_pdf_value_ascii_remaps_refs_and_nullifies_missing_targets() {
         let value = PdfValue::Dict(vec![
-            ("Keep".to_owned(), PdfValue::Ref(10, 0)),
-            ("Drop".to_owned(), PdfValue::Ref(99, 0)),
-            (
-                "Bin".to_owned(),
-                PdfValue::Str(vec![0xFE, 0xFF, 0x00, 0x41]),
-            ),
+            (b"Keep".to_vec(), PdfValue::Ref(10, 0)),
+            (b"Drop".to_vec(), PdfValue::Ref(99, 0)),
+            (b"Bin".to_vec(), PdfValue::Str(vec![0xFE, 0xFF, 0x00, 0x41])),
         ]);
         let mut remap = BTreeMap::new();
         remap.insert(10, 4);
@@ -763,5 +764,28 @@ mod tests {
         serialize_pdf_value_ascii(&value, &remap, &mut output);
         assert_eq!(output, "<< /Keep 4 0 R /Drop null /Bin <FEFF0041> >>");
         assert!(output.is_ascii());
+    }
+
+    #[test]
+    fn pdf_name_preserves_non_utf8_bytes_through_parse_and_ascii_serialize() {
+        let raw = b"<< /BaseFont /Font#E9 /Font#E9 /Alias#FF#20Name >>";
+        let mut parser = PdfParser::new(raw, 0);
+        let parsed = parser
+            .parse_value()
+            .expect("valid dict with raw byte names");
+        let base_font = parsed.dict_get("BaseFont").expect("BaseFont key");
+        assert!(matches!(base_font, PdfValue::Name(bytes) if bytes == b"Font\xE9"));
+        assert_eq!(base_font.as_name(), None);
+
+        let mut serialized = String::new();
+        serialize_pdf_value_ascii(&parsed, &BTreeMap::new(), &mut serialized);
+        assert_eq!(
+            serialized,
+            "<< /BaseFont /Font#E9 /Font#E9 /Alias#FF#20Name >>"
+        );
+        assert!(serialized.is_ascii());
+
+        let mut reparsed = PdfParser::new(serialized.as_bytes(), 0);
+        assert_eq!(reparsed.parse_value(), Some(parsed));
     }
 }

@@ -9,14 +9,15 @@
 import { runSandboxBootstrap } from "../../../frontend/plugin-host/sandbox_bootstrap.js";
 import { createMockDocument, MockElement, waitForCondition } from "./mock_dom.mjs";
 
-const CI_QUIET_WINDOW_MS = 20;
+const CI_QUIET_WINDOW_MS = 6;
 const CI_SETTLE_BUDGET_MS = 3000;
-const LOCAL_QUIET_WINDOW_MS = 8;
+const LOCAL_QUIET_WINDOW_MS = 3;
 const LOCAL_SETTLE_BUDGET_MS = 600;
 const MESSAGE_PORT_ONMESSAGE_DESCRIPTOR =
     typeof MessagePort === "function"
         ? Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage")
         : null;
+const REQUIRED_IDLE_CHECKS = 2;
 
 /** @type {Set<{ closed: boolean, hasListener: boolean, pending: number }>} */
 const trackedPortStates = new Set();
@@ -328,27 +329,46 @@ export function createSandboxTestHarness(options = {}) {
 
 /**
  * Waits for real `MessagePort` asynchronous delivery and microtask queues to drain to quiescence.
- * Locally adds zero overhead once idle; under CI CPU contention, continues draining active
- * in-flight sandbox messages within a bounded budget so multi-hop RPCs do not flake.
- * @param {number} [delayMs] Minimum delay in milliseconds.
+ * Yields one immediate macrotask turn and polls with a short quiescence window until two consecutive
+ * idle checks observe zero in-flight sandbox activity and an unchanged activity epoch, bounded by
+ * the settle budget cap.
+ * @param {number} [delayMs] Optional minimum settle budget floor in milliseconds.
  * @returns {Promise<void>}
  */
-export async function settleSandboxMessages(delayMs = 15) {
+export async function settleSandboxMessages(delayMs = 0) {
     const isCi = isCiEnvironment();
-    const numericDelay = typeof delayMs === "number" && Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 15;
-    const initialDelayMs = isCi ? Math.max(numericDelay, Math.min(numericDelay * 2, 80)) : numericDelay;
-    if (initialDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
-    }
+    const numericDelay =
+        typeof delayMs === "number" && Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 0;
+    await yieldMacrotask();
 
     const quietWindowMs = isCi ? CI_QUIET_WINDOW_MS : LOCAL_QUIET_WINDOW_MS;
-    const deadlineMs = Date.now() + (isCi ? CI_SETTLE_BUDGET_MS : LOCAL_SETTLE_BUDGET_MS);
+    const settleBudgetMs = Math.max(
+        isCi ? CI_SETTLE_BUDGET_MS : LOCAL_SETTLE_BUDGET_MS,
+        numericDelay
+    );
+    const deadlineMs = Date.now() + settleBudgetMs;
+    let consecutiveIdleChecks = 0;
+    let lastStableEpoch = sandboxActivityEpoch;
     while (true) {
         const epochBeforeMicrotasks = sandboxActivityEpoch;
         await Promise.resolve();
         await Promise.resolve();
-        if (countActiveSandboxInFlight() === 0 && sandboxActivityEpoch === epochBeforeMicrotasks) {
-            return;
+        const isIdle =
+            countActiveSandboxInFlight() === 0 &&
+            sandboxActivityEpoch === epochBeforeMicrotasks;
+        if (isIdle) {
+            if (consecutiveIdleChecks === 0 || sandboxActivityEpoch === lastStableEpoch) {
+                consecutiveIdleChecks += 1;
+            } else {
+                consecutiveIdleChecks = 1;
+            }
+            lastStableEpoch = sandboxActivityEpoch;
+            if (consecutiveIdleChecks >= REQUIRED_IDLE_CHECKS) {
+                return;
+            }
+        } else {
+            consecutiveIdleChecks = 0;
+            lastStableEpoch = sandboxActivityEpoch;
         }
         if (Date.now() >= deadlineMs) {
             return;
@@ -468,4 +488,14 @@ function instrumentTrackedPort(sourcePort, sourceState, targetState) {
 
 function isCiEnvironment() {
     return typeof process !== "undefined" && (process.env?.CI === "true" || process.env?.CI === "1");
+}
+
+function yieldMacrotask() {
+    return new Promise((resolve) => {
+        if (typeof setImmediate === "function") {
+            setImmediate(resolve);
+        } else {
+            setTimeout(resolve, 0);
+        }
+    });
 }

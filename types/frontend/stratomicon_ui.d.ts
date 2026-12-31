@@ -73,7 +73,7 @@ interface UiDisposableScope {
 
 /** Declarative `.nom` / file-handler Web Component definition accepted by `context.ui.dom.defineNomElement`. */
 interface UiNomElementSpec {
-    chrome?: "framed" | "inline";
+    chrome?: "default" | "framed" | "inline";
     commitMode?: "explicit" | "live";
     mount: (
         host: HTMLElement,
@@ -111,6 +111,7 @@ interface UiVaultPathParts {
 interface UiThemeTokenMap {
     readonly accent: string;
     readonly accentSoft: string;
+    readonly backdrop: string;
     readonly bg: string;
     readonly border: string;
     readonly borderSubtle: string;
@@ -123,6 +124,7 @@ interface UiThemeTokenMap {
     readonly onDanger: string;
     readonly radius: string;
     readonly radiusSm: string;
+    readonly scrim: string;
     readonly selectChevron: string;
     readonly shadowPopover: string;
     readonly success: string;
@@ -222,11 +224,43 @@ interface UiCardOptions {
     selected?: boolean;
 }
 
+/** Single chip descriptor accepted by `context.ui.components.createChipList`. */
+interface UiChipItem {
+    active?: boolean;
+    count?: number | null;
+    id: string;
+    label: string;
+    removable?: boolean;
+    removeLabel?: string;
+    title?: string;
+    tone?: "accent" | "danger" | "neutral" | "success" | "template" | "warn";
+}
+
+/** Chip list options accepted by `context.ui.components.createChipList`. */
+interface UiChipListOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    emptyLabel?: string;
+    items?: ReadonlyArray<UiChipItem>;
+    maxVisible?: number;
+    onRemove?: (id: string, item: UiChipItem, event: Event) => void;
+    onSelect?: (id: string, item: UiChipItem, event: Event) => void;
+    signal?: AbortSignal;
+}
+
+/** Chip list handle returned by `context.ui.components.createChipList`. */
+interface UiChipListHandle {
+    root: HTMLElement;
+    setItems: (nextItems: ReadonlyArray<UiChipItem>) => void;
+}
+
 /** Empty-state view options accepted by `context.ui.components.createEmptyState`. */
 interface UiEmptyStateOptions {
     actions?: UiChildInput;
     attrs?: Readonly<Record<string, string | null | undefined>>;
     className?: string | ReadonlyArray<string | false | null | undefined>;
+    compact?: boolean;
     description?: string;
     icon?: Node | null;
     title: string;
@@ -302,9 +336,38 @@ interface UiInputOptions {
     placeholder?: string;
     readOnly?: boolean;
     signal?: AbortSignal;
+    size?: "md" | "sm";
     title?: string;
     type?: "email" | "number" | "password" | "search" | "text" | "url";
     value?: string;
+}
+
+/** Single key-value metadata row accepted by `context.ui.components.createKeyValueList`. */
+interface UiKeyValueItem {
+    copyLabel?: string;
+    copyValue?: string;
+    label: string;
+    mono?: boolean;
+    onCopy?: (copyValue: string, item: UiKeyValueItem) => void;
+    tabular?: boolean;
+    title?: string;
+    tone?: "accent" | "danger" | "neutral" | "success" | "warn";
+    value: UiChildInput | number;
+}
+
+/** Key-value metadata list options accepted by `context.ui.components.createKeyValueList`. */
+interface UiKeyValueListOptions {
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    compact?: boolean;
+    items?: ReadonlyArray<UiKeyValueItem>;
+    signal?: AbortSignal;
+}
+
+/** Key-value metadata list handle returned by `context.ui.components.createKeyValueList`. */
+interface UiKeyValueListHandle {
+    root: HTMLElement;
+    setItems: (nextItems: ReadonlyArray<UiKeyValueItem>) => void;
 }
 
 /** Selectable list row options accepted by `context.ui.components.createListRow`. */
@@ -345,6 +408,35 @@ interface UiProgressBarHandle {
     setValue: (value: number | null | undefined, max?: number) => void;
 }
 
+/** Search input options accepted by `context.ui.components.createSearchInput`. */
+interface UiSearchInputOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    clearLabel?: string;
+    debounceMs?: number;
+    disabled?: boolean;
+    onChange?: (value: string, event: Event) => void;
+    onClear?: () => void;
+    onInput?: (value: string, event: Event) => void;
+    placeholder?: string;
+    signal?: AbortSignal;
+    size?: "md" | "sm";
+    title?: string;
+    value?: string;
+}
+
+/** Search input handle returned by `context.ui.components.createSearchInput`. */
+interface UiSearchInputHandle {
+    clearButton: HTMLButtonElement;
+    dispose: () => void;
+    focus: () => void;
+    getValue: () => string;
+    input: HTMLInputElement;
+    root: HTMLElement;
+    setValue: (value: string) => void;
+}
+
 /** Titled section options accepted by `context.ui.components.createSection`. */
 interface UiSectionOptions {
     actions?: UiChildInput;
@@ -379,8 +471,33 @@ interface UiSelectOptions {
     onChange?: (value: string, event: Event) => void;
     options: ReadonlyArray<UiSelectOption>;
     signal?: AbortSignal;
+    size?: "md" | "sm";
     title?: string;
     value?: string;
+}
+
+/** Semantic tone options accepted by `context.ui.components.createStatusPill`. */
+type UiStatusPillTone = "accent" | "danger" | "neutral" | "success" | "warn";
+
+/** Status indicator pill options accepted by `context.ui.components.createStatusPill`. */
+interface UiStatusPillOptions {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    count?: number | null;
+    label: string;
+    onClick?: (event: MouseEvent) => void;
+    signal?: AbortSignal;
+    title?: string;
+    tone?: UiStatusPillTone;
+}
+
+/** Status indicator pill handle returned by `context.ui.components.createStatusPill`. */
+interface UiStatusPillHandle {
+    root: HTMLElement;
+    setCount: (count: number | null | undefined) => void;
+    setLabel: (label: string) => void;
+    setTone: (tone: UiStatusPillTone) => void;
 }
 
 /** Polarity-aware surface container options accepted by `context.ui.components.createSurface`. */
@@ -465,6 +582,7 @@ interface UiToolbarOptions {
     attrs?: Readonly<Record<string, string | null | undefined>>;
     center?: UiChildInput;
     className?: string | ReadonlyArray<string | false | null | undefined>;
+    compact?: boolean;
     left?: UiChildInput;
     right?: UiChildInput;
 }
@@ -788,6 +906,7 @@ interface StratomiconUiComponentsApi {
     createBanner: (documentObject: Document, options: UiBannerOptions) => HTMLElement;
     createButton: (documentObject: Document, options: UiButtonOptions) => HTMLButtonElement;
     createCard: (documentObject: Document, options?: UiCardOptions) => HTMLElement;
+    createChipList: (documentObject: Document, options?: UiChipListOptions) => UiChipListHandle;
     createConfigForm: (
         documentObject: Document,
         options?: UiConfigFormOptions
@@ -800,10 +919,22 @@ interface StratomiconUiComponentsApi {
     ) => UiFramedCardHandle;
     createIconButton: (documentObject: Document, options: UiIconButtonOptions) => HTMLButtonElement;
     createInput: (documentObject: Document, options?: UiInputOptions) => HTMLInputElement;
+    createKeyValueList: (
+        documentObject: Document,
+        options?: UiKeyValueListOptions
+    ) => UiKeyValueListHandle;
     createListRow: (documentObject: Document, options: UiListRowOptions) => HTMLElement;
     createProgressBar: (documentObject: Document, options?: UiProgressBarOptions) => UiProgressBarHandle;
+    createSearchInput: (
+        documentObject: Document,
+        options?: UiSearchInputOptions
+    ) => UiSearchInputHandle;
     createSection: (documentObject: Document, options: UiSectionOptions) => UiSectionHandle;
     createSelect: (documentObject: Document, options: UiSelectOptions) => HTMLSelectElement;
+    createStatusPill: (
+        documentObject: Document,
+        options: UiStatusPillOptions
+    ) => UiStatusPillHandle;
     createSurface: (documentObject: Document, options?: UiSurfaceOptions) => HTMLElement;
     createTabs: (documentObject: Document, options: UiTabsOptions) => UiTabsHandle;
     createTextarea: (documentObject: Document, options?: UiTextareaOptions) => HTMLTextAreaElement;

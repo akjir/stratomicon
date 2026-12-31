@@ -13,7 +13,9 @@ use crate::sync::handler::{ExtraLocalFileWrite, ReconcileResult};
 use crate::sync::remote::{PutCondition, RemoteError, RemoteObjectMeta};
 use crate::sync::store::PersistentBaselineEntry;
 
-use super::rollback::{RemoteIntegrityCheck, RemoteIntegrityOutcome};
+use super::rollback::{
+    record_corrupt_remote_nom_log, RemoteIntegrityCheck, RemoteIntegrityOutcome,
+};
 use super::types::{
     build_corrupt_remote_report, build_suffixed_extra_path, resolve_baseline_entry_entity_id,
     LazyLocalRead, ReconcileBytesParams, StagedExtraFile, SyncCoreAccess, SyncCycleRunner,
@@ -389,6 +391,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     &remote_etag,
                     now_utc,
                 );
+                record_corrupt_remote_nom_log(
+                    self.core_access,
+                    path,
+                    &report.conflict_id,
+                    remote_bytes.len(),
+                )?;
                 self.record_conflict(report, None, None, Some(&remote_bytes))?;
                 return Ok(());
             }

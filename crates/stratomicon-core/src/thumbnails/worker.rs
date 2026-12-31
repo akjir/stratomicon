@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use serde_json::{json, Value as JsonValue};
 use stratomicon_library::{
@@ -24,11 +25,12 @@ use crate::fs_util::{
     open_regular_file_nofollow, read_regular_file_bounded_bytes, retry_windows_transient_io,
     strip_path_prefix_with_case,
 };
+use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 use crate::storage::files::is_strictly_contained_non_hidden_path;
 
 use super::cache::{
-    self, CacheQuotaTracker, SingleflightOutcome, SingleflightRegistry, SingleflightRole,
-    StagingFileGuard, ThumbnailExecutionGate,
+    self, CacheQuotaTracker, SingleflightFailure, SingleflightOutcome, SingleflightRegistry,
+    SingleflightRole, StagingFileGuard, ThumbnailExecutionGate,
 };
 use super::os_backend::OsThumbnailBackend;
 #[cfg(target_os = "linux")]
@@ -37,8 +39,9 @@ use super::os_linux::LinuxOsThumbnailBackend;
 use super::os_windows::WindowsOsThumbnailBackend;
 use super::types::{
     OsThumbnailOutcome, OsThumbnailRequest, PreparedThumbnailJob, ThumbnailArtifact,
-    ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailHeadMetadata,
-    ThumbnailHeadResolution, ThumbnailResolution,
+    ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailDomain,
+    ThumbnailHeadMetadata, ThumbnailHeadResolution, ThumbnailResolution,
+    DEFAULT_VIDEO_THUMBNAIL_MAX_SOURCE_MB,
 };
 
 /// Maximum leading bytes read from a source file to inspect natural image dimensions and animation (`64 KiB`).
@@ -94,6 +97,7 @@ pub struct ThumbnailRuntime {
     cache_quota: CacheQuotaTracker,
     cache_root: RwLock<Option<PathBuf>>,
     gate: ThumbnailExecutionGate,
+    log_queue: Option<DeferredLogQueue>,
     os_backend: RwLock<Arc<dyn OsThumbnailBackend>>,
     singleflight: SingleflightRegistry,
 }
@@ -106,6 +110,20 @@ impl ThumbnailRuntime {
             cache_quota: CacheQuotaTracker::new(),
             cache_root: RwLock::new(None),
             gate: ThumbnailExecutionGate::new(),
+            log_queue: None,
+            os_backend: RwLock::new(default_os_thumbnail_backend()),
+            singleflight: SingleflightRegistry::new(),
+        }
+    }
+
+    /// Creates a new [`ThumbnailRuntime`] wired to `log_queue` for zero-alloc diagnostic logging.
+    #[must_use]
+    pub(crate) fn with_log_queue(log_queue: DeferredLogQueue) -> Self {
+        Self {
+            cache_quota: CacheQuotaTracker::with_log_queue(log_queue.clone()),
+            cache_root: RwLock::new(None),
+            gate: ThumbnailExecutionGate::new(),
+            log_queue: Some(log_queue),
             os_backend: RwLock::new(default_os_thumbnail_backend()),
             singleflight: SingleflightRegistry::new(),
         }
@@ -155,12 +173,49 @@ impl ThumbnailRuntime {
         &self,
         job: &PreparedThumbnailJob,
     ) -> Result<ThumbnailHeadResolution, CoreError> {
+        let started = Instant::now();
+        let outcome = self.execute_head_job_inner(job, started);
+        if let Err(ref error) = outcome {
+            self.log_thumbnail_failed(job, error, started);
+        }
+        outcome
+    }
+
+    /// Executes a prepared vault or system thumbnail job completely off the [`crate::CoreApi`] mutex.
+    ///
+    /// Enforces source file size bounds, non-symlink verification, disk-cache hit fast path,
+    /// singleflight deduplication, bounded worker concurrency, WASM `thumbnail_provider` or OS
+    /// thumbnailer dispatch, strict PNG sanitization, and strict error propagation (no fallback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on source-size violations, symlink/I/O failures, plugin WASM failure,
+    /// OS backend unavailability/failure/timeout, or invalid PNG output.
+    pub fn execute_job(
+        &self,
+        job: &PreparedThumbnailJob,
+    ) -> Result<ThumbnailResolution, CoreError> {
+        let started = Instant::now();
+        let outcome = self.execute_job_inner(job, started);
+        if let Err(ref error) = outcome {
+            self.log_thumbnail_failed(job, error, started);
+        }
+        outcome
+    }
+
+    /// Inner bodyless `HEAD` execution path wrapped by failure logging.
+    fn execute_head_job_inner(
+        &self,
+        job: &PreparedThumbnailJob,
+        started: Instant,
+    ) -> Result<ThumbnailHeadResolution, CoreError> {
         let context = self.prepare_job_context(job)?;
         if let Some(cached) = cache::read_cached_png_header(
             &context.cache_root,
             &job.domain,
             job.bucket,
             &context.cache_key,
+            self.log_queue.as_ref(),
         ) {
             return Ok(ThumbnailHeadResolution::Ready(build_head_metadata(
                 HeadMetadataBuildParams {
@@ -186,12 +241,14 @@ impl ThumbnailRuntime {
                     animated,
                     mime_type,
                 }),
-                SingleflightOutcome::Cached | SingleflightOutcome::Failed => {
+                SingleflightOutcome::Failed(failure) => Err(failure.into_core_error()),
+                SingleflightOutcome::Cached => {
                     if let Some(cached) = cache::read_cached_png_header(
                         &context.cache_root,
                         &job.domain,
                         job.bucket,
                         &context.cache_key,
+                        self.log_queue.as_ref(),
                     ) {
                         return Ok(ThumbnailHeadResolution::Ready(build_head_metadata(
                             HeadMetadataBuildParams {
@@ -207,45 +264,23 @@ impl ThumbnailRuntime {
                             },
                         )));
                     }
-                    self.generate_and_cache(
-                        job,
-                        &context.source_meta,
-                        &context.os_backend,
-                        &context.cache_root,
-                        context.cache_key,
-                        &context.provider_tag,
-                    )
-                    .map(ThumbnailHeadResolution::from)
+                    self.generate_and_cache(job, context, started)
+                        .map(ThumbnailHeadResolution::from)
                 }
             },
             SingleflightRole::Leader(guard) => {
-                let result = self.generate_and_cache(
-                    job,
-                    &context.source_meta,
-                    &context.os_backend,
-                    &context.cache_root,
-                    context.cache_key,
-                    &context.provider_tag,
-                );
+                let result = self.generate_and_cache(job, context, started);
                 record_singleflight_outcome(&guard, &result);
                 result.map(ThumbnailHeadResolution::from)
             }
         }
     }
 
-    /// Executes a prepared vault or system thumbnail job completely off the [`crate::CoreApi`] mutex.
-    ///
-    /// Enforces source file size bounds, non-symlink verification, disk-cache hit fast path,
-    /// singleflight deduplication, bounded worker concurrency, WASM `thumbnail_provider` or OS
-    /// thumbnailer dispatch, strict PNG sanitization, and strict error propagation (no fallback).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] on source-size violations, symlink/I/O failures, plugin WASM failure,
-    /// OS backend unavailability/failure/timeout, or invalid PNG output.
-    pub fn execute_job(
+    /// Inner full `GET` execution path wrapped by failure logging.
+    fn execute_job_inner(
         &self,
         job: &PreparedThumbnailJob,
+        started: Instant,
     ) -> Result<ThumbnailResolution, CoreError> {
         let context = self.prepare_job_context(job)?;
 
@@ -254,6 +289,7 @@ impl ThumbnailRuntime {
             &job.domain,
             job.bucket,
             &context.cache_key,
+            self.log_queue.as_ref(),
         ) {
             return Ok(ThumbnailResolution::Ready(build_artifact(
                 ArtifactBuildParams {
@@ -279,12 +315,14 @@ impl ThumbnailRuntime {
                     animated,
                     mime_type,
                 }),
-                SingleflightOutcome::Cached | SingleflightOutcome::Failed => {
+                SingleflightOutcome::Failed(failure) => Err(failure.into_core_error()),
+                SingleflightOutcome::Cached => {
                     if let Some(cached) = cache::read_cached_png(
                         &context.cache_root,
                         &job.domain,
                         job.bucket,
                         &context.cache_key,
+                        self.log_queue.as_ref(),
                     ) {
                         return Ok(ThumbnailResolution::Ready(build_artifact(
                             ArtifactBuildParams {
@@ -300,25 +338,11 @@ impl ThumbnailRuntime {
                             },
                         )));
                     }
-                    self.generate_and_cache(
-                        job,
-                        &context.source_meta,
-                        &context.os_backend,
-                        &context.cache_root,
-                        context.cache_key,
-                        &context.provider_tag,
-                    )
+                    self.generate_and_cache(job, context, started)
                 }
             },
             SingleflightRole::Leader(guard) => {
-                let result = self.generate_and_cache(
-                    job,
-                    &context.source_meta,
-                    &context.os_backend,
-                    &context.cache_root,
-                    context.cache_key,
-                    &context.provider_tag,
-                );
+                let result = self.generate_and_cache(job, context, started);
                 record_singleflight_outcome(&guard, &result);
                 result
             }
@@ -365,17 +389,25 @@ impl ThumbnailRuntime {
     fn generate_and_cache(
         &self,
         job: &PreparedThumbnailJob,
-        source_meta: &SourceFileHeaderMeta,
-        os_backend: &Arc<dyn OsThumbnailBackend>,
-        cache_root: &Path,
-        cache_key: String,
-        provider_tag: &str,
+        context: PreparedJobExecutionContext,
+        started: Instant,
     ) -> Result<ThumbnailResolution, CoreError> {
         let _permit = self.gate.acquire()?;
+        let PreparedJobExecutionContext {
+            cache_key,
+            cache_root,
+            os_backend,
+            provider_tag,
+            source_meta,
+        } = context;
 
-        if let Some(cached) =
-            cache::read_cached_png(cache_root, &job.domain, job.bucket, &cache_key)
-        {
+        if let Some(cached) = cache::read_cached_png(
+            &cache_root,
+            &job.domain,
+            job.bucket,
+            &cache_key,
+            self.log_queue.as_ref(),
+        ) {
             return Ok(ThumbnailResolution::Ready(build_artifact(
                 ArtifactBuildParams {
                     animated: source_meta.animated,
@@ -383,7 +415,7 @@ impl ThumbnailRuntime {
                     cache_hit: true,
                     cache_key,
                     height: cached.height,
-                    provider_id: provider_tag.to_owned(),
+                    provider_id: provider_tag,
                     source_height: source_meta.height,
                     source_width: source_meta.width,
                     width: cached.width,
@@ -392,9 +424,9 @@ impl ThumbnailRuntime {
         }
 
         let generated = if let Some((_, prepared_wasm)) = &job.plugin_provider {
-            run_wasm_thumbnail_provider(prepared_wasm, job, provider_tag, source_meta)?
+            run_wasm_thumbnail_provider(prepared_wasm, job, &provider_tag, &source_meta)?
         } else {
-            run_os_thumbnail_backend(os_backend.as_ref(), job, source_meta, cache_root)?
+            run_os_thumbnail_backend(os_backend.as_ref(), job, &source_meta, &cache_root)?
         };
 
         let Some(rendered) = generated else {
@@ -408,7 +440,7 @@ impl ThumbnailRuntime {
             .map_err(|_| CoreError::ThumbnailInvalidOutput)?;
 
         cache::write_cached_png(
-            cache_root,
+            &cache_root,
             &job.domain,
             job.bucket,
             &cache_key,
@@ -416,6 +448,30 @@ impl ThumbnailRuntime {
             job.config.max_cache_bytes,
             &self.cache_quota,
         )?;
+
+        if let Some(queue) = self.log_queue.as_ref() {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let domain_label = match job.domain {
+                ThumbnailDomain::System => "system",
+                ThumbnailDomain::Vault { .. } => "vault",
+            };
+            let output_bytes = sanitized.bytes.len();
+            let _ = queue.record_lazy(
+                LogLevel::Debug,
+                LogSubsystem::Core,
+                "thumbnail.generated",
+                None,
+                |fields| {
+                    fields.insert("bucket".to_owned(), job.bucket.as_str().to_owned());
+                    fields.insert("bytes".to_owned(), output_bytes.to_string());
+                    fields.insert("domain".to_owned(), domain_label.to_owned());
+                    fields.insert("duration_ms".to_owned(), elapsed_ms.to_string());
+                    fields.insert("height".to_owned(), sanitized.height.to_string());
+                    fields.insert("provider_id".to_owned(), rendered.provider_id.clone());
+                    fields.insert("width".to_owned(), sanitized.width.to_string());
+                },
+            );
+        }
 
         Ok(ThumbnailResolution::Ready(build_artifact(
             ArtifactBuildParams {
@@ -432,6 +488,35 @@ impl ThumbnailRuntime {
         )))
     }
 
+    /// Emits a zero-alloc gated `WARN thumbnail.failed` record when off-lock execution fails.
+    fn log_thumbnail_failed(
+        &self,
+        job: &PreparedThumbnailJob,
+        error: &CoreError,
+        started: Instant,
+    ) {
+        let Some(queue) = self.log_queue.as_ref() else {
+            return;
+        };
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let domain_label = match job.domain {
+            ThumbnailDomain::System => "system",
+            ThumbnailDomain::Vault { .. } => "vault",
+        };
+        let _ = queue.record_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Core,
+            "thumbnail.failed",
+            Some(error.public_message()),
+            |fields| {
+                fields.insert("bucket".to_owned(), job.bucket.as_str().to_owned());
+                fields.insert("domain".to_owned(), domain_label.to_owned());
+                fields.insert("duration_ms".to_owned(), elapsed_ms.to_string());
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+            },
+        );
+    }
+
     /// Inspects the source file, enforces size bounds, and computes the deterministic disk cache key.
     fn prepare_job_context(
         &self,
@@ -439,10 +524,18 @@ impl ThumbnailRuntime {
     ) -> Result<PreparedJobExecutionContext, CoreError> {
         let source_meta =
             inspect_source_regular_file(&job.canonical_path, job.canonical_root.as_deref())?;
-        if source_meta.size_bytes > job.config.max_source_bytes {
+        let max_source_bytes =
+            if job.plugin_provider.is_none() && job.mime_type.starts_with("video/") {
+                job.config
+                    .max_source_bytes
+                    .max(DEFAULT_VIDEO_THUMBNAIL_MAX_SOURCE_MB.saturating_mul(1024 * 1024))
+            } else {
+                job.config.max_source_bytes
+            };
+        if source_meta.size_bytes > max_source_bytes {
             return Err(CoreError::ThumbnailTooLarge {
                 length: usize::try_from(source_meta.size_bytes).unwrap_or(usize::MAX),
-                max_length: usize::try_from(job.config.max_source_bytes).unwrap_or(usize::MAX),
+                max_length: usize::try_from(max_source_bytes).unwrap_or(usize::MAX),
             });
         }
         let os_backend = self.os_backend();
@@ -623,8 +716,10 @@ fn record_singleflight_outcome(
                 mime_type: mime_type.clone(),
             });
         }
-        Err(_) => {
-            guard.record_outcome(SingleflightOutcome::Failed);
+        Err(error) => {
+            guard.record_outcome(SingleflightOutcome::Failed(
+                SingleflightFailure::from_core_error(error),
+            ));
         }
     }
 }
@@ -779,12 +874,15 @@ fn run_wasm_thumbnail_provider(
         "maxEdgePx": job.bucket.max_edge_px(),
         "mimeType": job.mime_type,
     });
-    let file_input = match &job.canonical_root {
-        Some(root) => WasmFileInput::ContainedFile {
+    let file_input = match (&job.domain, &job.canonical_root) {
+        (_, Some(root)) => WasmFileInput::ContainedFile {
             canonical_root: root.clone(),
             path: job.canonical_path.clone(),
         },
-        None => WasmFileInput::File(job.canonical_path.clone()),
+        (ThumbnailDomain::Vault { .. }, None) => {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        (ThumbnailDomain::System, None) => WasmFileInput::File(job.canonical_path.clone()),
     };
 
     let response = prepared.execute(&payload, &file_input).map_err(|error| {
@@ -869,4 +967,202 @@ fn decode_wasm_thumbnail_response(
         source_height,
         source_width,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use stratomicon_library::ThumbnailBucket;
+    use stratomicon_plugin::encode_rgba_to_png;
+
+    use super::*;
+
+    struct FailingCountingBackend {
+        calls: AtomicUsize,
+        delay: Duration,
+    }
+
+    impl OsThumbnailBackend for FailingCountingBackend {
+        fn backend_name(&self) -> &'static str {
+            "os:test:failing"
+        }
+
+        fn generate_thumbnail(
+            &self,
+            _request: &OsThumbnailRequest,
+        ) -> Result<OsThumbnailOutcome, CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(self.delay);
+            Err(CoreError::ThumbnailOsBackendFailed {
+                detail: "codec-boom-singleflight".to_owned(),
+            })
+        }
+    }
+
+    struct StubVideoBackend {
+        png: Vec<u8>,
+    }
+
+    impl OsThumbnailBackend for StubVideoBackend {
+        fn backend_name(&self) -> &'static str {
+            "os:test:video"
+        }
+
+        fn generate_thumbnail(
+            &self,
+            request: &OsThumbnailRequest,
+        ) -> Result<OsThumbnailOutcome, CoreError> {
+            fs::write(&request.output_path, &self.png).expect("write video stub png");
+            Ok(OsThumbnailOutcome::Generated {
+                provider_id: "os:test:video".to_owned(),
+                source_height: Some(1080),
+                source_width: Some(1920),
+            })
+        }
+    }
+
+    fn unique_worker_dir(label: &str) -> PathBuf {
+        static WORKER_DIR_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let sequence = WORKER_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = env::temp_dir().join(format!(
+            "stratomicon-thumb-worker-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp worker dir");
+        dir
+    }
+
+    #[test]
+    fn singleflight_failure_propagates_leader_error_to_followers_without_thundering_herd() {
+        let workspace = unique_worker_dir("singleflight-fail");
+        let cache_dir = workspace.join("cache");
+        let source_path = workspace.join("broken.png");
+        fs::write(&source_path, b"\x89PNG\r\n\x1a\n").expect("write source");
+
+        let backend = Arc::new(FailingCountingBackend {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(80),
+        });
+        let runtime = Arc::new(ThumbnailRuntime::new());
+        runtime.set_cache_root(cache_dir);
+        runtime.set_os_backend(Arc::clone(&backend) as Arc<dyn OsThumbnailBackend>);
+
+        let job = Arc::new(PreparedThumbnailJob {
+            bucket: ThumbnailBucket::Sm,
+            canonical_path: source_path,
+            canonical_root: None,
+            canonical_target: "broken.png".to_owned(),
+            config: ThumbnailConfig::default(),
+            domain: ThumbnailDomain::System,
+            file_name: "broken.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            plugin_provider: None,
+            vault_epoch: 1,
+        });
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let shared_runtime = Arc::clone(&runtime);
+            let shared_barrier = Arc::clone(&barrier);
+            let shared_job = Arc::clone(&job);
+            handles.push(thread::spawn(move || {
+                shared_barrier.wait();
+                shared_runtime.execute_job(&shared_job)
+            }));
+        }
+
+        for handle in handles {
+            let error = handle
+                .join()
+                .expect("join thread")
+                .expect_err("all callers must receive leader error");
+            assert!(
+                matches!(
+                    &error,
+                    CoreError::ThumbnailOsBackendFailed { detail }
+                        if detail.contains("codec-boom-singleflight")
+                ),
+                "follower must receive sanitized leader failure detail, got {error:?}"
+            );
+        }
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            1,
+            "failing singleflight leader must invoke OS backend exactly once across N=8 callers"
+        );
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn seekable_os_video_allows_sources_above_50_mib_while_raster_enforces_50_mib_cap() {
+        let workspace = unique_worker_dir("video-size-cap");
+        let cache_dir = workspace.join("cache");
+        let sparse_video = workspace.join("clip.mp4");
+        let sparse_image = workspace.join("huge.png");
+        let over_50_mib = 55 * 1024 * 1024_u64;
+
+        File::create(&sparse_video)
+            .expect("create sparse mp4")
+            .set_len(over_50_mib)
+            .expect("set sparse mp4 length");
+        File::create(&sparse_image)
+            .expect("create sparse png")
+            .set_len(over_50_mib)
+            .expect("set sparse png length");
+
+        let stub_png = encode_rgba_to_png(4, 4, &[200_u8; 64]).expect("encode stub png");
+        let runtime = ThumbnailRuntime::new();
+        runtime.set_cache_root(cache_dir);
+        runtime.set_os_backend(Arc::new(StubVideoBackend { png: stub_png }));
+
+        let video_job = PreparedThumbnailJob {
+            bucket: ThumbnailBucket::Sm,
+            canonical_path: sparse_video,
+            canonical_root: None,
+            canonical_target: "clip.mp4".to_owned(),
+            config: ThumbnailConfig::default(),
+            domain: ThumbnailDomain::System,
+            file_name: "clip.mp4".to_owned(),
+            mime_type: "video/mp4".to_owned(),
+            plugin_provider: None,
+            vault_epoch: 1,
+        };
+        let video_resolution = runtime
+            .execute_job(&video_job)
+            .expect("seekable OS video >50 MiB must succeed within 2 GiB video ceiling");
+        assert!(matches!(video_resolution, ThumbnailResolution::Ready(_)));
+
+        let image_job = PreparedThumbnailJob {
+            bucket: ThumbnailBucket::Sm,
+            canonical_path: sparse_image,
+            canonical_root: None,
+            canonical_target: "huge.png".to_owned(),
+            config: ThumbnailConfig::default(),
+            domain: ThumbnailDomain::System,
+            file_name: "huge.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            plugin_provider: None,
+            vault_epoch: 1,
+        };
+        let image_error = runtime
+            .execute_job(&image_job)
+            .expect_err("raster image >50 MiB must still fail with ThumbnailTooLarge");
+        assert!(
+            matches!(image_error, CoreError::ThumbnailTooLarge { .. }),
+            "expected ThumbnailTooLarge for >50 MiB raster image, got {image_error:?}"
+        );
+
+        let _ = fs::remove_dir_all(workspace);
+    }
 }

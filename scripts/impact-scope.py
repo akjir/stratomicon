@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict, deque
 import json
+import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -25,14 +27,15 @@ sys.dont_write_bytecode = True
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 JS_COMMENT_OR_STRING_RE = re.compile(
-    r"""//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`"""
+    r"""//[^\n]*|/\*[\s\S]*?\*/|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"|`[^`\\]*(?:\\[\s\S][^`\\]*)*`"""
 )
 JS_IMPORT_RE = re.compile(
-    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
+    r"""(?:import|export(?!\s+(?:const|let|var|function|async|class|default)\b))\s+(?:[^'";=]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
 )
 JS_DYNAMIC_IMPORT_RE = re.compile(
     r"""\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
 )
+JS_GRAPH_SKIP_DIRS = frozenset({"vendor", "node_modules", "wasm", "target", ".git"})
 RUST_MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTILINE)
 PLATFORM_CFG_RE = re.compile(
     r"""(?:\bcfg(?:_attr)?\s*\([^)]*\b(?:target_os|windows|unix|android|linux)\b|\bstd::os::)"""
@@ -242,49 +245,92 @@ def compute_reverse_closure(
     return visited
 
 
-def build_js_import_graph(
+def _discover_js_graph_files(
     root: pathlib.Path,
-) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
-    """Builds static forward/reverse ES-module import maps for frontend, Core plugins, and tests."""
-    resolved_root = root.resolve()
-    rev_deps: dict[str, set[str]] = defaultdict(set)
-    fwd_deps: dict[str, set[str]] = defaultdict(set)
+) -> tuple[list[tuple[str, pathlib.Path]], set[str], set[str], set[str]]:
+    """Discovers JS/MJS graph files via pruned os.scandir without descending into vendor/wasm/target."""
+    candidates: list[tuple[str, pathlib.Path]] = []
+    prod_sources: set[str] = set()
+    helper_sources: set[str] = set()
     all_frontend_tests: set[str] = set()
 
-    candidates: list[pathlib.Path] = []
-    for base_rel, pattern in (
-        ("frontend", "*.js"),
-        ("plugins/core", "*.js"),
-        ("sdk/plugin-test-host", "*.mjs"),
-        ("tests/frontend", "*.mjs"),
+    for base_rel, suffix in (
+        ("frontend", ".js"),
+        ("plugins/core", ".js"),
+        ("sdk/plugin-test-host", ".mjs"),
+        ("tests/frontend", ".mjs"),
     ):
         base_dir = root / base_rel
         if not base_dir.is_dir():
             continue
-        for file_path in base_dir.rglob(pattern):
-            if not file_path.is_file():
-                continue
-            rel_parts = file_path.relative_to(root).parts
-            if "vendor" in rel_parts or "node_modules" in rel_parts or "wasm" in rel_parts:
-                continue
-            candidates.append(file_path)
+        is_prod_base = base_rel in ("frontend", "plugins/core")
+        is_tests_base = base_rel == "tests/frontend"
+        stack: list[tuple[str, str]] = [(str(base_dir), f"{base_rel}/")]
+        while stack:
+            current_dir, rel_prefix = stack.pop()
+            with os.scandir(current_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=True):
+                        if name not in JS_GRAPH_SKIP_DIRS:
+                            stack.append((entry.path, f"{rel_prefix}{name}/"))
+                    elif name.endswith(suffix) and entry.is_file(follow_symlinks=True):
+                        rel = f"{rel_prefix}{name}"
+                        candidates.append((rel, pathlib.Path(entry.path)))
+                        if is_prod_base:
+                            prod_sources.add(rel)
+                        elif is_tests_base:
+                            if name.endswith(".test.mjs"):
+                                all_frontend_tests.add(rel)
+                            elif rel_prefix == "tests/frontend/helpers/":
+                                helper_sources.add(rel)
 
-    for file_path in sorted(candidates):
-        rel = file_path.relative_to(root).as_posix()
-        if rel.startswith("tests/frontend/") and rel.endswith(".test.mjs"):
-            all_frontend_tests.add(rel)
-        stripped = strip_js_comments(file_path.read_text(encoding="utf-8", errors="replace"))
-        for pattern in (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
+    candidates.sort(key=lambda item: item[0])
+    return candidates, prod_sources, helper_sources, all_frontend_tests
+
+
+def _build_js_import_graph_with_inventory(
+    root: pathlib.Path,
+    preloaded_js: dict[str, str] | None = None,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], set[str], set[str]]:
+    """Builds static forward/reverse ES-module import maps and returns file inventory sets."""
+    rev_deps: dict[str, set[str]] = defaultdict(set)
+    fwd_deps: dict[str, set[str]] = defaultdict(set)
+    candidates, prod_sources, helper_sources, all_frontend_tests = _discover_js_graph_files(root)
+
+    for rel, file_path in candidates:
+        if preloaded_js is not None and rel in preloaded_js:
+            stripped = preloaded_js[rel]
+        else:
+            raw = file_path.read_text(encoding="utf-8", errors="replace")
+            stripped = strip_js_comments(raw) if ("//" in raw or "/*" in raw) else raw
+
+        has_import = "import" in stripped
+        if not has_import and "export" not in stripped:
+            continue
+        rel_dir = posixpath.dirname(rel)
+        patterns = (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE) if has_import else (JS_IMPORT_RE,)
+        for pattern in patterns:
             for match in pattern.finditer(stripped):
                 spec = match.group(1)
-                target = (file_path.parent / spec).resolve()
-                try:
-                    target_rel = target.relative_to(resolved_root).as_posix()
-                except ValueError:
+                joined = f"{rel_dir}/{spec}" if rel_dir else spec
+                target_rel = posixpath.normpath(joined)
+                if target_rel == ".." or target_rel.startswith("../"):
                     continue
                 fwd_deps[rel].add(target_rel)
                 rev_deps[target_rel].add(rel)
 
+    return rev_deps, fwd_deps, all_frontend_tests, prod_sources, helper_sources
+
+
+def build_js_import_graph(
+    root: pathlib.Path,
+    preloaded_js: dict[str, str] | None = None,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
+    """Builds static forward/reverse ES-module import maps for frontend, Core plugins, and tests."""
+    rev_deps, fwd_deps, all_frontend_tests, _prod_sources, _helper_sources = (
+        _build_js_import_graph_with_inventory(root, preloaded_js=preloaded_js)
+    )
     return rev_deps, fwd_deps, all_frontend_tests
 
 
@@ -534,9 +580,14 @@ def resolve_script_tests_for_path(root: pathlib.Path, rel_path: str) -> tuple[se
     return existing_tests, existing_shells
 
 
-def verify_frontend_test_coverage(root: pathlib.Path) -> list[str]:
+def verify_frontend_test_coverage(
+    root: pathlib.Path,
+    preloaded_js: dict[str, str] | None = None,
+) -> list[str]:
     """Verifies every `tests/frontend/*.test.mjs` is reachable via graph or explicit bindings."""
-    rev_deps, fwd_deps, all_frontend_tests = build_js_import_graph(root)
+    rev_deps, fwd_deps, all_frontend_tests, prod_sources, helper_sources = (
+        _build_js_import_graph_with_inventory(root, preloaded_js=preloaded_js)
+    )
     errors: list[str] = []
 
     explicit_tests = (
@@ -551,24 +602,6 @@ def verify_frontend_test_coverage(root: pathlib.Path) -> list[str]:
                 f"scripts/impact-scope.py: explicit test binding '{explicit_test}' does not exist on disk"
             )
 
-    prod_sources: set[str] = set()
-    for base_rel in ("frontend", "plugins/core"):
-        base_dir = root / base_rel
-        if not base_dir.is_dir():
-            continue
-        for file_path in base_dir.rglob("*.js"):
-            if not file_path.is_file():
-                continue
-            rel_parts = file_path.relative_to(root).parts
-            if "vendor" in rel_parts or "node_modules" in rel_parts or "wasm" in rel_parts:
-                continue
-            prod_sources.add(file_path.relative_to(root).as_posix())
-
-    helper_sources = {
-        path.relative_to(root).as_posix()
-        for path in (root / "tests" / "frontend" / "helpers").glob("*.mjs")
-        if path.is_file()
-    }
     reachable = js_tests_reaching(prod_sources | helper_sources, rev_deps, all_frontend_tests)
     reachable |= explicit_tests & all_frontend_tests
 
@@ -595,7 +628,14 @@ def resolve_impact_plan(
     """Resolves the complete automated verification plan for the given inputs."""
     workspace_crates, dir_to_crate, reverse_deps, integration_mods = parse_cargo_workspace_dag(root)
     workspace_crate_set = set(workspace_crates)
-    rev_js_deps, _fwd_js_deps, all_frontend_tests = build_js_import_graph(root)
+    rev_js_deps: dict[str, set[str]] | None = None
+    all_frontend_tests: set[str] | None = None
+
+    def ensure_js_graph() -> tuple[dict[str, set[str]], set[str]]:
+        nonlocal rev_js_deps, all_frontend_tests
+        if rev_js_deps is None or all_frontend_tests is None:
+            rev_js_deps, _fwd_js_deps, all_frontend_tests = build_js_import_graph(root)
+        return rev_js_deps, all_frontend_tests
 
     direct_crates: set[str] = set()
     prod_changed_crates: set[str] = set()
@@ -623,7 +663,7 @@ def resolve_impact_plan(
 
     def add_existing_js_tests(names: tuple[str, ...] | list[str] | set[str]) -> None:
         for name in names:
-            if name in all_frontend_tests or (root / name).is_file():
+            if (all_frontend_tests is not None and name in all_frontend_tests) or (root / name).is_file():
                 extra_js_tests.add(name)
 
     # 1. Process explicit manual overrides (--crate, --frontend, --plugin).
@@ -640,7 +680,8 @@ def resolve_impact_plan(
             rule_paths.add(f"crates/{normalized}")
 
     for layer in manual_frontends:
-        seeds, layer_tests = frontend_layer_seeds(root, layer, all_frontend_tests)
+        _rev, frontend_tests = ensure_js_graph()
+        seeds, layer_tests = frontend_layer_seeds(root, layer, frontend_tests)
         js_source_seeds.update(seeds)
         add_existing_js_tests(layer_tests)
         run_tsc = True
@@ -787,9 +828,10 @@ def resolve_impact_plan(
 
         if rel_path.startswith("plugins/examples/"):
             rule_paths.add(rel_path)
+            _rev, frontend_tests = ensure_js_graph()
             example_tests = [
                 test_rel
-                for test_rel in sorted(all_frontend_tests)
+                for test_rel in sorted(frontend_tests)
                 if test_rel.startswith("tests/frontend/plugin_iframe_sandbox")
                 or test_rel
                 in {
@@ -889,10 +931,14 @@ def resolve_impact_plan(
     rustdoc_crates = list(all_rust_crates) if mode == "merge" else []
     cross_clippy_crates = list(all_rust_crates) if (platform_triggered or force_cross) else []
 
-    # 4. Expand JS reverse-import graph.
-    resolved_js_tests = sorted(
-        js_tests_reaching(js_source_seeds, rev_js_deps, all_frontend_tests) | extra_js_tests
-    )
+    # 4. Expand JS reverse-import graph only when JS source seeds are present.
+    if js_source_seeds:
+        rev_deps, frontend_tests = ensure_js_graph()
+        resolved_js_tests = sorted(
+            js_tests_reaching(js_source_seeds, rev_deps, frontend_tests) | extra_js_tests
+        )
+    else:
+        resolved_js_tests = sorted(extra_js_tests)
 
     existing_rule_paths = sorted(
         path for path in rule_paths if (root / path).exists()

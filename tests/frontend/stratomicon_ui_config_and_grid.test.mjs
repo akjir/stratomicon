@@ -639,9 +639,19 @@ test("createVirtualGrid computes responsive columns, coalesces rAF scrolls, reus
         }
     }
 
-    // ResizeObserver updates column count dynamically (width 800 -> floor(812 / 192) = 4 columns).
+    // ResizeObserver bursts coalesce into one rAF and update column count dynamically
+    // (width 800 -> floor(812 / 192) = 4 columns).
+    grid.root.clientWidth = 700;
+    resizeCallback?.([]);
     grid.root.clientWidth = 800;
     resizeCallback?.([]);
+    assert.equal(raf.scheduledFrames.size, 1, "ResizeObserver burst must coalesce into one rAF");
+    assert.equal(
+        viewport.style.gridTemplateColumns,
+        "repeat(3, minmax(0, 1fr))",
+        "ResizeObserver must defer DOM layout write until scheduled rAF runs"
+    );
+    raf.flushFrames();
     const resizedMetrics = grid.getGridMetrics();
     assert.equal(resizedMetrics.columnCount, 4);
     assert.equal(resizedMetrics.rowCount, 2500);
@@ -668,10 +678,10 @@ test("createVirtualGrid computes responsive columns, coalesces rAF scrolls, reus
     assert.equal(emptyNode.querySelector("b") === null, true);
     assert.deepEqual(grid.getVisibleRange(), { endIndex: -1, startIndex: 0 });
 
-    // Dispose cancels pending rAF, disconnects ResizeObserver, and detaches scroll listeners.
+    // Dispose cancels pending rAF (scroll or ResizeObserver), disconnects ResizeObserver, and detaches scroll listeners.
     grid.setItems(items.slice(0, 200));
-    grid.root.scrollTop = 224;
-    grid.root.dispatchEvent({ type: "scroll" });
+    grid.root.clientWidth = 960;
+    resizeCallback?.([]);
     assert.equal(raf.scheduledFrames.size, 1);
     grid.dispose();
     assert.equal(raf.cancelledFrames.length, 1);
@@ -708,9 +718,16 @@ test("sandbox createSandboxComponents achieves 100% parity for createConfigForm,
     });
     const components = uiAdapter.components;
     assert.equal(Object.isFrozen(components), true);
+    assert.equal(Object.keys(components).length, 25);
+    assert.equal(typeof components.createChipList, "function");
     assert.equal(typeof components.createConfigForm, "function");
+    assert.equal(typeof components.createKeyValueList, "function");
+    assert.equal(typeof components.createSearchInput, "function");
+    assert.equal(typeof components.createStatusPill, "function");
     assert.equal(typeof components.createVirtualGrid, "function");
     assert.equal(typeof components.createVirtualList, "function");
+    assert.equal(uiAdapter.theme.UI_TOKENS.backdrop, "--backdrop");
+    assert.equal(uiAdapter.theme.UI_TOKENS.scrim, "--scrim");
 
     // Verify host fetchSandboxRuntimeModuleGraph loads the full canonical SANDBOX_KIT ES graph from disk.
     const frontendDir = fileURLToPath(new URL("../../frontend/", import.meta.url));
@@ -1394,6 +1411,103 @@ test("createVirtualGrid supports dynamic itemHeight(columnWidth), onMetricsChang
         renderedBeforeSetItems,
         "re-entrant dispose during onEvictItem must prevent mounting replacement cells"
     );
+});
+
+test("createConfigForm bindSettings.watch preserves debounced and focused diverged fields while updating untouched fields", async () => {
+    const doc = createMockDocument();
+    /** @type {((values: Record<string, unknown>) => void) | null} */
+    let emitWatch = null;
+    const blockRule = {
+        directive: "demo::settings",
+        fields: [
+            {
+                arguments: [{ defaultValue: "initial-title", optional: false, primitiveType: "string" }],
+                minOccurrences: 1,
+                name: "title",
+            },
+            {
+                arguments: [{ defaultValue: "10", intRange: { max: 100, min: 1 }, optional: false, primitiveType: "int" }],
+                minOccurrences: 1,
+                name: "limit",
+            },
+            {
+                arguments: [{ defaultValue: "settled", optional: false, primitiveType: "string" }],
+                minOccurrences: 1,
+                name: "untouched",
+            },
+        ],
+    };
+
+    const form = createConfigForm(doc, {
+        bindSettings: {
+            bucket: "device",
+            debounceMs: 60,
+            settings: {
+                getAll: async () => ({
+                    limit: 10,
+                    title: "initial-title",
+                    untouched: "settled",
+                }),
+                set: async () => {},
+                watch(cb) {
+                    emitWatch = cb;
+                    return () => {
+                        emitWatch = null;
+                    };
+                },
+            },
+        },
+        blockRule,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const titleInput = form.root.querySelector('[data-config-control="title"]');
+    const limitInput = form.root.querySelector('[data-config-control="limit"]');
+    const untouchedInput = form.root.querySelector('[data-config-control="untouched"]');
+    assert.equal(titleInput !== null && limitInput !== null && untouchedInput !== null, true);
+
+    // 1. User edits `title` (now pending in debounceTimers); incoming watch must NOT overwrite `title`
+    //    but MUST update untouched field.
+    titleInput.value = "typing-in-progress";
+    titleInput.dispatchEvent({ type: "input" });
+    emitWatch?.({
+        limit: 25,
+        title: "stale-remote-title",
+        untouched: "remote-updated",
+    });
+    assert.equal(titleInput.value, "typing-in-progress", "debounced field must not be overwritten by watch");
+    assert.equal(limitInput.value, "25", "untouched numeric field must update from watch");
+    assert.equal(untouchedInput.value, "remote-updated", "untouched string field must update from watch");
+
+    // Wait for title debounce to settle.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    // 2. User focuses `limit` and types an invalid intermediate value (debounce cleared, but focused + diverged).
+    doc.activeElement = limitInput;
+    limitInput.value = "999"; // out of intRange [1, 100], clears debounce
+    limitInput.dispatchEvent({ type: "input" });
+    emitWatch?.({
+        limit: 25,
+        title: "remote-settled-title",
+        untouched: "remote-second",
+    });
+    assert.equal(
+        limitInput.value,
+        "999",
+        "focused input with diverged value must not be clobbered by incoming watch event"
+    );
+    assert.equal(
+        titleInput.value,
+        "remote-settled-title",
+        "settled unfocused field must update from incoming watch event"
+    );
+    assert.equal(untouchedInput.value, "remote-second");
+
+    // 3. Explicit programmatic setValues still updates all fields.
+    form.setValues({ limit: 42 });
+    assert.equal(limitInput.value, "42");
+
+    form.dispose();
 });
 
 

@@ -665,12 +665,13 @@ test("production Tile Shell integrates Phase 2 ergonomics: mobile cycle buttons,
         documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
 
         documentObject.dispatchEvent({ key: "?", type: "keydown" });
-        const kbdTexts = [...documentObject.querySelectorAll(".tile-shortcuts-dialog .tile-kbd")].map(
+        const kbdTexts = [...documentObject.querySelectorAll(".tile-shortcuts-dialog .skit-kbd")].map(
             (el) => el.textContent
         );
         assert.ok(kbdTexts.includes("Alt+Shift+Z"));
         assert.ok(kbdTexts.includes("Alt+Ctrl+Arrow"));
         assert.ok(kbdTexts.includes("Alt+Shift+P"));
+        assert.ok(kbdTexts.includes("Alt+Shift+\\"));
         assert.ok(kbdTexts.includes("Alt+D"));
     } finally {
         app.dispose();

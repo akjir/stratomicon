@@ -5,8 +5,8 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ use stratomicon_plugin::{
 
 use crate::check::{check_plugin_directory, read_bounded_utf8, CheckDiagnostic};
 use crate::cli::DevArgs;
-use crate::js_css_lint::is_symlink_or_reparse;
+use crate::js_css_lint::{self, is_symlink_or_reparse};
 
 /// Monotonic sequence counter diversifying sibling temporary filenames during atomic mirror writes.
 static TEMP_DEV_SYNC_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -406,31 +406,7 @@ fn prune_empty_target_subdirs(target_dir: &Path) -> Result<(), String> {
 
 /// Reads at most `MAX_ARCHIVE_FILE_BYTES` from a verified non-symlink regular file.
 fn read_bounded_regular_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|error| format!("Cannot inspect file: {error}"))?;
-    if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return Err("File must be a regular non-symlink file.".to_owned());
-    }
-    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    if file_len > MAX_ARCHIVE_FILE_BYTES {
-        return Err(format!(
-            "File exceeds maximum archive file size ({MAX_ARCHIVE_FILE_BYTES} bytes)."
-        ));
-    }
-    let file = File::open(path).map_err(|error| format!("Cannot open file: {error}"))?;
-    let mut bytes = Vec::with_capacity(file_len.min(64 * 1024));
-    let limit = u64::try_from(MAX_ARCHIVE_FILE_BYTES)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Cannot read file: {error}"))?;
-    if bytes.len() > MAX_ARCHIVE_FILE_BYTES {
-        return Err(format!(
-            "File exceeds maximum archive file size ({MAX_ARCHIVE_FILE_BYTES} bytes)."
-        ));
-    }
-    Ok(bytes)
+    js_css_lint::read_bounded_regular_bytes(path, MAX_ARCHIVE_FILE_BYTES)
 }
 
 /// Removes one stale regular non-symlink file inside `target_dir`.
@@ -524,4 +500,53 @@ fn sync_single_runtime_file(
     }
     guard.disarm();
     Ok(true)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static DEV_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn read_bounded_regular_bytes_rejects_symlinks_and_fifos_without_blocking() {
+        let seq = DEV_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-cli-dev-safe-open-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir temp root");
+
+        let real_file = root.join("asset.bin");
+        fs::write(&real_file, b"payload").expect("write real file");
+        assert_eq!(
+            read_bounded_regular_bytes(&real_file).expect("regular file must read"),
+            b"payload"
+        );
+
+        let link_file = root.join("link.bin");
+        symlink(&real_file, &link_file).expect("create symlink");
+        assert!(
+            read_bounded_regular_bytes(&link_file).is_err(),
+            "read_bounded_regular_bytes must reject symbolic links"
+        );
+
+        let fifo_path = root.join("stream.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo must succeed on Unix");
+        assert!(status.success(), "mkfifo must create test FIFO");
+        assert!(
+            read_bounded_regular_bytes(&fifo_path).is_err(),
+            "read_bounded_regular_bytes must reject FIFOs without blocking"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

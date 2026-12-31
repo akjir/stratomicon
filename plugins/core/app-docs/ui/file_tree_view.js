@@ -6,6 +6,7 @@
  */
 
 import { resolveEntityDirectiveBadge } from "./block_ui_helpers.js";
+import { classifyVaultMediaPath } from "./hover_preview_model.js";
 
 /**
  * @typedef {import("./workspace_model.js").VaultTreeFolder} VaultTreeFolder
@@ -587,6 +588,11 @@ function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbac
     button.setAttribute("data-display-name", displayName);
     if (isInvalidNom) {
         button.setAttribute("data-invalid-nom", "true");
+    } else {
+        const mediaKind = classifyVaultMediaPath(fileEntry.relativePath);
+        if (mediaKind !== null) {
+            button.dataset.vaultMediaKind = mediaKind;
+        }
     }
     button.title = isInvalidNom
         ? `${fileEntry.relativePath} (invalid .nom syntax)`

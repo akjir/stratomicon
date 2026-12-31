@@ -6,8 +6,9 @@
  */
 
 import { TransportError } from "../transport/errors.js";
+import { isPluginActive } from "./helpers.js";
 
-/** @typedef {(scoped: Record<string, any>, parameters: Record<string, any>, transportKind: string, plugin: { approvedHostPermissions?: Array<string>, id?: string, origin?: string, permissions?: Array<string> } | null) => Promise<unknown>} ScopedPluginCallHandler */
+/** @typedef {(scoped: Record<string, any>, parameters: Record<string, any>, transportKind: string, plugin: { approvedHostPermissions?: Array<string>, id?: string, origin?: string, permissions?: Array<string> } | null, getLivePluginDescriptor?: (() => PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, enabled?: boolean, id?: string, origin?: string, permissions?: Array<string>, status?: string } | null | undefined) | null) => Promise<unknown>} ScopedPluginCallHandler */
 /** @type {Map<string, ScopedPluginCallHandler>} */
 const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
     /** @type {Array<[string, ScopedPluginCallHandler]>} */ ([
@@ -81,11 +82,24 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
     ],
     [
         "open_file_externally",
-        (scoped, parameters, transportKind, plugin) => {
-            if (plugin !== null && plugin?.origin !== "core") {
-                const declared = Array.isArray(plugin.permissions) ? plugin.permissions : [];
-                const approved = Array.isArray(plugin.approvedHostPermissions)
-                    ? plugin.approvedHostPermissions
+        (scoped, parameters, transportKind, plugin, getLivePluginDescriptor = null) => {
+            const hasResolver = typeof getLivePluginDescriptor === "function";
+            const livePlugin = hasResolver ? (getLivePluginDescriptor() ?? null) : plugin;
+            if (hasResolver && (!livePlugin || !isPluginActive(/** @type {PluginDescriptor} */ (livePlugin)))) {
+                return Promise.reject(
+                    new TransportError(
+                        "plugin_disabled",
+                        `Plugin ${String(plugin?.id ?? "")} is not active and cannot open files externally.`,
+                        transportKind
+                    )
+                );
+            }
+            if (livePlugin !== null && livePlugin?.origin !== "core") {
+                const declared = Array.isArray(livePlugin.permissions)
+                    ? livePlugin.permissions
+                    : [];
+                const approved = Array.isArray(livePlugin.approvedHostPermissions)
+                    ? livePlugin.approvedHostPermissions
                     : [];
                 if (
                     !declared.includes("file:read") ||
@@ -95,7 +109,7 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
                     return Promise.reject(
                         new TransportError(
                             "permission_denied",
-                            `Plugin ${String(plugin.id ?? "")} requires file:read and declared+approved os:launch to open files externally.`,
+                            `Plugin ${String(livePlugin.id ?? "")} requires file:read and declared+approved os:launch to open files externally.`,
                             transportKind
                         )
                     );
@@ -345,6 +359,7 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
  * @param {Record<string, any>} argumentsObject Command argument bag.
  * @param {string} transportKind Origin transport identifier.
  * @param {{ approvedHostPermissions?: Array<string>, id?: string, origin?: string, permissions?: Array<string> } | null} [plugin] Optional verified plugin descriptor.
+ * @param {(() => PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, enabled?: boolean, id?: string, origin?: string, permissions?: Array<string>, status?: string } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver.
  * @returns {Promise<unknown>}
  */
 export function dispatchScopedPluginCall(
@@ -352,7 +367,8 @@ export function dispatchScopedPluginCall(
     command,
     argumentsObject,
     transportKind,
-    plugin = null
+    plugin = null,
+    getLivePluginDescriptor = null
 ) {
     const handler = SCOPED_PLUGIN_CALL_HANDLERS.get(command);
     if (handler === undefined) {
@@ -360,7 +376,7 @@ export function dispatchScopedPluginCall(
     }
     const parameters =
         typeof argumentsObject === "object" && argumentsObject !== null ? argumentsObject : {};
-    return handler(scoped, parameters, transportKind, plugin);
+    return handler(scoped, parameters, transportKind, plugin, getLivePluginDescriptor);
 }
 
 /**

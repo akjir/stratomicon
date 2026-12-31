@@ -6,6 +6,7 @@
  */
 
 import { extractContextMenusConfigFromEntries } from "../shared/radial_menu_config.js";
+import { logShellDiagnostic } from "./diagnostics.js";
 import {
     advanceVaultTransitionGeneration,
     deriveExternalPluginsPath,
@@ -962,7 +963,15 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
             ) {
                 applyConfigSnapshotToShell(config, { capturedWriteState });
             }
-        } catch {
+        } catch (error) {
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.events.settings_refresh_failed",
+                { error: formatShellError(error), trigger: "hydrate_vault" },
+                null
+            );
             // Keep existing config snapshot on transient config fetch error.
         }
     }
@@ -1171,15 +1180,50 @@ async function reconcileCoreResync(context, envelope) {
         if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
             return;
         }
-        if (Number.isFinite(runtime.eventSeq)) {
-            state.lastCoreEventSeq = Math.max(state.lastCoreEventSeq, runtime.eventSeq);
-        }
-        if (Number.isFinite(runtime.vaultEpoch)) {
-            state.activeVaultEpoch = Math.max(state.activeVaultEpoch, runtime.vaultEpoch);
+        const isSseReconnect = envelope?.event?.reason === "sse_reconnected";
+        const runtimeSeqReset =
+            isSseReconnect &&
+            Number.isFinite(runtime.eventSeq) &&
+            runtime.eventSeq < state.lastCoreEventSeq;
+        const runtimeEpochReset =
+            isSseReconnect &&
+            Number.isFinite(runtime.vaultEpoch) &&
+            runtime.vaultEpoch < state.activeVaultEpoch;
+        if (runtimeSeqReset || runtimeEpochReset) {
+            if (Number.isFinite(runtime.eventSeq)) {
+                state.lastCoreEventSeq = Math.max(0, runtime.eventSeq);
+            }
+            if (Number.isFinite(runtime.vaultEpoch)) {
+                state.activeVaultEpoch = Math.max(0, runtime.vaultEpoch);
+            }
+            /** @type {{ resetSequence?: (nextSeq: number, nextVaultEpoch?: number) => void } | null} */ (
+                state.coreEventUnsubscribe
+            )?.resetSequence?.(state.lastCoreEventSeq, state.activeVaultEpoch);
+            logShellDiagnostic(
+                state,
+                "info",
+                "transport",
+                "shell.events.sequence_reset",
+                {
+                    eventSeq: state.lastCoreEventSeq,
+                    reason: "sse_reconnected",
+                    vaultEpoch: state.activeVaultEpoch,
+                },
+                "Reset event sequence after SSE reconnect."
+            );
+        } else {
+            if (Number.isFinite(runtime.eventSeq)) {
+                state.lastCoreEventSeq = Math.max(state.lastCoreEventSeq, runtime.eventSeq);
+            }
+            if (Number.isFinite(runtime.vaultEpoch)) {
+                state.activeVaultEpoch = Math.max(state.activeVaultEpoch, runtime.vaultEpoch);
+            }
         }
         const isRuntimeVaultOpen =
             runtime.vaultState === "open" && typeof runtime.vaultPath === "string";
         const sameOpenVault =
+            !runtimeSeqReset &&
+            !runtimeEpochReset &&
             isRuntimeVaultOpen &&
             !isSameVaultPath(interruptedActivationPath, runtime.vaultPath) &&
             state.vaultSnapshot !== null &&
@@ -1320,7 +1364,7 @@ async function reconcileCoreResync(context, envelope) {
             );
         }
         return;
-    } catch {
+    } catch (error) {
         if (
             !isStaleVaultTransition(runtimeState, transitionGeneration) &&
             pendingHydrationPath !== null &&
@@ -1328,6 +1372,17 @@ async function reconcileCoreResync(context, envelope) {
         ) {
             runtimeState.activatingVaultPath = pendingHydrationPath;
         }
+        logShellDiagnostic(
+            state,
+            "warn",
+            "ui",
+            "shell.events.resync_failed",
+            {
+                error: formatShellError(error),
+                reason: typeof envelope?.event?.reason === "string" ? envelope.event.reason : "",
+            },
+            null
+        );
         // Best-effort resync; plugins also receive `core:resync` below.
     }
     if (!isStaleVaultTransition(runtimeState, transitionGeneration)) {
@@ -1385,7 +1440,15 @@ async function reconcileExternalConfigChanged(context, envelope) {
                 applyConfigSnapshotToShell(config, { capturedWriteState, captureOnEnable: true });
                 emit("settings:changed", config);
             }
-        } catch {
+        } catch (error) {
+            logShellDiagnostic(
+                state,
+                "warn",
+                "ui",
+                "shell.events.settings_refresh_failed",
+                { error: formatShellError(error), trigger: "settings_changed" },
+                null
+            );
             // Keep existing shell state if settings reload fails transiently.
         }
     }
@@ -1540,9 +1603,9 @@ async function reconcileExternalPluginsChanged(context, envelope) {
         emit("core:plugins:changed", envelope);
         if (
             typeof settingsController.setExternalPluginErrors === "function" &&
-            typeof context.transport?.getRuntimeStatus === "function"
+            typeof state.transport?.getRuntimeStatus === "function"
         ) {
-            void context.transport
+            void state.transport
                 .getRuntimeStatus()
                 .then((runtime) => {
                     if (!isStale()) {
@@ -1551,7 +1614,16 @@ async function reconcileExternalPluginsChanged(context, envelope) {
                         );
                     }
                 })
-                .catch(() => {});
+                .catch((error) => {
+                    logShellDiagnostic(
+                        state,
+                        "warn",
+                        "ui",
+                        "shell.events.runtime_status_failed",
+                        { error: formatShellError(error), trigger: "plugins_changed" },
+                        null
+                    );
+                });
         }
     };
     await (typeof context.trackPluginsReconcile === "function"
@@ -1685,9 +1757,9 @@ async function reconcileExternalVaultOpened(context, envelope, previousVaultEpoc
             vaultController.closeVaultManager();
             if (
                 typeof settingsController.setExternalPluginErrors === "function" &&
-                typeof context.transport?.getRuntimeStatus === "function"
+                typeof state.transport?.getRuntimeStatus === "function"
             ) {
-                void context.transport
+                void state.transport
                     .getRuntimeStatus()
                     .then((runtime) => {
                         if (!isStaleVaultTransition(runtimeState, transitionGeneration)) {
@@ -1696,11 +1768,28 @@ async function reconcileExternalVaultOpened(context, envelope, previousVaultEpoc
                             );
                         }
                     })
-                    .catch(() => {});
+                    .catch((error) => {
+                        logShellDiagnostic(
+                            state,
+                            "warn",
+                            "ui",
+                            "shell.events.runtime_status_failed",
+                            { error: formatShellError(error), trigger: "vault_opened" },
+                            null
+                        );
+                    });
             }
         }
     } catch (error) {
         if (!isStaleVaultTransition(runtimeState, transitionGeneration)) {
+            logShellDiagnostic(
+                state,
+                "error",
+                "ui",
+                "shell.events.vault_hydration_failed",
+                { error: formatShellError(error) },
+                null
+            );
             notify(formatShellError(error), "error");
         }
     }

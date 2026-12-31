@@ -315,11 +315,16 @@ export function defineNomElement(tagName, spec, globalObject = globalThis) {
             return;
         }
         if (context.nom) {
-            if (
-                (spec.chrome === "framed" || spec.chrome === "inline") &&
-                typeof context.nom.onRegisterCardChrome === "function"
-            ) {
-                context.nom.onRegisterCardChrome(spec.chrome);
+            const resolvedChrome =
+                spec.chrome === "framed"
+                    ? "framed"
+                    : spec.chrome === "default" || spec.chrome === "inline"
+                      ? "default"
+                      : null;
+            if (resolvedChrome !== null && typeof context.nom.onRegisterCardChrome === "function") {
+                context.nom.onRegisterCardChrome(
+                    context.nom.mode === "edit" ? "default" : resolvedChrome
+                );
             }
             if (
                 (spec.commitMode === "explicit" || spec.commitMode === "live") &&

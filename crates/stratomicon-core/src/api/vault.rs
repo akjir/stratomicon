@@ -138,6 +138,8 @@ impl CoreApi {
         let snapshot = self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.remove_vault_from_list(vault_id, deps)
         })?;
+        let _ = self.thumbnails.clear_vault(vault_id);
+        self.plugin_secrets.wipe_vault_cache(vault_id);
         if let Err(sync_error) = self.sync_credentials.clear(vault_id) {
             let core_error = sync_error.into_core_error();
             self.record_sync_log_lazy(

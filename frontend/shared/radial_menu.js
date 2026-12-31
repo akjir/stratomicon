@@ -62,6 +62,7 @@ export function createRadialContextMenu(options) {
     /** @type {ReturnType<typeof setInterval> | null} */
     let dwellIntervalId = null;
     let disposed = false;
+    let listenersAttached = false;
 
     /** @type {Readonly<RadialRingLayout> | null} */
     let renderedLayout = null;
@@ -128,6 +129,7 @@ export function createRadialContextMenu(options) {
     const close = () => {
         const wasOpen = !overlay.hidden;
         stopDwellTimer();
+        detachOpenListeners();
         ownerPluginId = null;
         resetRenderCache();
         gesture.close();
@@ -486,6 +488,9 @@ export function createRadialContextMenu(options) {
                 ? nextOwnerPluginId
                 : null;
         renderSnapshot(snapshot);
+        if (!overlay.hidden) {
+            attachOpenListeners();
+        }
         if (wasHidden && !overlay.hidden) {
             onOpenStateChange?.(true);
         }
@@ -615,15 +620,40 @@ export function createRadialContextMenu(options) {
         }
     };
 
-    documentObject.addEventListener("pointermove", handlePointerMove, true);
-    documentObject.addEventListener("pointerup", handlePointerUp, true);
-    documentObject.addEventListener("pointercancel", handleDismiss, true);
-    documentObject.addEventListener("mousedown", handleOutsideMouseDown, true);
-    documentObject.addEventListener("keydown", handleKeyDown, true);
-    if (typeof globalObject.addEventListener === "function") {
-        globalObject.addEventListener("resize", handleDismiss);
-        globalObject.addEventListener("blur", handleDismiss);
-    }
+    const attachOpenListeners = () => {
+        if (listenersAttached || disposed) {
+            return;
+        }
+        listenersAttached = true;
+        documentObject.addEventListener("pointermove", handlePointerMove, {
+            capture: true,
+            passive: true,
+        });
+        documentObject.addEventListener("pointerup", handlePointerUp, true);
+        documentObject.addEventListener("pointercancel", handleDismiss, true);
+        documentObject.addEventListener("mousedown", handleOutsideMouseDown, true);
+        documentObject.addEventListener("keydown", handleKeyDown, true);
+        if (typeof globalObject.addEventListener === "function") {
+            globalObject.addEventListener("resize", handleDismiss);
+            globalObject.addEventListener("blur", handleDismiss);
+        }
+    };
+
+    const detachOpenListeners = () => {
+        if (!listenersAttached) {
+            return;
+        }
+        listenersAttached = false;
+        documentObject.removeEventListener("pointermove", handlePointerMove, true);
+        documentObject.removeEventListener("pointerup", handlePointerUp, true);
+        documentObject.removeEventListener("pointercancel", handleDismiss, true);
+        documentObject.removeEventListener("mousedown", handleOutsideMouseDown, true);
+        documentObject.removeEventListener("keydown", handleKeyDown, true);
+        if (typeof globalObject.removeEventListener === "function") {
+            globalObject.removeEventListener("resize", handleDismiss);
+            globalObject.removeEventListener("blur", handleDismiss);
+        }
+    };
 
     return {
         close,
@@ -632,15 +662,7 @@ export function createRadialContextMenu(options) {
         dispose() {
             disposed = true;
             close();
-            documentObject.removeEventListener("pointermove", handlePointerMove, true);
-            documentObject.removeEventListener("pointerup", handlePointerUp, true);
-            documentObject.removeEventListener("pointercancel", handleDismiss, true);
-            documentObject.removeEventListener("mousedown", handleOutsideMouseDown, true);
-            documentObject.removeEventListener("keydown", handleKeyDown, true);
-            if (typeof globalObject.removeEventListener === "function") {
-                globalObject.removeEventListener("resize", handleDismiss);
-                globalObject.removeEventListener("blur", handleDismiss);
-            }
+            detachOpenListeners();
             if (overlay.parentNode) {
                 overlay.parentNode.removeChild(overlay);
             }

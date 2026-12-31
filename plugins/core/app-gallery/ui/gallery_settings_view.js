@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Settings -> Gallery` view controller persisting device-local `gallery_grid_size`,
- * `show_card_info`, and `show_toolbar`, and vault-synced `import_folder` preferences via
- * `context.settings`.
+ * Safe-DOM `Settings -> Gallery` view controller built on `context.ui.components` (`createSection`,
+ * `createSelect`, `createToggle`, `createInput`, `createField`, `createButton`, `createBadge`),
+ * persisting device-local `gallery_grid_size`, `show_card_info`, and `show_toolbar`, and
+ * vault-synced `import_folder` preferences via `context.settings`.
  */
 
 import {
@@ -13,11 +14,11 @@ import {
     normalizeImportFolder,
 } from "./gallery_model.js";
 
-/** @type {ReadonlyArray<readonly [string, string]>} */
+/** @type {ReadonlyArray<{ label: string, value: string }>} */
 const GRID_SIZE_OPTIONS = Object.freeze([
-    ["small", "Small"],
-    ["medium", "Medium"],
-    ["large", "Large"],
+    { label: "Small", value: "small" },
+    { label: "Medium", value: "medium" },
+    { label: "Large", value: "large" },
 ]);
 
 /** @type {Readonly<Record<"device" | "vault_shared", string>>} */
@@ -45,8 +46,8 @@ export function createGallerySettingsController(options) {
      *   gridSizeSelect: HTMLSelectElement,
      *   importFolderInput: HTMLInputElement,
      *   openButton: HTMLButtonElement,
-     *   showCardInfoCheckbox: HTMLInputElement,
-     *   showToolbarCheckbox: HTMLInputElement,
+     *   showCardInfoToggle: UiToggleHandle,
+     *   showToolbarToggle: UiToggleHandle,
      * } | null}
      */
     let activeElements = null;
@@ -60,8 +61,8 @@ export function createGallerySettingsController(options) {
         if (targetElements.importFolderInput.value !== preferences.importFolder) {
             targetElements.importFolderInput.value = preferences.importFolder;
         }
-        targetElements.showCardInfoCheckbox.checked = preferences.showCardInfo;
-        targetElements.showToolbarCheckbox.checked = preferences.showToolbar;
+        targetElements.showCardInfoToggle.setChecked(preferences.showCardInfo);
+        targetElements.showToolbarToggle.setChecked(preferences.showToolbar);
     };
 
     const sync = () => {
@@ -69,112 +70,161 @@ export function createGallerySettingsController(options) {
     };
 
     const mount = (container) => {
-        const scope = createSettingsScope(options.ui);
+        const ui = options.ui ?? null;
+        const scope = createSettingsScope(ui);
         const documentObject = options.documentObject;
         const root = documentObject.createElement("div");
         root.className = "app-gallery-settings-root";
 
-        const gridSizeRow = buildSelectRow(documentObject, {
-            description: "Thumbnail card size used in the Gallery grid.",
+        const gridSizeSelect = buildSelectControl(documentObject, ui, {
             id: "settings-gallery-grid-size",
+            onChange: (value) => {
+                void options.onUpdatePreference(
+                    "gallery_grid_size",
+                    value,
+                    "Updated gallery grid size."
+                );
+            },
             options: GRID_SIZE_OPTIONS,
+            signal: scope.signal,
+            title: "Gallery grid size",
+        });
+        const gridSizeRow = buildPreferenceRow(documentObject, ui, {
+            control: gridSizeSelect,
+            description: "Thumbnail card size used in the Gallery media grid.",
+            id: "settings-gallery-grid-size",
             scopeBucket: "device",
             title: "Gallery grid size",
         });
-        const cardInfoRow = buildCheckboxRow(documentObject, {
-            checkboxId: "settings-gallery-show-card-info",
-            checkboxLabel: "Show filename, format, and size on cards",
-            description:
-                "Turn off for a compact photo-only grid while keeping full metadata in the Details drawer.",
-            scopeBucket: "device",
-            title: "Show image info on cards",
+
+        const showCardInfoToggle = buildToggleControl(documentObject, ui, {
+            id: "settings-gallery-show-card-info",
+            label: "Show media info on cards",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "show_card_info",
+                    checked,
+                    "Updated gallery card info display."
+                );
+            },
+            signal: scope.signal,
         });
-        const toolbarRow = buildCheckboxRow(documentObject, {
-            checkboxId: "settings-gallery-show-toolbar",
-            checkboxLabel: "Show toolbar and count controls",
+        const showCardInfoRow = buildPreferenceRow(documentObject, ui, {
+            control: showCardInfoToggle.button,
             description:
-                "Display the top bar with import, thumbnail size, sort, refresh, and image count controls.",
+                "Turn off for a compact media-only grid while keeping full metadata in the Details drawer.",
+            id: "settings-gallery-show-card-info",
+            scopeBucket: "device",
+            title: "Show media info on cards",
+        });
+
+        const showToolbarToggle = buildToggleControl(documentObject, ui, {
+            id: "settings-gallery-show-toolbar",
+            label: "Show gallery toolbar",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "show_toolbar",
+                    checked,
+                    "Updated gallery toolbar display."
+                );
+            },
+            signal: scope.signal,
+        });
+        const showToolbarRow = buildPreferenceRow(documentObject, ui, {
+            control: showToolbarToggle.button,
+            description:
+                "Display the top bar with media type tabs, import, thumbnail size, sort, refresh, and item count.",
+            id: "settings-gallery-show-toolbar",
             scopeBucket: "device",
             title: "Show gallery toolbar",
         });
-        const importRow = buildTextRow(documentObject, {
-            description:
-                "Default vault folder for pasted or imported images when no folder is selected. Leave empty for vault root.",
+
+        const importFolderInput = buildInputControl(documentObject, ui, {
             id: "settings-gallery-import-folder",
+            onChange: (rawValue) => {
+                const normalized = normalizeImportFolder(rawValue, null);
+                if (normalized === null) {
+                    const current = normalizeGalleryPreferences(options.getPreferences()).importFolder;
+                    importFolderInput.value = current;
+                    options.onInvalidInput?.(
+                        "Enter a valid vault-relative folder path without '..' or invalid characters."
+                    );
+                    return;
+                }
+                importFolderInput.value = normalized;
+                void options.onUpdatePreference(
+                    "import_folder",
+                    normalized,
+                    "Updated default media import folder."
+                );
+            },
             placeholder: DEFAULT_GALLERY_PREFERENCES.importFolder,
+            signal: scope.signal,
+            title: "Default import folder",
+        });
+        const importRow = buildPreferenceRow(documentObject, ui, {
+            control: importFolderInput,
+            description:
+                "Default vault folder for pasted or imported images and videos when no folder is selected. Leave empty for vault root.",
+            id: "settings-gallery-import-folder",
             scopeBucket: "vault_shared",
             title: "Default import folder",
         });
-        const tagStorageLinkRow = buildTagStorageLinkRow(documentObject);
-        const actionRow = buildFooterRow(documentObject);
 
-        root.append(
-            gridSizeRow.row,
-            cardInfoRow.row,
-            toolbarRow.row,
-            importRow.row,
-            tagStorageLinkRow.row,
-            actionRow.row
-        );
+        const openFileHandlingButton = buildActionButton(documentObject, ui, {
+            action: "open-file-handling-settings",
+            label: "Open File handling",
+            onClick: () => options.onOpenFileHandlingSettings?.(),
+            signal: scope.signal,
+        });
+        const tagStorageLinkRow = buildPreferenceRow(documentObject, ui, {
+            control: openFileHandlingButton,
+            description:
+                "Configure whether edited media tags write .xmp sidecars (recommended) or embedded XMP in File handling.",
+            scopeBucket: "vault_shared",
+            title: "Media tag storage",
+        });
+
+        const openGalleryButton = buildActionButton(documentObject, ui, {
+            action: "open-gallery-workspace",
+            label: "Open Gallery",
+            onClick: () => options.onOpenGallery(),
+            signal: scope.signal,
+        });
+        const actionRow = buildPreferenceRow(documentObject, ui, {
+            control: openGalleryButton,
+            description:
+                "Open the vault media gallery to browse, filter, organize, and import images and videos.",
+            scopeBucket: null,
+            title: "Gallery workspace",
+        });
+
+        const displaySection = buildSettingsSection(documentObject, ui, {
+            children: [gridSizeRow, showCardInfoRow, showToolbarRow],
+            description: "Device-local grid density and display preferences.",
+            title: "Display",
+        });
+        const storageSection = buildSettingsSection(documentObject, ui, {
+            children: [importRow, tagStorageLinkRow, actionRow],
+            description: "Vault-synced import folder and workspace shortcuts.",
+            title: "Import & storage",
+        });
+
+        root.append(displaySection, storageSection);
         container.replaceChildren(root);
 
         const mountedElements = {
-            gridSizeSelect: gridSizeRow.select,
-            importFolderInput: importRow.input,
-            openButton: actionRow.openButton,
-            showCardInfoCheckbox: cardInfoRow.checkbox,
-            showToolbarCheckbox: toolbarRow.checkbox,
+            gridSizeSelect,
+            importFolderInput,
+            openButton: openGalleryButton,
+            showCardInfoToggle,
+            showToolbarToggle,
         };
         activeElements = mountedElements;
         scope.add(() => {
             if (activeElements === mountedElements) {
                 activeElements = null;
             }
-        });
-
-        scope.on(mountedElements.gridSizeSelect, "change", () => {
-            void options.onUpdatePreference(
-                "gallery_grid_size",
-                mountedElements.gridSizeSelect.value,
-                "Updated gallery grid size."
-            );
-        });
-        scope.on(mountedElements.showCardInfoCheckbox, "change", () => {
-            void options.onUpdatePreference(
-                "show_card_info",
-                Boolean(mountedElements.showCardInfoCheckbox.checked),
-                "Updated gallery card info display."
-            );
-        });
-        scope.on(mountedElements.showToolbarCheckbox, "change", () => {
-            void options.onUpdatePreference(
-                "show_toolbar",
-                Boolean(mountedElements.showToolbarCheckbox.checked),
-                "Updated gallery toolbar display."
-            );
-        });
-        scope.on(mountedElements.importFolderInput, "change", () => {
-            const normalized = normalizeImportFolder(mountedElements.importFolderInput.value, null);
-            if (normalized === null) {
-                const current = normalizeGalleryPreferences(options.getPreferences()).importFolder;
-                mountedElements.importFolderInput.value = current;
-                options.onInvalidInput?.(
-                    "Enter a valid vault-relative folder path without '..' or invalid characters."
-                );
-                return;
-            }
-            mountedElements.importFolderInput.value = normalized;
-            void options.onUpdatePreference(
-                "import_folder",
-                normalized,
-                "Updated default image import folder."
-            );
-        });
-        scope.on(tagStorageLinkRow.openButton, "click", () => {
-            options.onOpenFileHandlingSettings?.();
-        });
-        scope.on(mountedElements.openButton, "click", () => {
-            options.onOpenGallery();
         });
 
         syncTarget(mountedElements);
@@ -185,128 +235,91 @@ export function createGallerySettingsController(options) {
 }
 
 /**
- * Builds one checkbox preference row inside `Settings -> Gallery`.
+ * Builds a compact action button via `createButton` or safe fallback.
  * @param {Document} documentObject DOM factory.
- * @param {{ checkboxId: string, checkboxLabel: string, description: string, scopeBucket?: "device" | "vault_shared" | null, title: string }} descriptor Row metadata.
- * @returns {{ checkbox: HTMLInputElement, row: HTMLDivElement }}
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ action: string, label: string, onClick: () => void, signal?: AbortSignal | null }} config Button options.
+ * @returns {HTMLButtonElement}
  */
-function buildCheckboxRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(
-        documentObject,
-        descriptor.title,
-        descriptor.description,
-        descriptor.scopeBucket ?? null
-    );
-    const control = documentObject.createElement("label");
-    control.className = "settings-checkbox-toggle";
-    control.setAttribute("for", descriptor.checkboxId);
-
-    const checkbox = documentObject.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.id = descriptor.checkboxId;
-
-    const labelText = documentObject.createElement("span");
-    labelText.textContent = descriptor.checkboxLabel;
-
-    control.append(checkbox, labelText);
-    row.appendChild(control);
-    return { checkbox, row };
-}
-
-/**
- * Builds the action footer row with an `Open Gallery` launcher button.
- * @param {Document} documentObject DOM factory.
- * @returns {{ openButton: HTMLButtonElement, row: HTMLDivElement }}
- */
-function buildFooterRow(documentObject) {
-    const row = buildSettingsRowShell(
-        documentObject,
-        "Gallery workspace",
-        "Open the vault image gallery to browse, filter, organize, and import images."
-    );
-    const openButton = documentObject.createElement("button");
-    openButton.type = "button";
-    openButton.className = "btn btn-xs";
-    openButton.textContent = "Open Gallery";
-    row.appendChild(openButton);
-    return { openButton, row };
-}
-
-/**
- * Builds a shortcut row pointing users to `Settings -> File handling` for vault-synced XMP storage mode.
- * @param {Document} documentObject DOM factory.
- * @returns {{ openButton: HTMLButtonElement, row: HTMLDivElement }}
- */
-function buildTagStorageLinkRow(documentObject) {
-    const row = buildSettingsRowShell(
-        documentObject,
-        "Image tag storage",
-        "Configure whether edited image tags write .xmp sidecars (recommended) or embedded XMP in File handling.",
-        "vault_shared"
-    );
-    const openButton = documentObject.createElement("button");
-    openButton.type = "button";
-    openButton.className = "btn btn-xs";
-    openButton.setAttribute("data-action", "open-file-handling-settings");
-    openButton.textContent = "Open File handling";
-    row.appendChild(openButton);
-    return { openButton, row };
-}
-
-/**
- * Builds one dropdown preference row inside `Settings -> Gallery`.
- * @param {Document} documentObject DOM factory.
- * @param {{ description: string, id: string, options: ReadonlyArray<readonly [string, string]>, scopeBucket?: "device" | "vault_shared" | null, title: string }} descriptor Row metadata.
- * @returns {{ row: HTMLDivElement, select: HTMLSelectElement }}
- */
-function buildSelectRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(
-        documentObject,
-        descriptor.title,
-        descriptor.description,
-        descriptor.scopeBucket ?? null
-    );
-    const select = documentObject.createElement("select");
-    select.id = descriptor.id;
-    select.className = "select-input";
-    select.setAttribute("aria-label", descriptor.title);
-    for (const [value, label] of descriptor.options) {
-        const optionElement = documentObject.createElement("option");
-        optionElement.value = value;
-        optionElement.textContent = label;
-        select.appendChild(optionElement);
+function buildActionButton(documentObject, ui, config) {
+    if (typeof ui?.components?.createButton === "function") {
+        return ui.components.createButton(documentObject, {
+            attrs: { "data-action": config.action },
+            label: config.label,
+            onClick: config.onClick,
+            signal: config.signal ?? undefined,
+            size: "xs",
+            variant: "default",
+        });
     }
-    row.appendChild(select);
-    return { row, select };
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-xs";
+    button.setAttribute("data-action", config.action);
+    button.textContent = config.label;
+    button.addEventListener("click", config.onClick, { signal: config.signal ?? undefined });
+    return button;
 }
 
 /**
- * Builds the shared two-column settings row wrapper with title, optional scope badge, and description.
+ * Builds a single-line text input via `createInput` or safe fallback.
  * @param {Document} documentObject DOM factory.
- * @param {string} title Row heading.
- * @param {string} description Concise explanation text.
- * @param {"device" | "vault_shared" | null} [scopeBucket] Optional settings storage scope badge.
- * @returns {HTMLDivElement}
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ id: string, onChange: (value: string) => void, placeholder: string, signal?: AbortSignal | null, title: string }} config Input options.
+ * @returns {HTMLInputElement}
  */
-function buildSettingsRowShell(documentObject, title, description, scopeBucket = null) {
+function buildInputControl(documentObject, ui, config) {
+    if (typeof ui?.components?.createInput === "function") {
+        const input = ui.components.createInput(documentObject, {
+            ariaLabel: config.title,
+            attrs: { id: config.id },
+            className: "text-input app-gallery-settings-input",
+            onChange: (value) => config.onChange(value),
+            placeholder: config.placeholder,
+            signal: config.signal ?? undefined,
+            size: "sm",
+            type: "text",
+        });
+        input.id = config.id;
+        return input;
+    }
+    const input = documentObject.createElement("input");
+    input.type = "text";
+    input.id = config.id;
+    input.className = "text-input app-gallery-settings-input";
+    input.placeholder = config.placeholder;
+    input.setAttribute("aria-label", config.title);
+    input.addEventListener("change", () => config.onChange(input.value), {
+        signal: config.signal ?? undefined,
+    });
+    return input;
+}
+
+/**
+ * Builds one labeled preference row with optional scope badge.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ control: HTMLElement, description: string, id?: string, scopeBucket: "device" | "vault_shared" | null, title: string }} descriptor Row metadata.
+ * @returns {HTMLElement}
+ */
+function buildPreferenceRow(documentObject, ui, descriptor) {
     const row = documentObject.createElement("div");
     row.className = "settings-row";
 
     const info = documentObject.createElement("div");
     info.className = "settings-row-info";
 
-    const heading = documentObject.createElement("div");
+    const heading = documentObject.createElement(descriptor.id ? "label" : "div");
     heading.className = "settings-label";
-    heading.textContent = title;
+    if (descriptor.id) {
+        heading.setAttribute("for", descriptor.id);
+    }
+    heading.textContent = descriptor.title;
 
-    if (scopeBucket !== null) {
+    if (descriptor.scopeBucket !== null) {
         const labelRow = documentObject.createElement("div");
         labelRow.className = "settings-label-row";
-        const badge = documentObject.createElement("span");
-        badge.className = "settings-scope-badge";
-        badge.setAttribute("data-settings-scope-badge", scopeBucket);
-        badge.textContent = SCOPE_BADGE_LABELS[scopeBucket];
-        labelRow.append(heading, badge);
+        labelRow.append(heading, buildScopeBadge(documentObject, ui, descriptor.scopeBucket));
         info.appendChild(labelRow);
     } else {
         info.appendChild(heading);
@@ -314,45 +327,178 @@ function buildSettingsRowShell(documentObject, title, description, scopeBucket =
 
     const note = documentObject.createElement("p");
     note.className = "muted-note";
-    note.textContent = description;
-
+    note.textContent = descriptor.description;
     info.appendChild(note);
-    row.appendChild(info);
+
+    if (descriptor.id && typeof ui?.components?.createField === "function") {
+        const field = ui.components.createField(documentObject, {
+            control: descriptor.control,
+            id: descriptor.id,
+            label: descriptor.title,
+        });
+        field.labelNode.hidden = true;
+        row.append(info, field.root);
+    } else {
+        row.append(info, descriptor.control);
+    }
     return row;
 }
 
 /**
- * Builds one text input preference row inside `Settings -> Gallery`.
+ * Creates a settings scope badge (`This device` or `Synced with vault`).
  * @param {Document} documentObject DOM factory.
- * @param {{ description: string, id: string, placeholder: string, scopeBucket?: "device" | "vault_shared" | null, title: string }} descriptor Row metadata.
- * @returns {{ input: HTMLInputElement, row: HTMLDivElement }}
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {"device" | "vault_shared"} scopeBucket Storage bucket.
+ * @returns {HTMLElement}
  */
-function buildTextRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(
-        documentObject,
-        descriptor.title,
-        descriptor.description,
-        descriptor.scopeBucket ?? null
-    );
-    const input = documentObject.createElement("input");
-    input.type = "text";
-    input.id = descriptor.id;
-    input.className = "text-input app-gallery-settings-input";
-    input.placeholder = descriptor.placeholder;
-    input.setAttribute("aria-label", descriptor.title);
-    row.appendChild(input);
-    return { input, row };
+function buildScopeBadge(documentObject, ui, scopeBucket) {
+    if (typeof ui?.components?.createBadge === "function") {
+        return ui.components.createBadge(documentObject, {
+            attrs: { "data-settings-scope-badge": scopeBucket },
+            className: "settings-scope-badge",
+            label: SCOPE_BADGE_LABELS[scopeBucket],
+            tone: scopeBucket === "vault_shared" ? "accent" : "neutral",
+        });
+    }
+    const badge = documentObject.createElement("span");
+    badge.className = "settings-scope-badge";
+    badge.setAttribute("data-settings-scope-badge", scopeBucket);
+    badge.textContent = SCOPE_BADGE_LABELS[scopeBucket];
+    return badge;
 }
 
 /**
- * Creates a disposable mount scope backed by `ui.dom.createDisposableScope` when provided,
- * falling back to a minimal local scope for standalone unit-test harnesses.
+ * Builds a dropdown select via `createSelect` or safe fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ id: string, onChange: (value: string) => void, options: ReadonlyArray<{ label: string, value: string }>, signal?: AbortSignal | null, title: string }} config Select options.
+ * @returns {HTMLSelectElement}
+ */
+function buildSelectControl(documentObject, ui, config) {
+    if (typeof ui?.components?.createSelect === "function") {
+        const select = ui.components.createSelect(documentObject, {
+            ariaLabel: config.title,
+            attrs: { id: config.id },
+            className: "select-input",
+            onChange: (value) => config.onChange(value),
+            options: config.options,
+            signal: config.signal ?? undefined,
+            size: "sm",
+        });
+        select.id = config.id;
+        return select;
+    }
+    const select = documentObject.createElement("select");
+    select.id = config.id;
+    select.className = "select-input";
+    select.setAttribute("aria-label", config.title);
+    for (const choice of config.options) {
+        const opt = documentObject.createElement("option");
+        opt.value = choice.value;
+        opt.textContent = choice.label;
+        select.appendChild(opt);
+    }
+    select.addEventListener("change", () => config.onChange(select.value), {
+        signal: config.signal ?? undefined,
+    });
+    return select;
+}
+
+/**
+ * Builds a titled settings section via `createSection` or safe fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ children: Array<HTMLElement>, description: string, title: string }} config Section metadata.
+ * @returns {HTMLElement}
+ */
+function buildSettingsSection(documentObject, ui, config) {
+    if (typeof ui?.components?.createSection === "function") {
+        return ui.components.createSection(documentObject, {
+            children: config.children,
+            className: "app-gallery-settings-section",
+            description: config.description,
+            title: config.title,
+        }).root;
+    }
+    const section = documentObject.createElement("section");
+    section.className = "skit-section app-gallery-settings-section";
+    const heading = documentObject.createElement("h3");
+    heading.className = "skit-section-title";
+    heading.textContent = config.title;
+    const desc = documentObject.createElement("p");
+    desc.className = "skit-section-description";
+    desc.textContent = config.description;
+    section.append(heading, desc, ...config.children);
+    return section;
+}
+
+/**
+ * Builds a `role="switch"` toggle via `createToggle` or matching fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {{ id: string, label: string, onChange: (checked: boolean) => void, signal?: AbortSignal | null }} config Toggle metadata.
+ * @returns {UiToggleHandle}
+ */
+function buildToggleControl(documentObject, ui, config) {
+    if (typeof ui?.components?.createToggle === "function") {
+        const handle = ui.components.createToggle(documentObject, {
+            ariaLabel: config.label,
+            checked: false,
+            onChange: (checked) => config.onChange(checked),
+            signal: config.signal ?? undefined,
+        });
+        handle.button.id = config.id;
+        return handle;
+    }
+    let checked = false;
+    const root = documentObject.createElement("div");
+    root.className = "skit-toggle-row";
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.id = config.id;
+    button.className = "skit-toggle";
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-label", config.label);
+    button.setAttribute("aria-checked", "false");
+    const thumb = documentObject.createElement("span");
+    thumb.className = "skit-toggle-thumb";
+    button.appendChild(thumb);
+    button.addEventListener(
+        "click",
+        () => {
+            if (button.disabled) {
+                return;
+            }
+            checked = !checked;
+            button.setAttribute("aria-checked", String(checked));
+            config.onChange(checked);
+        },
+        { signal: config.signal ?? undefined }
+    );
+    root.appendChild(button);
+    return {
+        button,
+        isChecked: () => checked,
+        root,
+        setChecked(next) {
+            checked = Boolean(next);
+            button.setAttribute("aria-checked", String(checked));
+        },
+        setDisabled(next) {
+            button.disabled = Boolean(next);
+        },
+    };
+}
+
+/**
+ * Creates a disposable mount scope backed by `ui.dom.createDisposableScope` when provided.
  * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
  */
 function createSettingsScope(ui) {
     if (typeof ui?.dom?.createDisposableScope === "function") {
         return ui.dom.createDisposableScope();
     }
+    const controller = new AbortController();
     /** @type {Array<() => void>} */
     const disposers = [];
     const add = (disposer) => {
@@ -364,14 +510,12 @@ function createSettingsScope(ui) {
     return {
         add,
         dispose() {
+            controller.abort();
             for (const runDisposer of [...disposers].reverse()) {
                 runDisposer();
             }
             disposers.length = 0;
         },
-        on(target, eventType, listener) {
-            target?.addEventListener?.(eventType, listener);
-            return add(() => target?.removeEventListener?.(eventType, listener));
-        },
+        signal: controller.signal,
     };
 }

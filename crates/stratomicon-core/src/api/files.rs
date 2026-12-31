@@ -4,6 +4,7 @@
 //! Thin [`CoreApi`] facade delegating vault file reads, dispatch, off-lock handles, and
 //! `MutationCoordinator`-backed file mutations to [`DocumentService`] and [`QueryService`].
 
+use std::fs::File;
 use std::path::PathBuf;
 
 use stratomicon_library::{decode_base64_strict, Base64DecodeError};
@@ -275,8 +276,18 @@ impl CoreApi {
         source_relative_path: &str,
         target_relative_path: &str,
     ) -> Result<VaultFileEntry, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        if let Err(error) = self
+            .plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)
+        {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_copy_vault_file",
+                &error,
+            );
+            return Err(error);
+        }
         let tab_width = self.settings.editor_format_options().tab_width;
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
@@ -319,8 +330,18 @@ impl CoreApi {
         relative_path: &str,
         bytes: &[u8],
     ) -> Result<VaultFileEntry, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        if let Err(error) = self
+            .plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)
+        {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_create_binary_vault_file_bytes",
+                &error,
+            );
+            return Err(error);
+        }
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::create_binary_vault_file(&mut coordinator, relative_path, bytes)
@@ -344,15 +365,70 @@ impl CoreApi {
         if self.vault_epoch() != expected_vault_epoch {
             return Err(CoreError::StaleVaultEpoch);
         }
-        if require_core_origin {
-            self.require_core_plugin_permission(plugin_id, PluginPermission::FileWrite)?;
+        let perm_result = if require_core_origin {
+            self.require_core_plugin_permission(plugin_id, PluginPermission::FileWrite)
         } else {
             self.plugins
-                .require_permission(plugin_id, PluginPermission::FileWrite)?;
+                .require_permission(plugin_id, PluginPermission::FileWrite)
+        };
+        if let Err(error) = perm_result {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_create_binary_vault_file_bytes_for_epoch",
+                &error,
+            );
+            return Err(error);
         }
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::create_binary_vault_file(&mut coordinator, relative_path, bytes)
+    }
+
+    /// Streams an already-opened regular file directly into a staged vault file in bounded chunks
+    /// on behalf of `plugin_id` without buffering the full file in RAM, verifying `expected_vault_epoch`,
+    /// `file:write` (and optional verified Core origin), `max_bytes`, path exclusions, atomic commit,
+    /// `SQLite`/XMP tag sync, and event/log emission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Plugin`], [`CoreError::BinaryFileTooLarge`],
+    /// [`CoreError::PathExcluded`], [`CoreError::TargetPathExists`], or I/O errors.
+    pub fn plugin_import_regular_file_for_epoch(
+        &mut self,
+        expected_vault_epoch: u64,
+        plugin_id: &str,
+        require_core_origin: bool,
+        relative_path: &str,
+        source_file: &mut File,
+        max_bytes: u64,
+    ) -> Result<VaultFileEntry, CoreError> {
+        if self.vault_epoch() != expected_vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        let perm_result = if require_core_origin {
+            self.require_core_plugin_permission(plugin_id, PluginPermission::FileWrite)
+        } else {
+            self.plugins
+                .require_permission(plugin_id, PluginPermission::FileWrite)
+        };
+        if let Err(error) = perm_result {
+            self.log_plugin_permission_denied(
+                plugin_id,
+                PluginPermission::FileWrite,
+                "plugin_import_regular_file_for_epoch",
+                &error,
+            );
+            return Err(error);
+        }
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::import_regular_file_streamed(
+            &mut coordinator,
+            relative_path,
+            source_file,
+            max_bytes,
+        )
     }
 
     /// Validates that a vault is open and `relative_path` is a safe non-`.nom` binary target,
@@ -517,8 +593,18 @@ impl CoreApi {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<ResolvedVaultFileHandle, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::FileRead)?;
+        if let Err(error) = self
+            .plugins
+            .require_permission(plugin_id, PluginPermission::FileRead)
+        {
+            self.log_plugin_permission_denied_readonly(
+                plugin_id,
+                PluginPermission::FileRead,
+                "plugin_resolve_vault_file_handle",
+                &error,
+            );
+            return Err(error);
+        }
         self.resolve_vault_file_handle(relative_path)
     }
 

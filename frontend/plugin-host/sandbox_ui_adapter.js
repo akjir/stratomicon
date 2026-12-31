@@ -20,6 +20,7 @@ export function createSandboxDomBootstrap(runtimeDeps) {
     const SANDBOX_UI_TOKENS = Object.freeze({
         accent: "--accent",
         accentSoft: "--accent-soft",
+        backdrop: "--backdrop",
         bg: "--bg",
         border: "--border",
         borderSubtle: "--border-subtle",
@@ -32,6 +33,7 @@ export function createSandboxDomBootstrap(runtimeDeps) {
         onDanger: "--on-danger",
         radius: "--radius",
         radiusSm: "--radius-sm",
+        scrim: "--scrim",
         selectChevron: "--select-chevron",
         shadowPopover: "--shadow-popover",
         success: "--success",

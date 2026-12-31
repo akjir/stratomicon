@@ -40,6 +40,7 @@
  *   pathTargetNodeId?: string | null,
  *   pinnedCount?: number,
  *   selectedNodeId: string | null,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  *   viewModel: GraphViewModel,
  *   windowState: GraphWindowState,
  * }} options Inspector dependencies.
@@ -66,6 +67,7 @@ export function renderInspectorDrawer(options) {
         pathTargetNodeId = null,
         pinnedCount = 0,
         selectedNodeId,
+        ui = null,
         viewModel,
         windowState,
     } = options;
@@ -104,7 +106,8 @@ export function renderInspectorDrawer(options) {
             pinnedCount,
             onUnpinAll,
             onOpenNode,
-            onCopyUnresolvedId
+            onCopyUnresolvedId,
+            ui
         );
         container.replaceChildren(root);
         return;
@@ -149,36 +152,36 @@ export function renderInspectorDrawer(options) {
     }
     headerSection.appendChild(badgeRow);
 
-    const detailsList = documentObject.createElement("dl");
-    detailsList.className = "app-graph-detail-list";
-    appendDetailPair(documentObject, detailsList, "Path", selectedNode.relativePath);
-    appendDetailPair(documentObject, detailsList, "Folder", selectedNode.folderDisplay);
+    /** @type {Array<UiKeyValueItem>} */
+    const detailItems = [
+        { label: "Path", mono: true, value: selectedNode.relativePath },
+        { label: "Folder", value: selectedNode.folderDisplay },
+    ];
     if (selectedNode.modified.length > 0) {
-        appendDetailPair(documentObject, detailsList, "Modified", selectedNode.modified);
+        detailItems.push({ label: "Modified", mono: true, value: selectedNode.modified });
     }
-    appendDetailPair(documentObject, detailsList, "Blocks", String(selectedNode.blockCount));
-    appendDetailPair(
-        documentObject,
-        detailsList,
-        "Links",
-        `${selectedNode.incomingLinkCount} in · ${selectedNode.outgoingLinkCount} out`
+    detailItems.push(
+        { label: "Blocks", tabular: true, value: String(selectedNode.blockCount) },
+        {
+            label: "Links",
+            tabular: true,
+            value: `${selectedNode.incomingLinkCount} in · ${selectedNode.outgoingLinkCount} out`,
+        },
+        { label: "Group", value: selectedNode.groupLabel }
     );
-    appendDetailPair(documentObject, detailsList, "Group", selectedNode.groupLabel);
     if (selectedNode.tags.length > 0) {
-        appendDetailPair(
-            documentObject,
-            detailsList,
-            "Tags",
-            selectedNode.tags.map((tag) => `#${tag}`).join(", ")
-        );
+        detailItems.push({
+            label: "Tags",
+            value: selectedNode.tags.map((tag) => `#${tag}`).join(", "),
+        });
     }
     for (const [fieldName, values] of selectedNode.fieldValuesByName.entries()) {
         if (fieldName === "tags" || values.length === 0) {
             continue;
         }
-        appendDetailPair(documentObject, detailsList, fieldName, values.join(", "));
+        detailItems.push({ label: fieldName, value: values.join(", ") });
     }
-    headerSection.appendChild(detailsList);
+    headerSection.appendChild(buildInspectorKeyValueList(documentObject, ui, detailItems));
     root.appendChild(headerSection);
 
     if (pathSection !== null) {
@@ -279,22 +282,34 @@ export function renderInspectorDrawer(options) {
 }
 
 /**
- * Appends one `<dt>/<dd>` pair to a metadata definition list.
+ * Builds a compact `<dl>` metadata key-value list delegating to `ui.components.createKeyValueList`.
  * @param {Document} documentObject DOM factory.
- * @param {HTMLDListElement} list Target `<dl>`.
- * @param {string} label Key label.
- * @param {string} value Value string.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
+ * @param {ReadonlyArray<UiKeyValueItem>} items Key-value rows.
+ * @returns {HTMLElement}
  */
-function appendDetailPair(documentObject, list, label, value) {
-    const keyElement = documentObject.createElement("dt");
-    keyElement.className = "app-graph-detail-key";
-    keyElement.textContent = label;
+function buildInspectorKeyValueList(documentObject, ui, items) {
+    if (typeof ui?.components?.createKeyValueList === "function") {
+        return ui.components.createKeyValueList(documentObject, {
+            className: "app-graph-detail-list",
+            compact: true,
+            items,
+        }).root;
+    }
+    const list = documentObject.createElement("dl");
+    list.className = "app-graph-detail-list";
+    for (const item of items) {
+        const keyElement = documentObject.createElement("dt");
+        keyElement.className = "app-graph-detail-key";
+        keyElement.textContent = item.label;
 
-    const valueElement = documentObject.createElement("dd");
-    valueElement.className = "app-graph-detail-value";
-    valueElement.textContent = value;
+        const valueElement = documentObject.createElement("dd");
+        valueElement.className = "app-graph-detail-value";
+        valueElement.textContent = String(item.value ?? "");
 
-    list.append(keyElement, valueElement);
+        list.append(keyElement, valueElement);
+    }
+    return list;
 }
 
 /**
@@ -628,7 +643,8 @@ function renderSummaryInspector(
     pinnedCount = 0,
     onUnpinAll = undefined,
     onOpenNode = undefined,
-    onCopyUnresolvedId = undefined
+    onCopyUnresolvedId = undefined,
+    ui = null
 ) {
     const summarySection = buildDrawerSection(
         documentObject,
@@ -637,58 +653,58 @@ function renderSummaryInspector(
             : "Global vault graph"
     );
 
-    const metricsList = documentObject.createElement("dl");
-    metricsList.className = "app-graph-detail-list";
-    appendDetailPair(
-        documentObject,
-        metricsList,
-        "Visible nodes",
-        `${viewModel.nodes.length} / ${viewModel.facets.totalNodeCount}`
-    );
-    appendDetailPair(
-        documentObject,
-        metricsList,
-        "Visible edges",
-        `${viewModel.edges.length} / ${viewModel.facets.totalEdgeCount}`
-    );
-    appendDetailPair(
-        documentObject,
-        metricsList,
-        "Stubs (0 blocks)",
-        `${viewModel.visibleStubCount} / ${viewModel.facets.stubCount}`
-    );
-    appendDetailPair(
-        documentObject,
-        metricsList,
-        "Orphans (0 links)",
-        `${viewModel.visibleOrphanCount} / ${viewModel.facets.orphanCount}`
-    );
-    appendDetailPair(
-        documentObject,
-        metricsList,
-        "Components",
-        String(viewModel.connectedComponentCount)
-    );
+    /** @type {Array<UiKeyValueItem>} */
+    const metricItems = [
+        {
+            label: "Visible nodes",
+            tabular: true,
+            value: `${viewModel.nodes.length} / ${viewModel.facets.totalNodeCount}`,
+        },
+        {
+            label: "Visible edges",
+            tabular: true,
+            value: `${viewModel.edges.length} / ${viewModel.facets.totalEdgeCount}`,
+        },
+        {
+            label: "Stubs (0 blocks)",
+            tabular: true,
+            value: `${viewModel.visibleStubCount} / ${viewModel.facets.stubCount}`,
+        },
+        {
+            label: "Orphans (0 links)",
+            tabular: true,
+            value: `${viewModel.visibleOrphanCount} / ${viewModel.facets.orphanCount}`,
+        },
+        {
+            label: "Components",
+            tabular: true,
+            value: String(viewModel.connectedComponentCount),
+        },
+    ];
     if (viewModel.facets.invalidCount > 0) {
-        appendDetailPair(
-            documentObject,
-            metricsList,
-            "Validation errors",
-            String(viewModel.facets.invalidCount)
-        );
+        metricItems.push({
+            label: "Validation errors",
+            tabular: true,
+            tone: "danger",
+            value: String(viewModel.facets.invalidCount),
+        });
     }
     if (viewModel.facets.unresolvedLinkCount > 0) {
-        appendDetailPair(
-            documentObject,
-            metricsList,
-            "Unresolved links",
-            String(viewModel.facets.unresolvedLinkCount)
-        );
+        metricItems.push({
+            label: "Unresolved links",
+            tabular: true,
+            tone: "warn",
+            value: String(viewModel.facets.unresolvedLinkCount),
+        });
     }
     if (pinnedCount > 0) {
-        appendDetailPair(documentObject, metricsList, "Pinned nodes", String(pinnedCount));
+        metricItems.push({
+            label: "Pinned nodes",
+            tabular: true,
+            value: String(pinnedCount),
+        });
     }
-    summarySection.appendChild(metricsList);
+    summarySection.appendChild(buildInspectorKeyValueList(documentObject, ui, metricItems));
     if (pinnedCount > 0 && typeof onUnpinAll === "function") {
         summarySection.appendChild(
             buildActionButton(documentObject, `Unpin all (${pinnedCount})`, onUnpinAll)

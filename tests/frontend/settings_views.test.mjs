@@ -13,12 +13,14 @@ import test from "node:test";
 import { applyDocumentTranslations, translateUi } from "../../frontend/shared/i18n.js";
 import { queryShellElements } from "../../frontend/shell/dom.js";
 import { createSettingsFileHandlingController } from "../../frontend/views/file_handling.js";
+import { createImageTagStorageSettingsSection } from "../../frontend/views/image_tag_storage_settings.js";
 import { buildPluginRowCard } from "../../frontend/views/plugins_card.js";
 import { createShellSettingsController } from "../../frontend/views/settings.js";
 import { createSettingsPluginsActionsController } from "../../frontend/views/settings_plugins_actions.js";
 import { createSettingsServerPaneController } from "../../frontend/views/settings_server_pane.js";
 import { createThumbnailSettingsSection } from "../../frontend/views/thumbnail_settings.js";
 import { createVaultViewController } from "../../frontend/views/vault.js";
+import { mountCreateVaultSubView, setInlineError } from "../../frontend/views/vault_subviews.js";
 import {
     createMockDocument,
     createMockDocumentFromIndexHtml,
@@ -446,7 +448,7 @@ test("settings_server_pane serializes embedded toggle, disables button while pen
     assert.equal(elements.serverToggleButton.textContent, "Stop server");
 });
 
-test("plugins_card maintains aria-expanded across initial render, click, and keyboard toggle", () => {
+test("plugins_card uses a dedicated disclosure button sibling to controls with zero nested interactive controls and clean aria-expanded/aria-controls", () => {
     const doc = createMockDocument();
     const expandedPluginIds = new Set();
     const plugin = {
@@ -467,26 +469,55 @@ test("plugins_card maintains aria-expanded across initial render, click, and key
     const card = buildPluginRowCard(doc, plugin, {
         allowExternalPlugins: false,
         expandedPluginIds,
-        onOpenPluginSettings: null,
+        onOpenPluginSettings() {},
         onSetHostPermissions: null,
         onToggleExpanded: null,
         onToggleExternalApproval() {},
-        onTogglePluginEnabled: null,
-        settingsTabId: null,
+        onTogglePluginEnabled() {},
+        settingsTabId: "sample-settings",
     });
-    assert.equal(card.getAttribute("aria-expanded"), "false");
+    doc.body.appendChild(card);
 
-    card.dispatchEvent({ target: card, type: "click" });
-    assert.equal(card.getAttribute("aria-expanded"), "true");
+    // Outer <article> must NOT be focusable or carry aria-expanded (avoiding nested interactive ARIA violation).
+    assert.equal(card.tagName, "ARTICLE");
+    assert.equal(card.getAttribute("tabindex"), null, "outer article must not be focusable");
+    assert.equal(card.getAttribute("aria-expanded"), null, "outer article must not carry aria-expanded");
+
+    // Dedicated disclosure <button> sits as sibling to .plugin-row-controls with zero nested interactive descendants.
+    const disclosure = card.querySelector('button[data-action="toggle-plugin-details"]');
+    const controls = card.querySelector(".plugin-row-controls");
+    const details = card.querySelector(".plugin-row-details");
+    assert.equal(disclosure !== null && controls !== null && details !== null, true);
+    assert.equal(disclosure.tagName, "BUTTON");
+    assert.equal(disclosure.type, "button");
+    assert.equal(disclosure.parentElement === controls.parentElement, true);
+    assert.equal(disclosure.contains(controls), false);
+    assert.equal(
+        disclosure.querySelectorAll("button, input, select, textarea, a, [tabindex]").length,
+        0,
+        "disclosure button must contain zero nested interactive descendants"
+    );
+
+    const controlledId = disclosure.getAttribute("aria-controls");
+    assert.equal(typeof controlledId === "string" && controlledId.length > 0, true);
+    assert.equal(details.id, controlledId);
+    assert.equal(doc.getElementById(controlledId) === details, true);
+    assert.equal(disclosure.getAttribute("aria-expanded"), "false");
+    assert.equal(details.hidden, true);
+
+    disclosure.click();
+    assert.equal(disclosure.getAttribute("aria-expanded"), "true");
+    assert.equal(card.getAttribute("data-expanded"), "true");
+    assert.equal(details.hidden, false);
     assert.equal(expandedPluginIds.has("app-sample"), true);
 
-    card.dispatchEvent({ key: "Enter", target: card, type: "keydown" });
-    assert.equal(card.getAttribute("aria-expanded"), "false");
-
-    card.dispatchEvent({ key: " ", target: card, type: "keydown" });
-    assert.equal(card.getAttribute("aria-expanded"), "true");
+    disclosure.click();
+    assert.equal(disclosure.getAttribute("aria-expanded"), "false");
+    assert.equal(card.getAttribute("data-expanded"), "false");
+    assert.equal(details.hidden, true);
 
     // Card initialized from expandedPluginIds starts with aria-expanded="true".
+    expandedPluginIds.add("app-sample");
     const preExpandedCard = buildPluginRowCard(doc, plugin, {
         allowExternalPlugins: false,
         expandedPluginIds,
@@ -497,7 +528,8 @@ test("plugins_card maintains aria-expanded across initial render, click, and key
         onTogglePluginEnabled: null,
         settingsTabId: null,
     });
-    assert.equal(preExpandedCard.getAttribute("aria-expanded"), "true");
+    const preDisclosure = preExpandedCard.querySelector('button[data-action="toggle-plugin-details"]');
+    assert.equal(preDisclosure?.getAttribute("aria-expanded"), "true");
 });
 
 test("Settings tabs and panes enforce roving tabindex, aria-controls, role=tabpanel, and aria-labelledby across built-in, Core, and External sections", (t) => {
@@ -842,9 +874,42 @@ test("index.html, i18n.js, and modals.css render and translate Settings scope ba
         );
     }
 
-    // Verify Local server tab header scope badge next to Local API and MCP server.
+    // Verify Context menu trigger & marking rows plus Vault language row carry device scope badges.
+    for (const extraForId of [
+        "settings-radial-menu-trigger-select",
+        "settings-radial-marking-mode-checkbox",
+    ]) {
+        const pane = doc.getElementById("settings-pane-context-menu");
+        const label = pane?.querySelector(`label[for="${extraForId}"]`) ?? null;
+        const badge = label?.parentElement?.querySelector(".settings-scope-badge") ?? null;
+        assert.equal(
+            badge !== null && badge.getAttribute("data-settings-scope-badge") === "device",
+            true,
+            `context menu control #${extraForId} must render device scope badge`
+        );
+    }
+    const vaultLanguageBadge = doc.querySelector(".vault-manager-language-row .settings-scope-badge");
+    assert.equal(
+        vaultLanguageBadge !== null &&
+            vaultLanguageBadge.getAttribute("data-settings-scope-badge") === "device",
+        true,
+        "Vault language selector row must render device scope badge"
+    );
+
+    // Verify Local server tab header promotes title to proper heading alongside scope badge.
     const serverHeader = doc.querySelector("#settings-pane-server .server-controls-header");
     assert.equal(serverHeader !== null, true, "missing .server-controls-header");
+    const serverTitle = serverHeader.querySelector("h3.server-controls-title");
+    assert.equal(
+        serverTitle !== null && serverTitle.textContent === "Local API and MCP server",
+        true,
+        "Local server section title must use proper h3.server-controls-title heading"
+    );
+    assert.equal(
+        serverHeader.querySelector(".move-label") === null,
+        true,
+        "Local server section title must not use 12px .move-label"
+    );
     const serverBadge = serverHeader.querySelector(".settings-scope-badge");
     assert.equal(serverBadge !== null, true, "missing device scope badge in .server-controls-header");
     assert.equal(serverBadge.getAttribute("data-settings-scope-badge"), "device");
@@ -868,7 +933,7 @@ test("index.html, i18n.js, and modals.css render and translate Settings scope ba
     const vaultLocalBadges = doc.querySelectorAll(
         '.settings-scope-badge[data-settings-scope-badge="vault_local"]'
     );
-    assert.equal(deviceBadges.length, 7, "expected 7 static device scope badges in index.html");
+    assert.equal(deviceBadges.length, 10, "expected 10 static device scope badges in index.html");
     assert.equal(vaultLocalBadges.length, 1, "expected 1 static vault_local scope badge in index.html");
     for (const badge of deviceBadges) {
         assert.equal(badge.textContent, "Dieses Gerät");
@@ -1112,4 +1177,262 @@ test("queued allowExternalPlugins toggle superseded during getRuntimeStatus pres
         "rollback must restore plugins confirmed before superseded getRuntimeStatus resolved"
     );
     assert.equal(state.plugins[0].id, "ext-a");
+});
+
+test("settings_server_pane guards out-of-order status refreshes, enforces in-flight toggle locks, and styles semantic status badges", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+    /** @type {Array<ReturnType<typeof createDeferred>>} */
+    const statusDeferreds = [];
+    /** @type {Array<{ key: string, value: unknown }>} */
+    const settingsWrites = [];
+    let autoStartWriteDeferred = createDeferred();
+    let remoteSwitchWriteDeferred = createDeferred();
+    let bindWriteDeferred = createDeferred();
+
+    const state = {
+        disposed: false,
+        serverStatus: {
+            allowRemoteVaultSwitch: false,
+            autoStart: false,
+            bindAddress: "127.0.0.1:3847",
+            listenAddress: null,
+            mcpUrl: null,
+            mode: "embedded",
+            state: "stopped",
+        },
+        transport: {
+            getServerStatus() {
+                const deferred = createDeferred();
+                statusDeferreds.push(deferred);
+                return deferred.promise;
+            },
+            async settingsSet({ key, value }) {
+                settingsWrites.push({ key, value });
+                if (key === "auto_start") {
+                    await autoStartWriteDeferred.promise;
+                } else if (key === "allow_remote_vault_switch") {
+                    await remoteSwitchWriteDeferred.promise;
+                } else if (key === "bind_address") {
+                    await bindWriteDeferred.promise;
+                }
+                return null;
+            },
+        },
+    };
+
+    const controller = createSettingsServerPaneController({
+        documentObject: doc,
+        elements,
+        formatError: (error) => (error instanceof Error ? error.message : String(error)),
+        onNotify() {},
+        state,
+    });
+
+    // 1. Semantic running/stopped badge styling.
+    controller.renderServerControls();
+    assert.equal(elements.serverStatusBadge.getAttribute("data-status-tone"), "neutral");
+    assert.equal(elements.serverStatusBadge.classList.contains("skit-badge-success"), false);
+
+    // 2. Stale refreshServerStatus() started before handleToggleServerAutoStart(true) must NOT clobber newer toggle state.
+    const staleRefresh = controller.refreshServerStatus();
+    assert.equal(statusDeferreds.length, 1);
+
+    const toggleAutoStart = controller.handleToggleServerAutoStart(true);
+    assert.equal(
+        elements.serverAutoStartCheckbox.disabled,
+        true,
+        "autoStart checkbox must disable while write is in flight"
+    );
+    // Duplicate overlapping toggle is ignored by in-flight lock.
+    const duplicateAutoStart = controller.handleToggleServerAutoStart(false);
+    assert.equal(
+        settingsWrites.filter((entry) => entry.key === "auto_start").length,
+        1,
+        "overlapping autoStart toggle must be ignored while in flight"
+    );
+
+    // Stale status response resolves with autoStart: false while toggle is in flight.
+    statusDeferreds[0].resolve({
+        allowRemoteVaultSwitch: false,
+        autoStart: false,
+        bindAddress: "127.0.0.1:3847",
+        listenAddress: null,
+        mcpUrl: null,
+        mode: "embedded",
+        state: "stopped",
+    });
+    await staleRefresh;
+    assert.equal(
+        state.serverStatus.autoStart,
+        true,
+        "stale out-of-order status response must not clobber optimistic autoStart=true"
+    );
+    assert.equal(elements.serverAutoStartCheckbox.checked, true);
+
+    // Complete autoStart write and its follow-up fresh status refresh.
+    autoStartWriteDeferred.resolve();
+    await flushMicrotasks();
+    assert.equal(statusDeferreds.length, 2, "settling mutation must trigger fresh status refresh");
+    statusDeferreds[1].resolve({
+        allowRemoteVaultSwitch: false,
+        autoStart: true,
+        bindAddress: "127.0.0.1:3847",
+        listenAddress: "127.0.0.1:3847",
+        mcpUrl: "http://127.0.0.1:3847/mcp",
+        mode: "embedded",
+        state: "running",
+    });
+    await Promise.all([toggleAutoStart, duplicateAutoStart]);
+    assert.equal(elements.serverAutoStartCheckbox.disabled, false);
+    assert.equal(elements.serverAutoStartCheckbox.checked, true);
+    assert.equal(elements.serverStatusBadge.getAttribute("data-status-tone"), "success");
+    assert.equal(elements.serverStatusBadge.classList.contains("skit-badge-success"), true);
+
+    // 3. Overlapping remote vault switch & bind address writes guard against duplicate RPCs and out-of-order refresh.
+    const remoteToggle = controller.handleToggleRemoteVaultSwitch(true);
+    const duplicateRemote = controller.handleToggleRemoteVaultSwitch(false);
+    assert.equal(elements.serverRemoteVaultSwitchCheckbox.disabled, true);
+    assert.equal(
+        settingsWrites.filter((entry) => entry.key === "allow_remote_vault_switch").length,
+        1
+    );
+
+    elements.serverBindInput.value = "127.0.0.1:4123";
+    const bindSave = controller.handleSaveServerBindAddress();
+    const duplicateBindSave = controller.handleSaveServerBindAddress();
+    assert.equal(
+        settingsWrites.filter((entry) => entry.key === "bind_address").length,
+        1,
+        "overlapping bind save must be ignored while in flight"
+    );
+
+    remoteSwitchWriteDeferred.resolve();
+    await flushMicrotasks();
+    // Because bindSave is still in flight, no intermediate status refresh fires yet.
+    assert.equal(statusDeferreds.length, 2);
+
+    bindWriteDeferred.resolve();
+    await flushMicrotasks();
+    assert.equal(statusDeferreds.length, 3, "final settling mutation must refresh authoritative status");
+    statusDeferreds[2].resolve({
+        allowRemoteVaultSwitch: true,
+        autoStart: true,
+        bindAddress: "127.0.0.1:4123",
+        listenAddress: "127.0.0.1:4123",
+        mcpUrl: "http://127.0.0.1:4123/mcp",
+        mode: "embedded",
+        state: "running",
+    });
+    await Promise.all([remoteToggle, duplicateRemote, bindSave, duplicateBindSave]);
+    assert.equal(elements.serverRemoteVaultSwitchCheckbox.disabled, false);
+    assert.equal(elements.serverRemoteVaultSwitchCheckbox.checked, true);
+    assert.equal(elements.serverBindInput.value, "127.0.0.1:4123");
+
+    // 4. Two overlapping refreshServerStatus() calls resolving out-of-order keep only the newer generation.
+    const slowRefresh = controller.refreshServerStatus();
+    const fastRefresh = controller.refreshServerStatus();
+    assert.equal(statusDeferreds.length, 5);
+    statusDeferreds[4].resolve({
+        allowRemoteVaultSwitch: true,
+        autoStart: true,
+        bindAddress: "127.0.0.1:5000",
+        listenAddress: "127.0.0.1:5000",
+        mcpUrl: "http://127.0.0.1:5000/mcp",
+        mode: "embedded",
+        state: "running",
+    });
+    await fastRefresh;
+    statusDeferreds[3].resolve({
+        allowRemoteVaultSwitch: false,
+        autoStart: false,
+        bindAddress: "127.0.0.1:3847",
+        listenAddress: null,
+        mcpUrl: null,
+        mode: "embedded",
+        state: "stopped",
+    });
+    await slowRefresh;
+    assert.equal(state.serverStatus.bindAddress, "127.0.0.1:5000");
+    assert.equal(state.serverStatus.state, "running");
+});
+
+test("Host views adopt stratomicon-ui components, isolate image tag storage rows, and set role=alert on vault subview errors", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+
+    // 1. image_tag_storage_settings adopts stratomicon-ui and stops borrowing .thumbnail-settings-row.
+    const imageTagSection = createImageTagStorageSettingsSection(doc, {});
+    const imageTagPanel = imageTagSection.element.querySelector(".image-tag-storage-settings-panel");
+    const imageTagRow = imageTagSection.element.querySelector(".image-tag-storage-settings-row");
+    const imageTagLabel = imageTagSection.element.querySelector("label.image-tag-storage-label");
+    const imageTagSelect = imageTagSection.element.querySelector("select.image-tag-storage-select");
+    const imageTagError = imageTagSection.element.querySelector(".image-tag-storage-settings-error");
+    assert.equal(imageTagPanel?.classList.contains("skit-card"), true);
+    assert.equal(imageTagRow !== null, true);
+    assert.equal(
+        imageTagRow.classList.contains("thumbnail-settings-row"),
+        false,
+        "image_tag_storage_settings must not borrow .thumbnail-settings-row"
+    );
+    assert.equal(imageTagLabel !== null, true);
+    assert.equal(imageTagSelect?.classList.contains("skit-select"), true);
+    assert.equal(imageTagError?.getAttribute("role"), "alert");
+    imageTagSection.sync({ errorMessage: "Write failed", hasActiveVault: true, mode: "embedded" });
+    assert.equal(imageTagError?.hidden, false);
+    assert.equal(imageTagError?.textContent, "Write failed");
+
+    // 2. thumbnail_settings adopts stratomicon-ui cards, buttons, inputs, badges, and danger error class.
+    const thumbSection = createThumbnailSettingsSection(doc, {});
+    assert.equal(
+        thumbSection.element.querySelector(".thumbnail-settings-panel")?.classList.contains("skit-card"),
+        true
+    );
+    assert.equal(
+        thumbSection.element
+            .querySelector('[data-action="clear-thumbnail-cache"]')
+            ?.classList.contains("skit-btn"),
+        true
+    );
+    assert.equal(
+        thumbSection.element
+            .querySelector('[data-field="thumbnails-max-cache-mb"]')
+            ?.classList.contains("skit-input"),
+        true
+    );
+    assert.equal(
+        thumbSection.element.querySelector(".thumbnail-settings-error")?.getAttribute("role"),
+        "alert"
+    );
+
+    // 3. vault_subviews adopts stratomicon-ui and sets role=alert on errorBanner.
+    mountCreateVaultSubView({
+        applyRegistrySnapshot() {},
+        browseIntoInput: async () => {},
+        canBrowseFolders: () => true,
+        closeVaultManager() {},
+        documentObject: doc,
+        elements,
+        findActiveVault: () => undefined,
+        onBeforeVaultChange: undefined,
+        onRunVaultTransition: undefined,
+        onVaultActivated: async () => {},
+        showOverviewView() {},
+        state: { activeVaultPath: null, disposed: false, modalView: "overview", transport: null },
+    });
+    const subviewCard = elements.vaultManagerSubview.querySelector(".vault-subview");
+    const errorBanner = elements.vaultManagerSubview.querySelector(".error-banner");
+    const nameInput = doc.getElementById("vault-create-name-input");
+    const submitButton = doc.getElementById("vault-create-submit-button");
+    assert.equal(subviewCard?.classList.contains("skit-card"), true);
+    assert.equal(errorBanner !== null, true);
+    assert.equal(errorBanner.classList.contains("skit-banner"), true);
+    assert.equal(errorBanner.getAttribute("role"), "alert", "vault subview errorBanner must set role=alert");
+    assert.equal(errorBanner.hidden, true);
+    setInlineError(errorBanner, "Vault name and location are required.");
+    assert.equal(errorBanner.hidden, false);
+    assert.equal(errorBanner.textContent, "Vault name and location are required.");
+    assert.equal(nameInput?.classList.contains("skit-input"), true);
+    assert.equal(submitButton?.classList.contains("skit-btn"), true);
+    assert.equal(submitButton?.type, "submit");
 });

@@ -19,6 +19,7 @@ import {
     createManagedThumbnailPool,
 } from "../shared/plugin_thumbnail_pool.js";
 import { TransportError } from "../transport/errors.js";
+import { isPluginActive } from "./helpers.js";
 
 /** @type {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, ownerDocument: Document | null, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
 const ACTIVE_THUMBNAIL_BINDINGS = new Set();
@@ -42,17 +43,25 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  * Builds the frozen capability-scoped `context.previews` API for a verified plugin.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {(() => PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, enabled?: boolean, id?: string, origin?: string, permissions?: Array<string>, status?: string } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver reflecting permission revocations.
  * @returns {Readonly<PluginPreviewsApi>}
  */
-export function createScopedPluginPreviewsApi(rawTransport, plugin) {
+export function createScopedPluginPreviewsApi(
+    rawTransport,
+    plugin,
+    getLivePluginDescriptor = null
+) {
     const pluginId = String(plugin?.id ?? "");
     const transportKind = rawTransport?.kind ?? "plugin";
+    const resolveLivePlugin = () =>
+        resolveLiveDescriptorOrThrow(plugin, getLivePluginDescriptor, pluginId, transportKind);
 
     return Object.freeze({
         async inspect(request) {
             const target = normalizeTarget(request?.target ?? request, transportKind);
+            const livePlugin = resolveLivePlugin();
             if (target.kind === "vault") {
-                requirePluginPermission(plugin, "file:read", transportKind);
+                requirePluginPermission(livePlugin, "file:read", transportKind, pluginId);
                 const transportAdapter = /** @type {Record<string, any>} */ (rawTransport ?? {});
                 if (typeof transportAdapter.pluginInspectVaultFilePreview === "function") {
                     return transportAdapter.pluginInspectVaultFilePreview(
@@ -70,7 +79,7 @@ export function createScopedPluginPreviewsApi(rawTransport, plugin) {
                 );
             }
 
-            requireSystemFsReadPermission(plugin, transportKind);
+            requireSystemFsReadPermission(livePlugin, transportKind, pluginId);
             if (typeof rawTransport?.pluginInspectSystemFilePreview !== "function") {
                 throw new TransportError(
                     "system_fs_unavailable",
@@ -87,12 +96,14 @@ export function createScopedPluginPreviewsApi(rawTransport, plugin) {
  * Builds the frozen capability-scoped `context.thumbnails` API for Core plugins and host views.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
- * @param {{ globalObject?: StratomiconGlobalObject, signal?: AbortSignal | null }} [options] Optional runtime globals and lifecycle abort signal.
+ * @param {{ getPluginDescriptor?: (() => PluginDescriptor | null | undefined) | null, globalObject?: StratomiconGlobalObject, signal?: AbortSignal | null }} [options] Optional live descriptor resolver, runtime globals, and lifecycle abort signal.
  * @returns {Readonly<PluginThumbnailsApi>}
  */
 export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = {}) {
     const pluginId = String(plugin?.id ?? "");
     const transportKind = rawTransport?.kind ?? "plugin";
+    const getLivePluginDescriptor =
+        typeof options?.getPluginDescriptor === "function" ? options.getPluginDescriptor : null;
     const globalObject = options.globalObject ?? globalThis;
     const lifecycleSignal = options.signal ?? null;
     let contextDisposed = Boolean(lifecycleSignal?.aborted);
@@ -185,13 +196,19 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
 
         const composed = composeAbortSignals(requestSignal, lifecycleSignal);
         try {
+            const livePlugin = resolveLiveDescriptorOrThrow(
+                plugin,
+                getLivePluginDescriptor,
+                pluginId,
+                transportKind
+            );
             if (target.kind === "system") {
-                requireSystemFsReadPermission(plugin, transportKind);
+                requireSystemFsReadPermission(livePlugin, transportKind, pluginId);
                 const resolvedSystem = await resolveSystemThumbnailForHost(rawTransport, {
                     cacheBustToken,
                     globalObject,
                     path: target.path,
-                    plugin,
+                    plugin: livePlugin,
                     pluginId,
                     preserveAnimation,
                     signal: composed.signal,
@@ -208,7 +225,7 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
                 return resolvedSystem;
             }
 
-            requirePluginPermission(plugin, "file:read", transportKind);
+            requirePluginPermission(livePlugin, "file:read", transportKind, pluginId);
             const resolvedVault = await resolveVaultThumbnailForHost(rawTransport, {
                 cacheBustToken,
                 globalObject,
@@ -330,9 +347,14 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
  * so isolated iframes keep `connect-src 'none'; img-src data: blob:;`.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {(() => PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, enabled?: boolean, id?: string, origin?: string, permissions?: Array<string>, status?: string } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver reflecting permission revocations.
  * @returns {(params: Record<string, any>) => Promise<ThumbnailResolution>}
  */
-export function createSandboxThumbnailRpcHandler(rawTransport, plugin) {
+export function createSandboxThumbnailRpcHandler(
+    rawTransport,
+    plugin,
+    getLivePluginDescriptor = null
+) {
     const pluginId = String(plugin?.id ?? "");
     const transportKind = rawTransport?.kind ?? "plugin";
 
@@ -343,9 +365,15 @@ export function createSandboxThumbnailRpcHandler(rawTransport, plugin) {
         // Enforce strict type bounds on optional cacheBustToken at the untrusted RPC boundary;
         // backend IPC/POST RPCs bypass HTTP caching and key disk entries on `(size_bytes, mtime_ns)`.
         validateRpcCacheBustToken(params?.cacheBustToken, transportKind);
+        const livePlugin = resolveLiveDescriptorOrThrow(
+            plugin,
+            getLivePluginDescriptor,
+            pluginId,
+            transportKind
+        );
 
         if (target.kind === "system") {
-            requireSystemFsReadPermission(plugin, transportKind);
+            requireSystemFsReadPermission(livePlugin, transportKind, pluginId);
             if (typeof rawTransport?.pluginGetSystemThumbnail !== "function") {
                 throw new TransportError(
                     "system_fs_unavailable",
@@ -361,7 +389,7 @@ export function createSandboxThumbnailRpcHandler(rawTransport, plugin) {
             );
         }
 
-        requirePluginPermission(plugin, "file:read", transportKind);
+        requirePluginPermission(livePlugin, "file:read", transportKind, pluginId);
         const resolution = await fetchVaultThumbnailRpc(
             rawTransport,
             pluginId,
@@ -672,9 +700,10 @@ function parseOptionalHeaderInt(headers, name) {
  * @param {any} plugin Verified plugin descriptor.
  * @param {string} permission Required permission string.
  * @param {string} transportKind Transport identifier.
+ * @param {string} [boundPluginId] Bound plugin identifier pinned at factory creation.
  */
-function requirePluginPermission(plugin, permission, transportKind) {
-    const pluginId = String(plugin?.id ?? "");
+function requirePluginPermission(plugin, permission, transportKind, boundPluginId = "") {
+    const pluginId = boundPluginId.length > 0 ? boundPluginId : String(plugin?.id ?? "");
     if (pluginId.length === 0) {
         return;
     }
@@ -692,9 +721,10 @@ function requirePluginPermission(plugin, permission, transportKind) {
  * Enforces declared + approved `system_fs:read` for desktop `system` target access.
  * @param {any} plugin Verified plugin descriptor.
  * @param {string} transportKind Transport identifier.
+ * @param {string} [boundPluginId] Bound plugin identifier pinned at factory creation.
  */
-function requireSystemFsReadPermission(plugin, transportKind) {
-    const pluginId = String(plugin?.id ?? "");
+function requireSystemFsReadPermission(plugin, transportKind, boundPluginId = "") {
+    const pluginId = boundPluginId.length > 0 ? boundPluginId : String(plugin?.id ?? "");
     if (pluginId.length === 0) {
         return;
     }
@@ -719,6 +749,35 @@ function requireSystemFsReadPermission(plugin, transportKind) {
             transportKind
         );
     }
+}
+
+/**
+ * Resolves the live plugin descriptor when a resolver is provided, failing closed with
+ * `plugin_disabled` when the plugin is missing or inactive.
+ * @param {any} initialPlugin Initial plugin descriptor.
+ * @param {(() => any) | null} getLivePluginDescriptor Optional live descriptor resolver.
+ * @param {string} boundPluginId Pinned plugin ID.
+ * @param {string} transportKind Transport identifier.
+ * @returns {any}
+ */
+function resolveLiveDescriptorOrThrow(
+    initialPlugin,
+    getLivePluginDescriptor,
+    boundPluginId,
+    transportKind
+) {
+    if (typeof getLivePluginDescriptor !== "function" || boundPluginId.length === 0) {
+        return initialPlugin;
+    }
+    const live = getLivePluginDescriptor();
+    if (!live || !isPluginActive(/** @type {PluginDescriptor} */ (live))) {
+        throw new TransportError(
+            "plugin_disabled",
+            `Plugin ${boundPluginId} is not active.`,
+            transportKind
+        );
+    }
+    return live;
 }
 
 /**

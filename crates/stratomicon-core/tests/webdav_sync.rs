@@ -30,11 +30,22 @@ mod tests {
         SettingsWriteOptions, SimulatedClock, SyncBlockMergeChoice, SyncConflictResolutionStrategy,
         SyncCredentialProvider, SyncEngine, SyncEngineConfig, SyncError, SyncHandler, SyncRemote,
         TestWebDavConnectionRequest, UpdateBlockRequest, WebDavAuth, WebDavConfig, WebDavRemote,
-        WebDavSyncMode, LOCAL_SETTINGS_FILE_NAME, SHARED_VAULT_CONFIG_REMOTE_PATH,
+        WebDavSyncMode, LOCAL_SETTINGS_FILE_NAME, MIN_WEBDAV_CONNECT_TIMEOUT_MS,
+        MIN_WEBDAV_REQUEST_TIMEOUT_MS, SHARED_VAULT_CONFIG_REMOTE_PATH,
     };
     use stratomicon_library::nom_base::parse_nom_base_str;
 
     use crate::webdav_server::{ExpectedAuth, InjectedFault, TestWebDavServer, XmlNamespaceMode};
+
+    const NON_DOC_CORE_PLUGINS: [&str; 7] = [
+        "app-gallery",
+        "app-graph",
+        "app-log",
+        "app-media",
+        "app-pdf",
+        "app-sync",
+        "app-table",
+    ];
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -136,8 +147,11 @@ mod tests {
             let mut core = CoreApi::with_clock(RuntimeMode::LocalVault, Arc::new(clock.clone()));
             core.configure_settings_path(&settings_path)
                 .expect("configure device settings.json");
-            core.configure_core_plugins_dir(&repo_core_plugins_dir())
-                .expect("load core plugins");
+            core.configure_core_plugins_dir_excluding(
+                &repo_core_plugins_dir(),
+                &NON_DOC_CORE_PLUGINS,
+            )
+            .expect("load app-docs core plugin");
             let _ = core
                 .open_vault(&vault_dir.to_string_lossy(), false)
                 .expect("open device vault");
@@ -1289,11 +1303,11 @@ mod tests {
             WebDavConfig {
                 allow_insecure_local_http: true,
                 base_path: "fault-vault".to_owned(),
-                connect_timeout_ms: 250,
+                connect_timeout_ms: MIN_WEBDAV_CONNECT_TIMEOUT_MS,
                 enabled: true,
                 endpoint_url: server.endpoint_url().to_owned(),
                 max_retries: 0,
-                request_timeout_ms: 250,
+                request_timeout_ms: MIN_WEBDAV_REQUEST_TIMEOUT_MS,
                 retry_base_delay_ms: 10,
                 ..WebDavConfig::default()
             },
@@ -1301,7 +1315,7 @@ mod tests {
         )
         .expect("short timeout remote");
         server.inject_fault(InjectedFault::DelayMs {
-            delay_ms: 600,
+            delay_ms: 350,
             method_filter: Some("PROPFIND".to_owned()),
         });
         let timeout_err = dev_b
@@ -2862,5 +2876,159 @@ mod tests {
         assert!(idle_b
             .unchanged
             .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+    }
+
+    #[test]
+    fn webdav_put_404_creates_missing_parent_collections_and_returns_not_found_at_root() {
+        let server = TestWebDavServer::start();
+        let nested_remote = WebDavRemote::new(
+            WebDavConfig {
+                allow_insecure_local_http: true,
+                base_path: String::new(),
+                enabled: true,
+                endpoint_url: server.endpoint_url().to_owned(),
+                max_retries: 0,
+                ..WebDavConfig::default()
+            },
+            WebDavAuth::None,
+        )
+        .expect("valid loopback remote");
+
+        // 1. Nested PUT returning 404 (e.g. Nginx WebDAV) triggers MKCOL for parents and retries.
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PUT".to_owned()),
+            path_contains: Some("Nested/Sub/Doc.nom".to_owned()),
+            retry_after: None,
+            status: 404,
+        });
+        let etag = nested_remote
+            .put_object(
+                "Nested/Sub/Doc.nom",
+                b"payload-nested",
+                PutCondition::IfNoneMatch,
+            )
+            .expect("PUT 404 with parent collections must run MKCOL and succeed");
+        assert_ne!(etag.as_str(), "");
+        let log = server.take_request_log();
+        assert!(
+            log.iter()
+                .any(|entry| entry.method == "PUT" && entry.status == 404),
+            "expected initial PUT 404 in request log: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|entry| entry.method == "MKCOL" && entry.path == "Nested"),
+            "expected MKCOL Nested in request log: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|entry| entry.method == "MKCOL" && entry.path == "Nested/Sub"),
+            "expected MKCOL Nested/Sub in request log: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|entry| entry.method == "PUT" && entry.status == 201),
+            "expected retry PUT 201 in request log: {log:?}"
+        );
+
+        // 2. Root-level PUT returning 404 with empty base_path has no parents -> NotFound without MKCOL.
+        let _ = server.take_request_log();
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PUT".to_owned()),
+            path_contains: Some("RootOnly.nom".to_owned()),
+            retry_after: None,
+            status: 404,
+        });
+        let root_result =
+            nested_remote.put_object("RootOnly.nom", b"payload-root", PutCondition::IfNoneMatch);
+        assert!(
+            matches!(
+                root_result,
+                Err(RemoteError::NotFound { ref path }) if path == "RootOnly.nom"
+            ),
+            "root-level PUT 404 without parent collections must return NotFound, got {root_result:?}"
+        );
+        let root_requests = server.take_request_log();
+        assert_eq!(root_requests.len(), 1);
+        assert_eq!(root_requests[0].method, "PUT");
+        assert_eq!(root_requests[0].status, 404);
+    }
+
+    #[test]
+    fn webdav_retries_transient_502_and_504_gateway_errors_with_diagnostics() {
+        let server = TestWebDavServer::start();
+        let remote = WebDavRemote::new(
+            WebDavConfig {
+                allow_insecure_local_http: true,
+                base_path: String::new(),
+                enabled: true,
+                endpoint_url: server.endpoint_url().to_owned(),
+                max_retries: 3,
+                retry_base_delay_ms: 5,
+                ..WebDavConfig::default()
+            },
+            WebDavAuth::None,
+        )
+        .expect("valid loopback remote");
+
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PUT".to_owned()),
+            path_contains: Some("Gateway.nom".to_owned()),
+            retry_after: None,
+            status: 502,
+        });
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PUT".to_owned()),
+            path_contains: Some("Gateway.nom".to_owned()),
+            retry_after: None,
+            status: 504,
+        });
+        let etag = remote
+            .put_object(
+                "Gateway.nom",
+                b"after-gateway-retries",
+                PutCondition::IfNoneMatch,
+            )
+            .expect("PUT must succeed after transient 502 and 504");
+        assert_ne!(etag.as_str(), "");
+
+        let diagnostics = remote.take_retry_diagnostics();
+        assert_eq!(
+            diagnostics.len(),
+            2,
+            "expected 2 retry diagnostics: {diagnostics:?}"
+        );
+        assert_eq!(diagnostics[0].status, Some(502));
+        assert_eq!(diagnostics[0].reason, "http_502_bad_gateway");
+        assert_eq!(diagnostics[1].status, Some(504));
+        assert_eq!(diagnostics[1].reason, "http_504_gateway_timeout");
+
+        // Exhausted retries on 502/504 surface RemoteError::Unavailable cleanly.
+        let no_retry_remote = WebDavRemote::new(
+            WebDavConfig {
+                allow_insecure_local_http: true,
+                base_path: String::new(),
+                enabled: true,
+                endpoint_url: server.endpoint_url().to_owned(),
+                max_retries: 0,
+                retry_base_delay_ms: 5,
+                ..WebDavConfig::default()
+            },
+            WebDavAuth::None,
+        )
+        .expect("valid no-retry remote");
+        for status in [502_u16, 504] {
+            server.inject_fault(InjectedFault::HttpStatus {
+                method_filter: Some("GET".to_owned()),
+                path_contains: Some("Gateway.nom".to_owned()),
+                retry_after: None,
+                status,
+            });
+            let result = no_retry_remote.get_object("Gateway.nom");
+            assert!(
+                matches!(result, Err(RemoteError::Unavailable { .. })),
+                "exhausted HTTP {status} must return RemoteError::Unavailable, got {result:?}"
+            );
+        }
     }
 }

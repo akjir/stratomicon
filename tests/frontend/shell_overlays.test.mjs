@@ -551,7 +551,7 @@ test("regression: Android Back priority and stacked modal focus restoration in o
     overlayController.dispose();
 });
 
-test("regression: declarative views clear persisted state on unmount/vault close/epoch change and reset mounted windows", async () => {
+test("regression: declarative views persist per-window state via windowShell.registerStateProvider for both declarative-only and hybrid plugins", async () => {
     const doc = createMockDocument();
     const globalObject = createMockGlobalObject();
     const state = createInitialShellState(doc);
@@ -561,9 +561,8 @@ test("regression: declarative views clear persisted state on unmount/vault close
             return { hasMore: false, items: [], nextCursor: null, totalCount: 0 };
         },
     });
-    const { emit, on } = createShellEventBus(state, () => {});
+    const { on } = createShellEventBus(state, () => {});
     const workspaceStore = createWorkspaceStore();
-    let registeredProvider = null;
 
     const manager = createShellDeclarativeViewsManager(
         /** @type {any} */ ({
@@ -574,21 +573,12 @@ test("regression: declarative views clear persisted state on unmount/vault close
             openEntity: () => false,
             reconcileShellView: () => {},
             renderRibbon: () => {},
-            sessionStateController: {
-                createPluginStateApi: () => ({
-                    markDirty() {},
-                    registerProvider(provider) {
-                        registeredProvider = provider;
-                        return () => {};
-                    },
-                }),
-            },
             state,
             workspaceStore,
         })
     );
 
-    const plugin = {
+    const declarativeOnlyPlugin = {
         active: true,
         declarativeViews: [
             {
@@ -609,76 +599,142 @@ test("regression: declarative views clear persisted state on unmount/vault close
         origin: "external",
         status: "active",
     };
+    const hybridPlugin = {
+        active: true,
+        declarativeViews: [
+            {
+                actions: [],
+                columns: [{ field: "title", label: "Title", renderer: "text", sortable: true }],
+                defaultSort: null,
+                description: "Hybrid Board",
+                entityDirective: "note",
+                filters: [],
+                id: "hybrid-list",
+                order: 12,
+                title: "Hybrid List",
+                viewType: "table",
+            },
+        ],
+        id: "acme-hybrid",
+        name: "Acme Hybrid",
+        origin: "external",
+        status: "active",
+        ui: { entry: "ui/index.js" },
+    };
 
-    manager.reconcile([plugin]);
-    assert.ok(registeredProvider, "declarative plugin must register session state provider");
+    manager.reconcile([declarativeOnlyPlugin, hybridPlugin]);
 
-    const typeSpec = workspaceStore.getWindowType("declarative-view:acme-tasks:tasks");
-    assert.ok(typeSpec);
+    const makeMockWindowShell = () => {
+        /** @type {any} */
+        let registeredProvider = null;
+        let dirtyCount = 0;
+        let disposedCount = 0;
+        const windowShell = {
+            onCaptureCloseState: () => () => {},
+            registerStateProvider(provider) {
+                registeredProvider = provider;
+                const handle = () => {
+                    disposedCount += 1;
+                };
+                handle.dispose = handle;
+                handle.markDirty = () => {
+                    dirtyCount += 1;
+                };
+                return handle;
+            },
+            setHeaderBadge() {},
+            setSubtitle() {},
+        };
+        return {
+            getDirtyCount: () => dirtyCount,
+            getDisposedCount: () => disposedCount,
+            getProvider: () => registeredProvider,
+            windowShell,
+        };
+    };
 
-    // Mount window with restoredState, then resetToDefault() must clear filter and NOT re-apply old restoredState.
+    // 1. Declarative-only plugin registers per-window provider, supports resetToDefault/restore, and cleans up on unmount.
+    const declTypeSpec = workspaceStore.getWindowType("declarative-view:acme-tasks:tasks");
+    assert.ok(declTypeSpec !== null);
+    const shellA = makeMockWindowShell();
     const containerA = doc.createElement("div");
     doc.body.appendChild(containerA);
-    const unmountA = typeSpec.mount({
+    const unmountA = declTypeSpec.mount({
         container: containerA,
         restoredState: { filterQuery: "Alpha", sort: null },
         windowId: "win-1",
-        windowShell: null,
+        windowShell: /** @type {any} */ (shellA.windowShell),
     });
     await flushMicrotasks();
+    assert.ok(shellA.getProvider() !== null, "declarative-only window must register per-window state provider");
     assert.equal(containerA.querySelector(".dview-filter-input")?.value, "Alpha");
+    assert.deepEqual(shellA.getProvider().capture(), { filterQuery: "Alpha", sort: null });
 
-    registeredProvider.resetToDefault();
+    shellA.getProvider().resetToDefault();
     await flushMicrotasks();
     assert.equal(
         containerA.querySelector(".dview-filter-input")?.value,
         "",
-        "resetToDefault() must reset mounted windows and pass restoredState: null on remount"
+        "resetToDefault() must reset mounted window and pass restoredState: null on remount"
     );
 
-    // Restore window win-1 to "Beta", then restore a snapshot omitting win-1 -> win-1 must reset to default.
-    registeredProvider.restore({
-        data: { windows: { "win-1": { filterQuery: "Beta", sort: null } } },
+    shellA.getProvider().restore({
+        data: { filterQuery: "Beta", sort: { by: "title", direction: "desc" } },
         version: 1,
     });
     await flushMicrotasks();
     assert.equal(containerA.querySelector(".dview-filter-input")?.value, "Beta");
-
-    registeredProvider.restore({
-        data: { windows: { "win-other": { filterQuery: "Gamma", sort: null } } },
-        version: 1,
+    assert.deepEqual(shellA.getProvider().capture(), {
+        filterQuery: "Beta",
+        sort: { by: "title", direction: "desc" },
     });
+
+    shellA.getProvider().restore({ data: null, version: 1 });
     await flushMicrotasks();
     assert.equal(
         containerA.querySelector(".dview-filter-input")?.value,
         "",
-        "restore() omitting an already-mounted window must reset it to default"
+        "restore() with empty data must reset mounted window to default"
     );
 
-    // Unmount win-1 and change vault epoch / emit core:vault:closed -> stale persisted state must not apply to new mount.
     unmountA();
-    registeredProvider.restore({
-        data: { windows: { "win-2": { filterQuery: "Vault1Only", sort: null } } },
-        version: 1,
-    });
-    state.activeVaultEpoch = 2;
-    emit("core:vault:closed", { event: { type: "vault_closed" }, seq: 5, vaultEpoch: 2 });
+    assert.equal(shellA.getDisposedCount(), 1, "unmounting declarative view window must dispose state provider");
 
-    const containerB = doc.createElement("div");
-    doc.body.appendChild(containerB);
-    const unmountB = typeSpec.mount({
-        container: containerB,
+    // 2. Hybrid plugin (with ui.entry) ALSO registers per-window state provider via windowShell.registerStateProvider.
+    const hybridTypeSpec = workspaceStore.getWindowType("declarative-view:acme-hybrid:hybrid-list");
+    assert.ok(hybridTypeSpec !== null);
+    const shellHybrid = makeMockWindowShell();
+    const containerHybrid = doc.createElement("div");
+    doc.body.appendChild(containerHybrid);
+    const unmountHybrid = hybridTypeSpec.mount({
+        container: containerHybrid,
         restoredState: null,
-        windowId: "win-2",
-        windowShell: null,
+        windowId: "win-hybrid-1",
+        windowShell: /** @type {any} */ (shellHybrid.windowShell),
     });
     await flushMicrotasks();
-    assert.equal(
-        containerB.querySelector(".dview-filter-input")?.value,
-        "",
-        "persisted declarative view state from previous vault epoch must not leak into new vault"
+    assert.ok(
+        shellHybrid.getProvider() !== null,
+        "hybrid plugin declarative view must persist state via windowShell.registerStateProvider"
     );
-    unmountB();
+    const hybridFilter = containerHybrid.querySelector(".dview-filter-input");
+    assert.ok(hybridFilter !== null);
+    hybridFilter.value = "HybridFilter";
+    hybridFilter.dispatchEvent({ type: "input" });
+    assert.equal(shellHybrid.getDirtyCount() > 0, true, "editing filter in hybrid view must mark window state dirty");
+    assert.deepEqual(shellHybrid.getProvider().capture(), {
+        filterQuery: "HybridFilter",
+        sort: null,
+    });
+    shellHybrid.getProvider().restore({
+        data: { filterQuery: "RestoredHybrid", sort: { by: "title", direction: "asc" } },
+        version: 1,
+    });
+    await flushMicrotasks();
+    assert.equal(containerHybrid.querySelector(".dview-filter-input")?.value, "RestoredHybrid");
+
+    unmountHybrid();
+    assert.equal(shellHybrid.getDisposedCount(), 1);
     manager.unloadAll();
 });
 
@@ -5644,4 +5700,121 @@ test("regression: async applyLayoutPresetById honors canClose/captureCloseState,
         assert.equal(firstResult, null, "superseded openVaultPath awaiting ensureAllWindowsCanClose must abort cleanly");
         assert.deepEqual(openedPaths, ["/tmp/vault-second"], "superseded openVaultPath must never call transport.openVault");
     }
+});
+
+test("Shell overlays wire dialog aria-labelledby, prompt validation a11y + input reset, and popover focus restore + scroll tracking / anchor disconnect", async (t) => {
+    const doc = createMockDocument();
+    const globalObject = createMockGlobalObject({ innerHeight: 800, innerWidth: 1200 });
+    const overlays = createShellOverlayController({ documentObject: doc, globalObject });
+    t.after(() => overlays.dispose());
+
+    // 1. Confirm dialog wires aria-labelledby -> .shell-dialog-title.
+    const confirmPromise = overlays.showConfirm({ body: "Delete item?", title: "Confirm deletion" });
+    const confirmBackdrop = doc.querySelector('.shell-overlay-backdrop[role="dialog"]');
+    assert.ok(confirmBackdrop !== null);
+    const confirmTitle = confirmBackdrop.querySelector(".shell-dialog-title");
+    assert.ok(confirmTitle !== null);
+    assert.ok(confirmTitle.id.length > 0, "dialog title must have an ID");
+    assert.equal(
+        confirmBackdrop.getAttribute("aria-labelledby"),
+        confirmTitle.id,
+        "confirm dialog backdrop must set aria-labelledby pointing to .shell-dialog-title"
+    );
+    confirmBackdrop.querySelector('[data-shell-dialog-cancel="true"]').click();
+    assert.equal(await confirmPromise, false);
+
+    // 2. Prompt dialog wires aria-labelledby, sets .input-invalid + role="alert" + aria-describedby on error, and clears on input.
+    const promptPromise = overlays.showPrompt({
+        defaultValue: "",
+        title: "Rename note",
+        validate: (value) => (value.length < 3 ? "Must be at least 3 characters." : null),
+    });
+    const promptBackdrop = doc.querySelector('.shell-overlay-backdrop[role="dialog"]');
+    assert.ok(promptBackdrop !== null);
+    const promptTitle = promptBackdrop.querySelector(".shell-dialog-title");
+    assert.equal(promptBackdrop.getAttribute("aria-labelledby"), promptTitle?.id);
+
+    const promptInput = promptBackdrop.querySelector('[data-shell-prompt-input="true"]');
+    const errorNode = promptBackdrop.querySelector(".shell-dialog-error");
+    assert.ok(promptInput !== null && errorNode !== null);
+    assert.equal(errorNode.getAttribute("role"), "alert", "prompt error node must expose role=alert");
+
+    promptInput.value = "a";
+    promptBackdrop.querySelector('[data-shell-dialog-confirm="true"]').click();
+    assert.equal(errorNode.hidden, false);
+    assert.equal(errorNode.textContent, "Must be at least 3 characters.");
+    assert.equal(promptInput.classList.contains("input-invalid"), true, "invalid prompt must add .input-invalid");
+    assert.equal(promptInput.getAttribute("aria-invalid"), "true");
+    assert.equal(
+        promptInput.getAttribute("aria-describedby"),
+        errorNode.id,
+        "invalid prompt input must reference error node via aria-describedby"
+    );
+
+    // Subsequent input clears validation error state cleanly.
+    promptInput.value = "abc";
+    promptInput.dispatchEvent({ type: "input" });
+    assert.equal(errorNode.hidden, true, "input event must hide error node");
+    assert.equal(promptInput.classList.contains("input-invalid"), false, "input event must clear .input-invalid");
+    assert.equal(promptInput.getAttribute("aria-describedby"), null, "input event must remove aria-describedby");
+
+    promptBackdrop.querySelector('[data-shell-dialog-confirm="true"]').click();
+    assert.equal(await promptPromise, "abc");
+
+    // 3. Popover saves/restores focus on close, ignores inner scroll, repositions on ancestor scroll, and dismisses on anchor disconnect.
+    const scroller = doc.createElement("div");
+    const anchor = doc.createElement("button");
+    anchor.textContent = "Menu";
+    let anchorTop = 100;
+    anchor.getBoundingClientRect = () => ({
+        bottom: anchorTop + 30,
+        height: 30,
+        left: 80,
+        right: 160,
+        top: anchorTop,
+        width: 80,
+    });
+    scroller.appendChild(anchor);
+    doc.body.appendChild(scroller);
+    anchor.focus();
+    assert.equal(doc.activeElement === anchor, true);
+
+    /** @type {HTMLElement | null} */
+    let popoverInnerButton = null;
+    overlays.showPopover({
+        anchor,
+        ariaLabel: "Actions",
+        mount(container) {
+            popoverInnerButton = doc.createElement("button");
+            popoverInnerButton.textContent = "Action";
+            container.appendChild(popoverInnerButton);
+            popoverInnerButton.focus();
+        },
+    });
+    const popoverEl = doc.querySelector(".shell-popover");
+    assert.ok(popoverEl !== null);
+    assert.equal(popoverEl.style.top, "136px");
+    assert.equal(doc.activeElement === popoverInnerButton, true);
+
+    // Inner scroll inside popover must NOT move or close the popover.
+    doc.dispatchEvent({ target: popoverInnerButton, type: "scroll" });
+    assert.equal(overlays.isPopoverOpen(), true);
+
+    // Ancestor scroll moves anchor down -> popover repositions to track anchor.
+    anchorTop = 200;
+    doc.dispatchEvent({ target: scroller, type: "scroll" });
+    assert.equal(overlays.isPopoverOpen(), true);
+    assert.equal(popoverEl.style.top, "236px", "capture-phase ancestor scroll must reposition popover");
+
+    // Escape closes popover and restores focus cleanly to anchor.
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(overlays.isPopoverOpen(), false);
+    assert.equal(doc.activeElement === anchor, true, "closing popover must restore previous focus");
+
+    // Reopen and disconnect anchor -> capture-phase scroll dismisses popover cleanly.
+    overlays.showPopover({ anchor, ariaLabel: "Actions", mount() {} });
+    assert.equal(overlays.isPopoverOpen(), true);
+    scroller.removeChild(anchor);
+    doc.dispatchEvent({ target: scroller, type: "scroll" });
+    assert.equal(overlays.isPopoverOpen(), false, "disconnected anchor must dismiss popover on scroll");
 });

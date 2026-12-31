@@ -123,19 +123,29 @@ struct XmlAttr<'a> {
     value: &'a str,
 }
 
+/// Resolved namespace prefix binding for emitting tag properties inside `<rdf:Description>`.
+#[derive(Clone, Debug)]
+struct PrefixBinding {
+    needs_xmlns: bool,
+    prefix: String,
+}
+
 /// Metadata recorded for the first `<rdf:Description>` block to enable property-preserving updates.
 #[derive(Clone, Debug)]
 struct DescriptionSpan {
-    has_dc_ns: bool,
-    has_digikam_ns: bool,
-    has_lr_ns: bool,
-    is_self_closing: bool,
-    open_tag_close_byte: usize,
     close_tag_start_byte: usize,
+    dc_binding: PrefixBinding,
+    digikam_binding: PrefixBinding,
+    is_self_closing: bool,
+    lr_binding: PrefixBinding,
+    open_tag_close_byte: usize,
+    raw_name: String,
+    rdf_binding: PrefixBinding,
 }
 
 /// Active element entry pushed onto the bounded XML parser stack.
 struct StackFrame<'a> {
+    canonical_name: Option<String>,
     is_description: bool,
     is_rdf_li: bool,
     is_rdf_root: bool,
@@ -250,21 +260,23 @@ pub fn update_xmp_packet_tags(
 
     let mut missing_ns = String::new();
     if !canonical_tags.is_empty() {
-        if !desc.has_dc_ns {
-            missing_ns.push_str(" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
-        }
-        if !desc.has_digikam_ns {
-            missing_ns.push_str(" xmlns:digiKam=\"http://www.digikam.org/ns/1.0/\"");
-        }
-        if !desc.has_lr_ns {
-            missing_ns.push_str(" xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\"");
-        }
+        append_xmlns_if_needed(&mut missing_ns, &desc.rdf_binding, RDF_NAMESPACE);
+        append_xmlns_if_needed(&mut missing_ns, &desc.dc_binding, DC_NAMESPACE);
+        append_xmlns_if_needed(&mut missing_ns, &desc.digikam_binding, DIGIKAM_NAMESPACE);
+        append_xmlns_if_needed(&mut missing_ns, &desc.lr_binding, LR_NAMESPACE);
     }
 
     let tag_xml_fragment = if canonical_tags.is_empty() {
         String::new()
     } else {
-        render_tag_properties_xml(&canonical_tags, "      ")
+        render_tag_properties_xml_with_prefixes(
+            &canonical_tags,
+            "      ",
+            &desc.rdf_binding.prefix,
+            &desc.dc_binding.prefix,
+            &desc.digikam_binding.prefix,
+            &desc.lr_binding.prefix,
+        )
     };
 
     let mut output = String::with_capacity(xml.len().saturating_add(tag_xml_fragment.len() + 128));
@@ -282,7 +294,9 @@ pub fn update_xmp_packet_tags(
         } else {
             output.push_str(">\n");
             output.push_str(&tag_xml_fragment);
-            output.push_str("    </rdf:Description>");
+            output.push_str("    </");
+            output.push_str(&desc.raw_name);
+            output.push('>');
         }
         let mut cursor = desc.open_tag_close_byte.saturating_add(2);
         for (range_start, range_end) in ranges {
@@ -482,43 +496,116 @@ fn render_fresh_xmp_packet(canonical_tags: &[String]) -> Result<Vec<u8>, XmpErro
     Ok(bytes)
 }
 
+/// Appends an `xmlns:<prefix>="<uri>"` declaration when `binding.needs_xmlns` is true.
+fn append_xmlns_if_needed(out: &mut String, binding: &PrefixBinding, uri: &str) {
+    if !binding.needs_xmlns || binding.prefix.is_empty() {
+        return;
+    }
+    out.push_str(" xmlns:");
+    out.push_str(&binding.prefix);
+    out.push_str("=\"");
+    out.push_str(uri);
+    out.push('"');
+}
+
+/// Appends `<prefix:local>` or `<local>` (when `prefix` is empty) into `out`.
+fn push_xml_qname(out: &mut String, prefix: &str, local: &str) {
+    if !prefix.is_empty() {
+        out.push_str(prefix);
+        out.push(':');
+    }
+    out.push_str(local);
+}
+
+/// Formats a canonical `{uri}local` XML qualified name for prefix-independent comparisons.
+fn format_canonical_qname(ns_uri: Option<&str>, local_name: &str, raw_name: &str) -> String {
+    match ns_uri {
+        Some(uri) => {
+            let mut key = String::with_capacity(uri.len() + local_name.len() + 2);
+            key.push('{');
+            key.push_str(uri);
+            key.push('}');
+            key.push_str(local_name);
+            key
+        }
+        None => raw_name.to_owned(),
+    }
+}
+
 /// Renders the three canonical XMP tag property blocks (`digiKam:TagsList`,
-/// `lr:hierarchicalSubject`, and flat deduplicated `dc:subject`).
+/// `lr:hierarchicalSubject`, and flat deduplicated `dc:subject`) using standard prefixes.
 fn render_tag_properties_xml(canonical_tags: &[String], indent: &str) -> String {
+    render_tag_properties_xml_with_prefixes(canonical_tags, indent, "rdf", "dc", "digiKam", "lr")
+}
+
+/// Renders the three canonical XMP tag property blocks using the resolved active XML namespace
+/// prefixes for RDF, Dublin Core, digiKam, and Lightroom.
+fn render_tag_properties_xml_with_prefixes(
+    canonical_tags: &[String],
+    indent: &str,
+    rdf_prefix: &str,
+    dc_prefix: &str,
+    digikam_prefix: &str,
+    lr_prefix: &str,
+) -> String {
     let mut out = String::new();
 
     // 1. digiKam:TagsList (slash-delimited, read/written by Immich & digiKam)
     out.push_str(indent);
-    out.push_str("<digiKam:TagsList>\n");
+    out.push('<');
+    push_xml_qname(&mut out, digikam_prefix, "TagsList");
+    out.push_str(">\n");
     out.push_str(indent);
-    out.push_str("  <rdf:Seq>\n");
+    out.push_str("  <");
+    push_xml_qname(&mut out, rdf_prefix, "Seq");
+    out.push_str(">\n");
     for tag in canonical_tags {
         out.push_str(indent);
-        out.push_str("    <rdf:li>");
+        out.push_str("    <");
+        push_xml_qname(&mut out, rdf_prefix, "li");
+        out.push('>');
         escape_xml_text(tag, &mut out);
-        out.push_str("</rdf:li>\n");
+        out.push_str("</");
+        push_xml_qname(&mut out, rdf_prefix, "li");
+        out.push_str(">\n");
     }
     out.push_str(indent);
-    out.push_str("  </rdf:Seq>\n");
+    out.push_str("  </");
+    push_xml_qname(&mut out, rdf_prefix, "Seq");
+    out.push_str(">\n");
     out.push_str(indent);
-    out.push_str("</digiKam:TagsList>\n");
+    out.push_str("</");
+    push_xml_qname(&mut out, digikam_prefix, "TagsList");
+    out.push_str(">\n");
 
     // 2. lr:hierarchicalSubject (pipe-delimited, read by Lightroom, darktable, ExifTool, Immich)
     out.push_str(indent);
-    out.push_str("<lr:hierarchicalSubject>\n");
+    out.push('<');
+    push_xml_qname(&mut out, lr_prefix, "hierarchicalSubject");
+    out.push_str(">\n");
     out.push_str(indent);
-    out.push_str("  <rdf:Bag>\n");
+    out.push_str("  <");
+    push_xml_qname(&mut out, rdf_prefix, "Bag");
+    out.push_str(">\n");
     for tag in canonical_tags {
         out.push_str(indent);
-        out.push_str("    <rdf:li>");
+        out.push_str("    <");
+        push_xml_qname(&mut out, rdf_prefix, "li");
+        out.push('>');
         let pipe_path = tag.replace('/', "|");
         escape_xml_text(&pipe_path, &mut out);
-        out.push_str("</rdf:li>\n");
+        out.push_str("</");
+        push_xml_qname(&mut out, rdf_prefix, "li");
+        out.push_str(">\n");
     }
     out.push_str(indent);
-    out.push_str("  </rdf:Bag>\n");
+    out.push_str("  </");
+    push_xml_qname(&mut out, rdf_prefix, "Bag");
+    out.push_str(">\n");
     out.push_str(indent);
-    out.push_str("</lr:hierarchicalSubject>\n");
+    out.push_str("</");
+    push_xml_qname(&mut out, lr_prefix, "hierarchicalSubject");
+    out.push_str(">\n");
 
     // 3. dc:subject (deduplicated flat leaf keywords for broad viewer/OS interoperability)
     let mut flat_leaves: BTreeMap<String, String> = BTreeMap::new();
@@ -528,19 +615,31 @@ fn render_tag_properties_xml(canonical_tags: &[String], indent: &str) -> String 
         flat_leaves.entry(key).or_insert_with(|| leaf.to_owned());
     }
     out.push_str(indent);
-    out.push_str("<dc:subject>\n");
+    out.push('<');
+    push_xml_qname(&mut out, dc_prefix, "subject");
+    out.push_str(">\n");
     out.push_str(indent);
-    out.push_str("  <rdf:Bag>\n");
+    out.push_str("  <");
+    push_xml_qname(&mut out, rdf_prefix, "Bag");
+    out.push_str(">\n");
     for leaf in flat_leaves.values() {
         out.push_str(indent);
-        out.push_str("    <rdf:li>");
+        out.push_str("    <");
+        push_xml_qname(&mut out, rdf_prefix, "li");
+        out.push('>');
         escape_xml_text(leaf, &mut out);
-        out.push_str("</rdf:li>\n");
+        out.push_str("</");
+        push_xml_qname(&mut out, rdf_prefix, "li");
+        out.push_str(">\n");
     }
     out.push_str(indent);
-    out.push_str("  </rdf:Bag>\n");
+    out.push_str("  </");
+    push_xml_qname(&mut out, rdf_prefix, "Bag");
+    out.push_str(">\n");
     out.push_str(indent);
-    out.push_str("</dc:subject>\n");
+    out.push_str("</");
+    push_xml_qname(&mut out, dc_prefix, "subject");
+    out.push_str(">\n");
 
     out
 }
@@ -577,6 +676,96 @@ fn resolve_qualified_name<'a>(
         _ => None,
     };
     (prefix, local, fallback_uri)
+}
+
+/// Resolves the active non-colliding XML prefix binding for `target_ns` on `<Description>`.
+///
+/// Prefers `preferred_prefix` (or an existing in-scope binding for `target_ns`), and avoids
+/// emitting duplicate `xmlns:<prefix>` attributes when `preferred_prefix` is already declared on
+/// `<Description>` for a different URI.
+fn resolve_prefix_binding(
+    preferred_prefix: &str,
+    fallback_prefix: &str,
+    target_ns: &str,
+    allow_default_ns: bool,
+    stack: &[StackFrame<'_>],
+    local_ns: &[(String, String)],
+) -> PrefixBinding {
+    if is_prefix_bound_to(preferred_prefix, target_ns, stack, local_ns) {
+        return PrefixBinding {
+            needs_xmlns: false,
+            prefix: preferred_prefix.to_owned(),
+        };
+    }
+
+    if let Some(existing_prefix) =
+        find_active_prefix_for_namespace(target_ns, allow_default_ns, stack, local_ns)
+    {
+        return PrefixBinding {
+            needs_xmlns: false,
+            prefix: existing_prefix,
+        };
+    }
+
+    if !is_prefix_declared_locally(preferred_prefix, local_ns) {
+        return PrefixBinding {
+            needs_xmlns: true,
+            prefix: preferred_prefix.to_owned(),
+        };
+    }
+
+    if !is_prefix_declared_locally(fallback_prefix, local_ns) {
+        return PrefixBinding {
+            needs_xmlns: true,
+            prefix: fallback_prefix.to_owned(),
+        };
+    }
+
+    let mut suffix: usize = 1;
+    loop {
+        let candidate = format!("{fallback_prefix}{suffix}");
+        if !is_prefix_declared_locally(&candidate, local_ns) {
+            return PrefixBinding {
+                needs_xmlns: true,
+                prefix: candidate,
+            };
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Finds an active prefix currently bound to `target_ns` (not shadowed by a closer scope).
+fn find_active_prefix_for_namespace(
+    target_ns: &str,
+    allow_default_ns: bool,
+    stack: &[StackFrame<'_>],
+    local_ns: &[(String, String)],
+) -> Option<String> {
+    let mut seen_prefixes: BTreeSet<&str> = BTreeSet::new();
+    for (prefix, uri) in local_ns.iter().rev() {
+        if !seen_prefixes.insert(prefix.as_str()) {
+            continue;
+        }
+        if uri == target_ns && (allow_default_ns || !prefix.is_empty()) {
+            return Some(prefix.clone());
+        }
+    }
+    for frame in stack.iter().rev() {
+        for (prefix, uri) in frame.namespaces.iter().rev() {
+            if !seen_prefixes.insert(prefix.as_str()) {
+                continue;
+            }
+            if uri == target_ns && (allow_default_ns || !prefix.is_empty()) {
+                return Some(prefix.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true when `target_prefix` already appears as an `xmlns` declaration on the current element.
+fn is_prefix_declared_locally(target_prefix: &str, local_ns: &[(String, String)]) -> bool {
+    local_ns.iter().any(|(prefix, _)| prefix == target_prefix)
 }
 
 /// Checks whether a prefix is bound to `target_ns` anywhere on `stack` or in `local_ns`.
@@ -790,9 +979,10 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
                 && !is_inside_tag_property(&stack)
                 && !popped.is_rdf_root
             {
-                result
-                    .non_tag_tokens
-                    .push(NonTagToken::End(popped.raw_name.to_owned()));
+                let end_name = popped
+                    .canonical_name
+                    .unwrap_or_else(|| popped.raw_name.to_owned());
+                result.non_tag_tokens.push(NonTagToken::End(end_name));
             }
 
             if popped.is_description {
@@ -833,7 +1023,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
             }
         }
 
-        let (_, local_name, ns_uri) = resolve_qualified_name(raw_name, &stack, &local_ns);
+        let (raw_prefix, local_name, ns_uri) = resolve_qualified_name(raw_name, &stack, &local_ns);
         let is_rdf_root = ns_uri.as_deref() == Some(RDF_NAMESPACE) && local_name == "RDF";
         let is_description =
             ns_uri.as_deref() == Some(RDF_NAMESPACE) && local_name == "Description";
@@ -873,21 +1063,66 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
                 } else {
                     tag_start + tag_end_rel
                 };
+                let preferred_rdf = raw_prefix.unwrap_or("");
+                let rdf_binding =
+                    if is_prefix_bound_to(preferred_rdf, RDF_NAMESPACE, &stack, &local_ns) {
+                        PrefixBinding {
+                            needs_xmlns: false,
+                            prefix: preferred_rdf.to_owned(),
+                        }
+                    } else {
+                        resolve_prefix_binding(
+                            "rdf",
+                            "strat_rdf",
+                            RDF_NAMESPACE,
+                            true,
+                            &stack,
+                            &local_ns,
+                        )
+                    };
                 result.first_description = Some(DescriptionSpan {
-                    has_dc_ns: is_prefix_bound_to("dc", DC_NAMESPACE, &stack, &local_ns),
-                    has_digikam_ns: is_prefix_bound_to(
-                        "digiKam",
-                        DIGIKAM_NAMESPACE,
+                    close_tag_start_byte: if is_self_closing { close_pos } else { 0 },
+                    dc_binding: resolve_prefix_binding(
+                        "dc",
+                        "strat_dc",
+                        DC_NAMESPACE,
+                        false,
                         &stack,
                         &local_ns,
                     ),
-                    has_lr_ns: is_prefix_bound_to("lr", LR_NAMESPACE, &stack, &local_ns),
+                    digikam_binding: resolve_prefix_binding(
+                        "digiKam",
+                        "strat_dk",
+                        DIGIKAM_NAMESPACE,
+                        false,
+                        &stack,
+                        &local_ns,
+                    ),
                     is_self_closing,
+                    lr_binding: resolve_prefix_binding(
+                        "lr",
+                        "strat_lr",
+                        LR_NAMESPACE,
+                        false,
+                        &stack,
+                        &local_ns,
+                    ),
                     open_tag_close_byte: close_pos,
-                    close_tag_start_byte: if is_self_closing { close_pos } else { 0 },
+                    raw_name: raw_name.to_owned(),
+                    rdf_binding,
                 });
             }
         }
+
+        let canonical_el_name = if collect_non_tag_tokens {
+            Some(format_canonical_qname(
+                ns_uri.as_deref(),
+                local_name,
+                raw_name,
+            ))
+        } else {
+            None
+        };
 
         if collect_non_tag_tokens
             && tag_property.is_none()
@@ -900,39 +1135,20 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
                     continue;
                 }
                 let (_, attr_local, attr_ns) = resolve_qualified_name(attr.name, &stack, &local_ns);
-                let canonical_attr_name = match attr_ns {
-                    Some(uri) => {
-                        let mut key = String::with_capacity(uri.len() + attr_local.len() + 2);
-                        key.push('{');
-                        key.push_str(&uri);
-                        key.push('}');
-                        key.push_str(attr_local);
-                        key
-                    }
-                    None => attr.name.to_owned(),
-                };
+                let canonical_attr_name =
+                    format_canonical_qname(attr_ns.as_deref(), attr_local, attr.name);
                 canonical_attrs.push((canonical_attr_name, unescape_xml_entities(attr.value)?));
             }
             canonical_attrs.sort();
-            let canonical_el_name = match ns_uri {
-                Some(uri) => {
-                    let mut key = String::with_capacity(uri.len() + local_name.len() + 2);
-                    key.push('{');
-                    key.push_str(&uri);
-                    key.push('}');
-                    key.push_str(local_name);
-                    key
-                }
-                None => raw_name.to_owned(),
-            };
+            let canonical_name = canonical_el_name
+                .clone()
+                .unwrap_or_else(|| raw_name.to_owned());
             result.non_tag_tokens.push(NonTagToken::Start {
                 attrs: canonical_attrs,
-                name: canonical_el_name,
+                name: canonical_name.clone(),
             });
             if is_self_closing {
-                result
-                    .non_tag_tokens
-                    .push(NonTagToken::End(raw_name.to_owned()));
+                result.non_tag_tokens.push(NonTagToken::End(canonical_name));
             }
         }
 
@@ -954,6 +1170,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
         }
 
         stack.push(StackFrame {
+            canonical_name: canonical_el_name,
             is_description,
             is_rdf_li,
             is_rdf_root,
@@ -1308,5 +1525,92 @@ mod tests {
           </rdf:RDF>
         </x:xmpmeta>"#;
         assert!(has_non_tag_xmp_difference(&left, rated).expect("diff"));
+    }
+
+    #[test]
+    fn update_preserves_custom_rdf_prefix_on_self_closing_description_and_avoids_duplicate_xmlns() {
+        let custom_self_closing = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <r:Description r:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://example.com/custom-dc/" xmlns:dk="http://www.digikam.org/ns/1.0/" xmp:Rating="5"/>
+  </r:RDF>
+</x:xmpmeta>"#;
+
+        let updated = update_xmp_packet_tags(
+            Some(custom_self_closing),
+            &["Travel/Alps".to_owned(), "Nature".to_owned()],
+        )
+        .expect("update custom prefix")
+        .expect("packet must remain");
+        let text = std::str::from_utf8(&updated).expect("utf8");
+        assert!(
+            text.contains("</r:Description>"),
+            "self-closing r:Description must close with matching raw_name: {text}"
+        );
+        assert!(
+            text.contains("<r:Seq>") && text.contains("<r:Bag>") && text.contains("<r:li>"),
+            "emitted RDF containers must use active `r:` prefix: {text}"
+        );
+        assert!(
+            text.contains("<dk:TagsList>"),
+            "existing digiKam prefix `dk:` must be reused without duplicating xmlns: {text}"
+        );
+        assert_eq!(
+            text.matches("xmlns:dc=").count(),
+            1,
+            "must not emit duplicate xmlns:dc attribute when dc is locally bound to another URI: {text}"
+        );
+        assert!(
+            text.contains("xmlns:strat_dc=\"http://purl.org/dc/elements/1.1/\""),
+            "colliding dc prefix must fall back to non-colliding strat_dc binding: {text}"
+        );
+
+        let extracted = extract_tags_from_xmp_bytes(&updated).expect("roundtrip extract");
+        assert!(extracted.has_foreign_metadata);
+        assert_eq!(
+            extracted.tags,
+            vec!["Nature".to_owned(), "Travel/Alps".to_owned()]
+        );
+    }
+
+    #[test]
+    fn non_tag_difference_treats_prefix_renamed_identical_metadata_as_equal() {
+        let canonical_prefixes = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4">
+      <xmp:CreatorTool>Darktable</xmp:CreatorTool>
+      <xmp:Label/>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+
+        let renamed_prefixes = br#"<m:xmpmeta xmlns:m="adobe:ns:meta/">
+  <r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <r:Description r:about="" xmlns:meta="http://ns.adobe.com/xap/1.0/" meta:Rating="4">
+      <meta:CreatorTool>Darktable</meta:CreatorTool>
+      <meta:Label/>
+    </r:Description>
+  </r:RDF>
+</m:xmpmeta>"#;
+
+        assert!(
+            !has_non_tag_xmp_difference(canonical_prefixes, renamed_prefixes)
+                .expect("prefix-renamed compare"),
+            "prefix-renamed identical XMP metadata must not trigger a false non-tag conflict"
+        );
+
+        let changed_value = br#"<m:xmpmeta xmlns:m="adobe:ns:meta/">
+  <r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <r:Description r:about="" xmlns:meta="http://ns.adobe.com/xap/1.0/" meta:Rating="5">
+      <meta:CreatorTool>Darktable</meta:CreatorTool>
+      <meta:Label/>
+    </r:Description>
+  </r:RDF>
+</m:xmpmeta>"#;
+
+        assert!(
+            has_non_tag_xmp_difference(canonical_prefixes, changed_value)
+                .expect("changed rating compare"),
+            "actual non-tag metadata change must still be detected"
+        );
     }
 }

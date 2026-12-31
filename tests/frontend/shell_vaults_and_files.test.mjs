@@ -1960,23 +1960,23 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
                     windowSlot: "viewer",
                 },
             ],
-            id: "app-images",
+            id: "app-media",
             missingDependencies: [],
-            name: "Images",
+            name: "Media",
             origin: "core",
             permissions: ["settings:read", "settings:write", "file:read"],
             required: false,
             requires: [],
             riskLevel: "low",
             status: "active",
-            ui: { entry: "ui/app-images.js", styles: null, tagName: "stratomicon-image-viewer" },
+            ui: { entry: "ui/app-media.js", styles: null, tagName: "stratomicon-media-viewer" },
             uiSlots: [
                 {
                     id: "viewer",
                     order: 20,
                     placement: "none",
                     region: "window",
-                    title: "Image viewer",
+                    title: "Media viewer",
                     windowMode: "multi",
                 },
             ],
@@ -1992,7 +1992,7 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
             origin: "core",
             permissions: ["settings:read", "settings:write", "file:read", "file:write"],
             required: false,
-            requires: ["app-images"],
+            requires: ["app-media"],
             riskLevel: "low",
             status: "active",
             ui: { entry: "ui/app-gallery.js", styles: null, tagName: null },
@@ -2064,11 +2064,11 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
                 },
                 hasWasm: false,
                 kind: "plugin_handled",
-                pluginId: "app-images",
+                pluginId: "app-media",
                 relativePath,
                 sizeBytes: 4096,
                 syncRules: {
-                    pluginId: "app-images",
+                    pluginId: "app-media",
                     rules: {
                         memoryAuthority: "disk_first",
                         onConflict: "keep_both",
@@ -2076,9 +2076,9 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
                         watchExternalChanges: "reload",
                     },
                 },
-                uiEntry: "ui/app-images.js",
+                uiEntry: "ui/app-media.js",
                 uiStyles: null,
-                uiTagName: "stratomicon-image-viewer",
+                uiTagName: "stratomicon-media-viewer",
                 wasmEnabled: false,
             };
         },
@@ -2108,7 +2108,7 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
                     },
                 };
             }
-            if (url === "mock-plugin://app-images/ui/app-images.js") {
+            if (url === "mock-plugin://app-media/ui/app-media.js") {
                 return {
                     activate(ctx) {
                         ctx.shell.mountWindowSlot("viewer", {
@@ -2145,19 +2145,19 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
         await app.ready;
         await flushMicrotasks();
 
-        // Image viewer must NOT register a Ribbon icon, while Gallery MUST register a top Ribbon icon.
+        // Media viewer must NOT register a Ribbon icon, while Gallery MUST register a top Ribbon icon.
         const ribbonActions = doc.getElementById("tile-ribbon-actions");
         assert.equal(
-            ribbonActions.querySelector('[data-type-id="app-images:viewer"]'),
+            ribbonActions.querySelector('[data-type-id="app-media:viewer"]'),
             null,
-            "app-images:viewer must not register a Ribbon icon"
+            "app-media:viewer must not register a Ribbon icon"
         );
         assert.ok(
             ribbonActions.querySelector('[data-type-id="app-gallery:gallery"]'),
             "app-gallery:gallery must register a top Ribbon icon"
         );
 
-        // 1. Opening assets/hero.jpg routes via CoreApi::open_vault_file -> app-images:viewer Tile Window.
+        // 1. Opening assets/hero.jpg routes via CoreApi::open_vault_file -> app-media:viewer Tile Window.
         const firstOpened = await galleryShellApi.openVaultFile("assets/hero.jpg", {
             siblings: ["assets/a.jpg", "assets/hero.jpg"],
         });
@@ -2169,24 +2169,24 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
         assert.deepEqual(viewerWindowOpens[0].siblings, ["assets/a.jpg", "assets/hero.jpg"]);
         const firstViewerId = viewerWindowOpens[0].windowId;
 
-        // 2. Opening a different image spawns a separate Image viewer window without overwriting the first.
+        // 2. Opening a different image spawns a separate Media viewer window without overwriting the first.
         await galleryShellApi.openVaultFile("assets/second.jpg");
         assert.equal(viewerWindowOpens.length, 2);
         const secondViewerId = viewerWindowOpens[1].windowId;
         assert.notEqual(secondViewerId, firstViewerId);
         assert.equal(
-            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-images:viewer").length,
+            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-media:viewer").length,
             2
         );
 
-        // 3. Re-opening an already-open image also spawns a new Image viewer window when no findWindowForVaultFile is declared.
+        // 3. Re-opening an already-open image also spawns a new Media viewer window when no findWindowForVaultFile is declared.
         await galleryShellApi.openVaultFile("assets/hero.jpg");
         assert.equal(viewerWindowOpens.length, 3);
         const thirdViewerId = viewerWindowOpens[2].windowId;
         assert.notEqual(thirdViewerId, firstViewerId);
         assert.notEqual(thirdViewerId, secondViewerId);
         assert.equal(
-            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-images:viewer").length,
+            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-media:viewer").length,
             3
         );
 
@@ -2763,23 +2763,23 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
                     windowSlot: "viewer",
                 },
             ],
-            id: "app-images",
+            id: "app-media",
             missingDependencies: [],
-            name: "Images",
+            name: "Media",
             origin: "core",
             permissions: ["file:read"],
             required: false,
             requires: [],
             riskLevel: "low",
             status: "active",
-            ui: { entry: "ui/app-images.js", styles: null, tagName: "stratomicon-image-viewer" },
+            ui: { entry: "ui/app-media.js", styles: null, tagName: "stratomicon-media-viewer" },
             uiSlots: [
                 {
                     id: "viewer",
                     order: 20,
                     placement: "none",
                     region: "window",
-                    title: "Image viewer",
+                    title: "Media viewer",
                     windowMode: "multi",
                 },
             ],
@@ -2884,13 +2884,13 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
                 },
                 hasWasm: false,
                 kind: "plugin_handled",
-                pluginId: "app-images",
+                pluginId: "app-media",
                 relativePath,
                 sizeBytes: 1024,
                 syncRules: null,
-                uiEntry: "ui/app-images.js",
+                uiEntry: "ui/app-media.js",
                 uiStyles: null,
-                uiTagName: "stratomicon-image-viewer",
+                uiTagName: "stratomicon-media-viewer",
                 wasmEnabled: false,
             };
         },
@@ -2927,7 +2927,7 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
                 grantToken: grantTokenWebp,
                 kind: "plugin_handled",
                 mimeType: "image/webp",
-                pluginId: "app-images",
+                pluginId: "app-media",
                 sizeBytes: 2048,
                 windowSlot: "viewer",
             };
@@ -2975,7 +2975,7 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
                     },
                 };
             }
-            if (url === "mock-plugin://app-images/ui/app-images.js") {
+            if (url === "mock-plugin://app-media/ui/app-media.js") {
                 return {
                     activate(ctx) {
                         ctx.shell.mountWindowSlot("viewer", {
@@ -3029,7 +3029,7 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
         false
     );
 
-    // 2. Out-of-vault .webp routed to app-images:viewer with host-brokered single-file descriptor.
+    // 2. Out-of-vault .webp routed to app-media:viewer with host-brokered single-file descriptor.
     resolveMode = "plugin_images";
     assert.equal(
         await filesPluginShellApi.openSystemFile("/home/stefan/Pictures/photo.webp"),
@@ -3394,12 +3394,12 @@ test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateS
         disposed: false,
         pluginDescriptors: new Map([
             [
-                "app-images",
+                "app-media",
                 {
                     active: true,
                     enabled: true,
                     fileHandlers: [{ extensions: [".png"], mode: "view", windowSlot: "viewer" }],
-                    id: "app-images",
+                    id: "app-media",
                     origin: "core",
                     status: "active",
                 },
@@ -3415,7 +3415,7 @@ test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateS
                     grantToken: tokenOne,
                     kind: "plugin_handled",
                     mimeType: "image/png",
-                    pluginId: "app-images",
+                    pluginId: "app-media",
                     siblingCount: 2,
                     siblingIndex: 0,
                     sizeBytes: 512,
@@ -3438,7 +3438,7 @@ test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateS
                         grantToken: tokenTwo,
                         kind: "plugin_handled",
                         mimeType: "image/png",
-                        pluginId: "app-images",
+                        pluginId: "app-media",
                         siblingCount: 2,
                         siblingIndex: 1,
                         sizeBytes: 1024,
@@ -3469,7 +3469,7 @@ test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateS
                     grantToken: tokenStale,
                     kind: "plugin_handled",
                     mimeType: "image/png",
-                    pluginId: "app-images",
+                    pluginId: "app-media",
                     siblingCount: 2,
                     siblingIndex: 0,
                     sizeBytes: 256,
@@ -3483,8 +3483,8 @@ test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateS
         onOpenSystemFile(payload) {
             deliveredPayloads.push(payload);
         },
-        pluginId: "app-images",
-        typeId: "app-images:viewer",
+        pluginId: "app-media",
+        typeId: "app-media:viewer",
     };
 
     const router = createShellFileRouter({
@@ -3499,7 +3499,7 @@ test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateS
         state,
         workspaceStore: {
             findVaultFileHostWindowType: () => null,
-            getWindowType: (typeId) => (typeId === "app-images:viewer" ? targetType : null),
+            getWindowType: (typeId) => (typeId === "app-media:viewer" ? targetType : null),
         },
     });
 

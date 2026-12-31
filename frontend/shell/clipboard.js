@@ -689,8 +689,9 @@ export function createShellClipboardController(deps) {
         if (!callerIsCore && (callerPluginId === null || action.pluginId !== callerPluginId)) {
             return normalizeClipboardPasteResult(false, "copy");
         }
+        const startEpoch = getVaultEpoch();
         const payload = await read(action.pluginId);
-        if (payload === null || isDisposed()) {
+        if (payload === null || isDisposed() || getVaultEpoch() !== startEpoch) {
             return normalizeClipboardPasteResult(false, "copy");
         }
         if (
@@ -715,6 +716,9 @@ export function createShellClipboardController(deps) {
                 () => action.run(payload, deliveredSurfaceContext),
                 actionTimeoutMs
             );
+            if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                return normalizeClipboardPasteResult(false, payload.effect);
+            }
             const normalized = normalizeClipboardPasteResult(rawResult, payload.effect);
             if (normalized.accepted && normalized.consumeCut) {
                 consumeCut(action.pluginId, payload.id);
@@ -942,6 +946,7 @@ export function createShellClipboardController(deps) {
         if (!focusedWindowId) {
             return normalizeClipboardPasteResult(false, "copy");
         }
+        const startEpoch = getVaultEpoch();
         const callerIsCore = callerOptions?.callerIsCore !== false;
         const callerPluginId =
             typeof callerOptions?.callerPluginId === "string" ? callerOptions.callerPluginId : null;
@@ -949,11 +954,14 @@ export function createShellClipboardController(deps) {
             ? surfaceContext
             : sanitizeExternalSurfaceContext(surfaceContext);
         const info = await syncFromOs();
-        if (!info.hasContent || isDisposed()) {
+        if (!info.hasContent || isDisposed() || getVaultEpoch() !== startEpoch) {
             return normalizeClipboardPasteResult(false, "copy");
         }
         const targets = getOrderedWindowTargets(focusedWindowId);
         for (const target of targets) {
+            if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                return normalizeClipboardPasteResult(false, info.effect);
+            }
             if (typeof target.onPaste !== "function") {
                 continue;
             }
@@ -970,15 +978,21 @@ export function createShellClipboardController(deps) {
                         () => probeFn(info, deliveredSurfaceContext),
                         probeTimeoutMs
                     );
+                    if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                        return normalizeClipboardPasteResult(false, info.effect);
+                    }
                     if (!accepted) {
                         continue;
                     }
                 } catch {
+                    if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                        return normalizeClipboardPasteResult(false, info.effect);
+                    }
                     continue;
                 }
             }
             const payload = await read(target.pluginId || null, { skipSync: true });
-            if (payload === null) {
+            if (payload === null || isDisposed() || getVaultEpoch() !== startEpoch) {
                 return normalizeClipboardPasteResult(false, "copy");
             }
             const cutLockId = payload.effect === "cut" ? payload.id : null;
@@ -994,6 +1008,9 @@ export function createShellClipboardController(deps) {
                     () => pasteFn(payload, deliveredSurfaceContext),
                     actionTimeoutMs
                 );
+                if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                    return normalizeClipboardPasteResult(false, payload.effect);
+                }
                 const normalized = normalizeClipboardPasteResult(rawResult, payload.effect);
                 if (normalized.accepted) {
                     if (normalized.consumeCut) {
@@ -1003,6 +1020,9 @@ export function createShellClipboardController(deps) {
                 }
             } catch (error) {
                 onError?.(`clipboard.paste:${focusedWindowId}`, error);
+                if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                    return normalizeClipboardPasteResult(false, payload.effect);
+                }
             } finally {
                 if (cutLockId !== null) {
                     activeCutConsumptionIds.delete(cutLockId);

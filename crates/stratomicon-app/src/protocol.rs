@@ -12,9 +12,15 @@
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use std::borrow::Cow;
+use std::fs::Metadata;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use stratomicon_core::{CoreError, ThumbnailArtifact};
+use stratomicon_core::{
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreError, LogLevel,
+    LogSubsystem, ThumbnailArtifact, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
+};
 use stratomicon_library::http;
 use stratomicon_library::{
     encode_base64, has_unsafe_relative_path_pattern, is_valid_http_field_value, is_valid_plugin_id,
@@ -25,6 +31,9 @@ use tauri::http::header::{IF_NONE_MATCH, IF_RANGE, ORIGIN, RANGE};
 use tauri::http::{HeaderMap, Method as HttpMethod, Response as HttpResponse};
 
 use crate::error::IpcError;
+use crate::http_conditional::{
+    format_http_imf_fixdate, matches_http_date_if_range, RawIfRangeHeader,
+};
 use crate::ipc::AppState;
 use crate::system_fs::is_valid_grant_token;
 #[cfg(not(target_os = "android"))]
@@ -273,9 +282,9 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
 }
 
 /// Builds a sanitized HTTP response for a `stratomicon-plugin://` request from raw HTTP headers,
-/// enforcing validated CORS, `OPTIONS` preflight, `Cache-Control`, multi-line `If-None-Match`
-/// (`304 Not Modified`), RFC 9110 Section 13.1.5 `If-Range` strong comparison, and single bounded
-/// HTTP byte-range (`206 Partial Content` / `416 Range Not Satisfiable`) support.
+/// enforcing validated CORS, `OPTIONS` preflight, `Cache-Control`, `Last-Modified`, multi-line
+/// `If-None-Match` (`304 Not Modified`), RFC 9110 Section 13.1.5 `If-Range` strong/HTTP-date
+/// comparison, single bounded HTTP byte-range (`206`/`416`), and sanitized failure diagnostics.
 #[must_use]
 pub(crate) fn build_plugin_protocol_http_response_from_headers(
     state: &AppState,
@@ -284,8 +293,14 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     headers: &HeaderMap,
 ) -> HttpResponse<Vec<u8>> {
     let parsed_route = parse_protocol_route(uri_path);
+    let route_kind = route_kind_label(&parsed_route);
     if matches!(parsed_route, Ok(PluginProtocolRoute::SandboxHost)) {
-        return build_sandbox_host_route_response(method);
+        let response = build_sandbox_host_route_response(method);
+        let status = response.status().as_u16();
+        if status == 405 {
+            log_protocol_non_ok_outcome(state, route_kind, method, status, "method_not_allowed");
+        }
+        return response;
     }
     let raw_origin = extract_single_origin_header(headers);
     let allowed_origin = resolve_allowed_origin_for_route(&parsed_route, raw_origin);
@@ -295,6 +310,7 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     }
 
     if *method != HttpMethod::GET && *method != HttpMethod::HEAD {
+        log_protocol_non_ok_outcome(state, route_kind, method, 405, "method_not_allowed");
         return build_method_not_allowed_response(allowed_origin, CORS_ALLOW_METHODS);
     }
 
@@ -302,6 +318,7 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     let route = match parsed_route {
         Ok(parsed) => parsed,
         Err(message) => {
+            log_protocol_non_ok_outcome(state, route_kind, method, 400, "invalid_protocol_route");
             return build_error_http_response(
                 400,
                 if is_head {
@@ -325,7 +342,7 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     } else {
         ProtocolMimePolicy::UntrustedFile
     };
-    let outcome = match route {
+    let outcome: Result<(ConditionalBinaryResponse, Option<String>), IpcError> = match route {
         PluginProtocolRoute::PluginAsset {
             asset_path,
             plugin_id,
@@ -356,42 +373,45 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
                     range_header,
                 )
             };
-            result.map_err(IpcError::from)
+            result
+                .map(|conditional| (conditional, None))
+                .map_err(IpcError::from)
         }
         PluginProtocolRoute::SandboxHost => return build_sandbox_host_route_response(method),
         PluginProtocolRoute::SystemFile { token } => {
-            // System-file grants emit weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110
-            // Sections 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range`
-            // must be ignored.
-            let range_header = if headers.contains_key(IF_RANGE) {
-                None
-            } else {
-                extract_single_range_header(headers)
-            };
-            if is_head {
+            let raw_if_range = extract_raw_if_range_header(headers);
+            let range_header = extract_single_range_header(headers);
+            let grant_result = if is_head {
                 state.head_system_file_grant_conditional(
                     &token,
                     if_none_match.as_deref(),
+                    &raw_if_range,
                     range_header,
                 )
             } else {
                 state.read_system_file_grant_conditional(
                     &token,
                     if_none_match.as_deref(),
+                    &raw_if_range,
                     range_header,
                 )
-            }
+            };
+            grant_result
+                .map(|grant_response| (grant_response.response, grant_response.last_modified))
         }
         PluginProtocolRoute::SystemThumbnail { token } => {
             #[cfg(target_os = "android")]
             {
                 let _ = token;
-                return build_thumbnail_error_http_response(
-                    &IpcError::SystemFsUnavailable,
-                    allowed_origin,
-                    is_head,
-                    None,
+                let error = IpcError::SystemFsUnavailable;
+                log_protocol_non_ok_outcome(
+                    state,
+                    route_kind,
+                    method,
+                    status_code_for_ipc_error(&error),
+                    error.code(),
                 );
+                return build_thumbnail_error_http_response(&error, allowed_origin, is_head, None);
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -400,12 +420,14 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
                     if_none_match.as_deref(),
                     is_head,
                 );
-                return build_system_thumbnail_protocol_response(
+                let response = build_system_thumbnail_protocol_response(
                     thumb_result,
                     allowed_origin,
                     "no-store",
                     is_head,
                 );
+                log_thumbnail_response_if_non_ok(state, route_kind, method, &response);
+                return response;
             }
         }
         PluginProtocolRoute::VaultThumbnail {
@@ -426,56 +448,65 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
                 )
             }
             .map_err(IpcError::from);
-            return build_thumbnail_protocol_response(
+            let response = build_thumbnail_protocol_response(
                 thumb_result,
                 allowed_origin,
                 "no-cache",
                 is_head,
             );
+            log_thumbnail_response_if_non_ok(state, route_kind, method, &response);
+            return response;
         }
         PluginProtocolRoute::VaultFile { relative_path } => {
-            // Vault files emit only weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110
-            // Sections 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range`
-            // must be ignored.
-            let range_header = if headers.contains_key(IF_RANGE) {
-                None
-            } else {
-                extract_single_range_header(headers)
-            };
-            let result = if is_head {
-                state.core().head_vault_file_conditional(
-                    &relative_path,
-                    if_none_match.as_deref(),
-                    range_header,
-                )
-            } else {
-                state.core().read_vault_file_conditional(
-                    &relative_path,
-                    if_none_match.as_deref(),
-                    range_header,
-                )
-            };
-            result.map_err(IpcError::from)
+            let raw_if_range = extract_raw_if_range_header(headers);
+            let range_header = extract_single_range_header(headers);
+            read_or_head_vault_file_protocol(
+                state,
+                &relative_path,
+                is_head,
+                if_none_match.as_deref(),
+                &raw_if_range,
+                range_header,
+            )
         }
     };
 
     match outcome {
-        Ok(conditional) => build_conditional_http_response(
-            conditional,
-            allowed_origin,
-            cache_control,
-            mime_policy,
-            is_head,
-        ),
-        Err(error) => build_error_http_response(
-            status_code_for_ipc_error(&error),
-            if is_head {
-                Vec::new()
-            } else {
-                error.public_message().as_bytes().to_vec()
-            },
-            allowed_origin,
-        ),
+        Ok((conditional, last_modified)) => {
+            if matches!(
+                conditional,
+                ConditionalBinaryResponse::RangeNotSatisfiable { .. }
+            ) {
+                log_protocol_non_ok_outcome(
+                    state,
+                    route_kind,
+                    method,
+                    416,
+                    "range_not_satisfiable",
+                );
+            }
+            build_conditional_http_response(
+                conditional,
+                last_modified.as_deref(),
+                allowed_origin,
+                cache_control,
+                mime_policy,
+                is_head,
+            )
+        }
+        Err(error) => {
+            let status = status_code_for_ipc_error(&error);
+            log_protocol_non_ok_outcome(state, route_kind, method, status, error.code());
+            build_error_http_response(
+                status,
+                if is_head {
+                    Vec::new()
+                } else {
+                    error.public_message().as_bytes().to_vec()
+                },
+                allowed_origin,
+            )
+        }
     }
 }
 
@@ -551,6 +582,7 @@ fn allowed_vault_protocol_origin(raw_origin: Option<&str>) -> Option<&'static st
 /// Projects a [`ConditionalBinaryResponse`] into a sanitized `stratomicon-plugin://` HTTP response.
 fn build_conditional_http_response(
     conditional: ConditionalBinaryResponse,
+    last_modified: Option<&str>,
     allowed_origin: Option<&'static str>,
     cache_control: &'static str,
     mime_policy: ProtocolMimePolicy,
@@ -565,6 +597,9 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
+            if let Some(date) = last_modified {
+                builder = builder.header("Last-Modified", date);
+            }
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
             }
@@ -607,6 +642,9 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
+            if let Some(date) = last_modified {
+                builder = builder.header("Last-Modified", date);
+            }
             if is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
@@ -637,6 +675,9 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
+            if let Some(date) = last_modified {
+                builder = builder.header("Last-Modified", date);
+            }
             if is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
@@ -664,6 +705,9 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
+            if let Some(date) = last_modified {
+                builder = builder.header("Last-Modified", date);
+            }
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
@@ -694,6 +738,9 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
+            if let Some(date) = last_modified {
+                builder = builder.header("Last-Modified", date);
+            }
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
@@ -872,6 +919,256 @@ fn extract_if_range_header(headers: &HeaderMap) -> IfRangeHeader<'_> {
         IfRangeHeader::StrongTag(trimmed)
     } else {
         IfRangeHeader::Invalid
+    }
+}
+
+/// Extracts and validates an optional single bounded `If-Range` header value for HTTP-date matching.
+fn extract_raw_if_range_header(headers: &HeaderMap) -> RawIfRangeHeader<'_> {
+    let mut values = headers.get_all(IF_RANGE).iter();
+    let Some(first) = values.next() else {
+        return RawIfRangeHeader::Absent;
+    };
+    if values.next().is_some()
+        || first.len() > MAX_IF_RANGE_HEADER_BYTES
+        || !is_valid_http_field_value(first.as_bytes())
+    {
+        return RawIfRangeHeader::Invalid;
+    }
+    let Ok(text) = first.to_str() else {
+        return RawIfRangeHeader::Invalid;
+    };
+    let trimmed = trim_http_ows(text);
+    if trimmed.is_empty() {
+        RawIfRangeHeader::Invalid
+    } else {
+        RawIfRangeHeader::Present(trimmed)
+    }
+}
+
+/// Formats a lightweight weak `ETag` validator matching `stratomicon-core` (`W/"<mtime_hex>-<len_hex>"`).
+fn format_weak_vault_etag(metadata: &Metadata) -> (String, u64) {
+    let size_bytes = metadata.len();
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |duration| duration.as_nanos());
+    (format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes)
+}
+
+/// Maps non-`2xx`/`304` `stratomicon-plugin://` HTTP status codes to their diagnostic [`LogLevel`].
+const fn log_level_for_protocol_status(status: u16) -> Option<LogLevel> {
+    match status {
+        200..=299 | 304 => None,
+        500..=599 => Some(LogLevel::Error),
+        400 | 403 | 405 | 413 => Some(LogLevel::Warn),
+        _ => Some(LogLevel::Debug),
+    }
+}
+
+/// Records a sanitized diagnostic log entry for a non-`2xx`/`304` `stratomicon-plugin://` outcome,
+/// never logging raw grant tokens, vault paths, or absolute OS paths.
+fn log_protocol_non_ok_outcome(
+    state: &AppState,
+    route_kind: &'static str,
+    method: &HttpMethod,
+    status: u16,
+    error_code: &str,
+) {
+    let Some(level) = log_level_for_protocol_status(status) else {
+        return;
+    };
+    let _ = state.core().log_event_lazy(
+        level,
+        LogSubsystem::Transport,
+        "protocol.request.failed",
+        None,
+        |fields| {
+            fields.insert("error_code".to_owned(), error_code.to_owned());
+            fields.insert("method".to_owned(), method.as_str().to_owned());
+            fields.insert("route_kind".to_owned(), route_kind.to_owned());
+            fields.insert("status".to_owned(), status.to_string());
+        },
+    );
+}
+
+/// Logs non-`2xx`/`304` thumbnail custom-protocol responses using their `X-Stratomicon-Error-Code`.
+fn log_thumbnail_response_if_non_ok(
+    state: &AppState,
+    route_kind: &'static str,
+    method: &HttpMethod,
+    response: &HttpResponse<Vec<u8>>,
+) {
+    let status = response.status().as_u16();
+    if log_level_for_protocol_status(status).is_none() {
+        return;
+    }
+    let error_code = response
+        .headers()
+        .get("X-Stratomicon-Error-Code")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("thumbnail_error");
+    log_protocol_non_ok_outcome(state, route_kind, method, status, error_code);
+}
+
+/// Evaluates `If-None-Match`, HTTP-date `If-Range`, and bounded `Range` reads against a verified
+/// vault file descriptor for `stratomicon-plugin://vault/*`.
+fn read_or_head_vault_file_protocol(
+    state: &AppState,
+    relative_path: &str,
+    is_head: bool,
+    if_none_match: Option<&str>,
+    raw_if_range: &RawIfRangeHeader<'_>,
+    range_header: Option<&str>,
+) -> Result<(ConditionalBinaryResponse, Option<String>), IpcError> {
+    let handle = state
+        .core()
+        .resolve_vault_file_handle(relative_path)
+        .map_err(IpcError::from)?;
+    let content_type = handle.content_type();
+    let (mut file, open_metadata) = handle.open_verified_file().map_err(IpcError::from)?;
+    let (etag, total_size) = format_weak_vault_etag(&open_metadata);
+    let modified = open_metadata.modified().ok();
+    let last_modified = modified.and_then(format_http_imf_fixdate);
+
+    if if_none_match_matches(if_none_match, &etag) {
+        return Ok((
+            ConditionalBinaryResponse::NotModified { etag },
+            last_modified,
+        ));
+    }
+
+    let effective_range = match raw_if_range {
+        RawIfRangeHeader::Absent => range_header,
+        RawIfRangeHeader::Invalid => None,
+        RawIfRangeHeader::Present(candidate) => {
+            if matches_http_date_if_range(
+                candidate,
+                modified,
+                last_modified.as_deref(),
+                SystemTime::now(),
+            ) {
+                range_header
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(raw_range) = effective_range {
+        let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+        match parse_single_byte_range(raw_range, total_size, max_chunk) {
+            ByteRangeResult::Ignore => {}
+            ByteRangeResult::Unsatisfiable => {
+                return Ok((
+                    ConditionalBinaryResponse::RangeNotSatisfiable { total_size },
+                    None,
+                ));
+            }
+            ByteRangeResult::Satisfied { end, start } => {
+                if is_head {
+                    return Ok((
+                        ConditionalBinaryResponse::PartialHead {
+                            content_type,
+                            end,
+                            etag,
+                            start,
+                            total_size,
+                        },
+                        last_modified,
+                    ));
+                }
+                let slice_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+                    .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES);
+                file.seek(SeekFrom::Start(start))
+                    .map_err(|error| IpcError::Core(CoreError::Io(error)))?;
+                let mut body = Vec::with_capacity(slice_len);
+                let read_limit = u64::try_from(slice_len).unwrap_or(u64::MAX);
+                file.by_ref()
+                    .take(read_limit)
+                    .read_to_end(&mut body)
+                    .map_err(|error| IpcError::Core(CoreError::Io(error)))?;
+                if body.is_empty() {
+                    let actual_size = file.metadata().map_or(total_size, |meta| meta.len());
+                    return Ok((
+                        ConditionalBinaryResponse::RangeNotSatisfiable {
+                            total_size: actual_size,
+                        },
+                        None,
+                    ));
+                }
+                let actual_end =
+                    start.saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
+                return Ok((
+                    ConditionalBinaryResponse::Partial {
+                        body,
+                        content_type,
+                        end: actual_end,
+                        etag,
+                        start,
+                        total_size,
+                    },
+                    last_modified,
+                ));
+            }
+        }
+    }
+
+    if is_head {
+        return Ok((
+            ConditionalBinaryResponse::Head {
+                content_type,
+                etag,
+                supports_ranges: true,
+                total_size,
+            },
+            last_modified,
+        ));
+    }
+
+    let declared_len = usize::try_from(total_size).unwrap_or(usize::MAX);
+    if declared_len > MAX_VAULT_BINARY_BYTES {
+        return Err(IpcError::Core(CoreError::BinaryFileTooLarge {
+            length: declared_len,
+            max_length: MAX_VAULT_BINARY_BYTES,
+        }));
+    }
+    let mut body = Vec::with_capacity(declared_len);
+    let read_limit = u64::try_from(MAX_VAULT_BINARY_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut body)
+        .map_err(|error| IpcError::Core(CoreError::Io(error)))?;
+    if body.len() > MAX_VAULT_BINARY_BYTES {
+        return Err(IpcError::Core(CoreError::BinaryFileTooLarge {
+            length: body.len(),
+            max_length: MAX_VAULT_BINARY_BYTES,
+        }));
+    }
+    Ok((
+        ConditionalBinaryResponse::Full {
+            body,
+            content_type,
+            etag,
+            supports_ranges: true,
+        },
+        last_modified,
+    ))
+}
+
+/// Returns a static sanitized `route_kind` label for protocol diagnostic logging.
+const fn route_kind_label(
+    parsed_route: &Result<PluginProtocolRoute, &'static str>,
+) -> &'static str {
+    match parsed_route {
+        Ok(PluginProtocolRoute::PluginAsset { .. }) => "plugin_asset",
+        Ok(PluginProtocolRoute::SandboxHost) => "sandbox",
+        Ok(PluginProtocolRoute::SystemFile { .. }) => "system_file",
+        Ok(PluginProtocolRoute::SystemThumbnail { .. }) => "system_thumbnail",
+        Ok(PluginProtocolRoute::VaultFile { .. }) => "vault_file",
+        Ok(PluginProtocolRoute::VaultThumbnail { .. }) => "vault_thumbnail",
+        Err(_) => "invalid_route",
     }
 }
 

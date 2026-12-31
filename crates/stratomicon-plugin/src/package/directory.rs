@@ -3,7 +3,7 @@
 
 //! Unpacked plugin directory hashing, bounded file reads, and unified [`PluginPackageSource`] backend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirEntry, File, Metadata};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -437,9 +437,85 @@ impl PluginPackageSource {
     }
 }
 
+/// Case-folding path collision tracker mirroring `.nomp` archive Central Directory rules.
+struct DirectoryPathTracker {
+    lowercase_dirs: HashMap<String, String>,
+    lowercase_files: HashSet<String>,
+}
+
+impl DirectoryPathTracker {
+    /// Creates an empty case-folding collision tracker.
+    fn new() -> Self {
+        Self {
+            lowercase_dirs: HashMap::new(),
+            lowercase_files: HashSet::new(),
+        }
+    }
+
+    /// Records a directory path and rejects file-vs-directory or case-conflicting spellings.
+    fn record_directory(&mut self, relative_path: &str) -> Result<(), PluginError> {
+        let folded = relative_path.to_ascii_lowercase();
+        if self.lowercase_files.contains(&folded) {
+            return Err(PluginError::InvalidArchive {
+                reason: "plugin directory contains conflicting file and directory paths".into(),
+            });
+        }
+        self.record_directory_spelling(relative_path, &folded)
+    }
+
+    /// Records a regular file path and all ancestor directories, rejecting case-colliding entries.
+    fn record_file(&mut self, relative_path: &str) -> Result<(), PluginError> {
+        let folded = relative_path.to_ascii_lowercase();
+        if self.lowercase_dirs.contains_key(&folded) || !self.lowercase_files.insert(folded.clone())
+        {
+            return Err(PluginError::InvalidArchive {
+                reason: "plugin directory contains duplicate or case-colliding entry paths".into(),
+            });
+        }
+        for (index, byte) in folded.bytes().enumerate() {
+            if byte != b'/' {
+                continue;
+            }
+            let Some(folded_ancestor) = folded.get(..index) else {
+                return Err(PluginError::InvalidRelativePath);
+            };
+            let Some(original_ancestor) = relative_path.get(..index) else {
+                return Err(PluginError::InvalidRelativePath);
+            };
+            if self.lowercase_files.contains(folded_ancestor) {
+                return Err(PluginError::InvalidArchive {
+                    reason: "plugin directory contains conflicting file and directory paths".into(),
+                });
+            }
+            self.record_directory_spelling(original_ancestor, folded_ancestor)?;
+        }
+        Ok(())
+    }
+
+    /// Records canonical original casing for `folded_dir` or rejects case-conflicting spellings.
+    fn record_directory_spelling(
+        &mut self,
+        original_dir: &str,
+        folded_dir: &str,
+    ) -> Result<(), PluginError> {
+        if let Some(existing) = self.lowercase_dirs.get(folded_dir) {
+            if existing != original_dir {
+                return Err(PluginError::InvalidArchive {
+                    reason: "plugin directory contains case-conflicting directory paths".into(),
+                });
+            }
+            return Ok(());
+        }
+        self.lowercase_dirs
+            .insert(folded_dir.to_owned(), original_dir.to_owned());
+        Ok(())
+    }
+}
+
 /// Bounded traversal state used while scanning an unpacked plugin directory tree.
 struct DirectoryScanState {
     collected: Vec<(String, PathBuf, FileIdentity)>,
+    path_tracker: DirectoryPathTracker,
     pending: Vec<(String, PathBuf)>,
     scanned_entries: usize,
     total_declared_bytes: u64,
@@ -464,9 +540,10 @@ struct ResolvedDirectoryFile {
 ///
 /// Returns [`PluginError`] when `plugin_directory` is unreadable, contains invalid paths, or exceeds caps.
 pub fn compute_directory_package_sha256(plugin_directory: &Path) -> Result<String, PluginError> {
-    let canonical_root = fs::canonicalize(plugin_directory)?;
-    compute_directory_package_sha256_summary_for_canonical_root(&canonical_root)
-        .map(|summary| summary.package_sha256)
+    let canonical_root = safe_fs::canonicalize_verified_directory(plugin_directory)?;
+    let summary = compute_directory_package_sha256_summary_for_canonical_root(&canonical_root)?;
+    verify_canonical_directory_root_unchanged(&canonical_root)?;
+    Ok(summary.package_sha256)
 }
 
 /// Slices a verified full asset payload into a bounded [`ConditionalPluginAssetRead::Partial`] response.
@@ -507,6 +584,7 @@ fn collect_sorted_runtime_directory_files(
 ) -> Result<Vec<(String, PathBuf, FileIdentity)>, PluginError> {
     let mut state = DirectoryScanState {
         collected: Vec::new(),
+        path_tracker: DirectoryPathTracker::new(),
         pending: vec![(String::new(), canonical_root.to_path_buf())],
         scanned_entries: 0,
         total_declared_bytes: 0,
@@ -797,6 +875,7 @@ fn process_runtime_directory_entry(
         if !entry_metadata.is_dir() {
             return Err(PluginError::InvalidRelativePath);
         }
+        state.path_tracker.record_directory(&relative)?;
         if state
             .collected
             .len()
@@ -825,6 +904,7 @@ fn process_runtime_directory_entry(
         });
     }
     let _ = paths::validate_runtime_asset_path_str(&relative)?;
+    state.path_tracker.record_file(&relative)?;
     let entry_path = entry.path();
     let entry_metadata = fs::symlink_metadata(&entry_path)?;
     if safe_fs::is_symlink_or_reparse_point(&entry_metadata) || !entry_metadata.is_file() {
@@ -2078,6 +2158,77 @@ mod tests {
                 );
             }
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_path_tracker_rejects_case_colliding_files_and_directories() {
+        let mut file_tracker = DirectoryPathTracker::new();
+        file_tracker
+            .record_file("ui/View.js")
+            .expect("first file records cleanly");
+        assert!(
+            matches!(
+                file_tracker.record_file("ui/view.js"),
+                Err(PluginError::InvalidArchive { .. })
+            ),
+            "case-colliding files ui/View.js and ui/view.js must be rejected"
+        );
+
+        let mut dir_tracker = DirectoryPathTracker::new();
+        dir_tracker
+            .record_directory("UI")
+            .expect("first directory records cleanly");
+        assert!(
+            matches!(
+                dir_tracker.record_directory("ui"),
+                Err(PluginError::InvalidArchive { .. })
+            ),
+            "case-colliding directories UI and ui must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compute_directory_package_sha256_rejects_symlinked_root_and_case_colliding_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlink-root-and-case-collision");
+        let _ = fs::remove_dir_all(&root);
+        let real_plugin = root.join("real-plugin");
+        fs::create_dir_all(real_plugin.join("ui")).expect("mkdir real-plugin/ui");
+        fs::write(real_plugin.join("plugin.nom"), b"NOM 1.0.0\n").expect("write manifest");
+        fs::write(
+            real_plugin.join("ui").join("view.js"),
+            b"export const a = 1;\n",
+        )
+        .expect("write view.js");
+
+        // 1. Symlinked plugin root directory must fail closed with InvalidRelativePath.
+        let symlink_root = root.join("symlink-plugin");
+        symlink(&real_plugin, &symlink_root).expect("create symlinked plugin root");
+        assert!(
+            matches!(
+                compute_directory_package_sha256(&symlink_root),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "compute_directory_package_sha256 must reject a symlinked plugin root"
+        );
+
+        // 2. Case-colliding files ui/View.js and ui/view.js must fail closed with InvalidArchive.
+        fs::write(
+            real_plugin.join("ui").join("View.js"),
+            b"export const b = 2;\n",
+        )
+        .expect("write View.js");
+        assert!(
+            matches!(
+                compute_directory_package_sha256(&real_plugin),
+                Err(PluginError::InvalidArchive { .. })
+            ),
+            "compute_directory_package_sha256 must reject case-colliding ui/View.js and ui/view.js"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

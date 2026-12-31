@@ -29,10 +29,30 @@ import {
     sanitizeLabel,
 } from "./types.js";
 
+const DRAWER_KEYBOARD_RESIZE_LARGE_STEP_PX = 40;
+const DRAWER_KEYBOARD_RESIZE_STEP_PX = 16;
 const DRAWER_SIDE_CONFIG = Object.freeze({
-    bottom: { activeKey: "activeBottomViewId", cssProperty: "--tile-bottom-drawer-height", openKey: "bottomOpen" },
-    left: { activeKey: "activeLeftViewId", cssProperty: "--tile-left-drawer-width", openKey: "leftOpen" },
-    right: { activeKey: "activeRightViewId", cssProperty: "--tile-right-drawer-width", openKey: "rightOpen" },
+    bottom: {
+        activeKey: "activeBottomViewId",
+        cssProperty: "--tile-bottom-drawer-height",
+        defaultSizePx: DEFAULT_BOTTOM_DRAWER_HEIGHT_PX,
+        openKey: "bottomOpen",
+        sizeKey: "bottomHeightPx",
+    },
+    left: {
+        activeKey: "activeLeftViewId",
+        cssProperty: "--tile-left-drawer-width",
+        defaultSizePx: DEFAULT_LEFT_DRAWER_WIDTH_PX,
+        openKey: "leftOpen",
+        sizeKey: "leftWidthPx",
+    },
+    right: {
+        activeKey: "activeRightViewId",
+        cssProperty: "--tile-right-drawer-width",
+        defaultSizePx: DEFAULT_RIGHT_DRAWER_WIDTH_PX,
+        openKey: "rightOpen",
+        sizeKey: "rightWidthPx",
+    },
 });
 const DRAWER_SIDES = Object.freeze(/** @type {const} */ (["left", "right", "bottom"]));
 const DRAWER_TAB_BAR_HORIZONTAL_PADDING_PX = 12;
@@ -78,6 +98,10 @@ export function createWindowDrawers(options) {
     let preOverlayDrawerFocus = null;
     /** @type {ResizeObserver | null} */
     let drawerResizeObserver = null;
+    /** @type {number | null} */
+    let drawerResizeFrameId = null;
+    /** @type {Set<WindowDrawerSide>} */
+    const pendingResizeSides = new Set();
 
     const drawersBySide = {
         bottom: buildDrawerDom(documentObject, "bottom"),
@@ -121,6 +145,7 @@ export function createWindowDrawers(options) {
         if (valuePx !== lastCssMetrics[side]) {
             lastCssMetrics[side] = valuePx;
             root.style.setProperty(DRAWER_SIDE_CONFIG[side].cssProperty, `${valuePx}px`);
+            resizeHandlesBySide[side].setAttribute("aria-valuenow", String(Math.round(valuePx)));
         }
     };
 
@@ -714,6 +739,150 @@ export function createWindowDrawers(options) {
             signal,
         });
     }
+    const setDrawerHeightLive = (nextHeightPx) => {
+        const currentHeightPx = getGeometry().height;
+        const maxByWindow =
+            currentHeightPx > 0
+                ? Math.max(
+                      DRAWER_MIN_HEIGHT_PX,
+                      Math.min(DRAWER_MAX_HEIGHT_PX, currentHeightPx - MIN_CENTER_SURFACE_HEIGHT_PX)
+                  )
+                : DRAWER_MAX_HEIGHT_PX;
+        const clamped = clampFiniteNumber(
+            nextHeightPx,
+            DRAWER_MIN_HEIGHT_PX,
+            maxByWindow,
+            DEFAULT_BOTTOM_DRAWER_HEIGHT_PX
+        );
+        if (drawerState.bottomHeightPx !== clamped) {
+            drawerState.bottomHeightPx = clamped;
+            setDrawerCssMetric("bottom", clamped);
+        }
+        return clamped;
+    };
+
+    const setDrawerWidthLive = (side, nextWidthPx) => {
+        const currentWidthPx = getGeometry().width;
+        const isLeft = side === "left";
+        let maxAllowedWidth = DRAWER_MAX_WIDTH_PX;
+        if (root.dataset.drawerMode !== "overlay" && currentWidthPx > 0) {
+            const oppositeSide = isLeft ? "right" : "left";
+            const oppositeOpen =
+                drawerViews[oppositeSide].length > 0 &&
+                drawerState[DRAWER_SIDE_CONFIG[oppositeSide].openKey];
+            const oppositeWidth = oppositeOpen
+                ? clampDrawerWidth(
+                      isLeft ? drawerState.rightWidthPx : drawerState.leftWidthPx,
+                      isLeft ? DEFAULT_RIGHT_DRAWER_WIDTH_PX : DEFAULT_LEFT_DRAWER_WIDTH_PX
+                  )
+                : 0;
+            const centerBudget = currentWidthPx - MIN_CENTER_SURFACE_WIDTH_PX - oppositeWidth;
+            maxAllowedWidth = Math.max(
+                DRAWER_MIN_WIDTH_PX,
+                Math.min(DRAWER_MAX_WIDTH_PX, centerBudget)
+            );
+        }
+        const clamped = clampDrawerWidth(
+            nextWidthPx,
+            isLeft ? DEFAULT_LEFT_DRAWER_WIDTH_PX : DEFAULT_RIGHT_DRAWER_WIDTH_PX,
+            maxAllowedWidth
+        );
+        if (side === "left" || side === "right") {
+            const widthKey = isLeft ? "leftWidthPx" : "rightWidthPx";
+            if (drawerState[widthKey] !== clamped) {
+                drawerState[widthKey] = clamped;
+                setDrawerCssMetric(side, clamped);
+                syncDrawerTabLayout(side, Math.max(0, clamped - 1));
+                if (!drawersBySide.bottom.root.hidden && drawerViews.bottom.length > 1) {
+                    syncDrawerTabLayout("bottom", resolveFallbackDrawerInnerWidth("bottom"));
+                }
+            }
+        }
+        return clamped;
+    };
+
+    const handleDrawerResizeHandleKeyDown = (side, event) => {
+        if (
+            isDisposed() ||
+            event.defaultPrevented ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey
+        ) {
+            return;
+        }
+        const keyName = String(event.key ?? "");
+        const step = event.shiftKey
+            ? DRAWER_KEYBOARD_RESIZE_LARGE_STEP_PX
+            : DRAWER_KEYBOARD_RESIZE_STEP_PX;
+        const sideConfig = DRAWER_SIDE_CONFIG[side];
+        const currentSizePx =
+            typeof drawerState[sideConfig.sizeKey] === "number" &&
+            Number.isFinite(drawerState[sideConfig.sizeKey])
+                ? drawerState[sideConfig.sizeKey]
+                : sideConfig.defaultSizePx;
+        /** @type {number | null} */
+        let targetSizePx = null;
+        if (keyName === "Enter" || keyName === "0") {
+            targetSizePx = sideConfig.defaultSizePx;
+        } else if (side === "left") {
+            if (keyName === "ArrowRight") {
+                targetSizePx = currentSizePx + step;
+            } else if (keyName === "ArrowLeft") {
+                targetSizePx = currentSizePx - step;
+            }
+        } else if (side === "right") {
+            if (keyName === "ArrowLeft") {
+                targetSizePx = currentSizePx + step;
+            } else if (keyName === "ArrowRight") {
+                targetSizePx = currentSizePx - step;
+            }
+        } else if (side === "bottom") {
+            if (keyName === "ArrowUp") {
+                targetSizePx = currentSizePx + step;
+            } else if (keyName === "ArrowDown") {
+                targetSizePx = currentSizePx - step;
+            }
+        }
+        if (targetSizePx === null) {
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation?.();
+        const clampedSizePx =
+            side === "bottom"
+                ? setDrawerHeightLive(targetSizePx)
+                : setDrawerWidthLive(side, targetSizePx);
+        callbacks.onDrawerStateChange({ [sideConfig.sizeKey]: clampedSizePx });
+    };
+
+    const cancelPendingDrawerResizeFrame = () => {
+        pendingResizeSides.clear();
+        if (drawerResizeFrameId !== null) {
+            const cancelFrame =
+                documentObject.defaultView?.cancelAnimationFrame ?? globalThis.cancelAnimationFrame;
+            if (typeof cancelFrame === "function") {
+                cancelFrame(drawerResizeFrameId);
+            }
+            drawerResizeFrameId = null;
+        }
+    };
+
+    const flushPendingDrawerResizeSides = () => {
+        drawerResizeFrameId = null;
+        if (isDisposed() || pendingResizeSides.size === 0) {
+            pendingResizeSides.clear();
+            return;
+        }
+        const sidesToSync = [...pendingResizeSides];
+        pendingResizeSides.clear();
+        for (const side of sidesToSync) {
+            if (!drawersBySide[side].root.hidden && drawerViews[side].length > 1) {
+                syncDrawerTabLayout(side);
+            }
+        }
+    };
+
     for (const side of DRAWER_SIDES) {
         resizeHandlesBySide[side].addEventListener(
             "pointerdown",
@@ -722,6 +891,11 @@ export function createWindowDrawers(options) {
                     callbacks.onStartDrawerResize(event, side);
                 }
             },
+            { signal }
+        );
+        resizeHandlesBySide[side].addEventListener(
+            "keydown",
+            (event) => handleDrawerResizeHandleKeyDown(side, event),
             { signal }
         );
         drawersBySide[side].tabs.addEventListener(
@@ -749,16 +923,50 @@ export function createWindowDrawers(options) {
         );
     }
 
+    /** @type {Map<HTMLElement, WindowDrawerSide>} */
+    const sideByDrawerRoot = new Map([
+        [drawersBySide.left.root, "left"],
+        [drawersBySide.right.root, "right"],
+        [drawersBySide.bottom.root, "bottom"],
+    ]);
     const ResizeObserverCtor = documentObject.defaultView?.ResizeObserver;
     if (typeof ResizeObserverCtor === "function") {
-        drawerResizeObserver = new ResizeObserverCtor(() => {
+        drawerResizeObserver = new ResizeObserverCtor((entries) => {
             if (isDisposed()) {
                 return;
             }
-            for (const side of DRAWER_SIDES) {
-                if (!drawersBySide[side].root.hidden && drawerViews[side].length > 1) {
-                    syncDrawerTabLayout(side);
+            if (Array.isArray(entries) && entries.length > 0) {
+                for (const entry of entries) {
+                    const matchedSide = sideByDrawerRoot.get(
+                        /** @type {HTMLElement} */ (entry?.target)
+                    );
+                    if (
+                        matchedSide !== undefined &&
+                        !drawersBySide[matchedSide].root.hidden &&
+                        drawerViews[matchedSide].length > 1
+                    ) {
+                        pendingResizeSides.add(matchedSide);
+                    }
                 }
+            } else {
+                for (const side of DRAWER_SIDES) {
+                    if (!drawersBySide[side].root.hidden && drawerViews[side].length > 1) {
+                        pendingResizeSides.add(side);
+                    }
+                }
+            }
+            if (pendingResizeSides.size === 0) {
+                return;
+            }
+            const requestFrame =
+                documentObject.defaultView?.requestAnimationFrame ??
+                globalThis.requestAnimationFrame;
+            if (typeof requestFrame === "function") {
+                if (drawerResizeFrameId === null) {
+                    drawerResizeFrameId = requestFrame(flushPendingDrawerResizeSides);
+                }
+            } else {
+                flushPendingDrawerResizeSides();
             }
         });
         for (const side of DRAWER_SIDES) {
@@ -790,6 +998,7 @@ export function createWindowDrawers(options) {
         dispose() {
             externalDrawerMirror = null;
             preOverlayDrawerFocus = null;
+            cancelPendingDrawerResizeFrame();
             if (drawerResizeObserver !== null) {
                 drawerResizeObserver.disconnect();
                 drawerResizeObserver = null;
@@ -870,59 +1079,13 @@ export function createWindowDrawers(options) {
                 }
             };
         },
-        setDrawerHeightLive(nextHeightPx) {
-            const currentHeightPx = getGeometry().height;
-            const maxByWindow =
-                currentHeightPx > 0
-                    ? Math.max(DRAWER_MIN_HEIGHT_PX, Math.min(DRAWER_MAX_HEIGHT_PX, currentHeightPx - MIN_CENTER_SURFACE_HEIGHT_PX))
-                    : DRAWER_MAX_HEIGHT_PX;
-            const clamped = clampFiniteNumber(nextHeightPx, DRAWER_MIN_HEIGHT_PX, maxByWindow, DEFAULT_BOTTOM_DRAWER_HEIGHT_PX);
-            if (drawerState.bottomHeightPx !== clamped) {
-                drawerState.bottomHeightPx = clamped;
-                setDrawerCssMetric("bottom", clamped);
-            }
-            return clamped;
-        },
+        setDrawerHeightLive,
         setDrawerOpen(side, open) {
             if (!isDisposed() && isValidDrawerSide(side)) {
                 applyDrawerToggle(side, Boolean(open), false);
             }
         },
-        setDrawerWidthLive(side, nextWidthPx) {
-            const currentWidthPx = getGeometry().width;
-            const isLeft = side === "left";
-            let maxAllowedWidth = DRAWER_MAX_WIDTH_PX;
-            if (root.dataset.drawerMode !== "overlay" && currentWidthPx > 0) {
-                const oppositeSide = isLeft ? "right" : "left";
-                const oppositeOpen =
-                    drawerViews[oppositeSide].length > 0 && drawerState[DRAWER_SIDE_CONFIG[oppositeSide].openKey];
-                const oppositeWidth = oppositeOpen
-                    ? clampDrawerWidth(
-                          isLeft ? drawerState.rightWidthPx : drawerState.leftWidthPx,
-                          isLeft ? DEFAULT_RIGHT_DRAWER_WIDTH_PX : DEFAULT_LEFT_DRAWER_WIDTH_PX
-                      )
-                    : 0;
-                const centerBudget = currentWidthPx - MIN_CENTER_SURFACE_WIDTH_PX - oppositeWidth;
-                maxAllowedWidth = Math.max(DRAWER_MIN_WIDTH_PX, Math.min(DRAWER_MAX_WIDTH_PX, centerBudget));
-            }
-            const clamped = clampDrawerWidth(
-                nextWidthPx,
-                isLeft ? DEFAULT_LEFT_DRAWER_WIDTH_PX : DEFAULT_RIGHT_DRAWER_WIDTH_PX,
-                maxAllowedWidth
-            );
-            if (side === "left" || side === "right") {
-                const widthKey = isLeft ? "leftWidthPx" : "rightWidthPx";
-                if (drawerState[widthKey] !== clamped) {
-                    drawerState[widthKey] = clamped;
-                    setDrawerCssMetric(side, clamped);
-                    syncDrawerTabLayout(side, Math.max(0, clamped - 1));
-                    if (!drawersBySide.bottom.root.hidden && drawerViews.bottom.length > 1) {
-                        syncDrawerTabLayout("bottom", resolveFallbackDrawerInnerWidth("bottom"));
-                    }
-                }
-            }
-            return clamped;
-        },
+        setDrawerWidthLive,
         setExternalDrawerMirror(mirrorConfig) {
             if (isDisposed()) {
                 return;
@@ -998,6 +1161,15 @@ function buildDrawerResizeHandle(documentObject, side) {
     handle.setAttribute("role", "separator");
     handle.setAttribute("aria-orientation", side === "bottom" ? "horizontal" : "vertical");
     handle.setAttribute("aria-label", `Resize ${side} drawer`);
+    handle.setAttribute(
+        "aria-valuemin",
+        String(side === "bottom" ? DRAWER_MIN_HEIGHT_PX : DRAWER_MIN_WIDTH_PX)
+    );
+    handle.setAttribute(
+        "aria-valuemax",
+        String(side === "bottom" ? DRAWER_MAX_HEIGHT_PX : DRAWER_MAX_WIDTH_PX)
+    );
+    handle.tabIndex = 0;
     handle.hidden = true;
     return handle;
 }

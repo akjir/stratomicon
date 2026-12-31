@@ -15,7 +15,7 @@ pub use self::types::{
     RawTextFileDetail, RenamedFolder, SystemFileDispatch, VaultBinaryFile, VaultContainmentCheck,
     VaultFileEntry, VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT,
     MAX_COPY_FOLDER_BYTES, MAX_COPY_FOLDER_FILES, MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
-    MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
+    MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES, MAX_VAULT_STREAM_IMPORT_BYTES,
 };
 
 pub(crate) use self::file_store::{ensure_vault_directories, FileStore};

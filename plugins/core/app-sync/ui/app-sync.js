@@ -30,6 +30,11 @@ export async function activate(context) {
 
     let disposed = false;
     let statusGeneration = 0;
+    let refreshScheduleGeneration = 0;
+    let refreshScheduled = false;
+    let pendingSettingsRefresh = false;
+    /** @type {number | null} */
+    let lastResetVaultEpoch = null;
     /** @type {SyncStatus | null} */
     let currentStatus = null;
     /** @type {HTMLButtonElement | null} */
@@ -108,6 +113,7 @@ export async function activate(context) {
         documentObject,
         getVaultEpoch,
         isDisposed: () => disposed,
+        log: context.log ?? null,
         onConflictsChanged: (nextConflicts) => {
             if (currentStatus) {
                 currentStatus = {
@@ -164,6 +170,42 @@ export async function activate(context) {
         await Promise.all([refreshStatus(), conflictController.refreshConflicts()]);
     };
 
+    const cancelScheduledRefresh = () => {
+        refreshScheduleGeneration += 1;
+        refreshScheduled = false;
+        pendingSettingsRefresh = false;
+    };
+
+    /**
+     * Coalesces bursts of vault/sync events into one microtask refresh pass.
+     * @param {{ includeSettings?: boolean }} [scheduleOptions]
+     */
+    const scheduleRefreshAll = (scheduleOptions = {}) => {
+        if (disposed) {
+            return;
+        }
+        if (scheduleOptions.includeSettings === true) {
+            pendingSettingsRefresh = true;
+        }
+        if (refreshScheduled) {
+            return;
+        }
+        refreshScheduled = true;
+        const scheduledGeneration = refreshScheduleGeneration;
+        queueMicrotask(() => {
+            if (disposed || scheduledGeneration !== refreshScheduleGeneration) {
+                return;
+            }
+            const shouldRefreshSettings = pendingSettingsRefresh;
+            refreshScheduled = false;
+            pendingSettingsRefresh = false;
+            void refreshAll();
+            if (shouldRefreshSettings) {
+                void settingsController.refresh();
+            }
+        });
+    };
+
     const triggerManualSync = async () => {
         if (disposed || typeof transport.triggerSync !== "function") {
             return null;
@@ -206,6 +248,7 @@ export async function activate(context) {
         getStatus: () => currentStatus,
         getVaultEpoch,
         isDisposed: () => disposed,
+        log: context.log ?? null,
         onOpenConflicts: () => {
             shell.closeSettings();
             void conflictController.openConflictOverview();
@@ -299,16 +342,16 @@ export async function activate(context) {
         }
     });
     subscribeEvent("core:sync:completed", () => {
-        void refreshAll();
+        scheduleRefreshAll();
     });
     subscribeEvent("core:sync:failed", () => {
-        void refreshAll();
+        scheduleRefreshAll();
     });
     subscribeEvent("core:sync:conflicts_detected", () => {
-        void refreshAll();
+        scheduleRefreshAll();
     });
     subscribeEvent("core:sync:conflicts_changed", () => {
-        void refreshAll();
+        scheduleRefreshAll();
     });
     if (typeof context.settings?.watch === "function") {
         disposers.push(
@@ -341,17 +384,22 @@ export async function activate(context) {
             void settingsController.refresh({ background: true });
         });
     }
-    subscribeEvent("vault:opened", () => {
-        conflictController.resetForVaultChange();
-        void refreshAll();
-        void settingsController.refresh();
-    });
-    subscribeEvent("core:vault:opened", () => {
-        conflictController.resetForVaultChange();
-        void refreshAll();
-        void settingsController.refresh();
-    });
+    const handleVaultOpened = () => {
+        if (disposed) {
+            return;
+        }
+        const vaultEpoch = getVaultEpoch();
+        if (lastResetVaultEpoch !== vaultEpoch) {
+            lastResetVaultEpoch = vaultEpoch;
+            conflictController.resetForVaultChange();
+        }
+        scheduleRefreshAll({ includeSettings: true });
+    };
+    subscribeEvent("vault:opened", handleVaultOpened);
+    subscribeEvent("core:vault:opened", handleVaultOpened);
     subscribeEvent("core:vault:closed", () => {
+        cancelScheduledRefresh();
+        lastResetVaultEpoch = null;
         statusGeneration += 1;
         currentStatus = null;
         conflictController.resetForVaultChange();
@@ -388,6 +436,8 @@ export async function activate(context) {
             return;
         }
         disposed = true;
+        cancelScheduledRefresh();
+        lastResetVaultEpoch = null;
         statusGeneration += 1;
         conflictController.dispose();
         settingsController.dispose();

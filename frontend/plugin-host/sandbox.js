@@ -21,6 +21,7 @@ import {
 } from "../shared/plugin_config_watch.js";
 import { createPluginMediaUrlPool } from "../shared/plugin_media_urls.js";
 import { TransportError } from "../transport/errors.js";
+import { isPluginActive } from "./helpers.js";
 import { dispatchScopedPluginCall } from "./sandbox_dispatch.js";
 import { createScopedPluginSecretsApi } from "./sandbox_secrets.js";
 import { createScopedPluginSystemFsApi } from "./sandbox_system_fs.js";
@@ -449,18 +450,20 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
  * - Enforces manifest permissions (`settings:read`, `settings:write`, `file:read`, `file:write`,
  *   `log:read`, `log:manage`, `sync:rules`, `wasm:execute`) and verified `core` origin checks.
  * - Excludes all Shell-admin operations (trust policy, plugin enablement, vault lifecycle,
- *   server lifecycle, unscoped config/log mutations, native pickers, and window controls).
+ *   server lifecycle, unscoped config/log mutations, folder pickers, and window controls);
+ *   `pickFiles` is forwarded strictly for active Core plugins with `file:write` on non-HTTP transports.
  *
  * Note: For verified Core plugins this proxy scopes direct Shell API access; for external JS
  * UI plugins it enforces manifest permissions on the host side of the isolated `<iframe>`
  * `plugin-bridge/1` `MessageChannel` boundary.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
- * @param {PluginDescriptor | { id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {(() => PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, enabled?: boolean, id?: string, origin?: string, permissions?: Array<string>, status?: string } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver reflecting host permission revocations.
  * @returns {Readonly<ScopedPluginTransport>}
  */
-export function createScopedPluginTransport(rawTransport, plugin) {
-    const guards = createPluginPermissionGuards(rawTransport, plugin);
-    const scoped = buildCoreScopedMethods(rawTransport, guards, plugin);
+export function createScopedPluginTransport(rawTransport, plugin, getLivePluginDescriptor = null) {
+    const guards = createPluginPermissionGuards(rawTransport, plugin, getLivePluginDescriptor);
+    const scoped = buildCoreScopedMethods(rawTransport, guards, plugin, getLivePluginDescriptor);
     attachOptionalScopedMethods(scoped, rawTransport, guards);
     return Object.freeze(/** @type {ScopedPluginTransport} */ (scoped));
 }
@@ -538,6 +541,8 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
             requirePermission("file:read");
             if (!isCore) {
                 requireHostPermission("os:launch");
+            } else {
+                guards.requireLiveActive();
             }
             if (typeof rawTransport?.openFileExternally === "function") {
                 return rawTransport.openFileExternally(relativePath);
@@ -552,6 +557,8 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
             requirePermission("file:read");
             if (!isCore) {
                 requireHostPermission("os:launch");
+            } else {
+                guards.requireLiveActive();
             }
             return revealFileInExplorer.call(rawTransport, relativePath);
         };
@@ -588,6 +595,16 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
         OPTIONAL_FILE_WRITE_METHODS,
         () => requirePermission("file:write")
     );
+
+    const pickFiles = rawTransport?.pickFiles;
+    if (rawTransport?.kind !== "http" && typeof pickFiles === "function") {
+        scoped.pickFiles = async (options = {}) => {
+            requireOrigin();
+            requirePermission("file:write");
+            guards.requireLiveActive();
+            return pickFiles.call(rawTransport, options);
+        };
+    }
 
     if (typeof rawTransport?.pluginCreateBinaryVaultFile === "function" || hasCall) {
         scoped.createBinaryVaultFile = async (relativePath, bytesBase64) =>
@@ -651,9 +668,11 @@ function attachGuardedMethodTable(scoped, rawRecord, methods, guard) {
  * Builds the always-present plugin-scoped methods bound to the verified plugin identity and guards.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {ReturnType<typeof createPluginPermissionGuards>} guards Permission guard closures.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {(() => PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, enabled?: boolean, id?: string, origin?: string, permissions?: Array<string>, status?: string } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver.
  * @returns {Record<string, any>}
  */
-function buildCoreScopedMethods(rawTransport, guards, plugin) {
+function buildCoreScopedMethods(rawTransport, guards, plugin, getLivePluginDescriptor = null) {
     const {
         invokeOptionalRaw,
         makeError,
@@ -670,7 +689,14 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
     /** @type {Record<string, any>} */
     const scoped = {
         call(command, argumentsObject = {}) {
-            return dispatchScopedPluginCall(scoped, command, argumentsObject, transportKind, plugin);
+            return dispatchScopedPluginCall(
+                scoped,
+                command,
+                argumentsObject,
+                transportKind,
+                plugin,
+                getLivePluginDescriptor
+            );
         },
         hasEventStream: Boolean(
             rawTransport &&
@@ -1120,8 +1146,9 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
  * Builds reusable permission, origin, config-scope, and raw-transport fallback guards for one plugin.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {(() => PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, enabled?: boolean, id?: string, origin?: string, permissions?: Array<string>, status?: string } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver.
  */
-function createPluginPermissionGuards(rawTransport, plugin) {
+function createPluginPermissionGuards(rawTransport, plugin, getLivePluginDescriptor = null) {
     const pluginId = String(plugin?.id ?? "");
     const isCore = plugin?.origin === "core";
     const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
@@ -1129,6 +1156,24 @@ function createPluginPermissionGuards(rawTransport, plugin) {
         Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
     );
     const transportKind = rawTransport?.kind ?? "plugin";
+
+    const resolveLivePlugin = () =>
+        typeof getLivePluginDescriptor === "function" ? (getLivePluginDescriptor() ?? null) : plugin;
+
+    const requireLiveActive = () => {
+        if (typeof getLivePluginDescriptor !== "function") {
+            return plugin;
+        }
+        const live = resolveLivePlugin();
+        if (!live || !isPluginActive(/** @type {PluginDescriptor} */ (live))) {
+            throw new TransportError(
+                "plugin_disabled",
+                `Plugin ${pluginId} is not active.`,
+                transportKind
+            );
+        }
+        return live;
+    };
 
     const requireOrigin = () => {
         if (!isCore) {
@@ -1141,6 +1186,18 @@ function createPluginPermissionGuards(rawTransport, plugin) {
     };
 
     const requirePermission = (permission) => {
+        if (typeof getLivePluginDescriptor === "function") {
+            const live = requireLiveActive();
+            const livePermissions = Array.isArray(live.permissions) ? live.permissions : [];
+            if (!livePermissions.includes(permission)) {
+                throw new TransportError(
+                    "permission_denied",
+                    `Plugin ${pluginId} lacks required permission ${permission}.`,
+                    transportKind
+                );
+            }
+            return;
+        }
         if (!permissions.has(permission)) {
             throw new TransportError(
                 "permission_denied",
@@ -1151,6 +1208,24 @@ function createPluginPermissionGuards(rawTransport, plugin) {
     };
 
     const requireHostPermission = (permission) => {
+        if (typeof getLivePluginDescriptor === "function") {
+            const live = requireLiveActive();
+            const livePermissions = Array.isArray(live.permissions) ? live.permissions : [];
+            const liveApproved = Array.isArray(live.approvedHostPermissions)
+                ? live.approvedHostPermissions
+                : [];
+            if (
+                !livePermissions.includes(permission) ||
+                (live.origin !== "core" && !liveApproved.includes(permission))
+            ) {
+                throw new TransportError(
+                    "permission_denied",
+                    `Plugin ${pluginId} lacks declared and approved host permission ${permission}.`,
+                    transportKind
+                );
+            }
+            return;
+        }
         if (!permissions.has(permission) || !approvedHostPermissions.has(permission)) {
             throw new TransportError(
                 "permission_denied",
@@ -1236,6 +1311,7 @@ function createPluginPermissionGuards(rawTransport, plugin) {
         pluginId,
         requireCorePermission,
         requireHostPermission,
+        requireLiveActive,
         requireOrigin,
         requirePermission,
         requireReadableSettingsScope,

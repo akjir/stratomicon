@@ -266,13 +266,14 @@ export function buildGraphExportFileName(extension, now = new Date()) {
  *   canvasElement: HTMLCanvasElement,
  *   documentObject: Document,
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
+ *   log?: Readonly<PluginLogApi> | null,
  *   palette: Readonly<GraphThemePalette>,
  *   shell: Readonly<ShellPluginApi>,
  * }} options PNG export dependencies.
  * @returns {Promise<boolean>}
  */
 export async function exportGraphAsPng(options) {
-    const { canvasElement, documentObject, globalObject, palette, shell } = options;
+    const { canvasElement, documentObject, globalObject, log = null, palette, shell } = options;
     if (!canvasElement || canvasElement.width <= 0 || canvasElement.height <= 0) {
         shell.notify("No graph content to export.", "info");
         return false;
@@ -282,6 +283,7 @@ export async function exportGraphAsPng(options) {
     const urlApi = globalObject?.URL;
     const exportCanvas = buildCompositePngCanvas(canvasElement, documentObject, palette);
     const isTemporaryComposite = exportCanvas !== canvasElement;
+    let failureReason = "unavailable";
 
     try {
         if (
@@ -293,6 +295,7 @@ export async function exportGraphAsPng(options) {
                 try {
                     exportCanvas.toBlob((result) => resolve(result ?? null), "image/png");
                 } catch {
+                    failureReason = "to_blob_threw";
                     resolve(null);
                 }
             });
@@ -302,6 +305,9 @@ export async function exportGraphAsPng(options) {
                     shell.notify(`Exported ${fileName}.`, "success");
                     return true;
                 }
+                failureReason = "blob_download_failed";
+            } else if (failureReason === "unavailable") {
+                failureReason = "empty_blob";
             }
         }
 
@@ -316,8 +322,9 @@ export async function exportGraphAsPng(options) {
                     shell.notify(`Exported ${fileName}.`, "success");
                     return true;
                 }
+                failureReason = "invalid_data_url";
             } catch {
-                // Fall through to unavailable notice.
+                failureReason = "to_data_url_threw";
             }
         }
     } finally {
@@ -327,6 +334,7 @@ export async function exportGraphAsPng(options) {
         }
     }
 
+    emitExportLog(log, "png", failureReason);
     shell.notify("PNG export is unavailable in this environment.", "warn");
     return false;
 }
@@ -342,6 +350,7 @@ export async function exportGraphAsPng(options) {
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
  *   includeBackground?: boolean,
  *   layout: GraphLayoutState,
+ *   log?: Readonly<PluginLogApi> | null,
  *   palette: Readonly<GraphThemePalette>,
  *   shell: Readonly<ShellPluginApi>,
  *   showArrows: boolean,
@@ -352,7 +361,7 @@ export async function exportGraphAsPng(options) {
  * @returns {Promise<boolean>}
  */
 export async function exportGraphAsSvg(options) {
-    const { documentObject, globalObject, shell } = options;
+    const { documentObject, globalObject, log = null, shell } = options;
     if (!options.viewModel || options.viewModel.nodes.length === 0) {
         shell.notify("No graph content to export.", "info");
         return false;
@@ -361,22 +370,35 @@ export async function exportGraphAsSvg(options) {
     const svgText = buildGraphSvgString(options);
     const fileName = buildGraphExportFileName("svg");
     const BlobCtor = globalObject?.Blob;
+    let failureReason = "unavailable";
+
     if (typeof BlobCtor === "function") {
-        const blob = new BlobCtor([svgText], { type: "image/svg+xml;charset=utf-8" });
-        if (triggerBlobDownload(documentObject, globalObject, blob, fileName)) {
-            shell.notify(`Exported ${fileName}.`, "success");
-            return true;
+        try {
+            const blob = new BlobCtor([svgText], { type: "image/svg+xml;charset=utf-8" });
+            if (triggerBlobDownload(documentObject, globalObject, blob, fileName)) {
+                shell.notify(`Exported ${fileName}.`, "success");
+                return true;
+            }
+            failureReason = "blob_download_failed";
+        } catch {
+            failureReason = "blob_create_failed";
         }
     }
 
     if (typeof shell.copyText === "function") {
-        const copied = await shell.copyText(svgText);
-        if (copied) {
-            shell.notify("Copied graph SVG to clipboard.", "info");
-            return true;
+        try {
+            const copied = await shell.copyText(svgText);
+            if (copied) {
+                shell.notify("Copied graph SVG to clipboard.", "info");
+                return true;
+            }
+            failureReason = "clipboard_rejected";
+        } catch {
+            failureReason = "clipboard_threw";
         }
     }
 
+    emitExportLog(log, "svg", failureReason);
     shell.notify("SVG export is unavailable in this environment.", "warn");
     return false;
 }
@@ -403,6 +425,20 @@ function buildCompositePngCanvas(sourceCanvas, documentObject, palette) {
     composite.width = 0;
     composite.height = 0;
     return sourceCanvas;
+}
+
+function emitExportLog(log, format, reason) {
+    const warn = log?.warn;
+    if (typeof warn !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(
+            warn.call(log, "graph.export_failed", { format, reason }, "Graph export failed.")
+        ).catch(() => {});
+    } catch {
+        // Isolate logging errors from export fallback handling.
+    }
 }
 
 function escapeXmlAttr(value) {
