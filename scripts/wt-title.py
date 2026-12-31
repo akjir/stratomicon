@@ -16,7 +16,9 @@ import urllib.request
 
 sys.dont_write_bytecode = True
 
-WT_PREFIX_RE = re.compile(r"^\s*(WTC?)\s*:\s*(?:(MERGE)\s*:\s*(?:(RUN)\s*:\s*)?)?")
+WT_PREFIX_RE = re.compile(
+    r"^\s*(WTC?)\s*:\s*(?:(ALL)\s*:\s*(MERGING)\s*:\s*|(ANALYZE|DRAFT|BUILDING|REVIEW|MERGING)\s*:\s*)?"
+)
 VALID_ADDRESS_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 TRUTHY_VALUES = {"1", "true", "yes", "on"}
 VALID_PREFIXES = ("WT", "WTC")
@@ -24,10 +26,18 @@ DEFAULT_PREFIX = "WT"
 MAX_RESPONSE_BYTES = 1_048_576
 ACTIVE_RUN_STATES = {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}
 MODE_SUFFIXES = {
-    "active": "",
-    "ready": "MERGE: ",
-    "merging": "MERGE: RUN: ",
+    "analyze": "ANALYZE: ",
+    "draft": "DRAFT: ",
+    "building": "BUILDING: ",
+    "review": "REVIEW: ",
+    "merging": "MERGING: ",
+    "merging-all": "ALL: MERGING: ",
 }
+BLOCKED_TITLE_STATES = (
+    ("building", "conversation_building"),
+    ("analyze", "conversation_analyzing"),
+    ("draft", "conversation_draft"),
+)
 
 
 def normalize_whitespace(raw_text: str) -> str:
@@ -36,7 +46,7 @@ def normalize_whitespace(raw_text: str) -> str:
 
 
 def parse_wt_title_state(title: str) -> tuple[str | None, str, str]:
-    """Parses leading WT(C) lifecycle prefix, state (active|ready|merging|none), and base title."""
+    """Parses leading WT(C) lifecycle prefix, state (analyze|draft|building|review|merging|bare|none), and base title."""
     current = title
     detected_prefix: str | None = None
     detected_state = "none"
@@ -46,18 +56,14 @@ def parse_wt_title_state(title: str) -> tuple[str | None, str, str]:
             break
         if detected_prefix is None:
             detected_prefix = match.group(1)
-            if match.group(3):
-                detected_state = "merging"
-            elif match.group(2):
-                detected_state = "ready"
-            else:
-                detected_state = "active"
+            raw_stage = match.group(3) or match.group(4)
+            detected_state = raw_stage.lower() if raw_stage else "bare"
         current = current[match.end() :]
     return detected_prefix, detected_state, normalize_whitespace(current)
 
 
 def strip_wt_prefixes(title: str) -> tuple[str, str | None]:
-    """Strips repeated leading WT(C):, WT(C): MERGE:, and WT(C): MERGE: RUN: prefixes."""
+    """Strips repeated leading WT(C): lifecycle prefixes down to the base title."""
     detected_prefix, _state, base_title = parse_wt_title_state(title)
     return base_title, detected_prefix
 
@@ -81,14 +87,18 @@ def compute_target_title(
     fallback: str,
     require_existing_prefix: bool = False,
     prefix: str | None = None,
+    title_override: str = "",
 ) -> str | None:
     """Computes the desired title for mode, or None when no update is needed."""
     if prefix is not None and prefix not in VALID_PREFIXES:
         raise ValueError(f"Unsupported title prefix: {prefix}")
+    if mode == "merging-all" and prefix == "WTC":
+        raise ValueError("Mode 'merging-all' does not support prefix WTC")
 
     normalized_current = normalize_whitespace(current_title)
     base_title, detected_prefix = strip_wt_prefixes(normalized_current)
     fallback_base, _ = strip_wt_prefixes(fallback)
+    override_base, _ = strip_wt_prefixes(title_override)
 
     if mode == "clear":
         if detected_prefix is None or not base_title:
@@ -98,11 +108,14 @@ def compute_target_title(
     if require_existing_prefix and detected_prefix is None:
         return None
 
-    effective_base = base_title or fallback_base
+    effective_base = (override_base if not require_existing_prefix else "") or base_title or fallback_base
     if not effective_base:
         return None
 
-    root_prefix = resolve_root_prefix(prefix, detected_prefix, require_existing_prefix)
+    if mode == "merging-all":
+        root_prefix = DEFAULT_PREFIX
+    else:
+        root_prefix = resolve_root_prefix(prefix, detected_prefix, require_existing_prefix)
     suffix = MODE_SUFFIXES[mode]
     desired = f"{root_prefix}: {suffix}{effective_base}"
     return desired if desired != normalized_current else None
@@ -235,6 +248,7 @@ def classify_queue_entry(
     inspected_by_id: dict[str, dict[str, object]],
     current_conversation_id: str,
     allow_current_merging: bool,
+    allow_campaign: bool = False,
 ) -> tuple[str, str, str, str]:
     """Classifies one worktree row fail-closed into (status, reason, conv_state, conv_title)."""
     found_entries = [
@@ -280,29 +294,34 @@ def classify_queue_entry(
             conv_state, conv_title = select_representative_conversation(found_entries, preferred_state="merging")
             return "skip", "conversation_merging", conv_state, conv_title
 
-    if any(info.get("state") == "active" for _conversation_id, info in found_entries):
-        conv_state, conv_title = select_representative_conversation(found_entries, preferred_state="active")
-        return "skip", "conversation_active", conv_state, conv_title
-
-    for _conversation_id, info in found_entries:
-        if info.get("prefix") == "WTC":
-            return (
-                "skip",
-                "conversation_campaign",
-                str(info.get("state", "none")),
-                normalize_whitespace(str(info.get("title", ""))),
+    for blocked_state, skip_reason in BLOCKED_TITLE_STATES:
+        if any(info.get("state") == blocked_state for _conversation_id, info in found_entries):
+            conv_state, conv_title = select_representative_conversation(
+                found_entries, preferred_state=blocked_state
             )
+            return "skip", skip_reason, conv_state, conv_title
 
+    if not allow_campaign:
+        for _conversation_id, info in found_entries:
+            if info.get("prefix") == "WTC":
+                return (
+                    "skip",
+                    "conversation_campaign",
+                    str(info.get("state", "none")),
+                    normalize_whitespace(str(info.get("title", ""))),
+                )
+
+    allowed_prefixes = VALID_PREFIXES if allow_campaign else (DEFAULT_PREFIX,)
     for conversation_id, info in found_entries:
-        if info.get("prefix") != "WT" or not info.get("base_title"):
+        if info.get("prefix") not in allowed_prefixes or not info.get("base_title"):
             continue
-        is_ready_state = info.get("state") == "ready"
+        is_review_state = info.get("state") == "review"
         is_allowed_self_merging = (
             allow_current_merging
             and conversation_id == current_conversation_id
             and info.get("state") == "merging"
         )
-        if is_ready_state or is_allowed_self_merging:
+        if is_review_state or is_allowed_self_merging:
             return (
                 "ready",
                 "ready",
@@ -419,6 +438,7 @@ def run_ready_queue_mode(
             inspected_by_id=inspected_by_id,
             current_conversation_id=current_conversation_id,
             allow_current_merging=args.allow_current_merging,
+            allow_campaign=args.allow_campaign,
         )
         classified.append(
             (status, reason, slug, branch, wt_path, ahead, behind, wt_state, tip_epoch, conv_state, conv_title)
@@ -450,6 +470,7 @@ def sync_single_conversation(
     require_existing_prefix: bool,
     timeout_seconds: float,
     prefix: str | None = None,
+    title_override: str = "",
 ) -> tuple[str, str]:
     """Reads and updates one conversation title if a state transition is needed."""
     conversation = post_conversation_rpc(
@@ -467,6 +488,7 @@ def sync_single_conversation(
         fallback=fallback,
         require_existing_prefix=require_existing_prefix,
         prefix=prefix,
+        title_override=title_override,
     )
     if desired_title is None:
         return "unchanged", current_title
@@ -489,14 +511,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Sync Antigravity conversation title for /wt-task, /wt-campaign, and /wt-merge."
     )
-    parser.add_argument("mode", choices=("active", "ready", "merging", "clear", "inspect", "ready-queue"))
+    parser.add_argument(
+        "mode",
+        choices=("analyze", "draft", "building", "review", "merging", "merging-all", "clear", "inspect", "ready-queue"),
+    )
     parser.add_argument("--prefix", choices=VALID_PREFIXES, default=None)
+    parser.add_argument("--title", default="")
     parser.add_argument("--fallback", default="")
     parser.add_argument("--extra-conversation-id", action="append", default=[])
     parser.add_argument("--conversation-id", action="append", default=[])
     parser.add_argument("--skip-current", action="store_true")
     parser.add_argument("--porcelain", action="store_true")
     parser.add_argument("--allow-current-merging", action="store_true")
+    parser.add_argument("--allow-campaign", action="store_true")
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--quiet", action="store_true")
     return parser.parse_args(argv)
@@ -538,7 +565,7 @@ def main(argv: list[str]) -> int:
         targets.append((current_conversation_id, False))
         seen.add(current_conversation_id)
 
-    if args.mode in ("ready", "merging", "clear") or args.skip_current:
+    if args.mode != "merging-all":
         for raw_id in args.extra_conversation_id:
             cleaned_id = raw_id.strip()
             if args.skip_current and cleaned_id == current_conversation_id:
@@ -563,6 +590,7 @@ def main(argv: list[str]) -> int:
                 require_existing_prefix=require_prefix,
                 timeout_seconds=args.timeout,
                 prefix=args.prefix,
+                title_override=args.title if not require_prefix else "",
             )
             if not args.quiet:
                 print(f"conversation_id={conversation_id}")

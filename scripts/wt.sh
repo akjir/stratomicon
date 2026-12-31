@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # Manages local-only wt/<slug> Git branches and sibling worktrees for isolated agent tasks.
-# Usage: scripts/wt.sh <create|list|ready-list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks|title> [args]
+# Usage: scripts/wt.sh <create|list|ready-list|resolve-this|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks|title> [args]
 
 DEFAULT_BASE_REF="main"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -20,13 +20,15 @@ print_usage() {
 Usage: scripts/wt.sh <command> [options]
 
 Commands:
-  create <slug> [--base <ref>] [--prefix <WT|WTC>]
-                                        Create local wt/<slug> branch and sibling worktree from <ref> (default: main).
+  create <slug> [--base <ref>] [--prefix <WT|WTC>] [--state <analyze|draft|building|review|merging>]
+                                        Create local wt/<slug> branch and sibling worktree from <ref> (default: main, state: analyze).
   list [--base <ref>] [--porcelain]     List active wt/* worktrees with ahead/behind and dirty status.
-  ready-list [--base <ref>] [--slug <slug>] [--allow-current-merging] [--porcelain]
-                                        Classify wt/* worktrees as ready or skip for autonomous /wt-merge all.
+  ready-list [--base <ref>] [--slug <slug>] [--allow-current-merging] [--allow-campaign] [--porcelain]
+                                        Classify wt/* worktrees as ready or skip for REVIEW-only merging.
+  resolve-this                          Resolve the single active wt/* worktree bound to the current conversation (fail-closed).
   status <slug> [--base <ref>]          Show metadata, commits, and diff stat for wt/<slug>.
-  preflight-merge <slug> [--base <ref>] Verify main and wt/<slug> satisfy all merge safety preconditions.
+  preflight-merge <slug> [--base <ref>] [--require-review]
+                                        Verify main and wt/<slug> satisfy merge safety preconditions (and REVIEW state when --require-review).
   merge-squash <slug> [--base <ref>]    Run preflight and squash-merge wt/<slug> into main (clean rollback on conflict).
   rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/target).
   cleanup <slug> [--base <ref>] [--origin-only]
@@ -35,8 +37,8 @@ Commands:
   gc [--dry-run] [--min-age-hours <H>] [--keep <N>] [--quiet]
                                         Prune stale version-bumped Cargo workspace artifacts while preserving third-party caches.
   install-hooks [--force]               Install local pre-push hook blocking wt/* pushes and running full verify before push.
-  title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--origin-only] [--fallback <text>]
-                                        Sync Antigravity conversation title (WT(C): / WT(C): MERGE: / WT(C): MERGE: RUN: / base).
+  title <analyze|draft|building|review|merging|merging-all|clear> [--prefix <WT|WTC>] [--slug <slug>] [--origin-only] [--title <text>] [--fallback <text>]
+                                        Sync Antigravity conversation title (WT(C): ANALYZE|DRAFT|BUILDING|REVIEW|MERGING: / WT: ALL: MERGING: / base).
 
 Environment:
   STRATOMICON_WT_DIR                    Override sibling worktree root (default: <parent>/<repo>-wt).
@@ -117,19 +119,35 @@ validate_title_prefix() {
     esac
 }
 
+validate_create_title_state() {
+    case "$1" in
+        analyze|draft|building|review|merging)
+            printf '%s\n' "$1"
+            ;;
+        *)
+            die "Unknown create title state '$1'. Expected analyze, draft, building, review, or merging."
+            ;;
+    esac
+}
+
+title_api_enabled() {
+    case "${STRATOMICON_WT_DISABLE_TITLE:-}" in
+        1|true|TRUE|yes|YES|on|ON)
+            return 1
+            ;;
+    esac
+    [[ -n "${ANTIGRAVITY_LS_ADDRESS:-}" && -f "$WT_TITLE_SCRIPT" ]]
+}
+
 sync_conversation_title() {
     local mode="$1"
     local fallback="$2"
     local quiet="$3"
     local prefix="$4"
     local skip_current="$5"
-    shift 5
-    case "${STRATOMICON_WT_DISABLE_TITLE:-}" in
-        1|true|TRUE|yes|YES|on|ON)
-            return 0
-            ;;
-    esac
-    if [[ -z "${ANTIGRAVITY_LS_ADDRESS:-}" || ! -f "$WT_TITLE_SCRIPT" ]]; then
+    local title_override="$6"
+    shift 6
+    if ! title_api_enabled; then
         return 0
     fi
     if [[ "$skip_current" == "true" && $# -eq 0 ]]; then
@@ -141,6 +159,9 @@ sync_conversation_title() {
     local args=("$script_path" "$mode")
     if [[ -n "$prefix" ]]; then
         args+=(--prefix "$prefix")
+    fi
+    if [[ -n "$title_override" ]]; then
+        args+=(--title "$title_override")
     fi
     if [[ -n "$fallback" ]]; then
         args+=(--fallback "$fallback")
@@ -342,12 +363,13 @@ require_base_commit() {
 
 cmd_create() {
     if (($# < 1)); then
-        die "Missing <slug>. Usage: scripts/wt.sh create <slug> [--base <ref>] [--prefix <WT|WTC>]"
+        die "Missing <slug>. Usage: scripts/wt.sh create <slug> [--base <ref>] [--prefix <WT|WTC>] [--state <analyze|draft|building|review|merging>]"
     fi
     local raw_slug="$1"
     shift
     local base_ref="$DEFAULT_BASE_REF"
     local prefix=""
+    local initial_state="analyze"
     while (($# > 0)); do
         case "$1" in
             --base)
@@ -360,6 +382,11 @@ cmd_create() {
                 (($# > 0)) || die "Missing value for --prefix."
                 prefix="$(validate_title_prefix "$1")"
                 ;;
+            --state)
+                shift
+                (($# > 0)) || die "Missing value for --state."
+                initial_state="$(validate_create_title_state "$1")"
+                ;;
             *)
                 die "Unknown option for create: $1"
                 ;;
@@ -370,7 +397,7 @@ cmd_create() {
     local slug branch wt_path base_commit
     slug="$(normalize_slug "$raw_slug")"
     case "$slug" in
-        all|list|discard)
+        all|list|discard|this)
             die "Reserved slug '$slug' cannot be created because it conflicts with /wt-merge subcommands."
             ;;
     esac
@@ -411,7 +438,7 @@ cmd_create() {
     base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
     record_branch_conversation_id "$branch"
     ensure_managed_pre_push_hook "true"
-    sync_conversation_title "active" "$(humanize_slug "$slug")" "true" "$prefix" "false"
+    sync_conversation_title "$initial_state" "$(humanize_slug "$slug")" "true" "$prefix" "false" ""
 
     cat <<EOF
 slug=${slug}
@@ -536,6 +563,7 @@ cmd_ready_list() {
     local raw_slug=""
     local porcelain=false
     local allow_current_merging=false
+    local allow_campaign=false
     while (($# > 0)); do
         case "$1" in
             --base)
@@ -550,6 +578,9 @@ cmd_ready_list() {
                 ;;
             --allow-current-merging)
                 allow_current_merging=true
+                ;;
+            --allow-campaign)
+                allow_campaign=true
                 ;;
             --porcelain)
                 porcelain=true
@@ -685,7 +716,100 @@ cmd_ready_list() {
     local py_args=("$script_path" ready-queue)
     [[ "$porcelain" == "true" ]] && py_args+=(--porcelain)
     [[ "$allow_current_merging" == "true" ]] && py_args+=(--allow-current-merging)
+    [[ "$allow_campaign" == "true" ]] && py_args+=(--allow-campaign)
     printf '%s' "$queue_input" | "${PYTHON_CMD[@]}" "${py_args[@]}"
+}
+
+cmd_resolve_this() {
+    if (($# > 0)); then
+        die "Unknown option for resolve-this: $1"
+    fi
+
+    local conv_id="${ANTIGRAVITY_CONVERSATION_ID:-}"
+    if [[ -z "$conv_id" ]]; then
+        die "ANTIGRAVITY_CONVERSATION_ID is not set; cannot resolve current conversation worktree."
+    fi
+
+    declare -A bound_branches=()
+    local cfg_line="" cfg_key="" cfg_val="" cfg_rest="" cfg_branch=""
+    while IFS= read -r cfg_line; do
+        cfg_line="${cfg_line%$'\r'}"
+        [[ -z "$cfg_line" ]] && continue
+        cfg_key="${cfg_line%% *}"
+        if [[ "$cfg_line" == *" "* ]]; then
+            cfg_val="${cfg_line#* }"
+        else
+            cfg_val=""
+        fi
+        [[ "$cfg_key" == branch.wt/*.* ]] || continue
+        if [[ "$cfg_val" == "$conv_id" ]]; then
+            cfg_rest="${cfg_key#branch.}"
+            cfg_branch="${cfg_rest%.*}"
+            bound_branches["$cfg_branch"]="yes"
+        fi
+    done < <(git -C "$PRIMARY_ROOT" config --get-regexp '^branch\.wt/.*\.[Aa]ntigravity[Cc]onversation[Ii]d$' 2>/dev/null || true)
+
+    declare -A seen_branches=()
+    local matched_slugs=()
+    local matched_paths=()
+    local current_path="" current_branch="" line=""
+
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ -z "$line" ]]; then
+            if [[ -z "$current_branch" && -n "$current_path" && "$current_path" != "$PRIMARY_ROOT" ]]; then
+                local rebase_ref=""
+                rebase_ref="$(worktree_rebase_branch_ref "$current_path" || true)"
+                if [[ "$rebase_ref" == refs/heads/wt/* ]]; then
+                    current_branch="$rebase_ref"
+                fi
+            fi
+            if [[ "$current_branch" == refs/heads/wt/* && -n "$current_path" && "$current_path" != "$PRIMARY_ROOT" ]]; then
+                local branch="${current_branch#refs/heads/}"
+                if [[ -n "${bound_branches[$branch]:-}" && -z "${seen_branches[$branch]:-}" ]]; then
+                    seen_branches["$branch"]="yes"
+                    matched_slugs+=("${branch#wt/}")
+                    matched_paths+=("$current_path")
+                fi
+            fi
+            current_path=""
+            current_branch=""
+            continue
+        fi
+        case "$line" in
+            worktree\ *)
+                current_path="${line#worktree }"
+                ;;
+            branch\ *)
+                current_branch="${line#branch }"
+                ;;
+        esac
+    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain; printf '\n')
+
+    local match_count="${#matched_slugs[@]}"
+    if ((match_count == 0)); then
+        die "No active wt/* worktree is bound to current conversation (${conv_id})."
+    fi
+    if ((match_count > 1)); then
+        local sorted_slugs="" slug_item=""
+        while IFS= read -r slug_item; do
+            slug_item="${slug_item%$'\r'}"
+            [[ -z "$slug_item" ]] && continue
+            if [[ -n "$sorted_slugs" ]]; then
+                sorted_slugs="${sorted_slugs}, ${slug_item}"
+            else
+                sorted_slugs="$slug_item"
+            fi
+        done < <(printf '%s\n' "${matched_slugs[@]}" | LC_ALL=C sort)
+        die "Ambiguous current conversation (${conv_id}): multiple active wt/* worktrees match (${sorted_slugs}). Specify an explicit <slug>."
+    fi
+
+    cat <<EOF
+slug=${matched_slugs[0]}
+branch=wt/${matched_slugs[0]}
+worktree=${matched_paths[0]}
+conversation_id=${conv_id}
+EOF
 }
 
 cmd_status() {
@@ -820,17 +944,21 @@ verify_merge_preflight() {
 
 cmd_preflight_merge() {
     if (($# < 1)); then
-        die "Missing <slug>. Usage: scripts/wt.sh preflight-merge <slug> [--base <ref>]"
+        die "Missing <slug>. Usage: scripts/wt.sh preflight-merge <slug> [--base <ref>] [--require-review]"
     fi
     local raw_slug="$1"
     shift
     local base_ref="$DEFAULT_BASE_REF"
+    local require_review=false
     while (($# > 0)); do
         case "$1" in
             --base)
                 shift
                 (($# > 0)) || die "Missing value for --base."
                 base_ref="$1"
+                ;;
+            --require-review)
+                require_review=true
                 ;;
             *)
                 die "Unknown option for preflight-merge: $1"
@@ -842,6 +970,21 @@ cmd_preflight_merge() {
     local slug
     slug="$(normalize_slug "$raw_slug")"
     verify_merge_preflight "$slug" "$base_ref"
+
+    if [[ "$require_review" == "true" ]] && title_api_enabled; then
+        local ready_row="" status="" reason="" conv_title=""
+        local _f2="" _f3="" _f4="" _f5="" _f6="" _f7="" _f8="" _f9=""
+        ready_row="$(cmd_ready_list --base "$base_ref" --slug "$slug" --allow-campaign --porcelain)"
+        ready_row="${ready_row%$'\r'}"
+        IFS=$'\t' read -r status reason _f2 _f3 _f4 _f5 _f6 _f7 _f8 _f9 conv_title <<<"$ready_row"
+        if [[ "$status" != "ready" ]]; then
+            local title_hint=""
+            if [[ -n "$conv_title" ]]; then
+                title_hint=", title: '${conv_title}'"
+            fi
+            die "Cannot merge 'wt/${slug}': worktree must be in REVIEW state (reason: ${reason:-unknown}${title_hint})."
+        fi
+    fi
 
     cat <<EOF
 slug=${slug}
@@ -996,7 +1139,7 @@ cmd_cleanup() {
 
     git -C "$PRIMARY_ROOT" worktree prune
     git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
-    sync_conversation_title "clear" "" "true" "" "$origin_only" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "clear" "" "true" "" "$origin_only" "" ${recorded_ids[@]+"${recorded_ids[@]}"}
     run_auto_cargo_gc_after_cleanup
     echo "Removed worktree and deleted local branch '$branch' (preserved cache '$CARGO_CACHE_DIR')."
 }
@@ -1246,25 +1389,26 @@ cmd_discard() {
     if [[ "$has_branch" == "true" ]]; then
         git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
     fi
-    sync_conversation_title "clear" "" "true" "" "false" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "clear" "" "true" "" "false" "" ${recorded_ids[@]+"${recorded_ids[@]}"}
     echo "Discarded local worktree and branch '$branch'."
 }
 
 cmd_title() {
     if (($# < 1)); then
-        die "Missing mode. Usage: scripts/wt.sh title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--origin-only] [--fallback <text>]"
+        die "Missing mode. Usage: scripts/wt.sh title <analyze|draft|building|review|merging|merging-all|clear> [--prefix <WT|WTC>] [--slug <slug>] [--origin-only] [--title <text>] [--fallback <text>]"
     fi
     local mode="$1"
     shift
     case "$mode" in
-        active|ready|merging|clear)
+        analyze|draft|building|review|merging|merging-all|clear)
             ;;
         *)
-            die "Unknown title mode '$mode'. Expected active, ready, merging, or clear."
+            die "Unknown title mode '$mode'. Expected analyze, draft, building, review, merging, merging-all, or clear."
             ;;
     esac
 
     local raw_slug=""
+    local title_override=""
     local fallback=""
     local prefix=""
     local origin_only=false
@@ -1283,6 +1427,11 @@ cmd_title() {
             --origin-only)
                 origin_only=true
                 ;;
+            --title)
+                shift
+                (($# > 0)) || die "Missing value for --title."
+                title_override="$1"
+                ;;
             --fallback)
                 shift
                 (($# > 0)) || die "Missing value for --fallback."
@@ -1298,6 +1447,20 @@ cmd_title() {
     if [[ "$origin_only" == "true" && -z "$raw_slug" ]]; then
         die "--origin-only requires --slug <slug>."
     fi
+    if [[ "$mode" == "merging-all" ]]; then
+        if [[ "$prefix" == "WTC" ]]; then
+            die "Mode 'merging-all' does not support --prefix WTC."
+        fi
+        if [[ "$origin_only" == "true" ]]; then
+            die "--origin-only is not supported with mode 'merging-all'."
+        fi
+        if [[ -n "$raw_slug" ]]; then
+            die "--slug is not supported with mode 'merging-all'."
+        fi
+    fi
+    if [[ -n "$title_override" ]] && [[ "$mode" == "clear" || "$origin_only" == "true" ]]; then
+        die "--title cannot be combined with 'clear' or '--origin-only'."
+    fi
 
     local recorded_ids=()
     if [[ -n "$raw_slug" ]]; then
@@ -1309,7 +1472,7 @@ cmd_title() {
         fi
         if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
             init_repo_context
-            if [[ "$origin_only" != "true" ]] && [[ "$mode" == "active" || "$mode" == "ready" || "$mode" == "merging" ]]; then
+            if [[ "$origin_only" != "true" && "$mode" != "clear" ]]; then
                 record_branch_conversation_id "$branch"
             fi
             local recorded_id
@@ -1319,7 +1482,7 @@ cmd_title() {
         fi
     fi
 
-    sync_conversation_title "$mode" "$fallback" "false" "$prefix" "$origin_only" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "$mode" "$fallback" "false" "$prefix" "$origin_only" "$title_override" ${recorded_ids[@]+"${recorded_ids[@]}"}
 }
 
 main() {
@@ -1336,7 +1499,7 @@ main() {
             print_usage
             exit 0
             ;;
-        create|list|ready-list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks)
+        create|list|ready-list|resolve-this|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks)
             init_repo_context
             ;;
         title)
@@ -1352,6 +1515,7 @@ main() {
         create)          cmd_create "$@" ;;
         list)            cmd_list "$@" ;;
         ready-list)      cmd_ready_list "$@" ;;
+        resolve-this)    cmd_resolve_this "$@" ;;
         status)          cmd_status "$@" ;;
         preflight-merge) cmd_preflight_merge "$@" ;;
         merge-squash)    cmd_merge_squash "$@" ;;
