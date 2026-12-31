@@ -70,6 +70,30 @@ pub(crate) fn configured_window_frame_mode(state: &AppState) -> &'static str {
     }
 }
 
+/// Handles the `get_media_stream_origin` IPC command returning the lazy Linux loopback media
+/// streaming prefix (`None` on Windows and Android).
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub(crate) async fn get_media_stream_origin(
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled get_media_stream_origin IPC request.",
+        |app_state| app_state.get_media_stream_origin(),
+    )
+    .await
+}
+
+/// Handles the `get_media_stream_origin` IPC command on non-Linux targets, always returning `None`.
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub(crate) fn get_media_stream_origin() -> Option<String> {
+    commands::log_debug("transport", "Handled get_media_stream_origin IPC request.");
+    None
+}
+
 /// Handles the `get_platform_capabilities` IPC command reporting native OS integration support.
 #[tauri::command]
 pub(crate) fn get_platform_capabilities() -> PlatformCapabilitiesDto {

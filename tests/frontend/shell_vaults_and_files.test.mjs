@@ -3560,3 +3560,88 @@ test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateS
     assert.equal(await firstDescriptor.navigateSibling(1), null);
     assert.equal(stepCalls.length, stepCountBefore);
 });
+
+test("ShellSystemFileDescriptor.resolveMediaUrl delegates to transport and fail-closes on revoke or epoch drift", async () => {
+    const grantToken = "V".repeat(44);
+    const loopbackUrl = `http://127.0.0.1:42222/media/${"S".repeat(44)}/system-file/${grantToken}`;
+    const delivered = [];
+    const state = {
+        activeVaultEpoch: 9,
+        disposed: false,
+        pluginDescriptors: new Map([
+            [
+                "app-media",
+                {
+                    active: true,
+                    enabled: true,
+                    fileHandlers: [{ extensions: [".mkv"], mode: "view", windowSlot: "viewer" }],
+                    id: "app-media",
+                    origin: "core",
+                    status: "active",
+                },
+            ],
+        ]),
+        transport: {
+            kind: "tauri",
+            async pluginResolveSystemFileOpen() {
+                return {
+                    displayPath: "/home/stefan/Videos/clip.mkv",
+                    fileName: "clip.mkv",
+                    grantToken,
+                    kind: "plugin_handled",
+                    mimeType: "video/x-matroska",
+                    pluginId: "app-media",
+                    siblingCount: 1,
+                    siblingIndex: 0,
+                    sizeBytes: 59_698_543,
+                    windowSlot: "viewer",
+                };
+            },
+            resolveSystemFileUrl: (token) => `stratomicon-plugin://localhost/system-file/${token}`,
+            resolveSystemMediaUrl: (token) =>
+                token === grantToken ? Promise.resolve(loopbackUrl) : null,
+            revokeSystemFileGrant: async () => true,
+        },
+    };
+    const router = createShellFileRouter({
+        emit() {},
+        notify() {},
+        openEntity() {
+            return false;
+        },
+        spawnWindowByType() {
+            return { windowId: "win-vid-1" };
+        },
+        state,
+        workspaceStore: {
+            findVaultFileHostWindowType: () => null,
+            getWindowType: () => ({
+                onOpenSystemFile(payload) {
+                    delivered.push(payload);
+                },
+                pluginId: "app-media",
+                typeId: "app-media:viewer",
+            }),
+        },
+    });
+    const callerPlugin = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read"],
+        enabled: true,
+        id: "stratomicon-files",
+        origin: "external",
+        permissions: ["system_fs:read"],
+        status: "active",
+    };
+
+    assert.equal(await router.openSystemFile(callerPlugin, "/home/stefan/Videos/clip.mkv"), true);
+    const descriptor = delivered[0].systemFile;
+    assert.equal(await descriptor.resolveMediaUrl(), loopbackUrl);
+
+    state.activeVaultEpoch = 10;
+    assert.equal(descriptor.resolveMediaUrl(), null, "stale vault epoch must block media URL resolution");
+
+    state.activeVaultEpoch = 9;
+    await descriptor.revoke();
+    assert.equal(descriptor.resolveMediaUrl(), null, "revoked grant must block media URL resolution");
+});

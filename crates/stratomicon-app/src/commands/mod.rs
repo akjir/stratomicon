@@ -113,6 +113,7 @@ macro_rules! build_tauri_invoke_handler {
             history::purge_document_history,
             history::purge_vault_history,
             history::restore_document_version,
+            platform_window::get_media_stream_origin,
             platform_window::get_platform_capabilities,
             platform_window::open_external_url,
             platform_window::open_file_externally,

@@ -17,6 +17,20 @@ import {
     mimeTypeForMediaPath,
 } from "./media_model.js";
 
+const MAX_NATIVE_ERROR_MESSAGE_CHARS = 256;
+const MAX_RAW_NATIVE_ERROR_CHARS = 2048;
+const MEDIA_ERROR_CODE_NAMES = Object.freeze({
+    1: "MEDIA_ERR_ABORTED",
+    2: "MEDIA_ERR_NETWORK",
+    3: "MEDIA_ERR_DECODE",
+    4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
+});
+const NATIVE_ERROR_CONTROL_PATTERN =
+    /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]+/g;
+const NATIVE_ERROR_PATH_PATTERN =
+    /(?:[A-Za-z]:[\\/]|\\\\|(?<![A-Za-z0-9_.-])\/[A-Za-z0-9._-]+\/)[^\s"']+/g;
+const NATIVE_ERROR_URL_PATTERN = /(?:stratomicon-plugin|https?|file|blob):\/\/[^\s"']+/gi;
+
 /**
  * @typedef {"audio" | "video"} StreamMediaKind
  * @typedef {"lazy" | "workspace"} MediaStreamLoaderScope
@@ -27,6 +41,7 @@ import {
  *   kind: "system",
  *   mimeType?: string,
  *   readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
+ *   resolveMediaUrl?: (() => string | null | Promise<string | null>) | null,
  *   sizeBytes?: number,
  * }} SystemMediaStreamSource
  * @typedef {{ kind: "vault", relativePath: string, sizeBytes?: number } | SystemMediaStreamSource} ManagedMediaStreamSource
@@ -176,45 +191,101 @@ export function createManagedMediaStreamLoader(options) {
             : `Could not load vault ${mediaKind} (${extension}, ${mimeType}).`;
     };
 
-    const logPlaybackError = (source, errorCode) => {
+    const mediaKindLabel = mediaKind === "audio" ? "Audio" : "Video";
+
+    const buildPlaybackErrorDiagnostics = (source, errorCode, fallbackBlockedReason) => {
         const meta = describeSourceMetadata(source);
-        void log?.warn?.(`media.${mediaKind}_playback_error`, {
+        const codeName = describeMediaErrorCode(errorCode);
+        const canPlayType = readMediaCanPlayType(mediaElement, meta.mimeType);
+        const errorMessage = readSafeNativeErrorMessage(mediaElement);
+        const networkState = readMediaNumericState(mediaElement?.networkState);
+        const readyState = readMediaNumericState(mediaElement?.readyState);
+        const sizeBytes = readKnownSourceSize(source);
+        const urlScheme = extractSafeUrlScheme(expectedSrc);
+        /** @type {Record<string, boolean | number | string>} */
+        const fields = {
+            canPlayType,
             code: errorCode,
+            codeName,
             extension: meta.extension,
+            fallbackAttempted,
+            fallbackBlockedReason,
             mimeType: meta.mimeType,
+            networkState,
+            readyState,
             sourceKind: meta.sourceKind,
+            urlScheme,
+            usedDirectUrl,
+        };
+        if (errorMessage.length > 0) {
+            fields.errorMessage = errorMessage;
+        }
+        if (sizeBytes > 0) {
+            fields.sizeBytes = sizeBytes;
+        }
+        const message = formatPlaybackErrorLogMessage({
+            code: errorCode,
+            codeName,
+            errorMessage,
+            extension: meta.extension,
+            fallbackBlockedReason,
+            mediaKindLabel,
+            mimeType: meta.mimeType,
+            urlScheme,
         });
+        return { fields, message };
     };
 
-    const canAttemptBoundedBlobFallback = (source, errorCode) => {
-        if (fallbackAttempted || source === null) {
-            return false;
+    const logPlaybackError = (source, errorCode, fallbackBlockedReason) => {
+        const diagnostics = buildPlaybackErrorDiagnostics(
+            source,
+            errorCode,
+            fallbackBlockedReason
+        );
+        void log?.warn?.(
+            `media.${mediaKind}_playback_error`,
+            diagnostics.fields,
+            diagnostics.message
+        );
+    };
+
+    const evaluateBoundedBlobFallback = (source, errorCode) => {
+        if (source === null) {
+            return { allowed: false, blockedReason: "none" };
+        }
+        if (fallbackAttempted) {
+            return { allowed: false, blockedReason: "already_attempted" };
         }
         if (errorCode === 3) {
-            return false;
+            return { allowed: false, blockedReason: "decode_error" };
         }
-        const { extension, mimeType } = describeSourceMetadata(source);
-        if (
-            errorCode === 4 &&
-            usedDirectUrl &&
-            typeof mediaElement.canPlayType === "function" &&
-            mediaElement.canPlayType(mimeType) === ""
-        ) {
-            return false;
+        const { extension, mimeType, sourceKind } = describeSourceMetadata(source);
+        const canPlayType = readMediaCanPlayType(mediaElement, mimeType);
+        if (errorCode === 4 && usedDirectUrl && canPlayType === "unsupported") {
+            return { allowed: false, blockedReason: "unsupported_mime" };
         }
-        const knownSize =
-            typeof source.sizeBytes === "number" && Number.isFinite(source.sizeBytes)
-                ? source.sizeBytes
-                : 0;
+        const knownSize = readKnownSourceSize(source);
         if (knownSize > MAX_MEDIA_BLOB_FALLBACK_BYTES) {
-            void log?.warn?.(`media.${mediaKind}_fallback_limit`, {
-                extension,
-                mimeType,
-                sizeBytes: knownSize,
-            });
-            return false;
+            const urlScheme = extractSafeUrlScheme(expectedSrc);
+            void log?.warn?.(
+                `media.${mediaKind}_fallback_limit`,
+                {
+                    canPlayType,
+                    code: errorCode,
+                    codeName: describeMediaErrorCode(errorCode),
+                    extension,
+                    limitBytes: MAX_MEDIA_BLOB_FALLBACK_BYTES,
+                    mimeType,
+                    reason: "direct_stream_fallback_limit",
+                    sizeBytes: knownSize,
+                    sourceKind,
+                    urlScheme,
+                },
+                `Skipped Base64 Blob fallback after direct ${mediaKind} stream failure because file exceeds 32 MiB limit.`
+            );
+            return { allowed: false, blockedReason: "size_limit" };
         }
-        return true;
+        return { allowed: true, blockedReason: "none" };
     };
 
     const acquireFromMediaPool = async (source, loadGeneration, forceBlobFallback) => {
@@ -320,7 +391,13 @@ export function createManagedMediaStreamLoader(options) {
         if (errorCode === 1) {
             return;
         }
-        if (usedDirectUrl && canAttemptBoundedBlobFallback(source, errorCode)) {
+        const fallbackDecision = usedDirectUrl
+            ? evaluateBoundedBlobFallback(source, errorCode)
+            : {
+                  allowed: false,
+                  blockedReason: fallbackAttempted ? "already_attempted" : "direct_url_unavailable",
+              };
+        if (fallbackDecision.allowed) {
             fallbackAttempted = true;
             const fallbackPromise =
                 mediaPool !== null
@@ -328,14 +405,67 @@ export function createManagedMediaStreamLoader(options) {
                     : loadFromBase64Fallback(source, loadGeneration);
             void fallbackPromise.catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
-                    logPlaybackError(source, errorCode);
+                    logPlaybackError(source, errorCode, "fallback_load_failed");
                     options.onError?.(formatLoadErrorMessage(source, errorCode));
                 }
             });
             return;
         }
-        logPlaybackError(source, errorCode);
+        logPlaybackError(source, errorCode, fallbackDecision.blockedReason);
         options.onError?.(formatLoadErrorMessage(source, errorCode));
+    };
+
+    const completeLoadWithDirectUrl = (directUrl, normalizedSource, loadGeneration) => {
+        if (disposed || trimmed || loadGeneration !== generation) {
+            return;
+        }
+        if (directUrl !== null) {
+            usedDirectUrl = true;
+            setMediaSrc(directUrl);
+            return;
+        }
+
+        const knownSize = readKnownSourceSize(normalizedSource);
+        if (knownSize > MAX_MEDIA_BLOB_FALLBACK_BYTES) {
+            clearMediaSrc();
+            const meta = describeSourceMetadata(normalizedSource);
+            void log?.warn?.(
+                `media.${mediaKind}_fallback_limit`,
+                {
+                    canPlayType: readMediaCanPlayType(mediaElement, meta.mimeType),
+                    extension: meta.extension,
+                    limitBytes: MAX_MEDIA_BLOB_FALLBACK_BYTES,
+                    mimeType: meta.mimeType,
+                    reason: "no_direct_url_limit",
+                    sizeBytes: knownSize,
+                    sourceKind: meta.sourceKind,
+                    urlScheme: "none",
+                },
+                `${mediaKindLabel} exceeds 32 MiB Blob fallback limit and no direct streaming URL is available.`
+            );
+            options.onError?.(
+                `This ${mediaKind} file exceeds the 32 MiB fallback limit when direct streaming is unavailable.`
+            );
+            return;
+        }
+
+        if (mediaPool !== null) {
+            void acquireFromMediaPool(normalizedSource, loadGeneration, false).catch(() => {
+                if (!disposed && !trimmed && loadGeneration === generation) {
+                    logPlaybackError(normalizedSource, 0, "fallback_load_failed");
+                    options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
+                }
+            });
+            return;
+        }
+
+        fallbackAttempted = true;
+        void loadFromBase64Fallback(normalizedSource, loadGeneration).catch(() => {
+            if (!disposed && !trimmed && loadGeneration === generation) {
+                logPlaybackError(normalizedSource, 0, "fallback_load_failed");
+                options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
+            }
+        });
     };
 
     mediaElement.addEventListener("loadedmetadata", handleLoadedMetadata);
@@ -382,48 +512,28 @@ export function createManagedMediaStreamLoader(options) {
             return;
         }
 
-        const directUrl = resolveDirectMediaUrl(
+        const directResolution = resolveDirectMediaUrlOrPromise(
             options.transport,
             normalizedSource,
             lastCacheBustToken
         );
-        if (directUrl !== null) {
-            usedDirectUrl = true;
-            setMediaSrc(directUrl);
-            return;
-        }
-
-        if (normalizedSource.sizeBytes > MAX_MEDIA_BLOB_FALLBACK_BYTES) {
-            clearMediaSrc();
-            const meta = describeSourceMetadata(normalizedSource);
-            void log?.warn?.(`media.${mediaKind}_fallback_limit`, {
-                extension: meta.extension,
-                mimeType: meta.mimeType,
-                sizeBytes: normalizedSource.sizeBytes,
-            });
-            options.onError?.(
-                `This ${mediaKind} file exceeds the 32 MiB fallback limit when direct streaming is unavailable.`
+        if (isPromiseLike(directResolution)) {
+            void directResolution.then(
+                (resolvedUrl) => {
+                    completeLoadWithDirectUrl(resolvedUrl, normalizedSource, loadGeneration);
+                },
+                () => {
+                    const fallbackUrl = resolveFallbackDirectMediaUrl(
+                        options.transport,
+                        normalizedSource,
+                        lastCacheBustToken
+                    );
+                    completeLoadWithDirectUrl(fallbackUrl, normalizedSource, loadGeneration);
+                }
             );
             return;
         }
-
-        if (mediaPool !== null) {
-            void acquireFromMediaPool(normalizedSource, loadGeneration, false).catch(() => {
-                if (!disposed && !trimmed && loadGeneration === generation) {
-                    logPlaybackError(normalizedSource, 0);
-                    options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
-                }
-            });
-            return;
-        }
-
-        fallbackAttempted = true;
-        void loadFromBase64Fallback(normalizedSource, loadGeneration).catch(() => {
-            if (!disposed && !trimmed && loadGeneration === generation) {
-                logPlaybackError(normalizedSource, 0);
-                options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
-            }
-        });
+        completeLoadWithDirectUrl(directResolution, normalizedSource, loadGeneration);
     };
 
     const unload = () => {
@@ -622,7 +732,9 @@ function normalizeManagedStreamSource(rawSource) {
                 ? rawSource.fileUrl
                 : null;
         const readBase64 = typeof rawSource.readBase64 === "function" ? rawSource.readBase64 : null;
-        if (fileUrl === null && readBase64 === null) {
+        const resolveMediaUrl =
+            typeof rawSource.resolveMediaUrl === "function" ? rawSource.resolveMediaUrl : null;
+        if (fileUrl === null && resolveMediaUrl === null && readBase64 === null) {
             return null;
         }
         return {
@@ -632,6 +744,7 @@ function normalizeManagedStreamSource(rawSource) {
             kind: "system",
             mimeType: typeof rawSource.mimeType === "string" ? rawSource.mimeType : "",
             readBase64,
+            resolveMediaUrl,
             sizeBytes:
                 typeof rawSource.sizeBytes === "number" && Number.isFinite(rawSource.sizeBytes)
                     ? rawSource.sizeBytes
@@ -712,22 +825,12 @@ function resolveBinaryMimeType(binaryFile, source) {
 }
 
 /**
- * Resolves a direct streaming media URL (`stratomicon-plugin://` or `/api/files/raw/`).
- * @param {any} transport Transport adapter.
- * @param {ManagedMediaStreamSource} source Normalized media source.
+ * Appends an optional cache-bust query parameter onto a direct vault media URL.
+ * @param {string | null} baseUrl Base URL.
  * @param {string | number | null} cacheBustToken Optional cache-bust token.
  * @returns {string | null}
  */
-function resolveDirectMediaUrl(transport, source, cacheBustToken) {
-    if (source.kind === "system") {
-        return typeof source.fileUrl === "string" && source.fileUrl.length > 0
-            ? source.fileUrl
-            : null;
-    }
-    if (typeof transport?.resolveVaultFileUrl !== "function") {
-        return null;
-    }
-    const baseUrl = transport.resolveVaultFileUrl(source.relativePath);
+function appendCacheBustParam(baseUrl, cacheBustToken) {
     if (typeof baseUrl !== "string" || baseUrl.length === 0) {
         return null;
     }
@@ -736,6 +839,196 @@ function resolveDirectMediaUrl(transport, source, cacheBustToken) {
     }
     const separator = baseUrl.includes("?") ? "&" : "?";
     return `${baseUrl}${separator}v=${encodeURIComponent(String(cacheBustToken))}`;
+}
+
+/**
+ * Maps an `HTMLMediaElement.error.code` integer to its canonical DOM constant name.
+ * @param {number} errorCode Media error code.
+ * @returns {string}
+ */
+function describeMediaErrorCode(errorCode) {
+    return MEDIA_ERROR_CODE_NAMES[/** @type {1 | 2 | 3 | 4} */ (errorCode)] ?? "UNKNOWN";
+}
+
+/**
+ * Extracts a privacy-safe URL scheme label without host, port, path, query, or grant token.
+ * @param {string | null} rawUrl Active media `src` URL.
+ * @returns {string}
+ */
+function extractSafeUrlScheme(rawUrl) {
+    if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+        return "none";
+    }
+    const trimmed = rawUrl.trim();
+    if (trimmed.startsWith("/")) {
+        return "relative";
+    }
+    try {
+        return new URL(trimmed).protocol || "unknown";
+    } catch {
+        return "unknown";
+    }
+}
+
+/**
+ * Formats a concise factual Sentence-case log message summarizing a media playback failure.
+ * @param {{
+ *   code: number,
+ *   codeName: string,
+ *   errorMessage: string,
+ *   extension: string,
+ *   fallbackBlockedReason: string,
+ *   mediaKindLabel: string,
+ *   mimeType: string,
+ *   urlScheme: string,
+ * }} details Sanitized error summary fields.
+ * @returns {string}
+ */
+function formatPlaybackErrorLogMessage(details) {
+    const base = `${details.mediaKindLabel} playback failed (${details.codeName}, code ${details.code}) on ${details.urlScheme} (${details.extension}, ${details.mimeType})`;
+    const suffixParts = [];
+    if (details.fallbackBlockedReason !== "none") {
+        suffixParts.push(`fallback blocked (${details.fallbackBlockedReason})`);
+    }
+    if (details.errorMessage.length > 0) {
+        suffixParts.push(`engine detail: ${details.errorMessage}`);
+    }
+    return suffixParts.length > 0 ? `${base}; ${suffixParts.join("; ")}.` : `${base}.`;
+}
+
+/**
+ * Returns true when `value` is a Promise or thenable.
+ * @param {unknown} value Candidate value.
+ * @returns {value is PromiseLike<string | null>}
+ */
+function isPromiseLike(value) {
+    return (
+        value !== null &&
+        (typeof value === "object" || typeof value === "function") &&
+        typeof (/** @type {{ then?: unknown }} */ (value).then) === "function"
+    );
+}
+
+/**
+ * Returns the known positive byte size of `source` or `0` when unknown.
+ * @param {ManagedMediaStreamSource | null} source Normalized media source.
+ * @returns {number}
+ */
+function readKnownSourceSize(source) {
+    return typeof source?.sizeBytes === "number" && Number.isFinite(source.sizeBytes)
+        ? source.sizeBytes
+        : 0;
+}
+
+/**
+ * Evaluates `mediaElement.canPlayType(mimeType)` safely as a non-empty diagnostic token.
+ * @param {HTMLMediaElement} mediaElement Target media element.
+ * @param {string} mimeType Candidate media MIME type.
+ * @returns {string}
+ */
+function readMediaCanPlayType(mediaElement, mimeType) {
+    if (typeof mediaElement?.canPlayType !== "function") {
+        return "unavailable";
+    }
+    try {
+        const result = String(mediaElement.canPlayType(mimeType) ?? "").trim();
+        return result.length > 0 ? result : "unsupported";
+    } catch {
+        return "unavailable";
+    }
+}
+
+/**
+ * Normalizes a DOM media state enum (`networkState` / `readyState`) to a finite integer.
+ * @param {unknown} rawValue Raw numeric state.
+ * @returns {number}
+ */
+function readMediaNumericState(rawValue) {
+    const parsed = Number(rawValue);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : -1;
+}
+
+/**
+ * Extracts and redacts `mediaElement.error?.message` so logs never leak URLs, tokens, or OS paths.
+ * @param {HTMLMediaElement} mediaElement Target media element.
+ * @returns {string}
+ */
+function readSafeNativeErrorMessage(mediaElement) {
+    const raw = typeof mediaElement?.error?.message === "string" ? mediaElement.error.message : "";
+    if (raw.trim().length === 0) {
+        return "";
+    }
+    const bounded =
+        raw.length > MAX_RAW_NATIVE_ERROR_CHARS ? raw.slice(0, MAX_RAW_NATIVE_ERROR_CHARS) : raw;
+    const sanitized = bounded
+        .replace(NATIVE_ERROR_CONTROL_PATTERN, " ")
+        .replace(NATIVE_ERROR_URL_PATTERN, "[redacted-url]")
+        .replace(NATIVE_ERROR_PATH_PATTERN, "[redacted-path]")
+        .replace(/\s+/g, " ")
+        .trim();
+    return sanitized.length > MAX_NATIVE_ERROR_MESSAGE_CHARS
+        ? sanitized.slice(0, MAX_NATIVE_ERROR_MESSAGE_CHARS)
+        : sanitized;
+}
+
+/**
+ * Resolves the synchronous fallback direct URL (`stratomicon-plugin://` or `/api/files/raw/`).
+ * @param {any} transport Transport adapter.
+ * @param {ManagedMediaStreamSource} source Normalized media source.
+ * @param {string | number | null} cacheBustToken Optional cache-bust token.
+ * @returns {string | null}
+ */
+function resolveFallbackDirectMediaUrl(transport, source, cacheBustToken) {
+    if (source.kind === "system") {
+        return typeof source.fileUrl === "string" && source.fileUrl.length > 0
+            ? source.fileUrl
+            : null;
+    }
+    if (typeof transport?.resolveVaultFileUrl !== "function") {
+        return null;
+    }
+    return appendCacheBustParam(transport.resolveVaultFileUrl(source.relativePath), cacheBustToken);
+}
+
+/**
+ * Resolves a direct streaming media URL synchronously when cached/non-Linux, or lazily as a
+ * Promise when Linux WebKitGTK initializes its loopback media streaming origin on first playback.
+ * @param {any} transport Transport adapter.
+ * @param {ManagedMediaStreamSource} source Normalized media source.
+ * @param {string | number | null} cacheBustToken Optional cache-bust token.
+ * @returns {string | null | Promise<string | null>}
+ */
+function resolveDirectMediaUrlOrPromise(transport, source, cacheBustToken) {
+    if (source.kind === "system") {
+        if (typeof source.resolveMediaUrl === "function") {
+            const candidate = source.resolveMediaUrl();
+            if (isPromiseLike(candidate)) {
+                return Promise.resolve(candidate).then((resolved) =>
+                    typeof resolved === "string" && resolved.length > 0
+                        ? resolved
+                        : resolveFallbackDirectMediaUrl(transport, source, cacheBustToken)
+                );
+            }
+            if (typeof candidate === "string" && candidate.length > 0) {
+                return candidate;
+            }
+        }
+        return resolveFallbackDirectMediaUrl(transport, source, cacheBustToken);
+    }
+    if (typeof transport?.resolveVaultMediaUrl === "function") {
+        const candidate = transport.resolveVaultMediaUrl(source.relativePath);
+        if (isPromiseLike(candidate)) {
+            return Promise.resolve(candidate).then((resolved) =>
+                typeof resolved === "string" && resolved.length > 0
+                    ? appendCacheBustParam(resolved, cacheBustToken)
+                    : resolveFallbackDirectMediaUrl(transport, source, cacheBustToken)
+            );
+        }
+        if (typeof candidate === "string" && candidate.length > 0) {
+            return appendCacheBustParam(candidate, cacheBustToken);
+        }
+    }
+    return resolveFallbackDirectMediaUrl(transport, source, cacheBustToken);
 }
 
 /**

@@ -1313,6 +1313,42 @@
         "exposed": false,
         "method": null
       },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getMediaStreamOrigin",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "get_media_stream_origin",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "string | null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_media_stream_origin",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
       "errorCodes": [],
       "frontend": {
         "method": "getPlatformCapabilities",

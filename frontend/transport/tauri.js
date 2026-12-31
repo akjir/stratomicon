@@ -29,6 +29,7 @@ import {
     assertValidClipboardFilePaths,
     assertValidClipboardText,
     bindSharedRpcMethods,
+    normalizeMediaStreamOrigin,
     resolvePluginAssetUrl,
     resolveSystemFileUrl,
     resolveSystemThumbnailUrl,
@@ -69,6 +70,34 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
     };
 
     const protocolOrigin = buildPluginProtocolOrigin(globalObject);
+    const needsLoopbackMediaStream = protocolOrigin.startsWith("stratomicon-plugin:");
+    /** @type {string | null} */
+    let cachedMediaStreamOrigin = null;
+    let mediaStreamOriginResolved = !needsLoopbackMediaStream;
+    /** @type {Promise<string | null> | null} */
+    let mediaStreamOriginPromise = null;
+    const getMediaStreamOrigin = async () => {
+        if (!needsLoopbackMediaStream) {
+            return null;
+        }
+        if (mediaStreamOriginResolved) {
+            return cachedMediaStreamOrigin;
+        }
+        if (mediaStreamOriginPromise === null) {
+            mediaStreamOriginPromise = invoke("get_media_stream_origin", {})
+                .then((payload) => {
+                    const normalized = normalizeMediaStreamOrigin(payload);
+                    cachedMediaStreamOrigin = normalized;
+                    mediaStreamOriginResolved = true;
+                    return normalized;
+                })
+                .catch(() => {
+                    mediaStreamOriginPromise = null;
+                    return null;
+                });
+        }
+        return mediaStreamOriginPromise;
+    };
     const sharedMethods = bindSharedRpcMethods("tauri", createTauriCoreExecutors(invoke));
     const systemFsMethods = createTauriSystemFsMethods(invoke);
 
@@ -83,6 +112,7 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             await invoke("window_close");
             return null;
         },
+        getMediaStreamOrigin,
         async getPlatformCapabilities() {
             const payload = await invoke("get_platform_capabilities");
             return normalizePlatformCapabilities(payload, "tauri");
@@ -196,11 +226,29 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         resolveSystemFileUrl(token) {
             return resolveSystemFileUrl(`${protocolOrigin}/system-file`, token);
         },
+        resolveSystemMediaUrl(token) {
+            if (mediaStreamOriginResolved) {
+                const origin = cachedMediaStreamOrigin ?? protocolOrigin;
+                return resolveSystemFileUrl(`${origin}/system-file`, token);
+            }
+            return getMediaStreamOrigin().then((origin) =>
+                resolveSystemFileUrl(`${origin ?? protocolOrigin}/system-file`, token)
+            );
+        },
         resolveSystemThumbnailUrl(token) {
             return resolveSystemThumbnailUrl(`${protocolOrigin}/thumb/system`, token);
         },
         resolveVaultFileUrl(relativePath) {
             return resolveVaultFileUrl(`${protocolOrigin}/vault`, relativePath);
+        },
+        resolveVaultMediaUrl(relativePath) {
+            if (mediaStreamOriginResolved) {
+                const origin = cachedMediaStreamOrigin ?? protocolOrigin;
+                return resolveVaultFileUrl(`${origin}/vault`, relativePath);
+            }
+            return getMediaStreamOrigin().then((origin) =>
+                resolveVaultFileUrl(`${origin ?? protocolOrigin}/vault`, relativePath)
+            );
         },
         resolveVaultThumbnailUrl(bucket, relativePath) {
             return resolveVaultThumbnailUrl(`${protocolOrigin}/thumb/vault`, bucket, relativePath);

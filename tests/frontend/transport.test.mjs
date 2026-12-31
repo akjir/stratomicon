@@ -5913,3 +5913,108 @@ test("subscribeHttpCoreEvents backs off exponentially on immediate-EOF 200 OK an
         `immediate-EOF 200 OK must back off exponentially (delay1=${delay1}ms, delay3=${delay3}ms)`
     );
 });
+
+test("Tauri transport lazily caches Linux loopback media stream origin and skips IPC on Windows and Android", async () => {
+    const validSession = "M".repeat(44);
+    const grantToken = "T".repeat(44);
+    const validOrigin = `http://127.0.0.1:41234/media/${validSession}`;
+    let linuxInvokeCount = 0;
+
+    const linuxTransport = createTauriTransport(
+        {
+            core: {
+                async invoke(command) {
+                    if (command === "get_media_stream_origin") {
+                        linuxInvokeCount += 1;
+                        return validOrigin;
+                    }
+                    return null;
+                },
+            },
+        },
+        {
+            location: { hostname: "localhost", protocol: "tauri:" },
+            navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15" },
+        }
+    );
+
+    const [firstVaultUrl, firstSystemUrl] = await Promise.all([
+        linuxTransport.resolveVaultMediaUrl("videos/clip.mkv"),
+        linuxTransport.resolveSystemMediaUrl(grantToken),
+    ]);
+    assert.equal(linuxInvokeCount, 1, "concurrent first media resolutions must share one IPC call");
+    assert.equal(firstVaultUrl, `${validOrigin}/vault/videos/clip.mkv`);
+    assert.equal(firstSystemUrl, `${validOrigin}/system-file/${grantToken}`);
+
+    // Subsequent calls resolve synchronously from the cached origin without extra IPC.
+    const cachedVaultUrl = linuxTransport.resolveVaultMediaUrl("videos/second.mp4");
+    const cachedSystemUrl = linuxTransport.resolveSystemMediaUrl(grantToken);
+    assert.equal(typeof cachedVaultUrl, "string");
+    assert.equal(typeof cachedSystemUrl, "string");
+    assert.equal(cachedVaultUrl, `${validOrigin}/vault/videos/second.mp4`);
+    assert.equal(cachedSystemUrl, `${validOrigin}/system-file/${grantToken}`);
+    assert.equal(linuxInvokeCount, 1);
+
+    // Malformed origin from backend is rejected and falls back cleanly to stratomicon-plugin://.
+    const badOriginTransport = createTauriTransport(
+        {
+            core: {
+                async invoke(command) {
+                    if (command === "get_media_stream_origin") {
+                        return "http://evil.example:41234/media/notvalid";
+                    }
+                    return null;
+                },
+            },
+        },
+        {
+            location: { hostname: "localhost", protocol: "tauri:" },
+            navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15" },
+        }
+    );
+    assert.equal(await badOriginTransport.getMediaStreamOrigin(), null);
+    assert.equal(
+        badOriginTransport.resolveSystemMediaUrl(grantToken),
+        `stratomicon-plugin://localhost/system-file/${grantToken}`
+    );
+
+    // Windows and Android never invoke get_media_stream_origin and resolve synchronously.
+    let windowsInvokeCount = 0;
+    const windowsTransport = createTauriTransport(
+        {
+            core: {
+                async invoke(command) {
+                    if (command === "get_media_stream_origin") {
+                        windowsInvokeCount += 1;
+                    }
+                    return null;
+                },
+            },
+        },
+        {
+            location: { hostname: "tauri.localhost", protocol: "http:" },
+            navigator: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+        }
+    );
+    assert.equal(await windowsTransport.getMediaStreamOrigin(), null);
+    assert.equal(
+        windowsTransport.resolveVaultMediaUrl("videos/clip.mp4"),
+        "http://stratomicon-plugin.localhost/vault/videos/clip.mp4"
+    );
+    assert.equal(
+        windowsTransport.resolveSystemMediaUrl(grantToken),
+        `http://stratomicon-plugin.localhost/system-file/${grantToken}`
+    );
+    assert.equal(windowsInvokeCount, 0);
+
+    const httpTransport = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl() {
+            return new Response("{}", { status: 200 });
+        },
+    });
+    assert.equal(
+        httpTransport.resolveVaultMediaUrl("videos/clip.mkv"),
+        "http://127.0.0.1:3847/api/files/raw/videos/clip.mkv"
+    );
+});

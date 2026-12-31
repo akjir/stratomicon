@@ -707,6 +707,7 @@ export function createMediaViewerWorkspaceController(options) {
                 mimeType: pane.systemFile.mimeType,
                 readBase64: pane.systemFile.readBase64,
                 relativePath: pane.systemFile.displayPath,
+                resolveMediaUrl: pane.systemFile.resolveMediaUrl ?? null,
                 siblingCount: pane.systemFile.siblingCount,
                 siblingIndex: pane.systemFile.siblingIndex,
                 sizeBytes: pane.systemFile.sizeBytes,

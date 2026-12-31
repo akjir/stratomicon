@@ -12,8 +12,8 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `209` |
-| Tauri IPC commands (`tauri.enabled`) | `209` |
+| Total public RPC commands | `210` |
+| Tauri IPC commands (`tauri.enabled`) | `210` |
 | HTTP RPC commands (`http.enabled`) | `144` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
@@ -64,6 +64,7 @@
 | `get_link_graph` | `entities` | `read` | `none` | `get_link_graph` | `POST /api/entities/graph` | `get_link_graph` | `getLinkGraph` | `LinkGraphDto` | `core_read` |
 | `get_lock_telemetry` | `diagnostics` | `read` | `none` | `get_lock_telemetry` | `GET /api/diagnostics/lock-telemetry` | off | `getLockTelemetry` | `LockTelemetrySnapshotDto` | `diagnostics_only` |
 | `get_logs` | `logging` | `read` | `none` | `get_logs` | `GET /api/logs` | off | `getLogs` | `LogSnapshotDto` | `diagnostics_only` |
+| `get_media_stream_origin` | `platform` | `read` | `none` | `get_media_stream_origin` | off | off | `getMediaStreamOrigin` | `string \| null` | `desktop_host_only` |
 | `get_platform_capabilities` | `platform` | `read` | `none` | `get_platform_capabilities` | off | off | `getPlatformCapabilities` | `PlatformCapabilitiesDto` | `native_platform_ui` |
 | `get_runtime_status` | `vault` | `read` | `none` | `get_runtime_status` | `GET /api/runtime/status` | `get_runtime_status` | `getRuntimeStatus` | `RuntimeStatusDto` | `core_read` |
 | `get_server_status` | `vault` | `read` | `none` | `get_server_status` | `GET /api/server/status` | off | `getServerStatus` | `ServerStatusDto` | `core_read` |

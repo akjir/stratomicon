@@ -1039,7 +1039,9 @@ fn scan_same_folder_siblings(
 
 /// Re-opens a grant's canonical path without following symlinks and verifies its pinned file identity.
 #[cfg(not(target_os = "android"))]
-fn open_verified_grant_file(grant: &SystemFileGrant) -> Result<(File, Metadata), IpcError> {
+pub(crate) fn open_verified_grant_file(
+    grant: &SystemFileGrant,
+) -> Result<(File, Metadata), IpcError> {
     let file = open_verified_regular_file(&grant.canonical_path)?;
     let metadata = file.metadata().map_sysfs_io()?;
     #[cfg(unix)]

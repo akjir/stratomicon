@@ -43,7 +43,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `stratomicon-core` | `0.61.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.38.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.32.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.79.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.80.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.14.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
@@ -52,7 +52,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `app-gallery` | Gallery | `0.20.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Graph | `0.18.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-log` | Diagnostic logs | `0.22.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
-| `app-media` | Media | `0.32.0` | `core` | `false` | [`plugins/core/app-media/plugin.nom`](../plugins/core/app-media/plugin.nom) |
+| `app-media` | Media | `0.33.0` | `core` | `false` | [`plugins/core/app-media/plugin.nom`](../plugins/core/app-media/plugin.nom) |
 | `app-pdf` | PDF viewer | `0.22.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
 | `app-sync` | Sync | `0.10.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
 | `app-table` | Tables | `0.7.0` | `core` | `false` | [`plugins/core/app-table/plugin.nom`](../plugins/core/app-table/plugin.nom) |
@@ -67,7 +67,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `strat-core-state-events-spec` | `category-3` | `0.19.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.18.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.14.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
-| `strat-plugin-spec` | `category-2` | `0.30.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
+| `strat-plugin-spec` | `category-2` | `0.31.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.13.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
 | `strat-server-mcp-spec` | `category-2` | `0.18.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.16.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
@@ -143,7 +143,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 
 | Subsystem | Key Modules and Responsibility |
 | :--- | :--- |
-| Core entry & protocol | `build.rs` + `core_plugins/{bundle,whitelist}` (SHA-256 whitelist), `lib.rs` (`shutdown_for_exit`), `bootstrap.rs`, `cli.rs` (`--dev-plugin`), `dev_plugin_watcher.rs`, `ipc.rs`, `protocol.rs` (`stratomicon-plugin://` `/sandbox`, `/system-file/<token>`, `/thumb/*`, Range/304), `http_conditional.rs`, `fs_open_flags.rs`, `platform_os.rs`, `server_manager.rs`, `window_state.rs`, `thumbnails_{android,system}.rs`. |
+| Core entry & protocol | `build.rs` + `core_plugins/{bundle,whitelist}` (SHA-256 whitelist), `lib.rs` (`shutdown_for_exit`), `bootstrap.rs`, `cli.rs` (`--dev-plugin`), `dev_plugin_watcher.rs`, `ipc.rs`, `linux_media_stream.rs` (Linux-only lazy loopback media Range streamer), `protocol.rs` (`stratomicon-plugin://` `/sandbox`, `/system-file/<token>`, `/thumb/*`, Range/304), `http_conditional.rs`, `fs_open_flags.rs`, `platform_os.rs`, `server_manager.rs`, `window_state.rs`, `thumbnails_{android,system}.rs`. |
 | IPC & credentials | `commands/{mod,change_groups,vault,entities,entity_patches,files,history,settings_logs,plugins,platform_window,sync,system_fs,thumbnails,workspace_state}.rs` (`run_blocking_ipc`); `credentials/{mod,desktop,android}.rs` (`HostSecretStore` over OS keyrings + RAM fallback). |
 | Desktop `system_fs/` & `vault_watcher/` | `system_fs/{dto,grants,shared,desktop,android_stub,runtime,jobs,watcher,device_watcher,devices*,read_ops,places_recents,write_ops,transfer_ops,archive_*,trash_ops,launch_ops,linux_desktop_apps}.rs`; `vault_watcher/{desktop,platform,state}.rs` (live `notify` watcher + `.stratomicon/config.nom` live reload, compiled out on Android). |
 

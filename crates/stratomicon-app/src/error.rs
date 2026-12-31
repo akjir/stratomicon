@@ -93,6 +93,40 @@ impl IpcError {
         }
     }
 
+    /// Maps this sanitized error code to an HTTP status code for protocol and stream responses.
+    #[must_use]
+    pub const fn http_status_code(&self) -> u16 {
+        match self.code().as_bytes() {
+            b"core_plugin_hash_mismatch"
+            | b"core_plugin_not_whitelisted"
+            | b"host_permission_approval_required"
+            | b"path_excluded"
+            | b"plugin_disabled"
+            | b"plugin_permission_denied" => 403,
+            b"file_not_found"
+            | b"plugin_asset_not_found"
+            | b"plugin_not_found"
+            | b"system_fs_not_found" => 404,
+            b"stale_vault_epoch" => 409,
+            b"binary_file_too_large"
+            | b"plugin_asset_too_large"
+            | b"raw_text_file_too_large"
+            | b"thumbnail_too_large" => 413,
+            b"preview_unavailable" | b"thumbnail_unsupported_type" => 422,
+            b"invalid_plugin_relative_path"
+            | b"invalid_relative_vault_path"
+            | b"invalid_thumbnail_bucket"
+            | b"system_fs_invalid_path"
+            | b"vault_not_open" => 400,
+            b"thumbnail_invalid_output"
+            | b"thumbnail_os_backend_failed"
+            | b"thumbnail_provider_failed" => 502,
+            b"system_fs_unavailable" | b"thumbnail_os_backend_unavailable" => 503,
+            b"thumbnail_timeout" => 504,
+            _ => 500,
+        }
+    }
+
     /// Returns a sanitized Sentence-case message safe to expose to the frontend.
     #[must_use]
     pub const fn public_message(&self) -> &'static str {

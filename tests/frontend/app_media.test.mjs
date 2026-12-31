@@ -4436,3 +4436,139 @@ test("audio_viewport natural end clears resume position without resurrection on 
         "loadFile and dispose after natural track end must not resurrect stale resume timestamps"
     );
 });
+
+test("video_source_loader resolves async Linux loopback media URLs safely and emits rich redacted diagnostics on playback errors", async (t) => {
+    const doc = createMockDocument();
+    const video = doc.createElement("video");
+    doc.body.appendChild(video);
+    video.canPlayType = (mime) => (mime === "video/x-matroska" ? "maybe" : "");
+    video.networkState = 3;
+    video.readyState = 0;
+
+    const errors = [];
+    const logs = [];
+    let pendingResolve = null;
+    const pendingPromise = new Promise((resolve) => {
+        pendingResolve = resolve;
+    });
+
+    const loader = createManagedVideoLoader({
+        globalObject: { Blob, URL, document: doc },
+        log: {
+            warn(event, fields, message) {
+                logs.push({ event, fields, message });
+            },
+        },
+        onError: (msg) => errors.push(msg),
+        transport: {
+            resolveVaultFileUrl: (relPath) => `stratomicon-plugin://localhost/vault/${relPath}`,
+            resolveVaultMediaUrl: (relPath) =>
+                relPath === "clips/delayed.mkv"
+                    ? pendingPromise
+                    : `http://127.0.0.1:45678/media/${"S".repeat(44)}/vault/${relPath}`,
+        },
+        videoElement: video,
+    });
+    t.after(() => loader.dispose());
+
+    // 1. Stale async media URL resolution is ignored when a newer source starts first.
+    loader.load("clips/delayed.mkv", { sizeBytes: 59_698_543 });
+    loader.load("clips/current.mkv", { cacheBustToken: "7", sizeBytes: 59_698_543 });
+    assert.equal(
+        video.src,
+        `http://127.0.0.1:45678/media/${"S".repeat(44)}/vault/clips/current.mkv?v=7`
+    );
+    pendingResolve?.(`http://127.0.0.1:45678/media/${"S".repeat(44)}/vault/clips/delayed.mkv`);
+    await flushMicrotasks();
+    assert.equal(
+        video.src,
+        `http://127.0.0.1:45678/media/${"S".repeat(44)}/vault/clips/current.mkv?v=7`,
+        "stale async media URL must not overwrite newer video src"
+    );
+
+    // 2. Async system resolveMediaUrl sets loopback URL and falls back to fileUrl if null.
+    const systemGrantToken = "G".repeat(44);
+    const loopbackSystemUrl = `http://127.0.0.1:45678/media/${"S".repeat(44)}/system-file/${systemGrantToken}`;
+    loader.load({
+        displayPath: "/home/stefan/Videos/RolfKleintierZoo.mkv",
+        fileName: "RolfKleintierZoo.mkv",
+        fileUrl: `stratomicon-plugin://localhost/system-file/${systemGrantToken}`,
+        kind: "system",
+        mimeType: "video/x-matroska",
+        resolveMediaUrl: () => Promise.resolve(loopbackSystemUrl),
+        sizeBytes: 59_698_543,
+    });
+    await flushMicrotasks();
+    assert.equal(video.src, loopbackSystemUrl);
+
+    // 3. Playback error on >32 MiB video emits enriched fields + message and redacts URLs/paths
+    // while keeping MIME tokens readable.
+    video.error = {
+        code: 4,
+        message: `FormatError (video/x-matroska) loading ${loopbackSystemUrl} from /data/private/RolfKleintierZoo.mkv`,
+    };
+    video.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+
+    const fallbackLog = logs.find((entry) => entry.event === "media.video_fallback_limit");
+    assert.equal(fallbackLog !== undefined, true, "must log media.video_fallback_limit");
+    assert.equal(fallbackLog.fields.code, 4);
+    assert.equal(fallbackLog.fields.codeName, "MEDIA_ERR_SRC_NOT_SUPPORTED");
+    assert.equal(fallbackLog.fields.canPlayType, "maybe");
+    assert.equal(fallbackLog.fields.limitBytes, 32 * 1024 * 1024);
+    assert.equal(fallbackLog.fields.reason, "direct_stream_fallback_limit");
+    assert.equal(fallbackLog.fields.sourceKind, "system");
+    assert.equal(fallbackLog.fields.urlScheme, "http:");
+    assert.equal(typeof fallbackLog.message === "string" && fallbackLog.message.length > 0, true);
+
+    const errorLog = logs.find((entry) => entry.event === "media.video_playback_error");
+    assert.equal(errorLog !== undefined, true, "must log media.video_playback_error");
+    assert.equal(errorLog.fields.code, 4);
+    assert.equal(errorLog.fields.codeName, "MEDIA_ERR_SRC_NOT_SUPPORTED");
+    assert.equal(errorLog.fields.canPlayType, "maybe");
+    assert.equal(errorLog.fields.fallbackAttempted, false);
+    assert.equal(errorLog.fields.fallbackBlockedReason, "size_limit");
+    assert.equal(errorLog.fields.networkState, 3);
+    assert.equal(errorLog.fields.readyState, 0);
+    assert.equal(errorLog.fields.sizeBytes, 59_698_543);
+    assert.equal(errorLog.fields.urlScheme, "http:");
+    assert.equal(errorLog.fields.usedDirectUrl, true);
+    assert.equal(typeof errorLog.message === "string" && errorLog.message.includes("size_limit"), true);
+    assert.equal(
+        String(errorLog.fields.errorMessage ?? "").includes("video/x-matroska"),
+        true,
+        "native error message must keep MIME essence readable"
+    );
+    assert.equal(
+        String(errorLog.fields.errorMessage ?? "").includes(systemGrantToken),
+        false,
+        "native error message must redact grant tokens and URLs"
+    );
+    assert.equal(
+        String(errorLog.fields.errorMessage ?? "").includes("RolfKleintierZoo.mkv"),
+        false,
+        "native error message must redact arbitrary absolute OS paths"
+    );
+    assert.equal(
+        String(errorLog.fields.errorMessage ?? "").includes("[redacted-url]"),
+        true
+    );
+    assert.equal(
+        String(errorLog.fields.errorMessage ?? "").includes("[redacted-path]"),
+        true
+    );
+    assert.equal(errors.length, 1);
+
+    // 4. Null resolveMediaUrl falls back cleanly to custom-protocol fileUrl.
+    loader.load({
+        displayPath: "/home/stefan/Videos/fallback.mkv",
+        fileName: "fallback.mkv",
+        fileUrl: `stratomicon-plugin://localhost/system-file/${systemGrantToken}`,
+        kind: "system",
+        mimeType: "video/x-matroska",
+        resolveMediaUrl: () => Promise.resolve(null),
+        sizeBytes: 1024,
+    });
+    await flushMicrotasks();
+    assert.equal(video.src, `stratomicon-plugin://localhost/system-file/${systemGrantToken}`);
+});

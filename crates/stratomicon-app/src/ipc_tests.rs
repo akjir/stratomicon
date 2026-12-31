@@ -3193,3 +3193,390 @@ fn app_state_logs_host_permission_denials_server_lifecycle_and_shutdown() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_media_stream_streams_over_32mib_video_with_200_206_304_416_head_and_security_guards() {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    use serde_json::Value as JsonValue;
+    use stratomicon_core::MAX_VAULT_BINARY_BYTES;
+
+    let root = unique_temp_vault("linux-media-stream-e2e");
+    let vault_dir = root.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(&plugin_dir).expect("create files-host plugin dir");
+    fs::create_dir_all(vault_dir.join("private")).expect("create excluded vault subdir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsMs01 2026-12-31T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+    )
+    .expect("write files-host manifest");
+
+    let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
+        name: "logging".to_owned(),
+    };
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: JsonValue::Bool(true),
+        })
+        .expect("enable logging");
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: JsonValue::String("debug".to_owned()),
+        })
+        .expect("set debug log level");
+    let _ = state
+        .core()
+        .configure_core_plugins_dir_verified(
+            &core_plugins_dir,
+            &build_core_plugin_whitelist().expect("core plugin whitelist"),
+            &[],
+        )
+        .expect("load verified core plugins");
+    state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open test vault");
+    let _ = state
+        .core()
+        .settings_set(SettingsSetRequestDto {
+            bucket: "vault_shared".to_owned(),
+            expected_vault_epoch: None,
+            key: "excluded_paths".to_owned(),
+            scope: SettingsScopeDto {
+                kind: "global".to_owned(),
+                name: "core".to_owned(),
+            },
+            value: serde_json::json!(["private/**"]),
+        })
+        .expect("set excluded_paths");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+        .expect("approve system_fs:read");
+
+    let send_raw_http = |addr: SocketAddr, request: &str| -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).expect("connect to media stream server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .write_all(request.as_bytes())
+            .expect("write raw HTTP request");
+        let mut response_bytes = Vec::new();
+        stream
+            .read_to_end(&mut response_bytes)
+            .expect("read full HTTP response");
+        let header_end = response_bytes
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("CRLFCRLF terminator");
+        let header_text =
+            String::from_utf8(response_bytes[..header_end].to_vec()).expect("UTF-8 headers");
+        let body = response_bytes[header_end + 4..].to_vec();
+        let status_code = header_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|token| token.parse::<u16>().ok())
+            .expect("HTTP status code");
+        (status_code, header_text, body)
+    };
+
+    // 1. >32 MiB sparse system MKV + vault MP4 + forbidden non-media files (.nom, .png).
+    let large_size: u64 = u64::try_from(MAX_VAULT_BINARY_BYTES).expect("fits") + 256 * 1024;
+    let system_mkv = root.join("sample-large.mkv");
+    {
+        let mut file = File::create(&system_mkv).expect("create large sparse mkv");
+        file.write_all(b"\x1A\x45\xDF\xA3MKV-HEAD-MARKER")
+            .expect("write mkv head");
+        file.seek(SeekFrom::Start(large_size - 16))
+            .expect("seek mkv tail");
+        file.write_all(b"MKV-TAIL-MARKER!").expect("write mkv tail");
+    }
+    let vault_mp4 = vault_dir.join("clip.mp4");
+    fs::write(&vault_mp4, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").expect("write vault mp4");
+    fs::write(vault_dir.join("private").join("secret.mp4"), b"EXCLUDED")
+        .expect("write excluded mp4");
+    fs::write(vault_dir.join("secret.nom"), b"NOM 1.0.0\n").expect("write vault nom");
+    let system_png = root.join("photo.png");
+    fs::write(&system_png, b"\x89PNG\r\n\x1a\n").expect("write system png");
+
+    let mkv_token = match state
+        .plugin_resolve_system_file_open(
+            "files-host",
+            system_mkv.to_str().expect("utf8 path"),
+            None,
+            None,
+        )
+        .expect("resolve system mkv")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => grant_token,
+        other => {
+            assert_eq!(format!("{other:?}"), "PluginHandled");
+            return;
+        }
+    };
+    let png_token = match state
+        .plugin_resolve_system_file_open(
+            "files-host",
+            system_png.to_str().expect("utf8 path"),
+            None,
+            None,
+        )
+        .expect("resolve system png")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => grant_token,
+        other => {
+            assert_eq!(format!("{other:?}"), "PluginHandled");
+            return;
+        }
+    };
+
+    let origin = state
+        .get_media_stream_origin()
+        .expect("start lazy linux media stream")
+        .expect("linux returns stream origin");
+    assert!(origin.starts_with("http://127.0.0.1:"));
+    assert_eq!(
+        state
+            .get_media_stream_origin()
+            .expect("cached origin")
+            .as_deref(),
+        Some(origin.as_str())
+    );
+
+    let after_scheme = origin.strip_prefix("http://").expect("http prefix");
+    let (host_port, base_path) = after_scheme.split_once('/').expect("host and path");
+    let addr: SocketAddr = host_port.parse().expect("parse SocketAddr");
+    let session_token = base_path.strip_prefix("media/").expect("media/ prefix");
+
+    // 2. HEAD on >32 MiB system MKV returns 200 OK with full Content-Length and security headers.
+    let (head_status, head_headers, head_body) = send_raw_http(
+        addr,
+        &format!("HEAD /{base_path}/system-file/{mkv_token} HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
+    );
+    assert_eq!(head_status, 200);
+    assert_eq!(head_body, b"");
+    assert!(head_headers.contains(&format!("Content-Length: {large_size}")));
+    assert!(head_headers.contains("Content-Type: video/x-matroska"));
+    assert!(head_headers.contains("Accept-Ranges: bytes"));
+    assert!(head_headers.contains("Cache-Control: no-store"));
+    assert!(head_headers.contains("X-Content-Type-Options: nosniff"));
+    assert!(head_headers.contains("Content-Security-Policy: sandbox; default-src 'none'"));
+
+    // 3. Tail byte-range 206 Partial Content on >32 MiB system MKV returns exact bytes.
+    let tail_start = large_size - 16;
+    let (range_status, range_headers, range_body) = send_raw_http(
+        addr,
+        &format!(
+            "GET /{base_path}/system-file/{mkv_token} HTTP/1.1\r\nHost: {host_port}\r\nRange: bytes={tail_start}-\r\n\r\n"
+        ),
+    );
+    assert_eq!(range_status, 206);
+    assert_eq!(range_body, b"MKV-TAIL-MARKER!");
+    assert!(range_headers.contains(&format!(
+        "Content-Range: bytes {tail_start}-{}/{large_size}",
+        large_size - 1
+    )));
+
+    // 4. Unranged GET on >32 MiB MKV streams 200 OK cleanly and exits on early seek disconnect.
+    {
+        let mut probe = TcpStream::connect(addr).expect("connect probe");
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        probe
+            .write_all(
+                format!(
+                    "GET /{base_path}/system-file/{mkv_token} HTTP/1.1\r\nHost: {host_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write probe");
+        let mut initial = [0_u8; 512];
+        let count = probe.read(&mut initial).expect("read initial chunk");
+        let preview = String::from_utf8_lossy(&initial[..count]);
+        assert!(preview.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(preview.contains(&format!("Content-Length: {large_size}")));
+    }
+
+    // 5. Vault MP4 supports 200, CORS for tauri://localhost, 304 If-None-Match, and 416.
+    let (vault_status, vault_headers, vault_body) = send_raw_http(
+        addr,
+        &format!(
+            "GET /{base_path}/vault/clip.mp4?v=42 HTTP/1.1\r\nHost: {host_port}\r\nOrigin: tauri://localhost\r\n\r\n"
+        ),
+    );
+    assert_eq!(vault_status, 200);
+    assert_eq!(vault_body, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    assert!(vault_headers.contains("Access-Control-Allow-Origin: tauri://localhost"));
+    let etag = vault_headers
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .expect("ETag header")
+        .to_owned();
+
+    let (not_mod_status, _, not_mod_body) = send_raw_http(
+        addr,
+        &format!(
+            "GET /{base_path}/vault/clip.mp4 HTTP/1.1\r\nHost: {host_port}\r\nIf-None-Match: {etag}\r\n\r\n"
+        ),
+    );
+    assert_eq!(not_mod_status, 304);
+    assert_eq!(not_mod_body, b"");
+
+    let (unsat_status, unsat_headers, _) = send_raw_http(
+        addr,
+        &format!(
+            "GET /{base_path}/vault/clip.mp4 HTTP/1.1\r\nHost: {host_port}\r\nRange: bytes=9999-\r\n\r\n"
+        ),
+    );
+    assert_eq!(unsat_status, 416);
+    assert!(unsat_headers.contains("Content-Range: bytes */36"));
+
+    // Stale If-Range suppresses Range and streams full 200 OK per RFC 9110 Section 13.1.5.
+    let (stale_if_range_status, _, stale_if_range_body) = send_raw_http(
+        addr,
+        &format!(
+            "GET /{base_path}/vault/clip.mp4 HTTP/1.1\r\nHost: {host_port}\r\nIf-Range: Thu, 01 Jan 1970 00:00:00 GMT\r\nRange: bytes=0-3\r\n\r\n"
+        ),
+    );
+    assert_eq!(stale_if_range_status, 200);
+    assert_eq!(stale_if_range_body, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+
+    // 6. Security rejections: bad Host, bad Origin, POST, wrong secret, .nom, .png, traversal, revoked grant.
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!("GET /{base_path}/vault/clip.mp4 HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!(
+                "GET /{base_path}/vault/clip.mp4 HTTP/1.1\r\nHost: {host_port}\r\nOrigin: https://evil.example\r\n\r\n"
+            )
+        )
+        .0,
+        403
+    );
+    let (post_status, post_headers, _) = send_raw_http(
+        addr,
+        &format!("POST /{base_path}/vault/clip.mp4 HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
+    );
+    assert_eq!(post_status, 405);
+    assert!(post_headers.contains("Allow: GET, HEAD"));
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!(
+                "GET /media/{}/vault/clip.mp4 HTTP/1.1\r\nHost: {host_port}\r\n\r\n",
+                "A".repeat(44)
+            )
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!(
+                "GET /{base_path}/vault/private/secret.mp4 HTTP/1.1\r\nHost: {host_port}\r\n\r\n"
+            )
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!("GET /{base_path}/vault/secret.nom HTTP/1.1\r\nHost: {host_port}\r\n\r\n")
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!(
+                "GET /{base_path}/system-file/{png_token} HTTP/1.1\r\nHost: {host_port}\r\n\r\n"
+            )
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!("GET /{base_path}/vault/../secret.nom HTTP/1.1\r\nHost: {host_port}\r\n\r\n")
+        )
+        .0,
+        400
+    );
+
+    state
+        .revoke_system_file_grant(&mkv_token)
+        .expect("revoke mkv grant");
+    assert_eq!(
+        send_raw_http(
+            addr,
+            &format!(
+                "GET /{base_path}/system-file/{mkv_token} HTTP/1.1\r\nHost: {host_port}\r\n\r\n"
+            )
+        )
+        .0,
+        404
+    );
+
+    // 7. Logs record lifecycle + failures without ever leaking session secret, grant token, or filename.
+    let logs = state.core().get_logs().expect("read logs");
+    assert!(logs
+        .lines
+        .iter()
+        .any(|line| line.event.as_deref() == Some("media_stream.started")));
+    assert!(logs
+        .lines
+        .iter()
+        .any(|line| line.event.as_deref() == Some("media_stream.request_failed")));
+    for line in &logs.lines {
+        assert!(!line.text.contains(session_token));
+        assert!(!line.text.contains(&mkv_token));
+        assert!(!line.text.contains("sample-large.mkv"));
+    }
+
+    state.shutdown_for_exit();
+    let _ = fs::remove_dir_all(&root);
+}

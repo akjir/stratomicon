@@ -20,7 +20,9 @@ use stratomicon_core::{
 };
 use stratomicon_library::{is_forbidden_control_or_bidi, is_truthy_env_flag};
 use stratomicon_protocol::{CoreBridgeError, CoreEventDto};
-use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
+use tauri::utils::config::{
+    AppDirectoriesOverride, AppDirectoryOverrides, Csp, CspDirectiveSources,
+};
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "android"))]
 use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
@@ -62,6 +64,9 @@ const DEV_WINDOW_TITLE_SUFFIX: &str = " (Dev)";
 
 /// Environment variable disabling all mandatory (`required true`) bundled Core plugins to inspect bare App Shell skeleton mode.
 const DISABLE_APP_PLUGINS_ENV_VAR: &str = "STRATOMICON_DISABLE_APP_PLUGINS";
+
+/// Loopback media-stream origin added strictly to `media-src` on Linux `WebKitGTK` builds.
+const LINUX_MEDIA_STREAM_CSP_SOURCE: &str = "http://127.0.0.1:*";
 
 /// Canonical XDG and local application directory name used by installed desktop release builds.
 const RELEASE_STORAGE_DIRECTORY_NAME: &str = "stratomicon";
@@ -258,6 +263,7 @@ pub(crate) fn build_runtime_context() -> tauri::Context {
         data_dir_override.as_deref(),
         cfg!(debug_assertions),
         cfg!(target_os = "android"),
+        cfg!(target_os = "linux"),
     );
     context
 }
@@ -598,12 +604,77 @@ fn configure_dev_plugins_for_state(
     }
 }
 
-/// Applies isolated storage directories and desktop development window branding before Tauri starts.
+/// Appends `http://127.0.0.1:*` strictly to the `media-src` CSP directive on Linux so `WebKitGTK`
+/// `<video>`/`<audio>` can stream from the lazy loopback media bridge without relaxing other directives.
+fn append_linux_media_stream_csp(csp: &mut Csp) {
+    match csp {
+        Csp::Policy(policy) => {
+            let mut rebuilt =
+                String::with_capacity(policy.len() + LINUX_MEDIA_STREAM_CSP_SOURCE.len() + 2);
+            let mut patched = false;
+            for raw_directive in policy.split(';') {
+                let trimmed = raw_directive.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !rebuilt.is_empty() {
+                    rebuilt.push_str("; ");
+                }
+                rebuilt.push_str(trimmed);
+                if trimmed
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("media-src"))
+                {
+                    patched = true;
+                    let already_present = trimmed
+                        .split_whitespace()
+                        .any(|token| token == LINUX_MEDIA_STREAM_CSP_SOURCE);
+                    if !already_present {
+                        rebuilt.push(' ');
+                        rebuilt.push_str(LINUX_MEDIA_STREAM_CSP_SOURCE);
+                    }
+                }
+            }
+            if patched {
+                *policy = rebuilt;
+            }
+        }
+        Csp::DirectiveMap(map) => {
+            if let Some(sources) = map.get_mut("media-src") {
+                match sources {
+                    CspDirectiveSources::Inline(value) => {
+                        let already_present = value
+                            .split_whitespace()
+                            .any(|token| token == LINUX_MEDIA_STREAM_CSP_SOURCE);
+                        if !already_present {
+                            if !value.is_empty() {
+                                value.push(' ');
+                            }
+                            value.push_str(LINUX_MEDIA_STREAM_CSP_SOURCE);
+                        }
+                    }
+                    CspDirectiveSources::List(values) => {
+                        if !values
+                            .iter()
+                            .any(|token| token == LINUX_MEDIA_STREAM_CSP_SOURCE)
+                        {
+                            values.push(LINUX_MEDIA_STREAM_CSP_SOURCE.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies isolated storage directories, desktop dev branding, and Linux media-stream CSP before Tauri starts.
 fn configure_runtime_context(
     config: &mut tauri::Config,
     data_dir_override: Option<&str>,
     is_debug_build: bool,
     is_android: bool,
+    is_linux: bool,
 ) {
     config.app.app_directories_override =
         resolve_runtime_directories_override(data_dir_override, is_debug_build, is_android);
@@ -612,6 +683,11 @@ fn configure_runtime_context(
             if !window.title.ends_with(DEV_WINDOW_TITLE_SUFFIX) {
                 window.title.push_str(DEV_WINDOW_TITLE_SUFFIX);
             }
+        }
+    }
+    if is_linux && !is_android {
+        if let Some(csp) = config.app.security.csp.as_mut() {
+            append_linux_media_stream_csp(csp);
         }
     }
 }
@@ -1684,23 +1760,54 @@ mod tests {
     }
 
     #[test]
-    fn configure_runtime_context_applies_dev_title_and_release_directory_isolation() {
+    fn configure_runtime_context_applies_dev_title_release_isolation_and_linux_media_csp() {
         let mut debug_config: tauri::Config =
             serde_json::from_str(include_str!("../tauri.conf.json"))
                 .expect("tauri.conf.json must deserialize into tauri::Config");
-        configure_runtime_context(&mut debug_config, None, true, false);
+        configure_runtime_context(&mut debug_config, None, true, false, false);
         assert_eq!(debug_config.app.app_directories_override, None);
         assert_eq!(debug_config.app.windows[0].title, "Stratomicon (Dev)");
+        let non_linux_csp = debug_config
+            .app
+            .security
+            .csp
+            .as_ref()
+            .expect("non-linux CSP")
+            .to_string();
+        assert!(
+            !non_linux_csp.contains(LINUX_MEDIA_STREAM_CSP_SOURCE),
+            "non-Linux CSP must not include loopback media-src: {non_linux_csp}"
+        );
 
         let mut release_config: tauri::Config =
             serde_json::from_str(include_str!("../tauri.conf.json"))
                 .expect("tauri.conf.json must deserialize into tauri::Config");
-        configure_runtime_context(&mut release_config, None, false, false);
+        configure_runtime_context(&mut release_config, None, false, false, true);
         assert!(
             release_config.app.app_directories_override.is_some(),
             "release desktop build must apply isolated storage directories"
         );
         assert_eq!(release_config.app.windows[0].title, "Stratomicon");
+        let linux_csp = release_config
+            .app
+            .security
+            .csp
+            .as_ref()
+            .expect("linux CSP")
+            .to_string();
+        for directive in linux_csp.split(';').map(str::trim) {
+            if directive.starts_with("media-src ") {
+                assert!(
+                    directive.contains(LINUX_MEDIA_STREAM_CSP_SOURCE),
+                    "Linux media-src must include loopback media origin: {directive}"
+                );
+            } else {
+                assert!(
+                    !directive.contains(LINUX_MEDIA_STREAM_CSP_SOURCE),
+                    "Non-media directive must not include loopback origin: {directive}"
+                );
+            }
+        }
     }
 
     #[test]

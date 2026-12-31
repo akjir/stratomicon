@@ -91,6 +91,8 @@ import {
     normalizeVaultSnapshot,
 } from "./norm_vault_files.js";
 
+const MEDIA_STREAM_ORIGIN_PATTERN =
+    /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/media\/[0-9A-Za-z]{44}$/;
 /** @type {() => null} */
 const NORMALIZE_NULL = () => null;
 /** @type {(request: unknown) => Record<string, unknown>} */
@@ -779,6 +781,28 @@ export function bindSharedRpcMethods(transportKind, executors) {
         };
     }
     return /** @type {Partial<StratomiconTransport>} */ (boundMethods);
+}
+
+/**
+ * Validates a host-issued Linux loopback media stream origin prefix
+ * (`http://127.0.0.1:<port>/media/<44-char-base62-session>`).
+ * @param {unknown} rawOrigin Candidate origin prefix returned by `get_media_stream_origin`.
+ * @returns {string | null}
+ */
+export function normalizeMediaStreamOrigin(rawOrigin) {
+    if (typeof rawOrigin !== "string") {
+        return null;
+    }
+    const trimmed = rawOrigin.trim();
+    const match = MEDIA_STREAM_ORIGIN_PATTERN.exec(trimmed);
+    if (match === null) {
+        return null;
+    }
+    const port = Number.parseInt(match[1], 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return null;
+    }
+    return trimmed;
 }
 
 /**

@@ -3,6 +3,8 @@
 
 //! Tauri IPC state management composing [`CoreBridge`] with desktop server and `SystemFsRuntime`.
 
+#[cfg(target_os = "linux")]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
@@ -24,6 +26,10 @@ use crate::dto::{
     SystemFileBinaryDto, SystemFsCapabilitiesDto, SystemFsJobOperation,
 };
 use crate::http_conditional::RawIfRangeHeader;
+#[cfg(target_os = "linux")]
+use crate::linux_media_stream::{
+    is_allowed_stream_media_mime, LinuxMediaStreamServer, MediaStreamResolver, OpenedStreamMedia,
+};
 use crate::server_manager::EmbeddedServerManager;
 use crate::system_fs::grants::ConditionalGrantResponse;
 use crate::system_fs::{self, JobLease, JobProgressEmitter, SystemFsRuntime};
@@ -52,6 +58,8 @@ pub struct AppState {
     #[cfg(not(target_os = "android"))]
     dev_plugin_watcher: Arc<Mutex<Option<DevPluginWatcher>>>,
     event_bridge: Arc<Mutex<Option<CoreEventBridgeHandle>>>,
+    #[cfg(target_os = "linux")]
+    linux_media_stream: Arc<Mutex<Option<LinuxMediaStreamServer>>>,
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
     system_fs_subscription_id: Arc<Mutex<Option<EventSubscriptionId>>>,
@@ -80,6 +88,8 @@ impl AppState {
             #[cfg(not(target_os = "android"))]
             dev_plugin_watcher: Arc::new(Mutex::new(None)),
             event_bridge: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            linux_media_stream: Arc::new(Mutex::new(None)),
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
             system_fs_subscription_id: Arc::new(Mutex::new(system_fs_subscription_id)),
@@ -118,6 +128,43 @@ impl AppState {
     #[must_use]
     pub const fn core(&self) -> &CoreBridge {
         &self.bridge
+    }
+
+    /// Returns the lazy Linux loopback media streaming base origin (`http://127.0.0.1:<port>/media/<session>`)
+    /// so `WebKitGTK` `<video>`/`<audio>` can stream media cleanly via HTTP byte-range requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::StateUnavailable`] if internal locks are poisoned.
+    #[cfg(target_os = "linux")]
+    pub fn get_media_stream_origin(&self) -> Result<Option<String>, IpcError> {
+        let mut slot = self
+            .linux_media_stream
+            .lock()
+            .map_err(|_| IpcError::StateUnavailable)?;
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Some(existing.origin_prefix().to_owned()));
+        }
+        match LinuxMediaStreamServer::start(Arc::new(self.clone())) {
+            Ok(started) => {
+                let origin = started.origin_prefix().to_owned();
+                *slot = Some(started);
+                Ok(Some(origin))
+            }
+            Err(error) => {
+                let io_kind = format!("{:?}", error.kind());
+                let _ = self.bridge.log_event_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Transport,
+                    "media_stream.start_failed",
+                    None,
+                    |fields| {
+                        fields.insert("error_code".to_owned(), io_kind);
+                    },
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Returns the current embedded desktop server status (or mobile unavailability on Android).
@@ -167,6 +214,64 @@ impl AppState {
         } else {
             Ok(None)
         }
+    }
+
+    /// Opens a verified host-brokered single-file system capability grant for direct streaming,
+    /// rejecting non-media MIME types before opening disk descriptors and revoking the token
+    /// immediately if its pinned `(device, inode)` identity changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the grant token is invalid, revoked, unauthorized, or file I/O fails.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_verified_system_file_grant(
+        &self,
+        token: &str,
+    ) -> Result<OpenedStreamMedia, IpcError> {
+        let grant = self.resolve_verified_grant(token)?;
+        if !is_allowed_stream_media_mime(grant.content_type) {
+            return Ok(OpenedStreamMedia::UnsupportedMime);
+        }
+        match system_fs::grants::open_verified_grant_file(&grant) {
+            Ok((file, metadata)) => Ok(OpenedStreamMedia::Opened {
+                content_type: grant.content_type,
+                file,
+                metadata,
+            }),
+            Err(error) => {
+                if matches!(error, IpcError::SystemFsInvalidPath) {
+                    let _ = self.system_fs.revoke_grant_token(token);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Opens a verified active-vault media file for direct Linux loopback streaming, rejecting
+    /// non-media MIME types, excluded paths, and unsafe symlinks before opening disk descriptors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the vault is closed, path is invalid/excluded, or file I/O fails.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_verified_vault_file_for_media(
+        &self,
+        relative_path: &str,
+    ) -> Result<OpenedStreamMedia, IpcError> {
+        let handle = self
+            .bridge
+            .resolve_vault_file_handle(relative_path)
+            .map_err(IpcError::from)?;
+        let content_type = handle.content_type();
+        if !is_allowed_stream_media_mime(content_type) {
+            return Ok(OpenedStreamMedia::UnsupportedMime);
+        }
+        let (file, metadata) = handle.open_verified_file().map_err(IpcError::from)?;
+        Ok(OpenedStreamMedia::Opened {
+            content_type,
+            file,
+            metadata,
+        })
     }
 
     /// Evaluates conditional `HEAD` headers for a host-brokered single-file system capability grant.
@@ -1102,6 +1207,15 @@ impl AppState {
         if let Ok(mut server) = self.server.lock() {
             let _ = server.stop();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(mut media_server) = self
+            .linux_media_stream
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            media_server.shutdown();
+        }
         self.system_fs.cancel_all_jobs();
         self.system_fs.unwatch_all();
         self.system_fs.revoke_all_grants();
@@ -1387,6 +1501,36 @@ impl AppState {
             return Err(IpcError::Core(CoreError::VaultNotOpen));
         }
         Ok(status.vault_epoch)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl MediaStreamResolver for AppState {
+    fn log_transport_event(
+        &self,
+        level: LogLevel,
+        event: &'static str,
+        build_fields: &dyn Fn(&mut BTreeMap<String, String>),
+    ) {
+        let _ = self
+            .bridge
+            .log_event_lazy(level, LogSubsystem::Transport, event, None, |fields| {
+                build_fields(fields);
+            });
+    }
+
+    fn open_system_file(&self, token: &str) -> Result<OpenedStreamMedia, IpcError> {
+        self.open_verified_system_file_grant(token)
+    }
+
+    fn open_vault_file(&self, relative_path: &str) -> Result<OpenedStreamMedia, IpcError> {
+        self.open_verified_vault_file_for_media(relative_path)
+    }
+
+    fn register_log_secret(&self, secret: &str) {
+        if let Ok(mut core) = self.bridge.lock_core() {
+            core.register_log_secret(secret);
+        }
     }
 }
 

@@ -1383,6 +1383,7 @@ interface ShellSystemFileDescriptor {
     mimeType: string;
     navigateSibling?: ((offset: -1 | 1) => Promise<Readonly<ShellSystemFileDescriptor> | null>) | null;
     readBase64: () => Promise<SystemFileBinary>;
+    resolveMediaUrl?: (() => string | null | Promise<string | null>) | null;
     revoke: () => Promise<boolean>;
     siblingCount?: number;
     siblingIndex?: number;

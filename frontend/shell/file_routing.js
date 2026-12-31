@@ -582,6 +582,15 @@ function buildSystemFileDescriptor(options) {
         }
         return activeTransport.readSystemFileGrantBase64(resolved.grantToken);
     };
+    const resolveMediaUrl = () => {
+        if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
+            return null;
+        }
+        if (typeof activeTransport.resolveSystemMediaUrl === "function") {
+            return activeTransport.resolveSystemMediaUrl(resolved.grantToken);
+        }
+        return fileUrl;
+    };
     const stepSystemFileGrantSibling =
         typeof activeTransport.stepSystemFileGrantSibling === "function"
             ? activeTransport.stepSystemFileGrantSibling.bind(activeTransport)
@@ -634,6 +643,7 @@ function buildSystemFileDescriptor(options) {
         mimeType: resolved.mimeType,
         navigateSibling,
         readBase64,
+        resolveMediaUrl,
         revoke,
         siblingCount,
         siblingIndex,

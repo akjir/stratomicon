@@ -188,6 +188,9 @@ export function createHttpTransport(configuration) {
         resolveVaultFileUrl(relativePath) {
             return resolveVaultFileUrl(`${normalizedBaseUrl}/api/files/raw`, relativePath);
         },
+        resolveVaultMediaUrl(relativePath) {
+            return resolveVaultFileUrl(`${normalizedBaseUrl}/api/files/raw`, relativePath);
+        },
         resolveVaultThumbnailUrl(bucket, relativePath) {
             return resolveVaultThumbnailUrl(
                 `${normalizedBaseUrl}/api/thumbnails/vault`,

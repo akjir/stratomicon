@@ -17,6 +17,8 @@ mod error;
 mod fs_open_flags;
 mod http_conditional;
 mod ipc;
+#[cfg(target_os = "linux")]
+mod linux_media_stream;
 mod platform_os;
 mod protocol;
 mod server_manager;

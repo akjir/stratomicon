@@ -1488,35 +1488,7 @@ fn sandbox_host_payload() -> &'static SandboxHostPayload {
 
 /// Maps a sanitized [`IpcError`] code to an appropriate HTTP status code.
 fn status_code_for_ipc_error(error: &IpcError) -> u16 {
-    match error.code() {
-        "core_plugin_hash_mismatch"
-        | "core_plugin_not_whitelisted"
-        | "host_permission_approval_required"
-        | "path_excluded"
-        | "plugin_disabled"
-        | "plugin_permission_denied" => 403,
-        "file_not_found"
-        | "plugin_asset_not_found"
-        | "plugin_not_found"
-        | "system_fs_not_found" => 404,
-        "stale_vault_epoch" => 409,
-        "binary_file_too_large"
-        | "plugin_asset_too_large"
-        | "raw_text_file_too_large"
-        | "thumbnail_too_large" => 413,
-        "preview_unavailable" | "thumbnail_unsupported_type" => 422,
-        "invalid_plugin_relative_path"
-        | "invalid_relative_vault_path"
-        | "invalid_thumbnail_bucket"
-        | "system_fs_invalid_path"
-        | "vault_not_open" => 400,
-        "thumbnail_invalid_output"
-        | "thumbnail_os_backend_failed"
-        | "thumbnail_provider_failed" => 502,
-        "system_fs_unavailable" | "thumbnail_os_backend_unavailable" => 503,
-        "thumbnail_timeout" => 504,
-        _ => 500,
-    }
+    error.http_status_code()
 }
 
 #[cfg(test)]

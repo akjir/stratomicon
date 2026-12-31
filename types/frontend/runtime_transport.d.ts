@@ -341,6 +341,7 @@ interface StratomiconTransport {
     getLinkGraph: (request?: LinkGraphRequest) => Promise<LinkGraph>;
     getLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
     getLogs: () => Promise<LogSnapshot>;
+    getMediaStreamOrigin?: () => Promise<string | null>;
     getPlatformCapabilities: () => Promise<PlatformCapabilities>;
     getRuntimeStatus: () => Promise<RuntimeStatus>;
     getServerStatus: () => Promise<ServerStatus>;
@@ -714,8 +715,10 @@ interface StratomiconTransport {
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveSandboxFrameUrl?: () => string | null;
     resolveSystemFileUrl?: (token: string) => string | null;
+    resolveSystemMediaUrl?: (token: string) => string | null | Promise<string | null>;
     resolveSystemThumbnailUrl?: (token: string) => string | null;
     resolveVaultFileUrl: (relativePath: string) => string | null;
+    resolveVaultMediaUrl?: (relativePath: string) => string | null | Promise<string | null>;
     resolveVaultThumbnailUrl?: (
         bucket: ThumbnailSizeBucket,
         relativePath: string
@@ -1016,6 +1019,7 @@ interface ScopedPluginTransport {
         request: ResolveSyncConflictRequest
     ) => Promise<ResolveSyncConflictResult>;
     resolveVaultFileUrl?: (relativePath: string) => string | null;
+    resolveVaultMediaUrl?: (relativePath: string) => string | null | Promise<string | null>;
     resolveVaultThumbnailUrl?: (
         bucket: ThumbnailSizeBucket,
         relativePath: string

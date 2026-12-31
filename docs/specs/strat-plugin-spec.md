@@ -1,6 +1,6 @@
 # Stratomicon Plugin Architecture Specification
 
-**Version:** 0.30.0
+**Version:** 0.31.0
 **Status:** Active (manifest wire header `plugin_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `plugin`
@@ -383,6 +383,7 @@ Every permission MUST be enforced in Rust (`stratomicon-plugin` / `CoreApi`) and
    - Metadata resolves before body reads so `If-None-Match` (`ETag`, RFC 9110 weak comparison) returns `304 Not Modified` with zero body I/O, and single-range `Range: bytes=...` returns `206`/`416` with `Accept-Ranges: bytes`.
    - Untrusted raw routes (`/vault/*`, `/system-file/*`, `/api/files/raw/*`) MUST downgrade JS MIME types (`.js`/`.mjs`) to `text/plain; charset=utf-8` + `X-Content-Type-Options: nosniff` (preserving `text/javascript` strictly on `/plugins/*` and `--frontend-dir`).
    - Tauri `stratomicon-plugin://` serves `OPTIONS` preflights (`204`, `GET, HEAD, OPTIONS`, `Range, If-None-Match`) and grants CORS strictly to Tauri WebView origins (`tauri://localhost`, `http(s)://tauri.localhost`) and plugin self-origins (`stratomicon-plugin://localhost`, `http(s)://stratomicon-plugin.localhost`), rejecting `"null"`, `"*"`, external origins, and loopback HTTP ports. `tauri.conf.json` CSP permits the three plugin-protocol origins symmetrically.
+   - On Linux WebKitGTK (whose GStreamer media pipeline rejects custom URI schemes), `stratomicon-app` lazily starts a loopback-only `127.0.0.1:0` media streamer (`get_media_stream_origin`, `http://127.0.0.1:<port>/media/<44-char-session>/(system-file/<token>|vault/<path>)`) restricted to `GET`/`HEAD`, exact `Host`, `video/*`/`audio/*` MIME types, constant-time session verification, vault/grant re-verification, and `O(1)` `64 KiB` streaming chunks; runtime CSP appends `http://127.0.0.1:*` strictly to `media-src` on Linux only.
 2. **Tile Shell Slots & Multi-Window Primitives:** `ui_slot` covers `window`, `top_bar`, `ribbon_action`, and `settings` with optional per-slot `entry`/`styles`, `window_mode`, `placement`, `capabilities`, and `min_width`/`min_height` ([UI Framework](strat-ui-framework-spec.md)). Multi-window plugins use `shell.mountWindowSlot(slotId, handlers)` and `windowShell.registerStateProvider(provider)` for zero-boilerplate lifecycle and per-window state persistence.
 3. **Four-Stage Non-`.nom` File Routing & Grant Revocation:**
    1. Native `.nom` files ALWAYS resolve to `FileDispatchResult::NativeNom`.

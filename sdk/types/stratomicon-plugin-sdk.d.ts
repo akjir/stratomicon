@@ -3291,6 +3291,7 @@ interface ScopedPluginTransport {
         request: ResolveSyncConflictRequest
     ) => Promise<ResolveSyncConflictResult>;
     resolveVaultFileUrl?: (relativePath: string) => string | null;
+    resolveVaultMediaUrl?: (relativePath: string) => string | null | Promise<string | null>;
     resolveVaultThumbnailUrl?: (
         bucket: ThumbnailSizeBucket,
         relativePath: string
@@ -4214,6 +4215,7 @@ interface ShellSystemFileDescriptor {
     mimeType: string;
     navigateSibling?: ((offset: -1 | 1) => Promise<Readonly<ShellSystemFileDescriptor> | null>) | null;
     readBase64: () => Promise<SystemFileBinary>;
+    resolveMediaUrl?: (() => string | null | Promise<string | null>) | null;
     revoke: () => Promise<boolean>;
     siblingCount?: number;
     siblingIndex?: number;

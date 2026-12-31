@@ -89,6 +89,7 @@ const VOLUME_STEP = 0.05;
  *     mimeType?: string,
  *     readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
  *     relativePath: string,
+ *     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null,
  *     siblingCount?: number,
  *     siblingIndex?: number,
  *     sizeBytes?: number,
@@ -1316,6 +1317,7 @@ export function createVideoViewportController(options) {
                     kind: "system",
                     mimeType: currentFile.mimeType,
                     readBase64: currentFile.readBase64,
+                    resolveMediaUrl: currentFile.resolveMediaUrl,
                     sizeBytes: currentFile.sizeBytes,
                 },
                 loaderOpts
@@ -2007,6 +2009,8 @@ function normalizeFileDescriptor(file) {
         mimeType: typeof file?.mimeType === "string" ? file.mimeType : "",
         readBase64: typeof file?.readBase64 === "function" ? file.readBase64 : null,
         relativePath,
+        resolveMediaUrl:
+            typeof file?.resolveMediaUrl === "function" ? file.resolveMediaUrl : null,
         siblingCount,
         siblingIndex,
         sizeBytes,

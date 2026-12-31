@@ -605,6 +605,14 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
                 : null;
     }
 
+    const resolveVaultMediaUrl = rawTransport?.resolveVaultMediaUrl;
+    if (typeof resolveVaultMediaUrl === "function") {
+        scoped.resolveVaultMediaUrl = (relativePath) =>
+            hasLivePermission("file:read")
+                ? resolveVaultMediaUrl.call(rawTransport, relativePath)
+                : null;
+    }
+
     const resolveVaultThumbnailUrl = rawTransport?.resolveVaultThumbnailUrl;
     if (typeof resolveVaultThumbnailUrl === "function") {
         scoped.resolveVaultThumbnailUrl = (bucket, relativePath) =>
