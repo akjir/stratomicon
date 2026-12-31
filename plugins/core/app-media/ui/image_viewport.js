@@ -1041,7 +1041,11 @@ export function createImageViewportController(options) {
         loadFile,
         openMoreMenu,
         reload(cacheBustToken = Date.now()) {
-            loadFile(currentFile, { cacheBustToken });
+            if (annotatorController !== null && annotatorController.isDirty()) {
+                return;
+            }
+            const preserveEditMode = annotatorController !== null || pendingEditMode;
+            loadFile(currentFile, { cacheBustToken, initialEditMode: preserveEditMode });
         },
         restoreIfTrimmed() {
             loader.restoreIfTrimmed();

@@ -694,6 +694,113 @@ test("media viewer workspace honors launchParams mode='edit', openVaultFile mode
     assert.ok(container.querySelector(".media-annotator-canvas") !== null);
 });
 
+test("media viewer preserves pending edit mode when opening a newly created screenshot after initial vault load", async (t) => {
+    const { doc } = createCanvasEnabledDocument();
+    /** @type {Array<any>} */
+    let vaultListing = [];
+
+    const workspace = createMediaViewerWorkspaceController({
+        context: /** @type {any} */ ({
+            files: {
+                async createBinaryVaultFile(relativePath) {
+                    return { relativePath };
+                },
+            },
+            shell: {
+                clipboard: { async writeImage() { return true; } },
+                getVaultEpoch: () => 1,
+                notify() {},
+            },
+            transport: {
+                resolveVaultFileUrl: (path) => `stratomicon://vault/${path}`,
+                async listVaultFiles() {
+                    return [...vaultListing];
+                },
+            },
+            ui: STRATOMICON_UI,
+        }),
+        documentObject: doc,
+        getPreferences: () => ({
+            audioAutoAdvance: false,
+            audioAutoplay: false,
+            audioLoop: false,
+            audioMuted: false,
+            audioResumePosition: true,
+            defaultBackdrop: "theme",
+            defaultFitMode: "fit",
+            pixelatedRendering: false,
+            videoAutoAdvance: false,
+            videoAutoplay: false,
+            videoLoop: false,
+            videoMuted: false,
+            videoResumePosition: true,
+        }),
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL,
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            devicePixelRatio: 1,
+        }),
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+
+    // Initial vault refresh completes with zero images (sets hasLoadedVaultImages = true).
+    await workspace.refreshVaultMedia();
+
+    // New screenshot is written to vault right before Edit is clicked.
+    vaultListing = [
+        {
+            fileName: "fresh-shot.png",
+            isHidden: false,
+            isNom: false,
+            mimeType: "image/png",
+            relativePath: "Screenshots/fresh-shot.png",
+            sizeBytes: 2048,
+        },
+    ];
+
+    const container = doc.createElement("div");
+    const unmount = workspace.mount(
+        /** @type {any} */ ({
+            container,
+            launchParams: {
+                mode: "edit",
+                relativePath: "Screenshots/fresh-shot.png",
+            },
+            restoredState: null,
+            signal: null,
+            windowId: "win-fresh",
+            windowShell: {
+                onBeforeClose() {
+                    return () => {};
+                },
+                onCaptureCloseState() {
+                    return () => {};
+                },
+                setDirty() {},
+                setHeaderBadge() {},
+                setSubtitle() {},
+                setTitle() {},
+            },
+        })
+    );
+    t.after(() => unmount());
+
+    // Wait for mount's refreshVaultMedia() to discover the new screenshot and render the viewport.
+    await flushMicrotasks();
+    const img = container.querySelector("img");
+    assert.ok(img !== null);
+    img.naturalWidth = 640;
+    img.naturalHeight = 360;
+    img.getBoundingClientRect = () => ({ height: 360, left: 0, top: 0, width: 640 });
+    img.dispatchEvent({ type: "load" });
+
+    assert.ok(container.querySelector(".media-annotator-canvas") !== null);
+    assert.equal(container.querySelector(".media-annotator-toolbar-host")?.hidden, false);
+});
+
 test("annotator handles rapid consecutive saves, cancelled move rollback, inline text editor, and system-file save guard", async (t) => {
     const { doc } = createCanvasEnabledDocument();
     const container = doc.createElement("div");

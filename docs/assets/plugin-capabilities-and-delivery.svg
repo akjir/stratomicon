@@ -172,7 +172,7 @@
     <text x="14" y="107" class="label-muted">• Direct frozen capability proxies</text>
     <text x="14" y="122" class="label-muted">• Shared STRATOMICON_UI + WindowShell</text>
     <text x="14" y="137" class="label-muted">• Zero hardcoded Shell DOM hooks</text>
-    <text x="14" y="158" class="mono">docs/sync/log + img/gal/graph/pdf/tbl</text>
+    <text x="14" y="158" class="mono">docs/sync/log + media/gal/graph/pdf/shot/tbl</text>
     <text x="14" y="173" class="label-muted">Adds Core-only host admin methods</text>
   </g>
 
@@ -375,6 +375,6 @@
   <!-- ================= BAND 4: CORE-ONLY & HARD SECURITY BOUNDARY ================= -->
   <rect x="28" y="1104" width="1144" height="66" rx="8" class="danger-box" />
   <text x="44" y="1123" class="mono-red">CORE-ONLY EXCLUSIONS: shell.nomViews / fileViews | showDialog / Popover / ContextMenu | setTheme / openVault / rebuildIndex</text>
-  <text x="44" y="1139" class="mono-red">                      log:read/manage | sync:manage | placement bottom | global_read_domains / global_write_domains | vault_seed | importVaultFile</text>
+  <text x="44" y="1139" class="mono-red">                      log:read/manage | sync:manage | placement bottom | global_*_domains | vault_seed | importVaultFile | captureWindowScreenshot</text>
   <text x="44" y="1158" class="label-muted">FORBIDDEN FOR ALL PLUGINS: Direct window.__TAURI__, fetch(), EventSource, Shell chrome DOM mutation, sibling plugin settings/state, raw settings.json/config.nom I/O, or forged reserved event topics.</text>
 </svg>

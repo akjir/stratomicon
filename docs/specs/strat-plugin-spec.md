@@ -1,6 +1,6 @@
 # Stratomicon Plugin Architecture Specification
 
-**Version:** 0.31.0
+**Version:** 0.32.0
 **Status:** Active (manifest wire header `plugin_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `plugin`
@@ -261,7 +261,7 @@ Conforming implementations MUST enforce all bounds before allocating element `N 
 ### 3.4 Canonical SHA-256 Digest and Core Plugin Whitelist (`STRAT-PLUGIN-010`)
 
 - **Digest Format (`stratomicon-library` `sha256`):** Domain prefix `stratomicon-plugin-sha256-v1\n`, followed by every non-hidden regular runtime file (excluding `PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS`, symlinks, `*.nomp`) sorted in ascending ASCII byte order by normalized forward-slash relative path, framed as `<relative_path_utf8>\0` + `u64_be(byte_length)` + `<raw_file_bytes>`. Directories and `.nomp` archives packed by `scripts/pack-plugin.sh` MUST yield identical 64-char lowercase hex digests.
-- **Compile-Time Core Whitelist (`stratomicon-app`):** `crates/stratomicon-app/build.rs` hashes the static Core allowlist (`app-docs`, `app-gallery`, `app-graph`, `app-log`, `app-media`, `app-pdf`, `app-sync`, `app-table`) into `core_plugins/whitelist.rs` and embeds runtime files into `core_plugins/bundle.rs`.
+- **Compile-Time Core Whitelist (`stratomicon-app`):** `crates/stratomicon-app/build.rs` hashes the static Core allowlist (`app-docs`, `app-gallery`, `app-graph`, `app-log`, `app-media`, `app-pdf`, `app-screenshot`, `app-sync`, `app-table`) into `core_plugins/whitelist.rs` and embeds runtime files into `core_plugins/bundle.rs`.
 - **Fail-Closed Verification:** `CoreApi::configure_core_plugins_dir_verified` checks digests via `constant_time_eq_bytes`, rejecting unknown IDs (`core_plugin_not_whitelisted`) and tampered files (`core_plugin_hash_mismatch`) into `CorePluginLoadReport::rejected` (`ERROR` under `PLUGIN`) while loading intact Core siblings.
 
 ## 4. Risk Model, Trust Policy, Lifecycle, and Capabilities

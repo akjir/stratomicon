@@ -2,7 +2,7 @@
 
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
-This reference defines behavioral contracts, authorization gates, numeric clamps, and Core-vs-External deltas for the Stratomicon **Tile App Shell** and **Plugin Runtime**. It covers Verified Core plugins (`app-docs`, `app-sync`, `app-log`, `app-media`, `app-gallery`, `app-graph`, `app-pdf`, `app-table`) and Sandboxed External plugins.
+This reference defines behavioral contracts, authorization gates, numeric clamps, and Core-vs-External deltas for the Stratomicon **Tile App Shell** and **Plugin Runtime**. It covers Verified Core plugins (`app-docs`, `app-sync`, `app-log`, `app-media`, `app-gallery`, `app-graph`, `app-pdf`, `app-screenshot`, `app-table`) and Sandboxed External plugins.
 
 Companion resources:
 

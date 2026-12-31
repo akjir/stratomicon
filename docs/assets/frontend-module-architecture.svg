@@ -209,7 +209,7 @@
   <text x="1000" y="316" class="mono">plugins/core/ (SHA-256)</text>
   <line x1="1000" y1="325" x2="1160" y2="325" stroke="#2c4461" />
   <text x="1000" y="343" class="label-muted">• app-docs / sync / log (req)</text>
-  <text x="1000" y="359" class="label-muted">• app-media/gallery/table (opt)</text>
+  <text x="1000" y="359" class="label-muted">• app-media/gallery/shot/tbl (opt)</text>
   <text x="1000" y="375" class="label-muted">• app-pdf (optional core + WASM)</text>
   <text x="1000" y="395" class="mono">0 frontend/ imports</text>
   <text x="1000" y="409" class="mono-muted">Frozen context.* only</text>
@@ -311,7 +311,7 @@
   <rect x="888" y="661" width="254" height="56" rx="5" class="card-rank0" />
   <text x="900" y="679" class="label-md">scripts/check-rules.py + Tests</text>
   <text x="900" y="695" class="mono-green">FRONTEND_LAYER_ALLOWED_DEPS</text>
-  <text x="900" y="709" class="mono-muted">97 suites + Chromium E2E checks</text>
+  <text x="900" y="709" class="mono-muted">101 suites + Chromium E2E checks</text>
 
   <text x="622" y="738" class="label-muted">• Zero cross-peer imports inside Rank 2 (declarative/tiling/views/plugin-host).</text>
   <text x="622" y="755" class="label-muted">• Blocks innerHTML/eval/export * from and isolates __TAURI__/fetch in transport/.</text>

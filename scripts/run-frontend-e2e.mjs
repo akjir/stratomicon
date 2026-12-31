@@ -908,6 +908,10 @@ async function main() {
         await runGalleryGridScalingCheck(cdp);
         logLine("[e2e] 3b. Real Gallery grid scroll isolation and multi-size scaling verified.");
 
+        // 3c. Real app-screenshot capture overlay, timed preview card, and app-media annotation handoff.
+        await runScreenshotAndAnnotationCheck(cdp, vaultDir);
+        logLine("[e2e] 3c. Real app-screenshot capture overlay, preview card, and app-media annotation verified.");
+
         // 4. Real `<iframe sandbox="allow-scripts">` external plugin handshake + drawer mirror + async zero reload.
         await cdp.waitFor(
             `Boolean(document.querySelector('#tile-ribbon-actions button[data-plugin-id="mock-external"]'))`,
@@ -2302,6 +2306,149 @@ async function runGalleryGridScalingCheck(cdp) {
     await cdp.waitFor(
         `document.getElementById("app-shell")?.dataset?.breakpoint === "desktop"`,
         "desktop breakpoint restoration after Gallery scaling check"
+    );
+}
+
+/**
+ * Exercises `app-screenshot` ribbon trigger, Omasnap-style capture overlay, bottom-right timed
+ * preview card (`Edit` handoff), and `app-media` non-destructive annotation + sibling PNG save.
+ * @param {CdpClient} cdp Connected CDP page client.
+ * @param {string} vaultDir Temporary vault root on disk.
+ */
+async function runScreenshotAndAnnotationCheck(cdp, vaultDir) {
+    const ribbonSelector =
+        '#tile-ribbon-actions button[data-plugin-id="app-screenshot"][data-ribbon-action-id="capture"]';
+    await cdp.waitFor(
+        `Boolean(document.querySelector('${ribbonSelector}'))`,
+        "app-screenshot ribbon action button"
+    );
+
+    // 1. Open selection overlay from Ribbon action and capture full window.
+    await cdp.evaluate(`(() => {
+        document.querySelector('${ribbonSelector}')?.click();
+    })()`);
+    await cdp.waitFor(
+        `Boolean(document.querySelector('.app-screenshot-overlay .app-screenshot-bar button[data-action="full-window"]'))`,
+        "app-screenshot selection overlay and full-window action"
+    );
+    await cdp.evaluate(`(() => {
+        document.querySelector('.app-screenshot-overlay button[data-action="full-window"]')?.click();
+    })()`);
+
+    // 2. Verify bottom-right timed preview card appears with valid image and Edit button.
+    await cdp.waitFor(
+        `(() => {
+            const card = document.querySelector('.app-screenshot-preview-host .app-screenshot-preview-card');
+            const editBtn = card?.querySelector('button[data-action="edit"]');
+            const img = card?.querySelector('.app-screenshot-preview-thumb');
+            return Boolean(card && editBtn && !editBtn.disabled && img && img.getAttribute('src'));
+        })()`,
+        "bottom-right timed screenshot preview card with enabled Edit button"
+    );
+
+    const screenshotsDir = path.join(vaultDir, "Screenshots");
+    const savedBeforeAnnotate = existsSync(screenshotsDir)
+        ? readdirSync(screenshotsDir).filter((name) => name.endsWith(".png"))
+        : [];
+    assert.equal(
+        savedBeforeAnnotate.length,
+        1,
+        `expected 1 saved PNG screenshot in Screenshots/, got ${JSON.stringify(savedBeforeAnnotate)}`
+    );
+    const originalFileName = savedBeforeAnnotate[0];
+    const originalBytes = readFileSync(path.join(screenshotsDir, originalFileName));
+    assert.equal(
+        originalBytes.length > 8 &&
+            originalBytes[0] === 0x89 &&
+            originalBytes[1] === 0x50 &&
+            originalBytes[2] === 0x4e &&
+            originalBytes[3] === 0x47,
+        true,
+        "saved screenshot on disk must start with canonical PNG signature"
+    );
+
+    // 3. Click Edit on preview card -> app-media:viewer opens directly in annotation mode.
+    await cdp.evaluate(`(() => {
+        document.querySelector('.app-screenshot-preview-host button[data-action="edit"]')?.click();
+    })()`);
+    await cdp.waitFor(
+        `(() => {
+            const tile = document.querySelector('.tile-window[data-plugin-id="app-media"]');
+            const canvas = tile?.querySelector('.media-annotator-canvas');
+            const toolbarHost = tile?.querySelector('.media-annotator-toolbar-host');
+            return Boolean(
+                document.querySelector('.app-screenshot-preview-host') === null &&
+                tile &&
+                canvas &&
+                toolbarHost &&
+                !toolbarHost.hidden
+            );
+        })()`,
+        "app-media viewer opening directly in annotation mode from preview Edit button"
+    );
+
+    // 4. Draw one arrow on the annotation canvas and save sibling annotated PNG copy.
+    await cdp.evaluate(`(() => {
+        const canvas = document.querySelector('.tile-window[data-plugin-id="app-media"] .media-annotator-canvas');
+        const rect = canvas.getBoundingClientRect();
+        const startX = rect.left + Math.max(10, Math.round(rect.width * 0.2));
+        const startY = rect.top + Math.max(10, Math.round(rect.height * 0.2));
+        const endX = rect.left + Math.max(40, Math.round(rect.width * 0.7));
+        const endY = rect.top + Math.max(40, Math.round(rect.height * 0.7));
+        canvas.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: startX, clientY: startY, pointerId: 1 }));
+        canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, button: 0, clientX: endX, clientY: endY, pointerId: 1 }));
+        canvas.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, clientX: endX, clientY: endY, pointerId: 1 }));
+    })()`);
+    await cdp.waitFor(
+        `(() => {
+            const undoBtn = document.querySelector('.tile-window[data-plugin-id="app-media"] button[data-action="annotate-undo"]');
+            return Boolean(undoBtn && !undoBtn.disabled);
+        })()`,
+        "annotation undo button enabled after drawing arrow"
+    );
+
+    await cdp.evaluate(`(() => {
+        document.querySelector('.tile-window[data-plugin-id="app-media"] button[data-action="annotate-save-copy"]')?.click();
+    })()`);
+    const expectedAnnotatedName = `${originalFileName.slice(0, -4)}-annotated.png`;
+    await cdp.waitFor(
+        `(() => {
+            const toasts = Array.from(document.querySelectorAll('.tile-toast'));
+            return toasts.some((node) => (node.textContent || '').includes('-annotated.png'));
+        })()`,
+        "annotated copy saved toast confirmation"
+    );
+
+    const savedAfterAnnotate = readdirSync(screenshotsDir).filter((name) => name.endsWith(".png"));
+    assert.equal(
+        savedAfterAnnotate.includes(originalFileName),
+        true,
+        "original screenshot must remain untouched beside annotated copy"
+    );
+    assert.equal(
+        savedAfterAnnotate.includes(expectedAnnotatedName),
+        true,
+        `expected sibling annotated PNG ${expectedAnnotatedName} in Screenshots/, got ${JSON.stringify(savedAfterAnnotate)}`
+    );
+    const annotatedBytes = readFileSync(path.join(screenshotsDir, expectedAnnotatedName));
+    assert.equal(
+        annotatedBytes.length > 8 &&
+            annotatedBytes[0] === 0x89 &&
+            annotatedBytes[1] === 0x50 &&
+            annotatedBytes[2] === 0x4e &&
+            annotatedBytes[3] === 0x47,
+        true,
+        "annotated sibling file on disk must start with canonical PNG signature"
+    );
+
+    // 5. Exit annotate mode and close Media viewer tile cleanly before subsequent checks.
+    await cdp.evaluate(`(() => {
+        document.querySelector('.tile-window[data-plugin-id="app-media"] button[data-action="annotate-done"]')?.click();
+        document.querySelector('.tile-window[data-plugin-id="app-media"] .tile-window-close-btn')?.click();
+    })()`);
+    await cdp.waitFor(
+        `document.querySelector('.tile-window[data-plugin-id="app-media"]') === null`,
+        "closing app-media viewer tile after annotation E2E check"
     );
 }
 

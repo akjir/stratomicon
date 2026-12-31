@@ -530,7 +530,9 @@ export function createMediaViewerWorkspaceController(options) {
     };
 
     const renderEmptySurface = (pane, message) => {
-        pane.pendingEditMode = false;
+        if (pane.relativePath === null) {
+            pane.pendingEditMode = false;
+        }
         pane.windowShell.setDirty?.(false);
         disposeViewport(pane);
         const root = documentObject.createElement("div");
@@ -1036,6 +1038,9 @@ export function createMediaViewerWorkspaceController(options) {
 
         syncWindowView(pane);
         if (pane.systemFile === null) {
+            if (pane.relativePath !== null) {
+                pendingReloadPaths.delete(pane.relativePath);
+            }
             void refreshVaultMedia();
             if (pane.relativePath !== null) {
                 void loadPaneTags(pane);
@@ -1413,10 +1418,14 @@ export function createMediaViewerWorkspaceController(options) {
             pane.explicitSiblingPaths = nextSiblings;
             syncWindowView(pane);
             if (!unchangedPath) {
+                pendingReloadPaths.delete(normalized);
                 void loadPaneTags(pane);
                 onStateChanged();
             }
-            if (!hasLoadedVaultImages) {
+            if (
+                !hasLoadedVaultImages ||
+                !allImages.some((entry) => entry.relativePath === normalized)
+            ) {
                 void refreshVaultMedia();
             }
         },

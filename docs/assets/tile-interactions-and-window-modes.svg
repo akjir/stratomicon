@@ -191,5 +191,5 @@
   <!-- Bare shell guarantee -->
   <rect x="628" y="632" width="528" height="44" rx="6" class="sub-card" />
   <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-docs/sync/log:</text>
-  <text x="642" y="666" class="label-muted">optional Core (media/gallery/graph/pdf/table) toggle in Settings; bare Shell stays live.</text>
+  <text x="642" y="666" class="label-muted">optional Core (media/gallery/graph/pdf/screenshot/table) toggle in Settings; bare Shell stays live.</text>
 </svg>

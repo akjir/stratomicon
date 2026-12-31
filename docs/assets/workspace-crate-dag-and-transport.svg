@@ -177,7 +177,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 210 commands / 211 errs</text>
+  <text x="732" y="254" class="label-muted">• 212 commands / 215 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>
@@ -201,7 +201,7 @@
   <text x="938" y="186" class="label-muted">• Direct Tauri IPC (0 UI port)</text>
   <text x="938" y="203" class="label-muted">• stratomicon://core-event push</text>
   <text x="938" y="220" class="label-muted">• stratomicon-plugin:// + /thumb</text>
-  <text x="938" y="237" class="label-muted">• system_fs, vault_watcher, thumbs</text>
+  <text x="938" y="237" class="label-muted">• system_fs, watcher, thumbs, capture</text>
 
   <!-- Consumer B: stratomicon-server HTTP/SSE -->
   <rect x="926" y="270" width="246" height="114" rx="8" class="card-http" />
