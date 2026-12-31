@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -21,7 +23,7 @@ use stratomicon_library::{
 use crate::error::CoreError;
 use crate::fs_util::{
     ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
-    open_regular_file_nofollow, strip_path_prefix_with_case, write_bytes_atomically,
+    open_regular_file_nofollow, strip_path_prefix_with_case, write_bytes_atomically_no_sync,
 };
 use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
 
@@ -72,6 +74,14 @@ const SYSTEM_PARTITION_SUBDIRECTORY: &str = "system";
 
 /// Relative subdirectory inside the cache root holding per-vault thumbnails (`vaults/<vault_id>/`).
 const VAULT_PARTITION_SUBDIRECTORY: &str = "vaults";
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Windows `FILE_WRITE_ATTRIBUTES` access mask permitting `set_modified` without write data access.
+#[cfg(windows)]
+const WINDOWS_FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
 
 /// Monotonic sequence counter for collision-free staging filenames.
 static STAGING_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -530,7 +540,7 @@ struct CachedDiskFile {
     size_bytes: u64,
 }
 
-/// Removes every cached thumbnail file across both `vault/` and `system/` partitions and `.tmp/`.
+/// Removes every cached thumbnail file across both `vaults/` and `system/` partitions and `.tmp/`.
 ///
 /// # Errors
 ///
@@ -548,15 +558,29 @@ pub(crate) fn clear_all_cache(
         return Ok(ThumbnailClearReport::default());
     }
     ensure_dir_not_symlinked(cache_root, "thumbnail cache root must not be a symlink")?;
+    let Ok(canonical_root) = fs::canonicalize(cache_root) else {
+        quota_tracker.record_clear_all();
+        return Ok(ThumbnailClearReport::default());
+    };
     let mut report = ThumbnailClearReport::default();
-    remove_partition_files(&cache_root.join(VAULT_PARTITION_SUBDIRECTORY), &mut report);
-    remove_partition_files(&cache_root.join(SYSTEM_PARTITION_SUBDIRECTORY), &mut report);
-    remove_partition_files(&cache_root.join(STAGING_SUBDIRECTORY), &mut report);
+    for segment in [
+        VAULT_PARTITION_SUBDIRECTORY,
+        SYSTEM_PARTITION_SUBDIRECTORY,
+        STAGING_SUBDIRECTORY,
+    ] {
+        if let Some((partition_dir, _)) =
+            verify_contained_child_dir(cache_root, &canonical_root, segment)
+        {
+            remove_partition_files(&partition_dir, &mut report);
+        }
+    }
     quota_tracker.record_clear_all();
     Ok(report)
 }
 
-/// Removes all cached thumbnails belonging strictly to `vault_id`.
+/// Removes all cached thumbnails belonging strictly to `vault_id` after verifying `cache_root`,
+/// `cache_root/vaults`, and `cache_root/vaults/<vault_id>` are real non-symlink directories
+/// canonically contained at exact expected single-segment boundaries.
 pub(crate) fn clear_vault_cache(
     cache_root: &Path,
     vault_id: &str,
@@ -567,14 +591,35 @@ pub(crate) fn clear_vault_cache(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let mut report = ThumbnailClearReport::default();
-    if !is_safe_partition_segment(vault_id) || !cache_root.exists() {
+    if !is_safe_partition_segment(vault_id) {
         return report;
     }
-    let vault_dir = cache_root.join(VAULT_PARTITION_SUBDIRECTORY).join(vault_id);
-    remove_partition_files(&vault_dir, &mut report);
-    if let Ok(meta) = fs::symlink_metadata(&vault_dir) {
+    if ensure_dir_not_symlinked(cache_root, "thumbnail cache root must not be a symlink").is_err() {
+        return report;
+    }
+    let Ok(root_meta) = fs::symlink_metadata(cache_root) else {
+        return report;
+    };
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return report;
+    }
+    let Ok(canonical_root) = fs::canonicalize(cache_root) else {
+        return report;
+    };
+    let Some((vaults_dir, canonical_vaults)) =
+        verify_contained_child_dir(cache_root, &canonical_root, VAULT_PARTITION_SUBDIRECTORY)
+    else {
+        return report;
+    };
+    let Some((target_vault_dir, _)) =
+        verify_contained_child_dir(&vaults_dir, &canonical_vaults, vault_id)
+    else {
+        return report;
+    };
+    remove_partition_files(&target_vault_dir, &mut report);
+    if let Ok(meta) = fs::symlink_metadata(&target_vault_dir) {
         if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
-            let _ = fs::remove_dir_all(&vault_dir);
+            let _ = fs::remove_dir_all(&target_vault_dir);
         }
     }
     quota_tracker.record_removed_bytes(report.removed_bytes);
@@ -770,7 +815,7 @@ pub(crate) fn write_cached_png(
     if let Some(parent) = target_path.parent() {
         ensure_safe_ancestor_chain(cache_root, parent)?;
     }
-    write_bytes_atomically(
+    write_bytes_atomically_no_sync(
         &target_path,
         ".thumb-",
         ".tmp",
@@ -857,21 +902,43 @@ fn ensure_safe_ancestor_chain(base: &Path, target: &Path) -> Result<(), CoreErro
 
 /// Evicts oldest cached PNGs across both partitions when cumulative bytes exceed `max_cache_bytes`
 /// and sweeps orphaned `.tmp/` staging files older than [`ORPHAN_STAGING_MAX_AGE`], returning the
-/// remaining cumulative byte total on disk.
+/// remaining cumulative byte total on disk. Refuses symlinked `cache_root` or partition dirs.
 fn evict_lru_if_over_quota(
     cache_root: &Path,
     max_cache_bytes: u64,
     protect_path: &Path,
     log_queue: Option<&DeferredLogQueue>,
 ) -> u64 {
-    sweep_stale_staging_files(cache_root, ORPHAN_STAGING_MAX_AGE);
+    if ensure_dir_not_symlinked(cache_root, "thumbnail cache root must not be a symlink").is_err() {
+        return 0;
+    }
+    let Ok(root_meta) = fs::symlink_metadata(cache_root) else {
+        return 0;
+    };
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return 0;
+    }
+    let Ok(canonical_root) = fs::canonicalize(cache_root) else {
+        return 0;
+    };
+
+    if let Some((staging_dir, _)) =
+        verify_contained_child_dir(cache_root, &canonical_root, STAGING_SUBDIRECTORY)
+    {
+        sweep_stale_staging_files_in(&staging_dir, ORPHAN_STAGING_MAX_AGE);
+    }
 
     let mut entries = Vec::new();
-    collect_png_files(&cache_root.join(VAULT_PARTITION_SUBDIRECTORY), &mut entries);
-    collect_png_files(
-        &cache_root.join(SYSTEM_PARTITION_SUBDIRECTORY),
-        &mut entries,
-    );
+    if let Some((vaults_dir, _)) =
+        verify_contained_child_dir(cache_root, &canonical_root, VAULT_PARTITION_SUBDIRECTORY)
+    {
+        collect_png_files(&vaults_dir, &mut entries);
+    }
+    if let Some((system_dir, _)) =
+        verify_contained_child_dir(cache_root, &canonical_root, SYSTEM_PARTITION_SUBDIRECTORY)
+    {
+        collect_png_files(&system_dir, &mut entries);
+    }
     let mut total_bytes: u64 = entries
         .iter()
         .fold(0_u64, |acc, item| acc.saturating_add(item.size_bytes));
@@ -888,6 +955,15 @@ fn evict_lru_if_over_quota(
             break;
         }
         if entry.path == protect_path {
+            continue;
+        }
+        if !verify_safe_cache_ancestors(cache_root, &entry.path) {
+            continue;
+        }
+        let Ok(file_meta) = fs::symlink_metadata(&entry.path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&file_meta) || !file_meta.file_type().is_file() {
             continue;
         }
         if fs::remove_file(&entry.path).is_ok() {
@@ -998,14 +1074,13 @@ fn remove_regular_cache_file_and_log(
     }
 }
 
-/// Removes orphaned regular non-symlink files inside `<cache_root>/.tmp/` older than `max_age`.
-fn sweep_stale_staging_files(cache_root: &Path, max_age: Duration) {
-    let staging_dir = cache_root.join(STAGING_SUBDIRECTORY);
-    if !staging_dir.exists() || path_is_symlink(&staging_dir) {
+/// Removes orphaned regular non-symlink files inside a verified staging directory older than `max_age`.
+fn sweep_stale_staging_files_in(staging_dir: &Path, max_age: Duration) {
+    if !staging_dir.exists() || path_is_symlink(staging_dir) {
         return;
     }
     let now = SystemTime::now();
-    let Ok(entries) = fs::read_dir(&staging_dir) else {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1041,9 +1116,36 @@ fn touch_cache_hit_if_stale(file: &File, _path: &Path, metadata: &fs::Metadata) 
     }
 }
 
-/// Best-effort mtime refresh on Windows disk cache hits when the file's mtime is older than
-/// [`CACHE_HIT_LRU_TOUCH_THRESHOLD`] so LRU eviction preserves frequently accessed thumbnails.
-#[cfg(not(unix))]
+/// Best-effort mtime refresh on Windows disk cache hits using `FILE_FLAG_OPEN_REPARSE_POINT`
+/// and `FILE_WRITE_ATTRIBUTES` after handle verification so reparse points are never followed.
+#[cfg(windows)]
+fn touch_cache_hit_if_stale(_file: &File, path: &Path, metadata: &fs::Metadata) {
+    let is_stale = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > CACHE_HIT_LRU_TOUCH_THRESHOLD);
+    if !is_stale {
+        return;
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .access_mode(WINDOWS_FILE_WRITE_ATTRIBUTES)
+        .custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    let Ok(handle) = options.open(path) else {
+        return;
+    };
+    let Ok(handle_meta) = handle.metadata() else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&handle_meta) || !handle_meta.file_type().is_file() {
+        return;
+    }
+    let _ = handle.set_modified(SystemTime::now());
+}
+
+/// Best-effort mtime refresh fallback on non-Unix, non-Windows platforms.
+#[cfg(not(any(unix, windows)))]
 fn touch_cache_hit_if_stale(_file: &File, path: &Path, metadata: &fs::Metadata) {
     let is_stale = metadata
         .modified()
@@ -1176,6 +1278,26 @@ fn relative_normal_components_match(
             _ => return false,
         }
     }
+}
+
+/// Verifies that `parent/segment` exists as a real non-symlink directory canonically contained
+/// as an exact single child segment inside `canonical_parent`.
+fn verify_contained_child_dir(
+    parent: &Path,
+    canonical_parent: &Path,
+    segment: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let child = parent.join(segment);
+    let meta = fs::symlink_metadata(&child).ok()?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+        return None;
+    }
+    let canonical_child = fs::canonicalize(&child).ok()?;
+    let relative = strip_path_prefix_with_case(&canonical_child, canonical_parent, cfg!(windows))?;
+    if !relative_normal_components_match(&relative, Path::new(segment), cfg!(windows)) {
+        return None;
+    }
+    Some((child, canonical_child))
 }
 
 /// Verifies `cache_root` and every directory ancestor of `target_path` are real non-symlink
@@ -1431,8 +1553,8 @@ mod tests {
         let vault_domain = ThumbnailDomain::Vault {
             vault_id: "linked-vault".to_owned(),
         };
-        let vault_parent = cache_root.join("vault");
-        fs::create_dir_all(&vault_parent).expect("create vault partition");
+        let vault_parent = cache_root.join("vaults");
+        fs::create_dir_all(&vault_parent).expect("create vaults partition");
         symlink(&outside, vault_parent.join("linked-vault")).expect("symlink vault dir");
         fs::create_dir_all(outside.join("sm")).expect("create outside sm");
         let escaped_key = "f".repeat(64);
@@ -1513,7 +1635,7 @@ mod tests {
 
         let cache_root = unique_cache_dir("cross-partition-ancestor");
         let system_sm = cache_root.join("system").join("sm");
-        let vault_parent = cache_root.join("vault").join("4vAuLt0001");
+        let vault_parent = cache_root.join("vaults").join("4vAuLt0001");
         fs::create_dir_all(&system_sm).expect("create system sm dir");
         fs::create_dir_all(&vault_parent).expect("create vault partition dir");
 
@@ -1527,13 +1649,61 @@ mod tests {
         assert!(
             !relative_normal_components_match(
                 Path::new("system/sm"),
-                Path::new("vault/4vAuLt0001/sm"),
+                Path::new("vaults/4vAuLt0001/sm"),
                 false,
             ),
             "mismatched canonical relative path must fail exact component parity"
         );
 
         let _ = fs::remove_dir_all(cache_root.as_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_vault_cache_and_evict_reject_symlinked_root_and_vaults_dir_without_external_deletion()
+    {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_cache_dir("symlink-root-and-vaults");
+        let victim = base.join("victim");
+        let victim_vault_sm = victim.join("vaults").join("4vAuLt0001").join("sm");
+        fs::create_dir_all(&victim_vault_sm).expect("create victim vault sm");
+        let victim_png = victim_vault_sm.join(format!("{}.png", "a".repeat(64)));
+        let png = valid_png_bytes();
+        fs::write(&victim_png, &png).expect("write victim png");
+
+        let tracker = CacheQuotaTracker::new();
+
+        // 1. Symlinked cache_root must never delete or evict files inside victim.
+        let linked_root = base.join("linked-cache-root");
+        symlink(&victim, &linked_root).expect("symlink cache_root");
+        let clear_root_report = clear_vault_cache(&linked_root, "4vAuLt0001", &tracker);
+        assert_eq!(clear_root_report.removed_entries, 0);
+        assert_eq!(
+            evict_lru_if_over_quota(&linked_root, 1, Path::new("none"), None),
+            0
+        );
+        assert!(
+            victim_png.is_file(),
+            "symlinked cache_root must never delete external thumbnail files"
+        );
+
+        // 2. Real cache_root with symlinked `vaults/` must never delete or evict files inside victim.
+        let real_root = base.join("real-cache-root");
+        fs::create_dir_all(&real_root).expect("create real cache root");
+        symlink(victim.join("vaults"), real_root.join("vaults")).expect("symlink vaults dir");
+        let clear_vaults_report = clear_vault_cache(&real_root, "4vAuLt0001", &tracker);
+        assert_eq!(clear_vaults_report.removed_entries, 0);
+        assert_eq!(
+            evict_lru_if_over_quota(&real_root, 1, Path::new("none"), None),
+            0
+        );
+        assert!(
+            victim_png.is_file(),
+            "symlinked cache_root/vaults must never delete external thumbnail files"
+        );
+
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

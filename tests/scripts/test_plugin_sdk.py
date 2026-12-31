@@ -387,6 +387,77 @@ class PluginDevSdkTests(unittest.TestCase):
         self.assertIn("Kept public notify method", stripped)
         self.assertIn("notify", stripped)
 
+    def test_hygiene_checker_catches_url_in_string_sink_bypass_and_uppercase_forbidden_files(
+        self,
+    ) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "stratomicon_check_plugin_hygiene_unit", HYGIENE_SCRIPT
+        )
+        assert spec is not None and spec.loader is not None
+        hygiene_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hygiene_mod)
+
+        with tempfile.TemporaryDirectory(prefix="stratomicon-hygiene-bypass-") as tmp_dir:
+            plugin_dir = pathlib.Path(tmp_dir)
+            (plugin_dir / "ui").mkdir(parents=True)
+            (plugin_dir / "tests").mkdir(parents=True)
+            (plugin_dir / "plugin.nom").write_text(
+                "NOM 1.0.0\n\nplugin 8hYgTeSt01 2026-12-31T00:00:00Z {\n"
+                "    plugin_spec 0.5.0\n"
+                "    id hygiene-test\n"
+                '    name "Hygiene test"\n'
+                "    version 0.1.0\n"
+                "    origin external\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (plugin_dir / "ui" / "url_bypass.js").write_text(
+                'const url = "https://example.com"; el.innerHTML = "<b>xss</b>";\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (plugin_dir / "ui" / "block_str_bypass.js").write_text(
+                'const open = "/*"; el.outerHTML = "<b>xss</b>"; const close = "*/";\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (plugin_dir / "ui" / "regex_bypass.js").write_text(
+                "const pattern = /https:\\/\\//g; eval('1+1');\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (plugin_dir / "ui" / "clean_comments.js").write_text(
+                "// safe comment: el.innerHTML = 'ok';\n"
+                "/* safe block: eval('ok'); */\n"
+                "const ratio = a / b; // division followed by el.innerHTML = 'ok'\n"
+                "export const value = ratio;\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (plugin_dir / "tests" / "url_assert_bypass.test.mjs").write_text(
+                'const endpoint = "https://example.com"; assert.equal(doc.querySelector("#a"), null);\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (plugin_dir / "SETTINGS.NOM").write_text("NOM 1.0.0\n", encoding="utf-8", newline="\n")
+            (plugin_dir / "Config.NOM").write_text("NOM 1.0.0\n", encoding="utf-8", newline="\n")
+            (plugin_dir / "Archive.NOMP").write_bytes(b"PK")
+
+            errors = hygiene_mod.check_plugin_directory(plugin_dir)
+            joined = "\n".join(errors)
+            self.assertIn("ui/url_bypass.js: forbidden HTML sink", joined)
+            self.assertIn("ui/block_str_bypass.js: forbidden HTML sink", joined)
+            self.assertIn("ui/regex_bypass.js: forbidden dynamic eval()", joined)
+            self.assertNotIn("ui/clean_comments.js", joined)
+            self.assertIn(
+                "tests/url_assert_bypass.test.mjs: unsafe node:assert/strict equality check on DOM node",
+                joined,
+            )
+            self.assertIn("SETTINGS.NOM: local SETTINGS.NOM outside rulesets/", joined)
+            self.assertIn("Config.NOM: local Config.NOM outside rulesets/", joined)
+            self.assertIn("Archive.NOMP: packaged .nomp artifact", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,9 @@ use crate::runtime::{RelativeVaultPath, MAX_RELATIVE_PATH_BYTES};
 use crate::sync::conflict::{ConflictKind, SyncConflictReport, SYNC_CONFLICT_ID_PREFIX};
 use crate::sync::handler::DeletionResolution;
 use crate::sync::nom_reconcile::{reconcile_nom_files, NomReconcileError, NomReconcileOutcome};
-use crate::sync::remote::{validate_remote_path, MAX_REMOTE_PATH_BYTES};
+use crate::sync::remote::{
+    is_allowed_shared_settings_remote_path, validate_remote_path, MAX_REMOTE_PATH_BYTES,
+};
 
 /// Maximum UTF-8 byte length returned inline per conflict side in [`SyncConflictDetail`].
 pub const MAX_CONFLICT_DETAIL_TEXT_BYTES: usize = 512 * 1024;
@@ -263,19 +265,20 @@ pub fn allowed_strategies_for_conflict(
         strategies.push(SyncConflictResolutionStrategy::ApplyManualMerge);
     }
 
-    let can_keep_both = match report.kind {
-        ConflictKind::CorruptRemoteFile => false,
-        ConflictKind::BinaryConflict
-        | ConflictKind::BlockContentConflict
-        | ConflictKind::DeletionConflict
-        | ConflictKind::DuplicateEntityId
-        | ConflictKind::EntityMismatch
-        | ConflictKind::ExpiredTombstone
-        | ConflictKind::FileEditDeleteConflict
-        | ConflictKind::PathConflict
-        | ConflictKind::PluginConflict
-        | ConflictKind::SyncGenerationRollback => current_local_exists && has_remote_bytes,
-    };
+    let can_keep_both = !is_allowed_shared_settings_remote_path(&report.relative_path)
+        && match report.kind {
+            ConflictKind::CorruptRemoteFile => false,
+            ConflictKind::BinaryConflict
+            | ConflictKind::BlockContentConflict
+            | ConflictKind::DeletionConflict
+            | ConflictKind::DuplicateEntityId
+            | ConflictKind::EntityMismatch
+            | ConflictKind::ExpiredTombstone
+            | ConflictKind::FileEditDeleteConflict
+            | ConflictKind::PathConflict
+            | ConflictKind::PluginConflict
+            | ConflictKind::SyncGenerationRollback => current_local_exists && has_remote_bytes,
+        };
     if can_keep_both {
         strategies.push(SyncConflictResolutionStrategy::KeepBoth);
     }
@@ -1485,6 +1488,39 @@ mod tests {
                 with_both.contains(&SyncConflictResolutionStrategy::KeepBoth),
                 "KeepBoth must be allowed for {kind:?} when both local and remote exist: {with_both:?}"
             );
+        }
+    }
+
+    #[test]
+    fn allowed_strategies_for_conflict_omits_keep_both_for_shared_settings_paths() {
+        for shared_path in [
+            ".stratomicon/settings.nom",
+            ".stratomicon/settings/plugins/app-docs.nom",
+        ] {
+            let report = SyncConflictReport::build(SyncConflictBuilder {
+                base_bytes: None,
+                block_ids: Vec::new(),
+                conflict_copy_path: None,
+                detected_at: utc("2026-06-01T10:00:00Z"),
+                detail: "Shared settings conflict.",
+                entity_id: Some("VaultCfg01".to_owned()),
+                handler_id: "sync-engine",
+                kind: ConflictKind::SyncGenerationRollback,
+                local_bytes: Some(b"local"),
+                local_path: None,
+                relative_path: shared_path,
+                remote_bytes: Some(b"remote"),
+                remote_etag: Some("etag-1".to_owned()),
+                remote_path: None,
+            });
+            let allowed = allowed_strategies_for_conflict(&report, true, true, false);
+            assert!(
+                !allowed.contains(&SyncConflictResolutionStrategy::KeepBoth),
+                "KeepBoth must be omitted for shared settings path `{shared_path}`: {allowed:?}"
+            );
+            assert!(allowed.contains(&SyncConflictResolutionStrategy::KeepLocal));
+            assert!(allowed.contains(&SyncConflictResolutionStrategy::KeepRemote));
+            assert!(allowed.contains(&SyncConflictResolutionStrategy::ApplyManualMerge));
         }
     }
 }

@@ -1,6 +1,6 @@
 # Stratomicon Server HTTP API and MCP Specification
 
-**Version:** 0.19.0
+**Version:** 0.20.0
 **Status:** Active (HTTP/SSE REST API and stateless MCP `2026-07-28`)
 
 Defines `stratomicon-server`, Stratomicon's local-first `axum` HTTP/SSE REST API and stateless Model Context Protocol (MCP) `2026-07-28` JSON-RPC 2.0 server wrapping `CoreApi` via `CoreBridge`.
@@ -228,7 +228,7 @@ Complete per-tool matrix lives in [`docs/contracts/api-overview.md`](../contract
 | :--- | :--- |
 | Loopback bind | `127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>` (`1..=65535`, default `127.0.0.1:3847`). Rejects non-loopback and port `0` across CLI, env, config, and embedded mode. |
 | `Host` / `Origin` DNS rebinding | At most one loopback `Host` (`421` `forbidden_host`) and loopback `http(s)://` `Origin` (`403` `forbidden_origin`). |
-| CORS & HTTP limits | Preflight methods `GET, POST, OPTIONS`; headers `Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name`; expose `ETag, Accept-Ranges, Content-Range, Content-Length`. Body cap `4 MiB` (`413` `payload_too_large`), `30s` body read timeout (`408` `request_timeout`), unmatched routes `404` (`not_found`), wrapped `{ "request": ... }` payloads fail closed (`400` `invalid_json_payload`) on unknown sibling keys. |
+| CORS & HTTP limits | Preflight methods `GET, POST, OPTIONS`; headers `Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name`; expose `ETag, Accept-Ranges, Content-Range, Content-Length`. Body cap `4 MiB` (`413` `payload_too_large`; bounded exceptions: `BoundedCacheJson` `~10.73 MiB` on `/api/plugins/cache/put` and `BoundedBinaryJson` `~42.73 MiB` on binary file uploads), `30s` body read timeout (`408` `request_timeout`), unmatched routes `404` (`not_found`), wrapped `{ "request": ... }` payloads fail closed (`400` `invalid_json_payload`) on unknown sibling keys. |
 | Optional Bearer auth | Single `Authorization: Bearer <token>` (`--auth-token` / `STRATOMICON_API_TOKEN`, `<= 512` B), constant-time verified, redacted from `Debug`/logs; failures return `401` + `WWW-Authenticate: Bearer`. |
 | Privileged MCP exclusions | Excludes plugin enablement/external/WASM/host-permission mutations, all `system_fs:*`/`system_devices:*`/`os:launch` and `plugin_*_secret*` ops, all `/api/cache/*` & `/api/plugins/cache/*` cache ops, visual thumbnails/cache clear, all Settings Store writes/resets, file-handling overrides, `purge_*_history`, `resolve_sync_conflict`, WebDAV config/test/trigger, `reveal_file_in_explorer`, lock telemetry, all `workspace_state` routes, `batch_update_vault_file_tags`, and plugin-attributed file/folder/sync routes. |
 | Path containment & `stratomicon-plugin://` | Rejects traversal, dot-segments, `\`, `:`, bad percent-encoding, C0/C1/BiDi, and NUL. Tauri `stratomicon-plugin://` handles `OPTIONS` (`204`), strips wildcard CORS, and allows only the 3 Tauri WebView origins and 3 plugin-protocol self-origins with `Vary: Origin`. |

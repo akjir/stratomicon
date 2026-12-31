@@ -1187,9 +1187,9 @@ impl AppState {
         self.vault_watcher.notify_window_focused();
     }
 
-    /// Tears down the embedded server, active `system_fs` jobs and directory watches, capability
-    /// grants, live vault watcher, dev plugin watcher, core event subscriptions, event bridge
-    /// thread, and thumbnail workers cleanly on process exit.
+    /// Tears down the embedded server, ephemeral temp cache session directory, active `system_fs`
+    /// jobs and directory watches, capability grants, live vault watcher, dev plugin watcher, core
+    /// event subscriptions, event bridge thread, and thumbnail workers cleanly on process exit.
     pub fn shutdown_for_exit(&self) {
         let server_was_running = self
             .server
@@ -1207,6 +1207,7 @@ impl AppState {
         if let Ok(mut server) = self.server.lock() {
             let _ = server.stop();
         }
+        self.bridge.cleanup_temp_cache_session();
         #[cfg(target_os = "linux")]
         if let Some(mut media_server) = self
             .linux_media_stream

@@ -124,6 +124,9 @@ export function createManagedImageLoader(options) {
     };
 
     const setImageSrc = (nextSrc) => {
+        if (imageElement.crossOrigin !== "anonymous") {
+            imageElement.crossOrigin = "anonymous";
+        }
         expectedSrc = nextSrc;
         imageElement.src = nextSrc;
     };

@@ -17,7 +17,7 @@ use stratomicon_protocol::{
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedBinaryJson, BoundedJson, BoundedOptionalJson};
+use super::middleware::{self, BoundedCacheJson, BoundedJson, BoundedOptionalJson};
 
 /// Builds the sub-router for host and plugin-scoped Cache API HTTP endpoints.
 pub(super) fn router() -> Router<ServerState> {
@@ -40,7 +40,7 @@ async fn handle_clear_cache(
     State(state): State<ServerState>,
     BoundedOptionalJson(body): BoundedOptionalJson<CacheClearRequestDto>,
 ) -> Result<Response, ServerError> {
-    let report = run_blocking(move || Ok(state.core().clear_cache(&body)?)).await?;
+    let report = run_blocking(move || state.clear_cache(&body)).await?;
     middleware::log_debug("transport", "Handled POST /api/cache/clear.");
     Ok(Json(report).into_response())
 }
@@ -92,10 +92,10 @@ async fn handle_plugin_cache_list(
     Ok(Json(listing).into_response())
 }
 
-/// Handles `POST /api/plugins/cache/put` (bounded binary JSON to support Core payloads up to 8 MiB).
+/// Handles `POST /api/plugins/cache/put` (bounded cache JSON supporting Core payloads up to 8 MiB).
 async fn handle_plugin_cache_put(
     State(state): State<ServerState>,
-    BoundedBinaryJson(body): BoundedBinaryJson<PluginCachePutRequestDto>,
+    BoundedCacheJson(body): BoundedCacheJson<PluginCachePutRequestDto>,
 ) -> Result<Response, ServerError> {
     let meta = run_blocking(move || Ok(state.core().plugin_cache_put(&body)?)).await?;
     middleware::log_debug("transport", "Handled POST /api/plugins/cache/put.");

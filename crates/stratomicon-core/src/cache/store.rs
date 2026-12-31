@@ -9,23 +9,32 @@
 //! multi-megabyte payloads, and partial/corrupt files fail closed as clean cache misses.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::sha256_hex;
+use stratomicon_plugin::PluginError;
 
 use crate::error::CoreError;
 use crate::fs_util::{
     ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
-    open_regular_file_nofollow, strip_path_prefix_with_case, write_bytes_atomically,
+    open_regular_file_nofollow, segments_eq_case_insensitive, strip_path_prefix_with_case,
+    write_bytes_atomically_no_sync,
 };
 use crate::logging::{DeferredLogQueue, LogLevel, LogSubsystem};
-use crate::storage::layout::{ensure_private_temp_directory, is_valid_plugin_scope_id};
+use crate::storage::layout::{
+    ensure_private_temp_directory, is_valid_plugin_scope_id, purge_vault_under_roots,
+};
 
 use super::types::{
     validate_cache_content_type, validate_cache_key, validate_cache_prefix,
@@ -33,20 +42,23 @@ use super::types::{
     CacheEntryMeta, CacheListResult, CacheNamespace, CacheScope, CacheStats,
     PluginCachePartitionStats, PluginCacheStats, DEFAULT_CACHE_CONTENT_TYPE,
     MAX_CACHE_CONTENT_TYPE_BYTES, MAX_CACHE_ENTRIES_PER_NAMESPACE, MAX_CACHE_KEY_BYTES,
-    MAX_VAULT_CACHE_TOTAL_BYTES,
+    MAX_VAULT_CACHE_TOTAL_BYTES, MAX_VAULT_TEMP_CACHE_TOTAL_BYTES,
 };
 
 /// File extension used for self-describing atomic cache envelopes.
 const CACHE_ENTRY_EXTENSION: &str = ".entry";
 
-/// Binary magic + format version (`SCAC\x01`) starting every `.entry` cache file.
-const CACHE_ENVELOPE_MAGIC: [u8; 5] = *b"SCAC\x01";
-
 /// Fixed binary header framing size excluding variable `key`, `content_type`, and `payload` bytes.
 /// Layout: `magic(5) + key_len(2) + content_type_len(2) + updated_at_ms(8) + payload_len(4) = 21`.
 const CACHE_ENVELOPE_FIXED_HEADER_BYTES: usize = 21;
 
-/// Maximum serialized header bytes read when scanning entry metadata for `list()`.
+/// Binary magic + format version (`SCAC\x01`) starting every `.entry` cache file.
+const CACHE_ENVELOPE_MAGIC: [u8; 5] = *b"SCAC\x01";
+
+/// Minimum elapsed age before a cache hit refreshes `mtime` for true LRU retention.
+const CACHE_HIT_LRU_TOUCH_THRESHOLD: Duration = Duration::from_secs(60);
+
+/// Maximum serialized header bytes read when scanning entry metadata for `list()` or `get()`.
 const MAX_CACHE_HEADER_BYTES: usize =
     CACHE_ENVELOPE_FIXED_HEADER_BYTES + MAX_CACHE_KEY_BYTES + MAX_CACHE_CONTENT_TYPE_BYTES;
 
@@ -55,6 +67,24 @@ const MAX_STALE_SESSION_SCAN_ENTRIES: usize = 256;
 
 /// Maximum directory entries inspected when enumerating vaults or plugin partitions for telemetry.
 const MAX_TELEMETRY_SCAN_DIRS: usize = 256;
+
+/// Maximum `(vault, scope, namespace)` quota estimates retained in memory before reset.
+const MAX_TRACKED_NAMESPACES: usize = 256;
+
+/// Maximum `(vault, scope)` vault-level quota estimates retained in memory before reset.
+const MAX_TRACKED_VAULTS: usize = 64;
+
+/// Percentage of quota (`85%`) above which `put()` forces exact disk LRU reconciliation.
+const QUOTA_EVICT_TRIGGER_PERCENT: u64 = 85;
+
+/// Number of below-quota writes between periodic exact disk reconciliation walks.
+const QUOTA_RECONCILE_CADENCE: u64 = 64;
+
+/// Heartbeat filename maintained inside `LOCAL_TEMP/<session_id>/` for non-Linux liveness checks.
+const SESSION_HEARTBEAT_FILE_NAME: &str = ".session-alive";
+
+/// Minimum interval (`60s`) between `.session-alive` heartbeat refreshes.
+const SESSION_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 
 /// Fallback age threshold (`24h`) for purging unrecognized stale temp sessions on platforms without `/proc`.
 const STALE_SESSION_MAX_AGE: Duration = Duration::from_hours(24);
@@ -65,13 +95,29 @@ const TEMP_SESSION_DIR_PREFIX: &str = "session-";
 /// Partition directory holding per-vault cache trees (`vaults/<vault_key>/`).
 const VAULTS_PARTITION_SUBDIRECTORY: &str = "vaults";
 
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Windows `FILE_WRITE_ATTRIBUTES` access mask permitting `set_modified` without data write access.
+#[cfg(windows)]
+const WINDOWS_FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+
 /// Monotonic sequence distinguishing multiple [`CacheRuntime`] instances within one OS process.
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Snapshot of configured `LOCAL_CACHE` and `LOCAL_TEMP` root paths.
-struct CacheRoots {
-    cache_root: Option<PathBuf>,
-    temp_root: Option<PathBuf>,
+/// Snapshot of vault epoch and plugin generation verified under [`CacheRuntime`]'s I/O lock to
+/// block stale or revoked off-lock plugin cache operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CacheAccessGuard {
+    /// Optional explicit vault lifecycle epoch requested by the caller.
+    pub expected_vault_epoch: Option<u64>,
+    /// Plugin identifier owning the guarded cache operation.
+    pub plugin_id: String,
+    /// Plugin registry generation captured when access was prepared.
+    pub prepared_plugin_generation: u64,
+    /// Active vault lifecycle epoch captured when access was prepared.
+    pub prepared_vault_epoch: u64,
 }
 
 /// Parameters governing one atomic, quota-checked cache write on [`CacheRuntime::put`].
@@ -96,21 +142,22 @@ pub struct CacheWriteParams<'a> {
     pub vault_key: &'a str,
 }
 
-/// Candidate `.entry` file inspected during LRU quota eviction.
-struct EvictionCandidate {
-    modified: SystemTime,
-    path: PathBuf,
-    size_bytes: u64,
-}
-
 /// Pre-validated context prepared under a short `CoreApi` lock so `CoreBridge` executes plugin
-/// cache disk I/O strictly off the writer mutex.
+/// cache disk I/O strictly off the writer mutex while re-checking epoch and plugin generation.
 #[derive(Clone)]
 pub struct PreparedPluginCacheAccess {
+    /// Optional explicit vault lifecycle epoch requested by the caller.
+    pub expected_vault_epoch: Option<u64>,
     /// Maximum single entry payload bytes permitted for this plugin (`Core` vs `External`).
     pub max_entry_bytes: usize,
     /// Validated plugin namespace (`plugins/<plugin_id>`).
     pub namespace: CacheNamespace,
+    /// Plugin identifier owning this access handle.
+    pub plugin_id: String,
+    /// Plugin registry generation captured when access was prepared.
+    pub prepared_plugin_generation: u64,
+    /// Active vault lifecycle epoch captured when access was prepared.
+    pub prepared_vault_epoch: u64,
     /// Per-scope namespace byte quota (`Core` vs `External`).
     pub quota_bytes: u64,
     /// Thread-safe cache runtime handle.
@@ -121,12 +168,32 @@ pub struct PreparedPluginCacheAccess {
     pub vault_key: String,
 }
 
+impl PreparedPluginCacheAccess {
+    /// Builds a [`CacheAccessGuard`] snapshot for off-lock epoch and plugin verification.
+    #[must_use]
+    pub fn access_guard(&self) -> CacheAccessGuard {
+        CacheAccessGuard {
+            expected_vault_epoch: self.expected_vault_epoch,
+            plugin_id: self.plugin_id.clone(),
+            prepared_plugin_generation: self.prepared_plugin_generation,
+            prepared_vault_epoch: self.prepared_vault_epoch,
+        }
+    }
+}
+
 /// Thread-safe, off-lock cache storage engine shared between [`crate::CoreApi`] and `CoreBridge`.
 pub struct CacheRuntime {
-    io_lock: Mutex<()>,
+    io_state: Mutex<CacheIoState>,
+    last_temp_heartbeat_secs: AtomicU64,
+    live_plugin_generation: Arc<AtomicU64>,
+    live_vault_epoch: Arc<AtomicU64>,
     log_queue: Option<DeferredLogQueue>,
+    #[cfg(test)]
+    namespace_reconcile_walks: AtomicU64,
     roots: RwLock<CacheRoots>,
     session_id: String,
+    #[cfg(test)]
+    vault_reconcile_walks: AtomicU64,
 }
 
 impl CacheRuntime {
@@ -140,6 +207,26 @@ impl CacheRuntime {
     #[must_use]
     pub(crate) fn with_log_queue(log_queue: DeferredLogQueue) -> Self {
         Self::create(Some(log_queue))
+    }
+
+    /// Advances the live plugin generation counter under `io_state` so in-flight off-lock plugin
+    /// cache calls serialize cleanly against plugin disable, uninstall, or policy changes.
+    pub(crate) fn bump_plugin_generation(&self) {
+        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live_plugin_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Idempotently removes this runtime's active `LOCAL_TEMP/<session_id>` directory under
+    /// `io_state` and clears tracked temp quota estimates.
+    pub fn cleanup_temp_session(&self) {
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, temp_root) = self.snapshot_roots();
+        if let Some(root) = temp_root {
+            let session_dir = root.join(&self.session_id);
+            remove_contained_subdir_best_effort(&root, &session_dir);
+        }
+        self.last_temp_heartbeat_secs.store(0, Ordering::Release);
+        state.clear_scope(CacheScope::Temp, None);
     }
 
     /// Clears cache entries across the requested scope (`persistent`, `temp`, or `all`), optionally
@@ -156,7 +243,7 @@ impl CacheRuntime {
         if let Some(vault_key) = vault_key_filter {
             validate_vault_partition_key(vault_key)?;
         }
-        let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
         let (cache_root, temp_root) = self.snapshot_roots();
         let mut removed_entries: usize = 0;
         let mut removed_bytes: u64 = 0;
@@ -167,6 +254,7 @@ impl CacheRuntime {
                 removed_entries = removed_entries.saturating_add(entries);
                 removed_bytes = removed_bytes.saturating_add(bytes);
             }
+            state.clear_scope(CacheScope::Persistent, vault_key_filter);
         }
         if matches!(scope, CacheClearScope::Temp | CacheClearScope::All) {
             if let Some(temp_base) = temp_root.as_deref() {
@@ -179,6 +267,7 @@ impl CacheRuntime {
                 removed_entries = removed_entries.saturating_add(entries);
                 removed_bytes = removed_bytes.saturating_add(bytes);
             }
+            state.clear_scope(CacheScope::Temp, vault_key_filter);
         }
 
         Ok(CacheClearReport {
@@ -186,6 +275,22 @@ impl CacheRuntime {
             removed_entries,
             scope,
         })
+    }
+
+    /// Clears all `.entry` files inside one isolated `(vault_key, namespace)` across `scope`
+    /// after verifying `guard` under `io_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Plugin`] (`PluginDisabled`), or I/O error.
+    pub fn clear_checked(
+        &self,
+        vault_key: &str,
+        scope: CacheClearScope,
+        namespace: &CacheNamespace,
+        guard: &CacheAccessGuard,
+    ) -> Result<CacheClearReport, CoreError> {
+        self.clear_namespace_impl(vault_key, scope, namespace, Some(guard))
     }
 
     /// Clears all `.entry` files inside one isolated `(vault_key, namespace)` across `scope`.
@@ -199,35 +304,13 @@ impl CacheRuntime {
         scope: CacheClearScope,
         namespace: &CacheNamespace,
     ) -> Result<CacheClearReport, CoreError> {
-        validate_vault_partition_key(vault_key)?;
-        let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut removed_entries: usize = 0;
-        let mut removed_bytes: u64 = 0;
+        self.clear_namespace_impl(vault_key, scope, namespace, None)
+    }
 
-        if matches!(scope, CacheClearScope::Persistent | CacheClearScope::All) {
-            if let Some(dir) =
-                self.resolve_existing_namespace_dir(vault_key, CacheScope::Persistent, namespace)?
-            {
-                let (entries, bytes) = remove_entry_files_in_dir(&dir)?;
-                removed_entries = removed_entries.saturating_add(entries);
-                removed_bytes = removed_bytes.saturating_add(bytes);
-            }
-        }
-        if matches!(scope, CacheClearScope::Temp | CacheClearScope::All) {
-            if let Some(dir) =
-                self.resolve_existing_namespace_dir(vault_key, CacheScope::Temp, namespace)?
-            {
-                let (entries, bytes) = remove_entry_files_in_dir(&dir)?;
-                removed_entries = removed_entries.saturating_add(entries);
-                removed_bytes = removed_bytes.saturating_add(bytes);
-            }
-        }
-
-        Ok(CacheClearReport {
-            removed_bytes,
-            removed_entries,
-            scope,
-        })
+    /// Returns the current live plugin generation counter observed by this cache runtime.
+    #[must_use]
+    pub(crate) fn current_plugin_generation(&self) -> u64 {
+        self.live_plugin_generation.load(Ordering::Acquire)
     }
 
     /// Deletes one validated cache key from `(vault_key, scope, namespace)`.
@@ -242,27 +325,45 @@ impl CacheRuntime {
         namespace: &CacheNamespace,
         key: &str,
     ) -> Result<CacheDeleteReport, CoreError> {
-        validate_vault_partition_key(vault_key)?;
-        validate_cache_key(key)?;
-        let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(namespace_dir) =
-            self.resolve_existing_namespace_dir(vault_key, scope, namespace)?
-        else {
-            return Ok(CacheDeleteReport {
-                deleted: false,
-                key: key.to_owned(),
-            });
-        };
-        let entry_path = namespace_dir.join(entry_file_name_for_key(key));
-        let deleted = delete_regular_entry_file(&entry_path)?;
-        Ok(CacheDeleteReport {
-            deleted,
-            key: key.to_owned(),
-        })
+        self.delete_impl(
+            CacheTarget {
+                namespace,
+                scope,
+                vault_key,
+            },
+            key,
+            None,
+        )
     }
 
-    /// Reads one validated cache entry from `(vault_key, scope, namespace)`, verifying key match
-    /// and payload length and removing corrupt `.entry` files as clean cache misses.
+    /// Deletes one validated cache key from `(vault_key, scope, namespace)` after verifying
+    /// `guard` under `io_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Plugin`] (`PluginDisabled`), or I/O error.
+    pub fn delete_checked(
+        &self,
+        vault_key: &str,
+        scope: CacheScope,
+        namespace: &CacheNamespace,
+        key: &str,
+        guard: &CacheAccessGuard,
+    ) -> Result<CacheDeleteReport, CoreError> {
+        self.delete_impl(
+            CacheTarget {
+                namespace,
+                scope,
+                vault_key,
+            },
+            key,
+            Some(guard),
+        )
+    }
+
+    /// Reads one validated cache entry from `(vault_key, scope, namespace)` using single-allocation
+    /// streaming header/payload decoding, refreshing `mtime` on stale hits and safely unlinking
+    /// confirmed corrupt files under `io_state`.
     ///
     /// # Errors
     ///
@@ -275,32 +376,74 @@ impl CacheRuntime {
         key: &str,
         max_entry_bytes: usize,
     ) -> Result<Option<CacheEntry>, CoreError> {
+        self.get_inner(
+            CacheTarget {
+                namespace,
+                scope,
+                vault_key,
+            },
+            key,
+            max_entry_bytes,
+            None,
+        )
+    }
+
+    /// Reads one validated cache entry after verifying `guard` under `io_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Plugin`] (`PluginDisabled`), or I/O error.
+    pub fn get_checked(
+        &self,
+        vault_key: &str,
+        scope: CacheScope,
+        namespace: &CacheNamespace,
+        key: &str,
+        max_entry_bytes: usize,
+        guard: &CacheAccessGuard,
+    ) -> Result<Option<CacheEntry>, CoreError> {
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.verify_access_guard(guard)?;
+        self.get_inner(
+            CacheTarget {
+                namespace,
+                scope,
+                vault_key,
+            },
+            key,
+            max_entry_bytes,
+            Some(&mut state),
+        )
+    }
+
+    /// Inspects the validated payload byte length of one cache entry by reading only its leading
+    /// header bytes without allocating the payload or deleting oversized entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on invalid key/vault key or symlinked ancestor directory.
+    pub fn inspect_entry_size(
+        &self,
+        vault_key: &str,
+        scope: CacheScope,
+        namespace: &CacheNamespace,
+        key: &str,
+    ) -> Result<Option<u64>, CoreError> {
         validate_vault_partition_key(vault_key)?;
         validate_cache_key(key)?;
-        let Some(namespace_dir) =
+        let Some((_, namespace_dir)) =
             self.resolve_existing_namespace_dir(vault_key, scope, namespace)?
         else {
             return Ok(None);
         };
-        let entry_path = namespace_dir.join(entry_file_name_for_key(key));
-        let max_file_bytes = max_envelope_bytes(max_entry_bytes);
-        let (mut file, _meta) = match open_regular_file_nofollow(&entry_path) {
-            Ok(opened) => opened,
-            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mut raw = Vec::new();
-        let read_limit = u64::try_from(max_file_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-        file.by_ref().take(read_limit).read_to_end(&mut raw)?;
-        if raw.len() > max_file_bytes {
-            let _ = delete_regular_entry_file(&entry_path);
-            return Ok(None);
+        let file_name = entry_file_name_for_key(key);
+        let entry_path = namespace_dir.join(&file_name);
+        match read_entry_header_only(&entry_path, &file_name) {
+            HeaderReadOutcome::Valid(meta) if meta.key == key => Ok(Some(meta.size_bytes)),
+            HeaderReadOutcome::Valid(_)
+            | HeaderReadOutcome::Corrupt(_)
+            | HeaderReadOutcome::IoOrSymlink => Ok(None),
         }
-        let Some(decoded) = decode_entry_full(&raw, key, max_entry_bytes) else {
-            let _ = delete_regular_entry_file(&entry_path);
-            return Ok(None);
-        };
-        Ok(Some(decoded))
     }
 
     /// Lists sorted metadata headers for entries in `(vault_key, scope, namespace)` matching
@@ -316,58 +459,41 @@ impl CacheRuntime {
         namespace: &CacheNamespace,
         prefix: Option<&str>,
     ) -> Result<CacheListResult, CoreError> {
-        validate_vault_partition_key(vault_key)?;
-        let normalized_prefix = prefix.unwrap_or("");
-        validate_cache_prefix(normalized_prefix)?;
-        let Some(namespace_dir) =
-            self.resolve_existing_namespace_dir(vault_key, scope, namespace)?
-        else {
-            return Ok(CacheListResult {
-                entries: Vec::new(),
-                total_bytes: 0,
-            });
-        };
+        self.list_inner(
+            CacheTarget {
+                namespace,
+                scope,
+                vault_key,
+            },
+            prefix,
+            None,
+        )
+    }
 
-        let mut entries: Vec<CacheEntryMeta> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let dir_iter = match fs::read_dir(&namespace_dir) {
-            Ok(iter) => iter,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(CacheListResult {
-                    entries: Vec::new(),
-                    total_bytes: 0,
-                });
-            }
-            Err(error) => return Err(CoreError::Io(error)),
-        };
-
-        for dir_entry in dir_iter.flatten().take(MAX_CACHE_ENTRIES_PER_NAMESPACE * 2) {
-            let file_name = dir_entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            if !name_str.ends_with(CACHE_ENTRY_EXTENSION) || name_str.starts_with('.') {
-                continue;
-            }
-            let path = dir_entry.path();
-            let Some(meta) = read_entry_header_only(&path) else {
-                let _ = delete_regular_entry_file(&path);
-                continue;
-            };
-            if !normalized_prefix.is_empty() && !meta.key.starts_with(normalized_prefix) {
-                continue;
-            }
-            total_bytes = total_bytes.saturating_add(meta.size_bytes);
-            entries.push(meta);
-            if entries.len() >= MAX_CACHE_ENTRIES_PER_NAMESPACE {
-                break;
-            }
-        }
-        entries.sort_by(|left, right| left.key.cmp(&right.key));
-        Ok(CacheListResult {
-            entries,
-            total_bytes,
-        })
+    /// Lists sorted metadata headers after verifying `guard` under `io_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Plugin`] (`PluginDisabled`), or I/O error.
+    pub fn list_checked(
+        &self,
+        vault_key: &str,
+        scope: CacheScope,
+        namespace: &CacheNamespace,
+        prefix: Option<&str>,
+        guard: &CacheAccessGuard,
+    ) -> Result<CacheListResult, CoreError> {
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.verify_access_guard(guard)?;
+        self.list_inner(
+            CacheTarget {
+                namespace,
+                scope,
+                vault_key,
+            },
+            prefix,
+            Some(&mut state),
+        )
     }
 
     /// Returns isolated persistent + temp usage statistics for one plugin in `vault_key`.
@@ -381,23 +507,35 @@ impl CacheRuntime {
         plugin_id: &str,
         quota_bytes: u64,
     ) -> Result<PluginCacheStats, CoreError> {
-        validate_vault_partition_key(vault_key)?;
-        let namespace = CacheNamespace::plugin(plugin_id)?;
-        let (persistent_entries, persistent_bytes) = self
-            .resolve_existing_namespace_dir(vault_key, CacheScope::Persistent, &namespace)?
-            .map_or((0, 0), |dir| measure_entry_dir(&dir));
-        let (temp_entries, temp_bytes) = self
-            .resolve_existing_namespace_dir(vault_key, CacheScope::Temp, &namespace)?
-            .map_or((0, 0), |dir| measure_entry_dir(&dir));
-        Ok(PluginCacheStats {
-            persistent_bytes,
-            persistent_entries,
-            persistent_quota_bytes: quota_bytes,
-            plugin_id: plugin_id.to_owned(),
-            temp_bytes,
-            temp_entries,
-            temp_quota_bytes: quota_bytes,
-        })
+        self.plugin_stats_impl(vault_key, plugin_id, quota_bytes, None)
+    }
+
+    /// Returns isolated persistent + temp usage statistics for one plugin after verifying `guard`
+    /// under `io_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Plugin`] (`PluginDisabled`), or I/O error.
+    pub fn plugin_stats_checked(
+        &self,
+        vault_key: &str,
+        plugin_id: &str,
+        quota_bytes: u64,
+        guard: &CacheAccessGuard,
+    ) -> Result<PluginCacheStats, CoreError> {
+        self.plugin_stats_impl(vault_key, plugin_id, quota_bytes, Some(guard))
+    }
+
+    /// Best-effort purges `<LOCAL_CACHE>/vaults/<vault_key>` and `<LOCAL_TEMP>/*/vaults/<vault_key>`
+    /// under `io_state` and invalidates tracked quota estimates for `vault_key`.
+    pub fn purge_vault(&self, vault_key: &str) {
+        if validate_vault_partition_key(vault_key).is_err() {
+            return;
+        }
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (cache_root, temp_root) = self.snapshot_roots();
+        purge_vault_under_roots(cache_root.as_deref(), temp_root.as_deref(), vault_key);
+        state.invalidate_vault(vault_key);
     }
 
     /// Atomically writes one cache entry under `(vault_key, scope, namespace)` after enforcing
@@ -407,78 +545,24 @@ impl CacheRuntime {
     ///
     /// Returns [`CoreError`] on invalid input, oversized payload, quota overflow, symlink, or I/O error.
     pub fn put(&self, params: &CacheWriteParams<'_>) -> Result<CacheEntryMeta, CoreError> {
-        validate_vault_partition_key(params.vault_key)?;
-        validate_cache_key(params.key)?;
-        let normalized_content_type = match params.content_type {
-            Some(raw) if !raw.trim().is_empty() => validate_cache_content_type(raw)?,
-            _ => DEFAULT_CACHE_CONTENT_TYPE.to_owned(),
-        };
-        if params.data.len() > params.max_entry_bytes {
-            return Err(CoreError::CacheEntryTooLarge {
-                length: params.data.len(),
-                max_length: params.max_entry_bytes,
-            });
-        }
-        let envelope = encode_entry_envelope(
-            params.key,
-            &normalized_content_type,
-            params.updated_at_ms,
-            params.data,
-        )?;
-        let envelope_len = u64::try_from(envelope.len()).unwrap_or(u64::MAX);
-        if envelope_len > params.namespace_quota_bytes {
-            return Err(CoreError::CacheQuotaExceeded {
-                current_bytes: envelope_len,
-                max_bytes: params.namespace_quota_bytes,
-            });
-        }
+        self.put_with_vault_quota(params, None, default_vault_quota_for_scope(params.scope))
+    }
 
-        let _guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let (vault_dir, namespace_dir) =
-            self.ensure_namespace_dir(params.vault_key, params.scope, params.namespace)?;
-        let entry_path = namespace_dir.join(entry_file_name_for_key(params.key));
-
-        match fs::symlink_metadata(&entry_path) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
-                    return Err(CoreError::InvalidVaultPathSegment);
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(CoreError::Io(error)),
-        }
-
-        write_bytes_atomically(
-            &entry_path,
-            ".stratomicon-cache-",
-            ".tmp",
-            &envelope,
-            true,
-            CoreError::InvalidVaultPathSegment,
-        )?;
-
-        evict_namespace_lru(
-            &namespace_dir,
-            params.namespace_quota_bytes,
-            MAX_CACHE_ENTRIES_PER_NAMESPACE,
-            &entry_path,
-            self.log_queue.as_ref(),
-        );
-        if params.scope == CacheScope::Persistent {
-            evict_vault_tree_lru(
-                &vault_dir,
-                MAX_VAULT_CACHE_TOTAL_BYTES,
-                &entry_path,
-                self.log_queue.as_ref(),
-            );
-        }
-
-        Ok(CacheEntryMeta {
-            content_type: normalized_content_type,
-            key: params.key.to_owned(),
-            size_bytes: u64::try_from(params.data.len()).unwrap_or(u64::MAX),
-            updated_at_ms: params.updated_at_ms,
-        })
+    /// Atomically writes one cache entry after verifying `guard` under `io_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`], [`CoreError::Plugin`] (`PluginDisabled`), or I/O error.
+    pub fn put_checked(
+        &self,
+        params: &CacheWriteParams<'_>,
+        guard: &CacheAccessGuard,
+    ) -> Result<CacheEntryMeta, CoreError> {
+        self.put_with_vault_quota(
+            params,
+            Some(guard),
+            default_vault_quota_for_scope(params.scope),
+        )
     }
 
     /// Returns this runtime's unique per-session temp directory segment.
@@ -487,9 +571,11 @@ impl CacheRuntime {
         &self.session_id
     }
 
-    /// Updates `LOCAL_CACHE` and `LOCAL_TEMP` root directories and sweeps stale dead-process
-    /// temp session directories under the new `LOCAL_TEMP` root.
+    /// Updates `LOCAL_CACHE` and `LOCAL_TEMP` root directories under `io_state`, removes any prior
+    /// session directory safely, invalidates quota estimates, and sweeps stale dead-process temp
+    /// session directories under the new `LOCAL_TEMP` root.
     pub fn set_roots(&self, cache_root: PathBuf, temp_root: PathBuf) {
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
         let sweep_root = temp_root.clone();
         let previous_session_dir = {
             let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
@@ -505,103 +591,171 @@ impl CacheRuntime {
         if let Some((old_temp_root, old_session_dir)) = previous_session_dir {
             remove_contained_subdir_best_effort(&old_temp_root, &old_session_dir);
         }
+        self.last_temp_heartbeat_secs.store(0, Ordering::Release);
+        state.invalidate_all();
         sweep_stale_temp_sessions(&sweep_root, &self.session_id, self.log_queue.as_ref());
     }
 
-    /// Collects host-wide and active-vault cache disk telemetry across `LOCAL_CACHE` and `LOCAL_TEMP`.
+    /// Collects host-wide and active-vault cache disk telemetry across `LOCAL_CACHE` and `LOCAL_TEMP`
+    /// in a single pass per scope under `io_state`, verifying non-symlink ancestors on both roots.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when `active_vault_key` is invalid.
+    /// Returns [`CoreError`] when `active_vault_key` is invalid or any inspected ancestor is symlinked.
     pub fn stats(&self, active_vault_key: Option<&str>) -> Result<CacheStats, CoreError> {
         if let Some(vault_key) = active_vault_key {
             validate_vault_partition_key(vault_key)?;
         }
+        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
         let (cache_root, temp_root) = self.snapshot_roots();
         let mut stats = CacheStats {
             persistent_quota_bytes: MAX_VAULT_CACHE_TOTAL_BYTES,
             ..CacheStats::default()
         };
+        let mut per_plugin: BTreeMap<String, PluginCachePartitionStats> = BTreeMap::new();
 
         if let Some(root) = cache_root.as_deref() {
-            let (entries, bytes) = measure_vaults_partition(root);
-            stats.persistent_entries = entries;
-            stats.persistent_bytes = bytes;
-            if let Some(vault_key) = active_vault_key {
-                let (v_entries, v_bytes) = measure_single_vault_tree(
-                    &root.join(VAULTS_PARTITION_SUBDIRECTORY).join(vault_key),
-                );
-                stats.vault_persistent_entries = v_entries;
-                stats.vault_persistent_bytes = v_bytes;
-            }
+            let persistent_scan =
+                scan_partition_stats(root, active_vault_key, true, &mut per_plugin)?;
+            stats.persistent_entries = persistent_scan.total_entries;
+            stats.persistent_bytes = persistent_scan.total_bytes;
+            stats.vault_persistent_entries = persistent_scan.active_vault_entries;
+            stats.vault_persistent_bytes = persistent_scan.active_vault_bytes;
         }
         if let Some(temp_base) = temp_root.as_deref() {
+            ensure_dir_not_symlinked(temp_base, "LOCAL_TEMP root must not be a symbolic link.")?;
             let session_root = temp_base.join(&self.session_id);
-            let (entries, bytes) = measure_vaults_partition(&session_root);
-            stats.temp_entries = entries;
-            stats.temp_bytes = bytes;
-            if let Some(vault_key) = active_vault_key {
-                let (v_entries, v_bytes) = measure_single_vault_tree(
-                    &session_root
-                        .join(VAULTS_PARTITION_SUBDIRECTORY)
-                        .join(vault_key),
-                );
-                stats.vault_temp_entries = v_entries;
-                stats.vault_temp_bytes = v_bytes;
-            }
+            let temp_scan =
+                scan_partition_stats(&session_root, active_vault_key, false, &mut per_plugin)?;
+            stats.temp_entries = temp_scan.total_entries;
+            stats.temp_bytes = temp_scan.total_bytes;
+            stats.vault_temp_entries = temp_scan.active_vault_entries;
+            stats.vault_temp_bytes = temp_scan.active_vault_bytes;
         }
 
-        if let Some(vault_key) = active_vault_key {
-            let mut per_plugin: BTreeMap<String, PluginCachePartitionStats> = BTreeMap::new();
-            if let Some(root) = cache_root.as_deref() {
-                collect_plugin_partition_stats(
-                    &root
-                        .join(VAULTS_PARTITION_SUBDIRECTORY)
-                        .join(vault_key)
-                        .join("plugins"),
-                    true,
-                    &mut per_plugin,
-                );
-            }
-            if let Some(temp_base) = temp_root.as_deref() {
-                collect_plugin_partition_stats(
-                    &temp_base
-                        .join(&self.session_id)
-                        .join(VAULTS_PARTITION_SUBDIRECTORY)
-                        .join(vault_key)
-                        .join("plugins"),
-                    false,
-                    &mut per_plugin,
-                );
-            }
-            stats.plugin_partitions = per_plugin.into_values().collect();
-        }
-
+        stats.plugin_partitions = per_plugin.into_values().collect();
         Ok(stats)
+    }
+
+    /// Publishes the active vault lifecycle epoch under `io_state` so in-flight off-lock plugin
+    /// cache calls serialize cleanly against vault open/close transitions.
+    pub(crate) fn sync_vault_epoch(&self, epoch: u64) {
+        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live_vault_epoch.store(epoch, Ordering::Release);
     }
 
     /// Internal constructor shared by [`CacheRuntime::new`] and [`CacheRuntime::with_log_queue`].
     fn create(log_queue: Option<DeferredLogQueue>) -> Self {
+        let startup_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_u128, |duration| duration.as_nanos());
         let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let session_id = format!("{TEMP_SESSION_DIR_PREFIX}{}-{seq:x}", process::id());
+        let session_id = format!(
+            "{TEMP_SESSION_DIR_PREFIX}{}-{startup_nanos:x}-{seq:x}",
+            process::id()
+        );
         Self {
-            io_lock: Mutex::new(()),
+            io_state: Mutex::new(CacheIoState::default()),
+            last_temp_heartbeat_secs: AtomicU64::new(0),
+            live_plugin_generation: Arc::new(AtomicU64::new(0)),
+            live_vault_epoch: Arc::new(AtomicU64::new(0)),
             log_queue,
+            #[cfg(test)]
+            namespace_reconcile_walks: AtomicU64::new(0),
             roots: RwLock::new(CacheRoots {
                 cache_root: None,
                 temp_root: None,
             }),
             session_id,
+            #[cfg(test)]
+            vault_reconcile_walks: AtomicU64::new(0),
         }
     }
 
-    /// Creates and validates the non-symlink directory chain for `(vault_key, scope, namespace)`.
+    /// Shared implementation for `clear_namespace` and `clear_checked`.
+    fn clear_namespace_impl(
+        &self,
+        vault_key: &str,
+        scope: CacheClearScope,
+        namespace: &CacheNamespace,
+        guard: Option<&CacheAccessGuard>,
+    ) -> Result<CacheClearReport, CoreError> {
+        validate_vault_partition_key(vault_key)?;
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(access_guard) = guard {
+            self.verify_access_guard(access_guard)?;
+        }
+        let mut removed_entries: usize = 0;
+        let mut removed_bytes: u64 = 0;
+
+        if matches!(scope, CacheClearScope::Persistent | CacheClearScope::All) {
+            if let Some((_, dir)) =
+                self.resolve_existing_namespace_dir(vault_key, CacheScope::Persistent, namespace)?
+            {
+                let (entries, bytes) = remove_entry_files_in_dir(&dir)?;
+                removed_entries = removed_entries.saturating_add(entries);
+                removed_bytes = removed_bytes.saturating_add(bytes);
+            }
+            state.invalidate_namespace(vault_key, CacheScope::Persistent, namespace);
+        }
+        if matches!(scope, CacheClearScope::Temp | CacheClearScope::All) {
+            if let Some((_, dir)) =
+                self.resolve_existing_namespace_dir(vault_key, CacheScope::Temp, namespace)?
+            {
+                let (entries, bytes) = remove_entry_files_in_dir(&dir)?;
+                removed_entries = removed_entries.saturating_add(entries);
+                removed_bytes = removed_bytes.saturating_add(bytes);
+            }
+            state.invalidate_namespace(vault_key, CacheScope::Temp, namespace);
+        }
+
+        Ok(CacheClearReport {
+            removed_bytes,
+            removed_entries,
+            scope,
+        })
+    }
+
+    /// Shared implementation for `delete` and `delete_checked`.
+    fn delete_impl(
+        &self,
+        target: CacheTarget<'_>,
+        key: &str,
+        guard: Option<&CacheAccessGuard>,
+    ) -> Result<CacheDeleteReport, CoreError> {
+        validate_vault_partition_key(target.vault_key)?;
+        validate_cache_key(key)?;
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(access_guard) = guard {
+            self.verify_access_guard(access_guard)?;
+        }
+        let Some((_, namespace_dir)) =
+            self.resolve_existing_namespace_dir(target.vault_key, target.scope, target.namespace)?
+        else {
+            return Ok(CacheDeleteReport {
+                deleted: false,
+                key: key.to_owned(),
+            });
+        };
+        let entry_path = namespace_dir.join(entry_file_name_for_key(key));
+        let removed_bytes = delete_regular_entry_file(&entry_path)?;
+        if let Some(bytes) = removed_bytes {
+            state.record_removed(target.vault_key, target.scope, target.namespace, bytes);
+        }
+        Ok(CacheDeleteReport {
+            deleted: removed_bytes.is_some(),
+            key: key.to_owned(),
+        })
+    }
+
+    /// Creates and validates the non-symlink directory chain for `(vault_key, scope, namespace)`,
+    /// returning `(base_root, vault_dir, namespace_dir)`.
     fn ensure_namespace_dir(
         &self,
         vault_key: &str,
         scope: CacheScope,
         namespace: &CacheNamespace,
-    ) -> Result<(PathBuf, PathBuf), CoreError> {
+    ) -> Result<(PathBuf, PathBuf, PathBuf), CoreError> {
         let (cache_root, temp_root) = self.snapshot_roots();
         let base_root = match scope {
             CacheScope::Persistent => {
@@ -652,16 +806,458 @@ impl CacheRuntime {
         {
             return Err(CoreError::InvalidVaultPathSegment);
         }
-        Ok((target_vault_dir, namespace_dir))
+        Ok((base_root, target_vault_dir, namespace_dir))
     }
 
-    /// Resolves an existing non-symlink namespace directory without creating missing directories.
+    /// Streaming single-allocation reader shared by `get` and `get_checked`.
+    fn get_inner(
+        &self,
+        target: CacheTarget<'_>,
+        key: &str,
+        max_entry_bytes: usize,
+        locked_state: Option<&mut CacheIoState>,
+    ) -> Result<Option<CacheEntry>, CoreError> {
+        validate_vault_partition_key(target.vault_key)?;
+        validate_cache_key(key)?;
+        let Some((base_root, namespace_dir)) =
+            self.resolve_existing_namespace_dir(target.vault_key, target.scope, target.namespace)?
+        else {
+            return Ok(None);
+        };
+        let file_name = entry_file_name_for_key(key);
+        let entry_path = namespace_dir.join(&file_name);
+        let max_file_bytes = u64::try_from(max_envelope_bytes(max_entry_bytes)).unwrap_or(u64::MAX);
+        let (mut file, file_meta) = match open_regular_file_nofollow(&entry_path) {
+            Ok(opened) => opened,
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let identity = EntryFileIdentity::from_metadata(&file_meta);
+        let file_len = file_meta.len();
+        if file_len > max_file_bytes {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        }
+
+        let mut header_buf = [0_u8; MAX_CACHE_HEADER_BYTES];
+        let header_read = read_up_to(&mut file, &mut header_buf)?;
+        let Some((meta, payload_offset)) = decode_entry_header(&header_buf[..header_read]) else {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        };
+        if meta.key != key {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        }
+        let Ok(payload_len) = usize::try_from(meta.size_bytes) else {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        };
+        if payload_len > max_entry_bytes {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        }
+        let Some(expected_total) = u64::try_from(payload_offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(meta.size_bytes))
+        else {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        };
+        if file_len != expected_total {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        }
+        let already_read = header_read.saturating_sub(payload_offset);
+        if already_read > payload_len {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        }
+
+        let mut data = Vec::with_capacity(payload_len);
+        if let Some(prefix_payload) = header_buf.get(payload_offset..header_read) {
+            data.extend_from_slice(prefix_payload);
+        }
+        if already_read < payload_len {
+            data.resize(payload_len, 0);
+            if let Err(error) = file.read_exact(&mut data[already_read..]) {
+                if error.kind() == ErrorKind::UnexpectedEof {
+                    drop(file);
+                    self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+                    return Ok(None);
+                }
+                return Err(CoreError::Io(error));
+            }
+        }
+        let mut trailing = [0_u8; 1];
+        let trailing_read = read_up_to(&mut file, &mut trailing)?;
+        if trailing_read > 0 {
+            drop(file);
+            self.unlink_corrupt_entry_if_same(target, &file_name, identity, locked_state);
+            return Ok(None);
+        }
+
+        touch_cache_hit_if_stale(&file, &entry_path, &file_meta);
+        if target.scope == CacheScope::Temp {
+            self.maybe_touch_session_heartbeat(&base_root);
+        }
+        Ok(Some(CacheEntry {
+            content_type: meta.content_type,
+            data,
+            key: meta.key,
+            size_bytes: meta.size_bytes,
+            updated_at_ms: meta.updated_at_ms,
+        }))
+    }
+
+    /// Shared directory header scanner for `list` and `list_checked`.
+    fn list_inner(
+        &self,
+        target: CacheTarget<'_>,
+        prefix: Option<&str>,
+        mut locked_state: Option<&mut CacheIoState>,
+    ) -> Result<CacheListResult, CoreError> {
+        validate_vault_partition_key(target.vault_key)?;
+        let normalized_prefix = prefix.unwrap_or("");
+        validate_cache_prefix(normalized_prefix)?;
+        let Some((_, namespace_dir)) =
+            self.resolve_existing_namespace_dir(target.vault_key, target.scope, target.namespace)?
+        else {
+            return Ok(CacheListResult {
+                entries: Vec::new(),
+                total_bytes: 0,
+            });
+        };
+
+        let mut entries: Vec<CacheEntryMeta> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let dir_iter = match fs::read_dir(&namespace_dir) {
+            Ok(iter) => iter,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(CacheListResult {
+                    entries: Vec::new(),
+                    total_bytes: 0,
+                });
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+
+        for dir_entry in dir_iter.flatten().take(MAX_CACHE_ENTRIES_PER_NAMESPACE * 2) {
+            let file_name = dir_entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(CACHE_ENTRY_EXTENSION) || name_str.starts_with('.') {
+                continue;
+            }
+            let path = dir_entry.path();
+            let meta = match read_entry_header_only(&path, name_str) {
+                HeaderReadOutcome::Valid(meta) => meta,
+                HeaderReadOutcome::Corrupt(identity) => {
+                    self.unlink_corrupt_entry_if_same(
+                        target,
+                        name_str,
+                        identity,
+                        locked_state.as_deref_mut(),
+                    );
+                    continue;
+                }
+                HeaderReadOutcome::IoOrSymlink => continue,
+            };
+            if !normalized_prefix.is_empty() && !meta.key.starts_with(normalized_prefix) {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(meta.size_bytes);
+            entries.push(meta);
+            if entries.len() >= MAX_CACHE_ENTRIES_PER_NAMESPACE {
+                break;
+            }
+        }
+        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(CacheListResult {
+            entries,
+            total_bytes,
+        })
+    }
+
+    /// Best-effort refreshes `<session_dir>/.session-alive` at most once per 60 seconds so
+    /// non-Linux stale-session GC never sweeps long-running live sessions.
+    fn maybe_touch_session_heartbeat(&self, session_dir: &Path) {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        if now_secs == 0 {
+            return;
+        }
+        let last = self.last_temp_heartbeat_secs.load(Ordering::Acquire);
+        if last != 0 && now_secs.saturating_sub(last) < SESSION_HEARTBEAT_INTERVAL_SECS {
+            return;
+        }
+        if self
+            .last_temp_heartbeat_secs
+            .compare_exchange(last, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if ensure_dir_not_symlinked(
+            session_dir,
+            "LOCAL_TEMP session directory must not be a symbolic link.",
+        )
+        .is_err()
+        {
+            return;
+        }
+        let heartbeat_path = session_dir.join(SESSION_HEARTBEAT_FILE_NAME);
+        match fs::symlink_metadata(&heartbeat_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
+        let _ = write_bytes_atomically_no_sync(
+            &heartbeat_path,
+            ".hb-",
+            ".tmp",
+            b"1",
+            false,
+            CoreError::InvalidVaultPathSegment,
+        );
+    }
+
+    /// Shared implementation for `plugin_stats` and `plugin_stats_checked`.
+    fn plugin_stats_impl(
+        &self,
+        vault_key: &str,
+        plugin_id: &str,
+        quota_bytes: u64,
+        guard: Option<&CacheAccessGuard>,
+    ) -> Result<PluginCacheStats, CoreError> {
+        validate_vault_partition_key(vault_key)?;
+        let namespace = CacheNamespace::plugin(plugin_id)?;
+        let _state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(access_guard) = guard {
+            self.verify_access_guard(access_guard)?;
+        }
+        let (persistent_entries, persistent_bytes) = self
+            .resolve_existing_namespace_dir(vault_key, CacheScope::Persistent, &namespace)?
+            .map_or((0, 0), |(_, dir)| measure_entry_dir(&dir));
+        let (temp_entries, temp_bytes) = self
+            .resolve_existing_namespace_dir(vault_key, CacheScope::Temp, &namespace)?
+            .map_or((0, 0), |(_, dir)| measure_entry_dir(&dir));
+        Ok(PluginCacheStats {
+            persistent_bytes,
+            persistent_entries,
+            persistent_quota_bytes: quota_bytes,
+            plugin_id: plugin_id.to_owned(),
+            temp_bytes,
+            temp_entries,
+            temp_quota_bytes: quota_bytes,
+        })
+    }
+
+    /// Shared atomic writer enforcing namespace and vault-wide quotas for both `Persistent` and `Temp`.
+    fn put_with_vault_quota(
+        &self,
+        params: &CacheWriteParams<'_>,
+        guard: Option<&CacheAccessGuard>,
+        vault_quota_bytes: u64,
+    ) -> Result<CacheEntryMeta, CoreError> {
+        validate_vault_partition_key(params.vault_key)?;
+        validate_cache_key(params.key)?;
+        let normalized_content_type = match params.content_type {
+            Some(raw) if !raw.trim().is_empty() => validate_cache_content_type(raw)?,
+            _ => DEFAULT_CACHE_CONTENT_TYPE.to_owned(),
+        };
+        if params.data.len() > params.max_entry_bytes {
+            return Err(CoreError::CacheEntryTooLarge {
+                length: params.data.len(),
+                max_length: params.max_entry_bytes,
+            });
+        }
+        let envelope = encode_entry_envelope(
+            params.key,
+            &normalized_content_type,
+            params.updated_at_ms,
+            params.data,
+        )?;
+        let envelope_len = u64::try_from(envelope.len()).unwrap_or(u64::MAX);
+        if envelope_len > params.namespace_quota_bytes {
+            return Err(CoreError::CacheQuotaExceeded {
+                current_bytes: envelope_len,
+                max_bytes: params.namespace_quota_bytes,
+            });
+        }
+        if envelope_len > vault_quota_bytes {
+            return Err(CoreError::CacheQuotaExceeded {
+                current_bytes: envelope_len,
+                max_bytes: vault_quota_bytes,
+            });
+        }
+
+        let mut state = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(access_guard) = guard {
+            self.verify_access_guard(access_guard)?;
+        }
+        let (base_root, vault_dir, namespace_dir) =
+            self.ensure_namespace_dir(params.vault_key, params.scope, params.namespace)?;
+        let entry_path = namespace_dir.join(entry_file_name_for_key(params.key));
+
+        let previous_entry_bytes = match fs::symlink_metadata(&entry_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                    return Err(CoreError::InvalidVaultPathSegment);
+                }
+                Some(meta.len())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+
+        write_bytes_atomically_no_sync(
+            &entry_path,
+            ".stratomicon-cache-",
+            ".tmp",
+            &envelope,
+            true,
+            CoreError::InvalidVaultPathSegment,
+        )?;
+        if params.scope == CacheScope::Temp {
+            self.maybe_touch_session_heartbeat(&base_root);
+        }
+
+        if state.namespace_usage.len() > MAX_TRACKED_NAMESPACES {
+            state.namespace_usage.clear();
+        }
+        if state.vault_usage.len() > MAX_TRACKED_VAULTS {
+            state.vault_usage.clear();
+        }
+
+        let ns_key = (
+            params.vault_key.to_owned(),
+            params.scope,
+            params.namespace.clone(),
+        );
+        let vault_scope_key = (params.vault_key.to_owned(), params.scope);
+
+        let ns_needs_reconcile = {
+            let ns_est = state.namespace_usage.entry(ns_key.clone()).or_default();
+            if let Some(old_bytes) = previous_entry_bytes {
+                ns_est.bytes = ns_est
+                    .bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(envelope_len);
+            } else {
+                ns_est.bytes = ns_est.bytes.saturating_add(envelope_len);
+                ns_est.entries = ns_est.entries.saturating_add(1);
+            }
+            ns_est.writes_since_reconcile = ns_est.writes_since_reconcile.saturating_add(1);
+            let threshold = params
+                .namespace_quota_bytes
+                .saturating_mul(QUOTA_EVICT_TRIGGER_PERCENT)
+                / 100;
+            !ns_est.initialized
+                || ns_est.bytes > threshold
+                || ns_est.entries >= MAX_CACHE_ENTRIES_PER_NAMESPACE
+                || ns_est.writes_since_reconcile >= QUOTA_RECONCILE_CADENCE
+        };
+
+        let mut namespace_evicted_bytes: u64 = 0;
+        if ns_needs_reconcile {
+            #[cfg(test)]
+            self.namespace_reconcile_walks
+                .fetch_add(1, Ordering::Relaxed);
+            let (remaining_entries, remaining_bytes, evicted_bytes) = evict_namespace_lru(
+                &namespace_dir,
+                params.namespace_quota_bytes,
+                MAX_CACHE_ENTRIES_PER_NAMESPACE,
+                &entry_path,
+                self.log_queue.as_ref(),
+            );
+            namespace_evicted_bytes = evicted_bytes;
+            state.namespace_usage.insert(
+                ns_key,
+                PartitionUsageEstimate {
+                    bytes: remaining_bytes,
+                    entries: remaining_entries,
+                    initialized: true,
+                    writes_since_reconcile: 0,
+                },
+            );
+        }
+
+        let vault_needs_reconcile = {
+            let vault_est = state
+                .vault_usage
+                .entry(vault_scope_key.clone())
+                .or_default();
+            if let Some(old_bytes) = previous_entry_bytes {
+                vault_est.bytes = vault_est
+                    .bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(envelope_len);
+            } else {
+                vault_est.bytes = vault_est.bytes.saturating_add(envelope_len);
+                vault_est.entries = vault_est.entries.saturating_add(1);
+            }
+            vault_est.bytes = vault_est.bytes.saturating_sub(namespace_evicted_bytes);
+            vault_est.writes_since_reconcile = vault_est.writes_since_reconcile.saturating_add(1);
+            let threshold = vault_quota_bytes.saturating_mul(QUOTA_EVICT_TRIGGER_PERCENT) / 100;
+            !vault_est.initialized
+                || vault_est.bytes > threshold
+                || vault_est.writes_since_reconcile >= QUOTA_RECONCILE_CADENCE
+        };
+
+        if vault_needs_reconcile {
+            #[cfg(test)]
+            self.vault_reconcile_walks.fetch_add(1, Ordering::Relaxed);
+            let (remaining_entries, remaining_bytes, evicted_count) = evict_vault_tree_lru(
+                &vault_dir,
+                vault_quota_bytes,
+                &entry_path,
+                self.log_queue.as_ref(),
+            );
+            state.vault_usage.insert(
+                vault_scope_key,
+                PartitionUsageEstimate {
+                    bytes: remaining_bytes,
+                    entries: remaining_entries,
+                    initialized: true,
+                    writes_since_reconcile: 0,
+                },
+            );
+            if evicted_count > 0 {
+                state.invalidate_vault_namespaces(params.vault_key, params.scope);
+            }
+        }
+
+        Ok(CacheEntryMeta {
+            content_type: normalized_content_type,
+            key: params.key.to_owned(),
+            size_bytes: u64::try_from(params.data.len()).unwrap_or(u64::MAX),
+            updated_at_ms: params.updated_at_ms,
+        })
+    }
+
+    /// Resolves an existing non-symlink namespace directory without creating missing directories,
+    /// returning `(base_root, namespace_dir)`.
     fn resolve_existing_namespace_dir(
         &self,
         vault_key: &str,
         scope: CacheScope,
         namespace: &CacheNamespace,
-    ) -> Result<Option<PathBuf>, CoreError> {
+    ) -> Result<Option<(PathBuf, PathBuf)>, CoreError> {
         let (cache_root, temp_root) = self.snapshot_roots();
         let base_root = match scope {
             CacheScope::Persistent => {
@@ -705,17 +1301,72 @@ impl CacheRuntime {
                 if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
                     return Err(CoreError::InvalidVaultPathSegment);
                 }
-                Ok(Some(namespace_dir))
+                Ok(Some((base_root, namespace_dir)))
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(CoreError::Io(error)),
         }
     }
 
-    /// Snapshots the currently configured `(cache_root, temp_root)` without holding `io_lock`.
+    /// Snapshots the currently configured `(cache_root, temp_root)`.
     fn snapshot_roots(&self) -> (Option<PathBuf>, Option<PathBuf>) {
         let guard = self.roots.read().unwrap_or_else(PoisonError::into_inner);
         (guard.cache_root.clone(), guard.temp_root.clone())
+    }
+
+    /// Unlinks a confirmed corrupt `.entry` file under `io_state` ONLY after re-verifying all
+    /// ancestor directories are non-symlinked and the target path still resolves to `expected_identity`.
+    fn unlink_corrupt_entry_if_same(
+        &self,
+        target: CacheTarget<'_>,
+        file_name: &str,
+        expected_identity: EntryFileIdentity,
+        locked_state: Option<&mut CacheIoState>,
+    ) {
+        let mut local_guard;
+        let state = if let Some(existing) = locked_state {
+            existing
+        } else {
+            local_guard = self.io_state.lock().unwrap_or_else(PoisonError::into_inner);
+            &mut *local_guard
+        };
+        let Ok(Some((_, namespace_dir))) =
+            self.resolve_existing_namespace_dir(target.vault_key, target.scope, target.namespace)
+        else {
+            return;
+        };
+        let entry_path = namespace_dir.join(file_name);
+        let Ok(current_meta) = fs::symlink_metadata(&entry_path) else {
+            return;
+        };
+        if is_symlink_or_reparse_point(&current_meta) || !current_meta.is_file() {
+            return;
+        }
+        if EntryFileIdentity::from_metadata(&current_meta) != expected_identity {
+            return;
+        }
+        let file_len = current_meta.len();
+        if fs::remove_file(&entry_path).is_ok() {
+            state.record_removed(target.vault_key, target.scope, target.namespace, file_len);
+        }
+    }
+
+    /// Verifies that the live vault epoch and plugin generation still match `guard`.
+    fn verify_access_guard(&self, guard: &CacheAccessGuard) -> Result<(), CoreError> {
+        let live_epoch = self.live_vault_epoch.load(Ordering::Acquire);
+        if live_epoch != guard.prepared_vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        if let Some(expected_epoch) = guard.expected_vault_epoch {
+            if live_epoch != expected_epoch {
+                return Err(CoreError::StaleVaultEpoch);
+            }
+        }
+        let live_generation = self.live_plugin_generation.load(Ordering::Acquire);
+        if live_generation != guard.prepared_plugin_generation {
+            return Err(CoreError::Plugin(PluginError::PluginDisabled));
+        }
+        Ok(())
     }
 }
 
@@ -727,17 +1378,190 @@ impl Default for CacheRuntime {
 
 impl Drop for CacheRuntime {
     fn drop(&mut self) {
-        let temp_root = self
-            .roots
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .temp_root
-            .clone();
-        if let Some(root) = temp_root {
-            let session_dir = root.join(&self.session_id);
-            remove_contained_subdir_best_effort(&root, &session_dir);
+        self.cleanup_temp_session();
+    }
+}
+
+/// Approximate byte and entry counts maintained under [`CacheRuntime`]'s `io_state` mutex.
+#[derive(Default)]
+struct CacheIoState {
+    namespace_usage: BTreeMap<(String, CacheScope, CacheNamespace), PartitionUsageEstimate>,
+    vault_usage: BTreeMap<(String, CacheScope), PartitionUsageEstimate>,
+}
+
+impl CacheIoState {
+    /// Clears cached estimates for `scope`, optionally restricted to `vault_key_filter`.
+    fn clear_scope(&mut self, scope: CacheScope, vault_key_filter: Option<&str>) {
+        if let Some(vault_key) = vault_key_filter {
+            self.namespace_usage
+                .retain(|(key, item_scope, _), _| !(key == vault_key && *item_scope == scope));
+            self.vault_usage.remove(&(vault_key.to_owned(), scope));
+        } else {
+            self.namespace_usage
+                .retain(|(_, item_scope, _), _| *item_scope != scope);
+            self.vault_usage
+                .retain(|(_, item_scope), _| *item_scope != scope);
         }
     }
+
+    /// Invalidates all tracked estimates after switching root directories.
+    fn invalidate_all(&mut self) {
+        self.namespace_usage.clear();
+        self.vault_usage.clear();
+    }
+
+    /// Invalidates one namespace estimate and marks its enclosing vault estimate stale.
+    fn invalidate_namespace(
+        &mut self,
+        vault_key: &str,
+        scope: CacheScope,
+        namespace: &CacheNamespace,
+    ) {
+        self.namespace_usage
+            .remove(&(vault_key.to_owned(), scope, namespace.clone()));
+        if let Some(vault_est) = self.vault_usage.get_mut(&(vault_key.to_owned(), scope)) {
+            vault_est.initialized = false;
+        }
+    }
+
+    /// Removes all tracked estimates belonging to a purged vault across both scopes.
+    fn invalidate_vault(&mut self, vault_key: &str) {
+        self.namespace_usage
+            .retain(|(key, _, _), _| key != vault_key);
+        self.vault_usage.retain(|(key, _), _| key != vault_key);
+    }
+
+    /// Marks every tracked namespace estimate inside `(vault_key, scope)` uninitialized after
+    /// cross-namespace vault-tree eviction.
+    fn invalidate_vault_namespaces(&mut self, vault_key: &str, scope: CacheScope) {
+        for ((key, item_scope, _), estimate) in &mut self.namespace_usage {
+            if key == vault_key && *item_scope == scope {
+                estimate.initialized = false;
+            }
+        }
+    }
+
+    /// Decrements tracked byte and entry estimates after removing one entry file.
+    fn record_removed(
+        &mut self,
+        vault_key: &str,
+        scope: CacheScope,
+        namespace: &CacheNamespace,
+        removed_bytes: u64,
+    ) {
+        if let Some(ns_est) =
+            self.namespace_usage
+                .get_mut(&(vault_key.to_owned(), scope, namespace.clone()))
+        {
+            ns_est.bytes = ns_est.bytes.saturating_sub(removed_bytes);
+            ns_est.entries = ns_est.entries.saturating_sub(1);
+        }
+        if let Some(vault_est) = self.vault_usage.get_mut(&(vault_key.to_owned(), scope)) {
+            vault_est.bytes = vault_est.bytes.saturating_sub(removed_bytes);
+            vault_est.entries = vault_est.entries.saturating_sub(1);
+        }
+    }
+}
+
+/// Snapshot of configured `LOCAL_CACHE` and `LOCAL_TEMP` root paths.
+struct CacheRoots {
+    cache_root: Option<PathBuf>,
+    temp_root: Option<PathBuf>,
+}
+
+/// Borrowed `(vault_key, scope, namespace)` locator bundling common internal parameters.
+#[derive(Clone, Copy)]
+struct CacheTarget<'a> {
+    namespace: &'a CacheNamespace,
+    scope: CacheScope,
+    vault_key: &'a str,
+}
+
+/// Opened file identity pinned across corrupt-entry verification and unlinking.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EntryFileIdentity {
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(windows)]
+    file_size: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(not(any(unix, windows)))]
+    len: u64,
+    #[cfg(not(any(unix, windows)))]
+    modified_ns: u128,
+}
+
+impl EntryFileIdentity {
+    /// Captures platform file identity from verified filesystem metadata.
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                creation_time: meta.creation_time(),
+                file_size: meta.file_size(),
+                last_write_time: meta.last_write_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let modified_ns = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_nanos());
+            Self {
+                len: meta.len(),
+                modified_ns,
+            }
+        }
+    }
+}
+
+/// Candidate `.entry` file inspected during LRU quota eviction.
+struct EvictionCandidate {
+    modified: SystemTime,
+    path: PathBuf,
+    size_bytes: u64,
+}
+
+/// Three-way outcome of inspecting one `.entry` file header without loading its payload.
+enum HeaderReadOutcome {
+    /// Regular file opened cleanly but failed magic, framing, length, or filename hash checks.
+    Corrupt(EntryFileIdentity),
+    /// File disappeared, was a symlink/reparse point, or encountered a transient OS I/O error.
+    IoOrSymlink,
+    /// Header is structurally valid and matches exact file length and filename hash parity.
+    Valid(CacheEntryMeta),
+}
+
+/// Single-pass disk telemetry totals collected for one cache scope (`persistent` or `temp`).
+#[derive(Default)]
+struct PartitionScanStats {
+    active_vault_bytes: u64,
+    active_vault_entries: usize,
+    total_bytes: u64,
+    total_entries: usize,
+}
+
+/// Tracked approximate usage counters for one namespace or vault scope.
+#[derive(Clone, Copy, Default)]
+struct PartitionUsageEstimate {
+    bytes: u64,
+    entries: usize,
+    initialized: bool,
+    writes_since_reconcile: u64,
 }
 
 /// Clears `.entry` files under `<partition_root>/vaults/` (or one `<vault_key>` subdir).
@@ -837,86 +1661,6 @@ fn collect_eviction_candidates(dir: &Path, candidates: &mut Vec<EvictionCandidat
     }
 }
 
-/// Accumulates per-plugin persistent or temp stats from `<vault_dir>/plugins/`.
-fn collect_plugin_partition_stats(
-    plugins_dir: &Path,
-    is_persistent: bool,
-    out: &mut BTreeMap<String, PluginCachePartitionStats>,
-) {
-    let Ok(meta) = fs::symlink_metadata(plugins_dir) else {
-        return;
-    };
-    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(plugins_dir) else {
-        return;
-    };
-    for entry in entries.flatten().take(MAX_TELEMETRY_SCAN_DIRS) {
-        let file_name = entry.file_name();
-        let Some(plugin_id) = file_name.to_str() else {
-            continue;
-        };
-        if !is_valid_plugin_scope_id(plugin_id) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(child_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if is_symlink_or_reparse_point(&child_meta) || !child_meta.is_dir() {
-            continue;
-        }
-        let (count, bytes) = measure_entry_dir(&path);
-        if count == 0 && bytes == 0 {
-            continue;
-        }
-        let slot = out
-            .entry(plugin_id.to_owned())
-            .or_insert_with(|| PluginCachePartitionStats {
-                persistent_bytes: 0,
-                persistent_entries: 0,
-                plugin_id: plugin_id.to_owned(),
-                temp_bytes: 0,
-                temp_entries: 0,
-            });
-        if is_persistent {
-            slot.persistent_entries = slot.persistent_entries.saturating_add(count);
-            slot.persistent_bytes = slot.persistent_bytes.saturating_add(bytes);
-        } else {
-            slot.temp_entries = slot.temp_entries.saturating_add(count);
-            slot.temp_bytes = slot.temp_bytes.saturating_add(bytes);
-        }
-    }
-}
-
-/// Decodes the full binary envelope and verifies key match and exact payload length.
-fn decode_entry_full(
-    bytes: &[u8],
-    expected_key: &str,
-    max_entry_bytes: usize,
-) -> Option<CacheEntry> {
-    let (meta, payload_offset) = decode_entry_header(bytes)?;
-    if meta.key != expected_key {
-        return None;
-    }
-    let payload_len = usize::try_from(meta.size_bytes).ok()?;
-    if payload_len > max_entry_bytes {
-        return None;
-    }
-    let payload = bytes.get(payload_offset..)?;
-    if payload.len() != payload_len {
-        return None;
-    }
-    Some(CacheEntry {
-        content_type: meta.content_type,
-        data: payload.to_vec(),
-        key: meta.key,
-        size_bytes: meta.size_bytes,
-        updated_at_ms: meta.updated_at_ms,
-    })
-}
-
 /// Decodes the binary header prefix of a `.entry` file, returning `(meta, payload_offset)`.
 fn decode_entry_header(bytes: &[u8]) -> Option<(CacheEntryMeta, usize)> {
     if bytes.len() < CACHE_ENVELOPE_FIXED_HEADER_BYTES {
@@ -958,20 +1702,29 @@ fn decode_entry_header(bytes: &[u8]) -> Option<(CacheEntryMeta, usize)> {
     ))
 }
 
-/// Deletes one regular non-symlink `.entry` file, returning `true` if a file was removed.
-fn delete_regular_entry_file(path: &Path) -> Result<bool, CoreError> {
+/// Returns the default vault-wide byte quota for `scope`.
+const fn default_vault_quota_for_scope(scope: CacheScope) -> u64 {
+    match scope {
+        CacheScope::Persistent => MAX_VAULT_CACHE_TOTAL_BYTES,
+        CacheScope::Temp => MAX_VAULT_TEMP_CACHE_TOTAL_BYTES,
+    }
+}
+
+/// Deletes one regular non-symlink `.entry` file, returning `Some(bytes)` if removed.
+fn delete_regular_entry_file(path: &Path) -> Result<Option<u64>, CoreError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
                 return Err(CoreError::InvalidVaultPathSegment);
             }
+            let size = meta.len();
             match fs::remove_file(path) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+                Ok(()) => Ok(Some(size)),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(CoreError::Io(error)),
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(CoreError::Io(error)),
     }
 }
@@ -1007,61 +1760,21 @@ fn entry_file_name_for_key(key: &str) -> String {
     format!("{}{CACHE_ENTRY_EXTENSION}", sha256_hex(key.as_bytes()))
 }
 
-/// Evicts oldest `.entry` files in one namespace directory until both byte and count caps hold.
-fn evict_namespace_lru(
-    namespace_dir: &Path,
-    max_bytes: u64,
-    max_entries: usize,
-    protect_path: &Path,
-    log_queue: Option<&DeferredLogQueue>,
-) {
-    let mut candidates = Vec::new();
-    collect_eviction_candidates(namespace_dir, &mut candidates);
-    evict_candidates_to_bounds(candidates, max_bytes, max_entries, protect_path, log_queue);
-}
-
-/// Evicts oldest `.entry` files across an entire vault's `core/*` and `plugins/*` directories
-/// until total persistent cache bytes fit within `max_bytes`.
-fn evict_vault_tree_lru(
-    vault_dir: &Path,
-    max_bytes: u64,
-    protect_path: &Path,
-    log_queue: Option<&DeferredLogQueue>,
-) {
-    let mut candidates = Vec::new();
-    for category in ["core", "plugins"] {
-        let category_dir = vault_dir.join(category);
-        let Ok(owner_dirs) = fs::read_dir(&category_dir) else {
-            continue;
-        };
-        for owner_entry in owner_dirs.flatten().take(MAX_TELEMETRY_SCAN_DIRS) {
-            let owner_path = owner_entry.path();
-            let Ok(meta) = fs::symlink_metadata(&owner_path) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
-                continue;
-            }
-            collect_eviction_candidates(&owner_path, &mut candidates);
-        }
-    }
-    evict_candidates_to_bounds(candidates, max_bytes, usize::MAX, protect_path, log_queue);
-}
-
-/// Sorts candidates oldest-first and deletes non-protected entries until byte and count limits hold.
+/// Sorts candidates oldest-first and deletes non-protected entries until byte and count limits hold,
+/// returning `(remaining_entries, remaining_bytes, evicted_count, evicted_bytes)`.
 fn evict_candidates_to_bounds(
     mut candidates: Vec<EvictionCandidate>,
     max_bytes: u64,
     max_entries: usize,
     protect_path: &Path,
     log_queue: Option<&DeferredLogQueue>,
-) {
+) -> (usize, u64, usize, u64) {
     let mut total_bytes: u64 = candidates
         .iter()
-        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        .fold(0_u64, |acc, item| acc.saturating_add(item.size_bytes));
     let mut total_entries = candidates.len();
     if total_bytes <= max_bytes && total_entries <= max_entries {
-        return;
+        return (total_entries, total_bytes, 0, 0);
     }
     candidates.sort_by(|left, right| {
         left.modified
@@ -1075,6 +1788,12 @@ fn evict_candidates_to_bounds(
             break;
         }
         if candidate.path == protect_path {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&candidate.path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
             continue;
         }
         if fs::remove_file(&candidate.path).is_ok() {
@@ -1098,6 +1817,126 @@ fn evict_candidates_to_bounds(
             );
         }
     }
+    (total_entries, total_bytes, evicted_count, evicted_bytes)
+}
+
+/// Evicts oldest `.entry` files in one namespace directory until both byte and count caps hold,
+/// returning `(remaining_entries, remaining_bytes, evicted_bytes)`.
+fn evict_namespace_lru(
+    namespace_dir: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+    protect_path: &Path,
+    log_queue: Option<&DeferredLogQueue>,
+) -> (usize, u64, u64) {
+    let mut candidates = Vec::new();
+    collect_eviction_candidates(namespace_dir, &mut candidates);
+    let (remaining_entries, remaining_bytes, _, evicted_bytes) =
+        evict_candidates_to_bounds(candidates, max_bytes, max_entries, protect_path, log_queue);
+    (remaining_entries, remaining_bytes, evicted_bytes)
+}
+
+/// Evicts oldest `.entry` files across an entire vault's `core/*` and `plugins/*` directories
+/// until total bytes fit within `max_bytes`, returning `(remaining_entries, remaining_bytes, evicted_count)`.
+fn evict_vault_tree_lru(
+    vault_dir: &Path,
+    max_bytes: u64,
+    protect_path: &Path,
+    log_queue: Option<&DeferredLogQueue>,
+) -> (usize, u64, usize) {
+    let Ok(vault_meta) = fs::symlink_metadata(vault_dir) else {
+        return (0, 0, 0);
+    };
+    if is_symlink_or_reparse_point(&vault_meta) || !vault_meta.is_dir() {
+        return (0, 0, 0);
+    }
+    let mut candidates = Vec::new();
+    for category in ["core", "plugins"] {
+        let category_dir = vault_dir.join(category);
+        let Ok(cat_meta) = fs::symlink_metadata(&category_dir) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&cat_meta) || !cat_meta.is_dir() {
+            continue;
+        }
+        let Ok(owner_dirs) = fs::read_dir(&category_dir) else {
+            continue;
+        };
+        for owner_entry in owner_dirs.flatten().take(MAX_TELEMETRY_SCAN_DIRS) {
+            let owner_path = owner_entry.path();
+            let Ok(meta) = fs::symlink_metadata(&owner_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                continue;
+            }
+            collect_eviction_candidates(&owner_path, &mut candidates);
+        }
+    }
+    let (remaining_entries, remaining_bytes, evicted_count, _) =
+        evict_candidates_to_bounds(candidates, max_bytes, usize::MAX, protect_path, log_queue);
+    (remaining_entries, remaining_bytes, evicted_count)
+}
+
+/// Returns `true` when `relative` consists of exactly one [`Component::Normal`] segment matching `expected`.
+fn is_single_normal_segment_matching(relative: &Path, expected: Option<&OsStr>) -> bool {
+    let Some(expected_name) = expected.and_then(OsStr::to_str) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(Component::Normal(segment)) = components.next() else {
+        return false;
+    };
+    if components.next().is_some() {
+        return false;
+    }
+    segment.to_str().is_some_and(|actual| {
+        if cfg!(windows) {
+            segments_eq_case_insensitive(actual, expected_name)
+        } else {
+            actual == expected_name
+        }
+    })
+}
+
+/// Determines whether a foreign-PID session directory is stale and safe to remove.
+fn is_temp_session_stale(
+    session_path: &Path,
+    session_pid: u32,
+    dir_meta: &fs::Metadata,
+    now: SystemTime,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if fs::symlink_metadata("/proc").is_ok_and(|proc_meta| proc_meta.is_dir()) {
+            let proc_dir = PathBuf::from(format!("/proc/{session_pid}"));
+            return matches!(
+                fs::symlink_metadata(&proc_dir),
+                Err(error) if error.kind() == ErrorKind::NotFound
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = session_pid;
+    is_temp_session_stale_by_mtime(session_path, dir_meta, now)
+}
+
+/// Checks `.session-alive` heartbeat `mtime` (falling back to directory `mtime`) against
+/// [`STALE_SESSION_MAX_AGE`] for non-Linux or `/proc`-less stale session detection.
+fn is_temp_session_stale_by_mtime(
+    session_path: &Path,
+    dir_meta: &fs::Metadata,
+    now: SystemTime,
+) -> bool {
+    let heartbeat_path = session_path.join(SESSION_HEARTBEAT_FILE_NAME);
+    let reference_time = fs::symlink_metadata(&heartbeat_path)
+        .ok()
+        .filter(|meta| !is_symlink_or_reparse_point(meta) && meta.is_file())
+        .and_then(|meta| meta.modified().ok())
+        .or_else(|| dir_meta.modified().ok());
+    reference_time
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= STALE_SESSION_MAX_AGE)
 }
 
 /// Computes the maximum serialized `.entry` file length permitted for `max_entry_bytes`.
@@ -1132,84 +1971,56 @@ fn measure_entry_dir(dir: &Path) -> (usize, u64) {
     (count, bytes)
 }
 
-/// Measures `(entry_count, total_bytes)` across `core/*` and `plugins/*` of one vault directory.
-fn measure_single_vault_tree(vault_dir: &Path) -> (usize, u64) {
-    let Ok(meta) = fs::symlink_metadata(vault_dir) else {
-        return (0, 0);
+/// Reads only the leading header bytes (`<= MAX_CACHE_HEADER_BYTES`) of one `.entry` file and
+/// verifies exact file length and filename hash parity without allocating payload memory.
+fn read_entry_header_only(path: &Path, expected_file_name: &str) -> HeaderReadOutcome {
+    let Ok((mut file, file_meta)) = open_regular_file_nofollow(path) else {
+        return HeaderReadOutcome::IoOrSymlink;
     };
-    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
-        return (0, 0);
-    }
-    let mut total_count: usize = 0;
-    let mut total_bytes: u64 = 0;
-    for category in ["core", "plugins"] {
-        let category_dir = vault_dir.join(category);
-        let Ok(cat_meta) = fs::symlink_metadata(&category_dir) else {
-            continue;
-        };
-        if is_symlink_or_reparse_point(&cat_meta) || !cat_meta.is_dir() {
-            continue;
-        }
-        let Ok(owner_dirs) = fs::read_dir(&category_dir) else {
-            continue;
-        };
-        for owner_entry in owner_dirs.flatten().take(MAX_TELEMETRY_SCAN_DIRS) {
-            let owner_path = owner_entry.path();
-            let Ok(owner_meta) = fs::symlink_metadata(&owner_path) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&owner_meta) || !owner_meta.is_dir() {
-                continue;
-            }
-            let (count, bytes) = measure_entry_dir(&owner_path);
-            total_count = total_count.saturating_add(count);
-            total_bytes = total_bytes.saturating_add(bytes);
-        }
-    }
-    (total_count, total_bytes)
-}
-
-/// Measures `(entry_count, total_bytes)` across all vault subtrees under `<root>/vaults/`.
-fn measure_vaults_partition(root: &Path) -> (usize, u64) {
-    let vaults_dir = root.join(VAULTS_PARTITION_SUBDIRECTORY);
-    let Ok(meta) = fs::symlink_metadata(&vaults_dir) else {
-        return (0, 0);
+    let identity = EntryFileIdentity::from_metadata(&file_meta);
+    let file_len = file_meta.len();
+    let mut header_buf = [0_u8; MAX_CACHE_HEADER_BYTES];
+    let Ok(header_read) = read_up_to(&mut file, &mut header_buf) else {
+        return HeaderReadOutcome::IoOrSymlink;
     };
-    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
-        return (0, 0);
-    }
-    let Ok(entries) = fs::read_dir(&vaults_dir) else {
-        return (0, 0);
+    let Some((meta, payload_offset)) = decode_entry_header(&header_buf[..header_read]) else {
+        return HeaderReadOutcome::Corrupt(identity);
     };
-    let mut total_count: usize = 0;
-    let mut total_bytes: u64 = 0;
-    for entry in entries.flatten().take(MAX_TELEMETRY_SCAN_DIRS) {
-        let (count, bytes) = measure_single_vault_tree(&entry.path());
-        total_count = total_count.saturating_add(count);
-        total_bytes = total_bytes.saturating_add(bytes);
-    }
-    (total_count, total_bytes)
-}
-
-/// Reads only the leading header bytes (`<= MAX_CACHE_HEADER_BYTES`) of one `.entry` file.
-fn read_entry_header_only(path: &Path) -> Option<CacheEntryMeta> {
-    let (file, meta) = open_regular_file_nofollow(path).ok()?;
-    let file_len = meta.len();
-    let mut header_buf = Vec::with_capacity(MAX_CACHE_HEADER_BYTES.min(512));
-    let cap = u64::try_from(MAX_CACHE_HEADER_BYTES).unwrap_or(u64::MAX);
-    file.take(cap).read_to_end(&mut header_buf).ok()?;
-    let (meta, payload_offset) = decode_entry_header(&header_buf)?;
-    let expected_total = u64::try_from(payload_offset)
-        .ok()?
-        .checked_add(meta.size_bytes)?;
+    let Some(expected_total) = u64::try_from(payload_offset)
+        .ok()
+        .and_then(|offset| offset.checked_add(meta.size_bytes))
+    else {
+        return HeaderReadOutcome::Corrupt(identity);
+    };
     if file_len != expected_total {
-        return None;
+        return HeaderReadOutcome::Corrupt(identity);
     }
-    Some(meta)
+    if entry_file_name_for_key(&meta.key) != expected_file_name {
+        return HeaderReadOutcome::Corrupt(identity);
+    }
+    HeaderReadOutcome::Valid(meta)
 }
 
-/// Best-effort removes `target_dir` only after proving non-symlink containment inside `root`.
+/// Reads up to `buf.len()` bytes from `file`, retrying `ErrorKind::Interrupted` until EOF or full.
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+    let mut filled: usize = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled = filled.saturating_add(count),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+/// Best-effort removes `target_dir` only after verifying `root` is non-symlinked and `target_dir`
+/// is a real single-segment canonical child directory inside `root`.
 fn remove_contained_subdir_best_effort(root: &Path, target_dir: &Path) {
+    if ensure_dir_not_symlinked(root, "Cache root must not be a symbolic link.").is_err() {
+        return;
+    }
     let Ok(canonical_root) = fs::canonicalize(root) else {
         return;
     };
@@ -1222,7 +2033,12 @@ fn remove_contained_subdir_best_effort(root: &Path, target_dir: &Path) {
     let Ok(canonical_target) = fs::canonicalize(target_dir) else {
         return;
     };
-    if strip_path_prefix_with_case(&canonical_target, &canonical_root, cfg!(windows)).is_none() {
+    let Some(relative) =
+        strip_path_prefix_with_case(&canonical_target, &canonical_root, cfg!(windows))
+    else {
+        return;
+    };
+    if !is_single_normal_segment_matching(&relative, target_dir.file_name()) {
         return;
     }
     let _ = fs::remove_dir_all(target_dir);
@@ -1261,12 +2077,165 @@ fn remove_entry_files_in_dir(dir: &Path) -> Result<(usize, u64), CoreError> {
     Ok((removed_entries, removed_bytes))
 }
 
-/// Best-effort garbage collects dead-process `session-<pid>-<seq>` directories under `temp_root`.
+/// Scans `<partition_root>/vaults/` in one pass while validating non-symlink ancestors, returning
+/// consistent total + active-vault counts and accumulating active-vault per-plugin breakdown.
+fn scan_partition_stats(
+    partition_root: &Path,
+    active_vault_key: Option<&str>,
+    is_persistent: bool,
+    per_plugin: &mut BTreeMap<String, PluginCachePartitionStats>,
+) -> Result<PartitionScanStats, CoreError> {
+    ensure_dir_not_symlinked(
+        partition_root,
+        "Cache partition root must not be a symbolic link.",
+    )?;
+    let vaults_dir = partition_root.join(VAULTS_PARTITION_SUBDIRECTORY);
+    ensure_dir_not_symlinked(
+        &vaults_dir,
+        "Cache vaults directory must not be a symbolic link.",
+    )?;
+    if let Some(active_key) = active_vault_key {
+        let active_vault_dir = vaults_dir.join(active_key);
+        ensure_dir_not_symlinked(
+            &active_vault_dir,
+            "Vault cache directory must not be a symbolic link.",
+        )?;
+        ensure_dir_not_symlinked(
+            &active_vault_dir.join("core"),
+            "Cache core directory must not be a symbolic link.",
+        )?;
+        ensure_dir_not_symlinked(
+            &active_vault_dir.join("plugins"),
+            "Cache plugins directory must not be a symbolic link.",
+        )?;
+    }
+
+    let entries = match fs::read_dir(&vaults_dir) {
+        Ok(iter) => iter,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(PartitionScanStats::default());
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+
+    let mut result = PartitionScanStats::default();
+    let mut saw_active_vault = false;
+    for entry in entries.flatten().take(MAX_TELEMETRY_SCAN_DIRS) {
+        let vault_path = entry.path();
+        let Ok(vault_meta) = fs::symlink_metadata(&vault_path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&vault_meta) || !vault_meta.is_dir() {
+            continue;
+        }
+        let vault_name = entry.file_name();
+        let is_active =
+            active_vault_key.is_some_and(|active_key| vault_name.to_str() == Some(active_key));
+        if is_active {
+            saw_active_vault = true;
+        }
+        let (vault_entries, vault_bytes) =
+            scan_single_vault_tree(&vault_path, is_active, is_persistent, per_plugin);
+        result.total_entries = result.total_entries.saturating_add(vault_entries);
+        result.total_bytes = result.total_bytes.saturating_add(vault_bytes);
+        if is_active {
+            result.active_vault_entries = vault_entries;
+            result.active_vault_bytes = vault_bytes;
+        }
+    }
+
+    if let Some(active_key) = active_vault_key {
+        if !saw_active_vault {
+            let active_vault_dir = vaults_dir.join(active_key);
+            let (vault_entries, vault_bytes) =
+                scan_single_vault_tree(&active_vault_dir, true, is_persistent, per_plugin);
+            result.total_entries = result.total_entries.saturating_add(vault_entries);
+            result.total_bytes = result.total_bytes.saturating_add(vault_bytes);
+            result.active_vault_entries = vault_entries;
+            result.active_vault_bytes = vault_bytes;
+        }
+    }
+
+    Ok(result)
+}
+
+/// Measures `(entry_count, total_bytes)` across `core/*` and `plugins/*` of one vault directory
+/// and populates `per_plugin` when `collect_plugins` is `true`.
+fn scan_single_vault_tree(
+    vault_dir: &Path,
+    collect_plugins: bool,
+    is_persistent: bool,
+    per_plugin: &mut BTreeMap<String, PluginCachePartitionStats>,
+) -> (usize, u64) {
+    let Ok(meta) = fs::symlink_metadata(vault_dir) else {
+        return (0, 0);
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+        return (0, 0);
+    }
+    let mut total_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    for category in ["core", "plugins"] {
+        let category_dir = vault_dir.join(category);
+        let Ok(cat_meta) = fs::symlink_metadata(&category_dir) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&cat_meta) || !cat_meta.is_dir() {
+            continue;
+        }
+        let Ok(owner_dirs) = fs::read_dir(&category_dir) else {
+            continue;
+        };
+        for owner_entry in owner_dirs.flatten().take(MAX_TELEMETRY_SCAN_DIRS) {
+            let owner_path = owner_entry.path();
+            let Ok(owner_meta) = fs::symlink_metadata(&owner_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&owner_meta) || !owner_meta.is_dir() {
+                continue;
+            }
+            let (count, bytes) = measure_entry_dir(&owner_path);
+            total_count = total_count.saturating_add(count);
+            total_bytes = total_bytes.saturating_add(bytes);
+            if collect_plugins && category == "plugins" && (count > 0 || bytes > 0) {
+                let owner_name = owner_entry.file_name();
+                if let Some(plugin_id) = owner_name
+                    .to_str()
+                    .filter(|candidate| is_valid_plugin_scope_id(candidate))
+                {
+                    let slot = per_plugin.entry(plugin_id.to_owned()).or_insert_with(|| {
+                        PluginCachePartitionStats {
+                            persistent_bytes: 0,
+                            persistent_entries: 0,
+                            plugin_id: plugin_id.to_owned(),
+                            temp_bytes: 0,
+                            temp_entries: 0,
+                        }
+                    });
+                    if is_persistent {
+                        slot.persistent_entries = slot.persistent_entries.saturating_add(count);
+                        slot.persistent_bytes = slot.persistent_bytes.saturating_add(bytes);
+                    } else {
+                        slot.temp_entries = slot.temp_entries.saturating_add(count);
+                        slot.temp_bytes = slot.temp_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+        }
+    }
+    (total_count, total_bytes)
+}
+
+/// Best-effort garbage collects dead-process `session-<pid>-...` directories under `temp_root`.
 fn sweep_stale_temp_sessions(
     temp_root: &Path,
     active_session_id: &str,
     log_queue: Option<&DeferredLogQueue>,
 ) {
+    if ensure_dir_not_symlinked(temp_root, "LOCAL_TEMP root must not be a symbolic link.").is_err()
+    {
+        return;
+    }
     let Ok(root_meta) = fs::symlink_metadata(temp_root) else {
         return;
     };
@@ -1306,8 +2275,7 @@ fn sweep_stale_temp_sessions(
         if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
             continue;
         }
-        let is_stale = is_temp_session_stale(session_pid, &meta, now);
-        if is_stale {
+        if is_temp_session_stale(&session_path, session_pid, &meta, now) {
             remove_contained_subdir_best_effort(temp_root, &session_path);
             swept = swept.saturating_add(1);
         }
@@ -1327,24 +2295,68 @@ fn sweep_stale_temp_sessions(
     }
 }
 
-/// Determines whether a foreign-PID session directory is stale and safe to remove.
-fn is_temp_session_stale(session_pid: u32, meta: &fs::Metadata, now: SystemTime) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if fs::symlink_metadata("/proc").is_ok_and(|proc_meta| proc_meta.is_dir()) {
-            let proc_dir = PathBuf::from(format!("/proc/{session_pid}"));
-            return matches!(
-                fs::symlink_metadata(&proc_dir),
-                Err(error) if error.kind() == ErrorKind::NotFound
-            );
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = session_pid;
-    meta.modified()
+/// Best-effort `mtime` refresh on Unix cache hits older than [`CACHE_HIT_LRU_TOUCH_THRESHOLD`]
+/// directly via the already-opened file descriptor.
+#[cfg(unix)]
+fn touch_cache_hit_if_stale(file: &File, _path: &Path, metadata: &fs::Metadata) {
+    let is_stale = metadata
+        .modified()
         .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age >= STALE_SESSION_MAX_AGE)
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > CACHE_HIT_LRU_TOUCH_THRESHOLD);
+    if is_stale {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Best-effort `mtime` refresh on Windows cache hits using `FILE_FLAG_OPEN_REPARSE_POINT` and
+/// `FILE_WRITE_ATTRIBUTES` after handle verification.
+#[cfg(windows)]
+fn touch_cache_hit_if_stale(_file: &File, path: &Path, metadata: &fs::Metadata) {
+    let is_stale = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > CACHE_HIT_LRU_TOUCH_THRESHOLD);
+    if !is_stale {
+        return;
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .access_mode(WINDOWS_FILE_WRITE_ATTRIBUTES)
+        .custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    let Ok(handle) = options.open(path) else {
+        return;
+    };
+    let Ok(handle_meta) = handle.metadata() else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&handle_meta) || !handle_meta.is_file() {
+        return;
+    }
+    let _ = handle.set_modified(SystemTime::now());
+}
+
+/// Best-effort `mtime` refresh fallback on non-Unix, non-Windows platforms.
+#[cfg(not(any(unix, windows)))]
+fn touch_cache_hit_if_stale(_file: &File, path: &Path, metadata: &fs::Metadata) {
+    let is_stale = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > CACHE_HIT_LRU_TOUCH_THRESHOLD);
+    if !is_stale {
+        return;
+    }
+    let Ok(check_meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&check_meta) || !check_meta.is_file() {
+        return;
+    }
+    if let Ok(writable) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = writable.set_modified(SystemTime::now());
+    }
 }
 
 #[cfg(test)]
@@ -1429,7 +2441,7 @@ mod tests {
             "plugin namespaces must remain strictly isolated"
         );
 
-        // Temp write creates session directory and disappears on Drop.
+        // Temp write creates session directory + heartbeat and disappears on Drop.
         let _ = runtime
             .put(&CacheWriteParams {
                 content_type: None,
@@ -1447,6 +2459,10 @@ mod tests {
             session_dir.is_dir(),
             "temp session dir must exist after temp put"
         );
+        assert!(
+            session_dir.join(SESSION_HEARTBEAT_FILE_NAME).is_file(),
+            "temp session heartbeat file must be written on temp activity"
+        );
 
         // Enforce tight namespace quota LRU eviction: writing a second 64-byte entry into a 180-byte
         // quota evicts the earlier entry while keeping the freshly written entry intact.
@@ -1454,7 +2470,7 @@ mod tests {
         let _ = runtime
             .put(&CacheWriteParams {
                 content_type: Some("application/octet-stream"),
-                data: &[1u8; 64],
+                data: &[1_u8; 64],
                 key: "first",
                 max_entry_bytes: 256,
                 namespace: &quota_ns,
@@ -1467,7 +2483,7 @@ mod tests {
         let _ = runtime
             .put(&CacheWriteParams {
                 content_type: Some("application/octet-stream"),
-                data: &[2u8; 64],
+                data: &[2_u8; 64],
                 key: "second",
                 max_entry_bytes: 256,
                 namespace: &quota_ns,
@@ -1488,6 +2504,337 @@ mod tests {
             !session_dir.exists(),
             "active temp session directory must be deleted on CacheRuntime::drop"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_temp_quota_evicts_oldest_cross_namespace_entries_and_skips_below_quota_walks() {
+        assert_eq!(
+            default_vault_quota_for_scope(CacheScope::Temp),
+            MAX_VAULT_TEMP_CACHE_TOTAL_BYTES
+        );
+        let root = temp_cache_workspace("temp-vault-quota");
+        let runtime = CacheRuntime::new();
+        runtime.set_roots(root.join("cache"), root.join("temp"));
+
+        let alpha_ns = CacheNamespace::plugin("alpha-plugin").expect("alpha ns");
+        let beta_ns = CacheNamespace::plugin("beta-plugin").expect("beta ns");
+
+        // Two below-quota writes in the same namespace reconcile once (initialization) and skip
+        // redundant full walks on the second write.
+        let _ = runtime
+            .put(&CacheWriteParams {
+                content_type: Some("application/octet-stream"),
+                data: b"small-1",
+                key: "k1",
+                max_entry_bytes: 1024,
+                namespace: &alpha_ns,
+                namespace_quota_bytes: 100_000,
+                scope: CacheScope::Persistent,
+                updated_at_ms: 1,
+                vault_key: "VaultId002",
+            })
+            .expect("put k1");
+        let _ = runtime
+            .put(&CacheWriteParams {
+                content_type: Some("application/octet-stream"),
+                data: b"small-2",
+                key: "k2",
+                max_entry_bytes: 1024,
+                namespace: &alpha_ns,
+                namespace_quota_bytes: 100_000,
+                scope: CacheScope::Persistent,
+                updated_at_ms: 2,
+                vault_key: "VaultId002",
+            })
+            .expect("put k2");
+        assert_eq!(
+            runtime.namespace_reconcile_walks.load(Ordering::Relaxed),
+            1,
+            "second below-quota write must skip redundant namespace directory scan"
+        );
+        assert_eq!(
+            runtime.vault_reconcile_walks.load(Ordering::Relaxed),
+            1,
+            "second below-quota write must skip redundant vault-tree scan"
+        );
+
+        // Enforce a tight vault-wide Temp quota (220 bytes) across two distinct plugin namespaces.
+        let _ = runtime
+            .put_with_vault_quota(
+                &CacheWriteParams {
+                    content_type: Some("application/octet-stream"),
+                    data: &[1_u8; 80],
+                    key: "temp-a",
+                    max_entry_bytes: 256,
+                    namespace: &alpha_ns,
+                    namespace_quota_bytes: 1024,
+                    scope: CacheScope::Temp,
+                    updated_at_ms: 10,
+                    vault_key: "VaultId002",
+                },
+                None,
+                220,
+            )
+            .expect("put temp-a");
+        // Backdate alpha's temp file so LRU ordering is deterministic without sleeping.
+        let alpha_file = root
+            .join("temp")
+            .join(runtime.session_id())
+            .join("vaults")
+            .join("VaultId002")
+            .join("plugins")
+            .join("alpha-plugin")
+            .join(entry_file_name_for_key("temp-a"));
+        let backdated = SystemTime::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("backdated time");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&alpha_file)
+            .expect("open alpha temp entry")
+            .set_modified(backdated)
+            .expect("backdate alpha temp entry");
+
+        let _ = runtime
+            .put_with_vault_quota(
+                &CacheWriteParams {
+                    content_type: Some("application/octet-stream"),
+                    data: &[2_u8; 80],
+                    key: "temp-b",
+                    max_entry_bytes: 256,
+                    namespace: &beta_ns,
+                    namespace_quota_bytes: 1024,
+                    scope: CacheScope::Temp,
+                    updated_at_ms: 20,
+                    vault_key: "VaultId002",
+                },
+                None,
+                220,
+            )
+            .expect("put temp-b triggering vault-wide temp eviction");
+
+        assert!(
+            runtime
+                .get("VaultId002", CacheScope::Temp, &alpha_ns, "temp-a", 256)
+                .expect("get temp-a")
+                .is_none(),
+            "vault-wide temp quota must evict older entry from another namespace"
+        );
+        assert!(
+            runtime
+                .get("VaultId002", CacheScope::Temp, &beta_ns, "temp-b", 256)
+                .expect("get temp-b")
+                .is_some(),
+            "newly written temp entry must be preserved"
+        );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_rejects_filename_hash_mismatch_and_inspect_entry_size_does_not_delete_oversized() {
+        let root = temp_cache_workspace("hash-mismatch-and-inspect");
+        let runtime = CacheRuntime::new();
+        runtime.set_roots(root.join("cache"), root.join("temp"));
+        let ns = CacheNamespace::plugin("alpha-plugin").expect("alpha ns");
+
+        let _ = runtime
+            .put(&CacheWriteParams {
+                content_type: Some("application/octet-stream"),
+                data: &[7_u8; 2048],
+                key: "real-key",
+                max_entry_bytes: 4096,
+                namespace: &ns,
+                namespace_quota_bytes: 65_536,
+                scope: CacheScope::Persistent,
+                updated_at_ms: 100,
+                vault_key: "VaultId003",
+            })
+            .expect("put real-key");
+
+        // inspect_entry_size reports payload length without deleting entry even when larger than
+        // a caller's prefetch budget.
+        assert_eq!(
+            runtime
+                .inspect_entry_size("VaultId003", CacheScope::Persistent, &ns, "real-key")
+                .expect("inspect real-key"),
+            Some(2048)
+        );
+        assert!(
+            runtime
+                .get("VaultId003", CacheScope::Persistent, &ns, "real-key", 4096)
+                .expect("get real-key after inspect")
+                .is_some(),
+            "inspect_entry_size must not delete entries"
+        );
+
+        // Plant a valid binary envelope under the wrong SHA-256 filename -> list must treat as
+        // Corrupt, omit it, and unlink the mismatched file.
+        let ns_dir = root
+            .join("cache")
+            .join("vaults")
+            .join("VaultId003")
+            .join("plugins")
+            .join("alpha-plugin");
+        let wrong_name = entry_file_name_for_key("different-key");
+        let wrong_path = ns_dir.join(&wrong_name);
+        let spoofed_envelope =
+            encode_entry_envelope("spoofed-key", "text/plain", 200, b"spoofed-payload")
+                .expect("encode spoofed envelope");
+        fs::write(&wrong_path, spoofed_envelope).expect("write mismatched filename entry");
+
+        let listed = runtime
+            .list("VaultId003", CacheScope::Persistent, &ns, None)
+            .expect("list with mismatched filename");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].key, "real-key");
+        assert!(
+            !wrong_path.exists(),
+            "filename-hash mismatched entry must be treated as corrupt and unlinked"
+        );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checked_guard_blocks_stale_epoch_and_plugin_generation_and_heartbeat_prevents_sweep() {
+        let root = temp_cache_workspace("guard-and-heartbeat");
+        let runtime = CacheRuntime::new();
+        runtime.set_roots(root.join("cache"), root.join("temp"));
+        runtime.sync_vault_epoch(3);
+        let ns = CacheNamespace::plugin("alpha-plugin").expect("alpha ns");
+
+        let guard = CacheAccessGuard {
+            expected_vault_epoch: Some(3),
+            plugin_id: "alpha-plugin".to_owned(),
+            prepared_plugin_generation: runtime.current_plugin_generation(),
+            prepared_vault_epoch: 3,
+        };
+        let _ = runtime
+            .put_checked(
+                &CacheWriteParams {
+                    content_type: Some("text/plain"),
+                    data: b"ok",
+                    key: "guarded",
+                    max_entry_bytes: 1024,
+                    namespace: &ns,
+                    namespace_quota_bytes: 4096,
+                    scope: CacheScope::Temp,
+                    updated_at_ms: 1,
+                    vault_key: "VaultId004",
+                },
+                &guard,
+            )
+            .expect("put_checked with matching epoch and generation");
+
+        // Bumping plugin generation must block subsequent guarded operations with PluginDisabled.
+        runtime.bump_plugin_generation();
+        assert!(matches!(
+            runtime.get_checked("VaultId004", CacheScope::Temp, &ns, "guarded", 1024, &guard),
+            Err(CoreError::Plugin(PluginError::PluginDisabled))
+        ));
+
+        // Advancing vault epoch must block subsequent guarded operations with StaleVaultEpoch.
+        runtime.sync_vault_epoch(4);
+        let fresh_gen_stale_epoch = CacheAccessGuard {
+            expected_vault_epoch: Some(3),
+            plugin_id: "alpha-plugin".to_owned(),
+            prepared_plugin_generation: runtime.current_plugin_generation(),
+            prepared_vault_epoch: 3,
+        };
+        assert!(matches!(
+            runtime.delete_checked(
+                "VaultId004",
+                CacheScope::Temp,
+                &ns,
+                "guarded",
+                &fresh_gen_stale_epoch
+            ),
+            Err(CoreError::StaleVaultEpoch)
+        ));
+
+        // Fresh heartbeat file keeps a session non-stale even when the session directory is >24h old.
+        let synthetic_session = root.join("temp").join("session-888888-synthetic");
+        fs::create_dir_all(&synthetic_session).expect("create synthetic session");
+        let heartbeat = synthetic_session.join(SESSION_HEARTBEAT_FILE_NAME);
+        fs::write(&heartbeat, b"1").expect("write fresh heartbeat");
+        let now = SystemTime::now();
+        let dir_meta = fs::symlink_metadata(&synthetic_session).expect("stat synthetic session");
+        assert!(
+            !is_temp_session_stale_by_mtime(&synthetic_session, &dir_meta, now),
+            "fresh heartbeat must keep session alive on non-Linux sweep check"
+        );
+        let old_time = now.checked_sub(Duration::from_hours(48)).expect("48h ago");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&heartbeat)
+            .expect("open heartbeat")
+            .set_modified(old_time)
+            .expect("backdate heartbeat");
+        assert!(
+            is_temp_session_stale_by_mtime(&synthetic_session, &dir_meta, now),
+            "48h-old heartbeat must be detected as stale"
+        );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_cache_hit_refreshes_mtime_for_true_lru() {
+        let root = temp_cache_workspace("lru-hit-touch");
+        let runtime = CacheRuntime::new();
+        runtime.set_roots(root.join("cache"), root.join("temp"));
+        let ns = CacheNamespace::plugin("alpha-plugin").expect("alpha ns");
+
+        let _ = runtime
+            .put(&CacheWriteParams {
+                content_type: Some("text/plain"),
+                data: b"warm-entry",
+                key: "warm",
+                max_entry_bytes: 1024,
+                namespace: &ns,
+                namespace_quota_bytes: 4096,
+                scope: CacheScope::Persistent,
+                updated_at_ms: 1,
+                vault_key: "VaultId005",
+            })
+            .expect("put warm");
+        let entry_path = root
+            .join("cache")
+            .join("vaults")
+            .join("VaultId005")
+            .join("plugins")
+            .join("alpha-plugin")
+            .join(entry_file_name_for_key("warm"));
+        let backdated = SystemTime::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("backdated timestamp");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&entry_path)
+            .expect("open entry")
+            .set_modified(backdated)
+            .expect("backdate entry");
+
+        let loaded = runtime
+            .get("VaultId005", CacheScope::Persistent, &ns, "warm", 1024)
+            .expect("get warm")
+            .expect("warm entry present");
+        assert_eq!(loaded.data, b"warm-entry");
+        let refreshed = fs::metadata(&entry_path)
+            .expect("stat entry")
+            .modified()
+            .expect("entry mtime");
+        assert!(
+            refreshed > backdated,
+            "stale cache hit (>60s) must refresh mtime for true LRU"
+        );
+
+        drop(runtime);
         let _ = fs::remove_dir_all(&root);
     }
 }

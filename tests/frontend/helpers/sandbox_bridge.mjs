@@ -201,6 +201,7 @@ export function createSandboxTestHarness(options = {}) {
                 frameListeners.get(type).add(handler);
             },
             atob: globalThis.atob,
+            btoa: globalThis.btoa,
             customElements: frameDoc.customElements,
             dispatchEvent(type, eventObject) {
                 for (const handler of [...(frameListeners.get(type) ?? [])]) {

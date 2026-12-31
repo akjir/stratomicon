@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
+use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseErrorCode};
 
 use crate::error::CoreError;
 use crate::logging::LogLevel;
@@ -27,7 +27,7 @@ use crate::sync::error::SyncError;
 use crate::sync::handler::{ReconcileInput, ReconcileResult};
 use crate::sync::remote::{
     is_allowed_shared_settings_remote_path, shared_settings_plugin_id_from_remote_path,
-    PutCondition, RemoteError, RemoteEtag, RemoteObjectMeta, SyncRemote,
+    PutCondition, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta, SyncRemote,
     SHARED_VAULT_SETTINGS_REMOTE_PATH,
 };
 use crate::sync::store::{
@@ -39,7 +39,10 @@ use super::rollback::{
     is_nom_timestamp_rollback_with_baseline_bytes, record_corrupt_remote_nom_log,
     record_rollback_detected_log,
 };
-use super::types::{SyncCoreAccess, SyncEngine, SYNC_ENGINE_HANDLER_ID};
+use super::types::{
+    SyncCoreAccess, SyncEngine, MAX_REMOTE_CACHE_BYTES, MAX_REMOTE_CACHE_ENTRIES,
+    SYNC_ENGINE_HANDLER_ID,
+};
 
 /// Result produced by Phase 0 multi-file shared settings sync before Phase 1 content sync begins.
 #[derive(Default)]
@@ -78,13 +81,30 @@ pub(super) struct Phase0Context<'a, A: SyncCoreAccess> {
     pub(super) vault_rollback_detected: bool,
 }
 
+/// Live disk inspection result for one local `vault_shared` file.
+enum LiveLocalShared {
+    Absent,
+    Corrupt,
+    Valid(Vec<u8>),
+}
+
+/// Bundled parameters for [`reconcile_shared_with_cas_retry`].
+struct SharedCasRetryRequest<'a> {
+    baseline: Option<&'a PersistentBaselineEntry>,
+    local_bytes: &'a [u8],
+    prefetched_remote: Option<RemoteObject>,
+    remote_path: &'a str,
+    start_attempt: usize,
+    treat_local_identical_as_push: bool,
+}
+
 /// Runs Phase 0 synchronization across `.stratomicon/settings.nom` and all allowlisted
-/// `.stratomicon/settings/plugins/<plugin_id>.nom` files before Phase 1 vault sync.
+/// `.stratomicon/settings/plugins/<plugin_id>.nom` files before Phase 1 vault sync, updating
+/// `outcome` incrementally so partial-cycle progress can be persisted if a later file fails.
 pub(super) fn sync_shared_vault_settings_phase0<A: SyncCoreAccess>(
     ctx: &mut Phase0Context<'_, A>,
-) -> Result<Phase0Outcome, SyncError> {
-    let mut outcome = Phase0Outcome::default();
-
+    outcome: &mut Phase0Outcome,
+) -> Result<(), SyncError> {
     let local_paths = ctx.core_access.with_core(|core| {
         core.list_local_vault_shared_remote_paths()
             .map_err(SyncError::Core)
@@ -106,16 +126,117 @@ pub(super) fn sync_shared_vault_settings_phase0<A: SyncCoreAccess>(
         }
     }
 
-    for remote_path in all_paths
+    let ordered_paths: Vec<String> = all_paths
         .into_iter()
         .take(MAX_SETTINGS_SCOPES.saturating_add(1))
-    {
+        .collect();
+
+    // Read-only Layer B (`prior_etag`) and Layer C (`nom_timestamp`) pre-scan across all
+    // discovered shared settings files BEFORE any mutation or deletion runs, so a post-backup
+    // plugin file sorting earlier is never deleted when another shared settings file rolled back.
+    let mut prefetched_remotes =
+        prescan_shared_settings_rollbacks(ctx, outcome, &ordered_paths, &remote_metas)?;
+
+    for remote_path in ordered_paths {
         outcome.handled_paths.insert(remote_path.clone());
         let remote_meta = remote_metas.get(&remote_path).cloned();
-        sync_one_shared_settings_file(ctx, &mut outcome, &remote_path, remote_meta)?;
+        let prefetched_remote = prefetched_remotes.remove(&remote_path);
+        sync_one_shared_settings_file(ctx, outcome, &remote_path, remote_meta, prefetched_remote)?;
     }
 
-    Ok(outcome)
+    Ok(())
+}
+
+/// Runs a read-only Layer B (`prior_etag`) and Layer C (`nom_timestamp`) rollback pre-scan over
+/// `ordered_paths`, propagating any detected rollback into `ctx.vault_rollback_detected` and
+/// returning a bounded cache of fetched remote objects so Phase 0 avoids double-fetching.
+fn prescan_shared_settings_rollbacks<A: SyncCoreAccess>(
+    ctx: &mut Phase0Context<'_, A>,
+    outcome: &mut Phase0Outcome,
+    ordered_paths: &[String],
+    remote_metas: &BTreeMap<String, RemoteObjectMeta>,
+) -> Result<BTreeMap<String, RemoteObject>, SyncError> {
+    let mut prefetched_remotes: BTreeMap<String, RemoteObject> = BTreeMap::new();
+    if ctx.vault_rollback_detected {
+        return Ok(prefetched_remotes);
+    }
+
+    // Layer B (`prior_etag`) check uses already-listed metadata with zero network GETs.
+    for remote_path in ordered_paths {
+        let Some(base) = ctx.baseline_state.entries.get(remote_path) else {
+            continue;
+        };
+        let Some(meta) = remote_metas.get(remote_path) else {
+            continue;
+        };
+        if base.has_prior_etag(&meta.etag) {
+            ctx.vault_rollback_detected = true;
+            outcome.rollback_detected = true;
+            record_rollback_detected_log(
+                ctx.core_access,
+                "prior_etag",
+                Some(remote_path),
+                base.entity_id.as_deref(),
+                None,
+                None,
+            )?;
+            return Ok(prefetched_remotes);
+        }
+    }
+
+    // Layer C (`nom_timestamp`) check fetches only baseline-tracked files whose remote ETag changed.
+    let mut prefetched_bytes: usize = 0;
+    for remote_path in ordered_paths {
+        let Some(base) = ctx.baseline_state.entries.get(remote_path).cloned() else {
+            continue;
+        };
+        let Some(meta) = remote_metas.get(remote_path) else {
+            continue;
+        };
+        if meta.etag == base.remote_etag {
+            continue;
+        }
+        let Some(remote_obj) = ctx.remote.get_object(remote_path)? else {
+            continue;
+        };
+        let etag_rolled_back = base.has_prior_etag(&remote_obj.meta.etag);
+        let remote_ast: Option<FileNode> = std::str::from_utf8(&remote_obj.bytes)
+            .ok()
+            .and_then(|text| parse_nom_base_str(text).ok());
+        let base_bytes = load_shared_baseline_bytes(ctx, Some(&base))?;
+        let timestamp_rolled_back = !etag_rolled_back
+            && is_nom_timestamp_rollback_with_baseline_bytes(
+                &base,
+                base_bytes.as_deref(),
+                remote_ast.as_ref(),
+            );
+        if prefetched_remotes.len() < MAX_REMOTE_CACHE_ENTRIES
+            && prefetched_bytes.saturating_add(remote_obj.bytes.len()) <= MAX_REMOTE_CACHE_BYTES
+        {
+            prefetched_bytes = prefetched_bytes.saturating_add(remote_obj.bytes.len());
+            prefetched_remotes.insert(remote_path.clone(), remote_obj);
+        }
+        if etag_rolled_back || timestamp_rolled_back {
+            ctx.vault_rollback_detected = true;
+            outcome.rollback_detected = true;
+            let layer = if etag_rolled_back {
+                "prior_etag"
+            } else {
+                "nom_timestamp"
+            };
+            record_rollback_detected_log(
+                ctx.core_access,
+                layer,
+                Some(remote_path),
+                base.entity_id.as_deref(),
+                None,
+                None,
+            )?;
+            break;
+        }
+    }
+
+    Ok(prefetched_remotes)
 }
 
 /// Synchronizes one allowlisted shared settings file (`.stratomicon/settings.nom` or
@@ -125,12 +246,14 @@ fn sync_one_shared_settings_file<A: SyncCoreAccess>(
     outcome: &mut Phase0Outcome,
     remote_path: &str,
     remote_meta: Option<RemoteObjectMeta>,
+    prefetched_remote: Option<RemoteObject>,
 ) -> Result<(), SyncError> {
     let target = target_for_remote_path(remote_path);
 
-    // 1. Read local bytes safely; fail closed without deleting or pushing on corrupt local file.
-    let (local_bytes, local_warning) = ctx.core_access.with_core(|core| {
-        let warning = core.vault_shared_file_warning(remote_path);
+    // 1. Inspect live disk bytes directly; skip only when live disk is corrupt or oversized.
+    //    If a previously warned file now parses cleanly (or was deleted), reload it into memory.
+    let live_local = ctx.core_access.with_core(|core| {
+        let had_cached_warning = core.vault_shared_file_warning(remote_path).is_some();
         let bytes = match core.read_vault_shared_file_bytes(remote_path) {
             Ok(bytes) => bytes,
             Err(CoreError::ConfigFileTooLarge { .. }) => {
@@ -142,31 +265,39 @@ fn sync_one_shared_settings_file<A: SyncCoreAccess>(
                         fields.insert("path".to_owned(), remote_path.to_owned());
                     },
                 );
-                return Ok((None, Some("vault_shared_too_large")));
+                return Ok(LiveLocalShared::Corrupt);
             }
             Err(error) => return Err(SyncError::Core(error)),
         };
-        Ok((bytes, warning))
+        if let Some(raw) = bytes {
+            if StoredNomSettings::parse_bytes_for(&raw, target).is_err() {
+                core.record_sync_log_lazy(
+                    LogLevel::Warn,
+                    "sync.shared_settings.local_corrupt",
+                    Some("Skipping Phase 0 sync because local synced settings file failed validation."),
+                    |fields| {
+                        fields.insert("path".to_owned(), remote_path.to_owned());
+                    },
+                );
+                return Ok(LiveLocalShared::Corrupt);
+            }
+            if had_cached_warning {
+                let _ = core.reload_vault_shared_settings();
+            }
+            Ok(LiveLocalShared::Valid(raw))
+        } else {
+            if had_cached_warning {
+                let _ = core.reload_vault_shared_settings();
+            }
+            Ok(LiveLocalShared::Absent)
+        }
     })?;
 
-    if local_warning.is_some()
-        || local_bytes
-            .as_deref()
-            .is_some_and(|bytes| StoredNomSettings::parse_bytes_for(bytes, target).is_err())
-    {
-        let _ = ctx.core_access.with_core(|core| {
-            core.record_sync_log_lazy(
-                LogLevel::Warn,
-                "sync.shared_settings.local_corrupt",
-                Some("Skipping Phase 0 sync because local synced settings file failed validation."),
-                |fields| {
-                    fields.insert("path".to_owned(), remote_path.to_owned());
-                },
-            );
-            Ok(())
-        });
-        return Ok(());
-    }
+    let local_bytes = match live_local {
+        LiveLocalShared::Corrupt => return Ok(()),
+        LiveLocalShared::Absent => None,
+        LiveLocalShared::Valid(bytes) => Some(bytes),
+    };
 
     let baseline = ctx.baseline_state.entries.get(remote_path).cloned();
     let unresolved_rollback = ctx.unresolved_rollback_paths.contains(remote_path);
@@ -178,6 +309,7 @@ fn sync_one_shared_settings_file<A: SyncCoreAccess>(
     });
     if ctx.vault_rollback_detected || unresolved_rollback || etag_rolled_back {
         if !ctx.vault_rollback_detected && !unresolved_rollback && etag_rolled_back {
+            ctx.vault_rollback_detected = true;
             record_rollback_detected_log(
                 ctx.core_access,
                 "prior_etag",
@@ -196,6 +328,7 @@ fn sync_one_shared_settings_file<A: SyncCoreAccess>(
             local_bytes.as_deref(),
             remote_meta.as_ref(),
             baseline.as_ref(),
+            prefetched_remote,
         )?;
         return Ok(());
     }
@@ -212,11 +345,17 @@ fn sync_one_shared_settings_file<A: SyncCoreAccess>(
             handle_local_only_shared(ctx, outcome, remote_path, &local, base.as_ref())
         }
         (None, Some(_), base) => {
-            handle_remote_only_shared(ctx, outcome, remote_path, base.as_ref())
+            handle_remote_only_shared(ctx, outcome, remote_path, base.as_ref(), prefetched_remote)
         }
-        (Some(local), Some(meta), base) => {
-            handle_both_present_shared(ctx, outcome, remote_path, &local, &meta, base.as_ref())
-        }
+        (Some(local), Some(meta), base) => handle_both_present_shared(
+            ctx,
+            outcome,
+            remote_path,
+            &local,
+            &meta,
+            base.as_ref(),
+            prefetched_remote,
+        ),
     }
 }
 
@@ -228,6 +367,7 @@ fn handle_both_present_shared<A: SyncCoreAccess>(
     local_bytes: &[u8],
     remote_meta: &RemoteObjectMeta,
     baseline: Option<&PersistentBaselineEntry>,
+    prefetched_remote: Option<RemoteObject>,
 ) -> Result<(), SyncError> {
     let local_rev = Revision::from_bytes(local_bytes);
     let local_changed = baseline.is_none_or(|base| base.source_digest != local_rev);
@@ -242,12 +382,28 @@ fn handle_both_present_shared<A: SyncCoreAccess>(
     if local_changed && !remote_changed {
         if let Some(base) = baseline {
             let sanitized = sanitize_local_shared_bytes(remote_path, local_bytes)?;
+            if sanitized != local_bytes
+                && !verify_live_local_shared_revision(ctx, remote_path, &local_rev)?
+            {
+                outcome.deferred_occ.push(remote_path.to_owned());
+                return Ok(());
+            }
             match ctx.remote.put_object(
                 remote_path,
                 &sanitized,
                 PutCondition::IfMatch(base.remote_etag.clone()),
             ) {
                 Ok(new_etag) => {
+                    if !write_sanitized_local_if_changed(
+                        ctx,
+                        outcome,
+                        remote_path,
+                        local_bytes,
+                        &sanitized,
+                        &local_rev,
+                    )? {
+                        return Ok(());
+                    }
                     save_shared_baseline(
                         ctx,
                         outcome,
@@ -271,11 +427,14 @@ fn handle_both_present_shared<A: SyncCoreAccess>(
                     return reconcile_shared_with_cas_retry(
                         ctx,
                         outcome,
-                        remote_path,
-                        local_bytes,
-                        Some(base),
-                        2,
-                        true,
+                        SharedCasRetryRequest {
+                            baseline: Some(base),
+                            local_bytes,
+                            prefetched_remote: None,
+                            remote_path,
+                            start_attempt: 2,
+                            treat_local_identical_as_push: true,
+                        },
                     );
                 }
                 Err(error) => return Err(SyncError::Remote(error)),
@@ -283,7 +442,18 @@ fn handle_both_present_shared<A: SyncCoreAccess>(
         }
     }
 
-    reconcile_shared_with_cas_retry(ctx, outcome, remote_path, local_bytes, baseline, 1, false)
+    reconcile_shared_with_cas_retry(
+        ctx,
+        outcome,
+        SharedCasRetryRequest {
+            baseline,
+            local_bytes,
+            prefetched_remote,
+            remote_path,
+            start_attempt: 1,
+            treat_local_identical_as_push: false,
+        },
+    )
 }
 
 /// Handles one shared settings file present locally while absent remotely.
@@ -316,11 +486,26 @@ fn handle_local_only_shared<A: SyncCoreAccess>(
     }
 
     let sanitized = sanitize_local_shared_bytes(remote_path, local_bytes)?;
+    if sanitized != local_bytes && !verify_live_local_shared_revision(ctx, remote_path, &local_rev)?
+    {
+        outcome.deferred_occ.push(remote_path.to_owned());
+        return Ok(());
+    }
     match ctx
         .remote
         .put_object(remote_path, &sanitized, PutCondition::IfNoneMatch)
     {
         Ok(new_etag) => {
+            if !write_sanitized_local_if_changed(
+                ctx,
+                outcome,
+                remote_path,
+                local_bytes,
+                &sanitized,
+                &local_rev,
+            )? {
+                return Ok(());
+            }
             save_shared_baseline(ctx, outcome, remote_path, &sanitized, new_etag, baseline)?;
             outcome.pushed.push(remote_path.to_owned());
             outcome.cleanly_synced.insert(remote_path.to_owned());
@@ -337,11 +522,14 @@ fn handle_local_only_shared<A: SyncCoreAccess>(
             reconcile_shared_with_cas_retry(
                 ctx,
                 outcome,
-                remote_path,
-                local_bytes,
-                baseline,
-                2,
-                true,
+                SharedCasRetryRequest {
+                    baseline,
+                    local_bytes,
+                    prefetched_remote: None,
+                    remote_path,
+                    start_attempt: 2,
+                    treat_local_identical_as_push: true,
+                },
             )
         }
         Err(error) => Err(SyncError::Remote(error)),
@@ -354,8 +542,12 @@ fn handle_remote_only_shared<A: SyncCoreAccess>(
     outcome: &mut Phase0Outcome,
     remote_path: &str,
     baseline: Option<&PersistentBaselineEntry>,
+    prefetched_remote: Option<RemoteObject>,
 ) -> Result<(), SyncError> {
-    let Some(remote_obj) = ctx.remote.get_object(remote_path)? else {
+    let Some(remote_obj) = (match prefetched_remote {
+        Some(obj) => Some(obj),
+        None => ctx.remote.get_object(remote_path)?,
+    }) else {
         return Ok(());
     };
     let remote_bytes = remote_obj.bytes;
@@ -424,6 +616,7 @@ fn handle_shared_under_rollback<A: SyncCoreAccess>(
     local_bytes: Option<&[u8]>,
     remote_meta: Option<&RemoteObjectMeta>,
     baseline: Option<&PersistentBaselineEntry>,
+    prefetched_remote: Option<RemoteObject>,
 ) -> Result<(), SyncError> {
     outcome.rollback_detected = true;
     let Some(base) = baseline else {
@@ -440,7 +633,10 @@ fn handle_shared_under_rollback<A: SyncCoreAccess>(
         return Ok(());
     }
     let remote_dl = if remote_meta.is_some() {
-        ctx.remote.get_object(remote_path)?
+        match prefetched_remote {
+            Some(obj) => Some(obj),
+            None => ctx.remote.get_object(remote_path)?,
+        }
     } else {
         None
     };
@@ -486,26 +682,45 @@ fn handle_shared_under_rollback<A: SyncCoreAccess>(
 fn reconcile_shared_with_cas_retry<A: SyncCoreAccess>(
     ctx: &mut Phase0Context<'_, A>,
     outcome: &mut Phase0Outcome,
-    remote_path: &str,
-    local_bytes: &[u8],
-    baseline: Option<&PersistentBaselineEntry>,
-    start_attempt: usize,
-    treat_local_identical_as_push: bool,
+    mut request: SharedCasRetryRequest<'_>,
 ) -> Result<(), SyncError> {
+    let remote_path = request.remote_path;
+    let local_bytes = request.local_bytes;
+    let baseline = request.baseline;
     let max_attempts = ctx.engine.max_publish_attempts();
     let local_rev = Revision::from_bytes(local_bytes);
     let base_bytes = load_shared_baseline_bytes(ctx, baseline)?;
     let merger = SettingsBlockMerger::new();
     let empty_resolutions = BTreeMap::new();
 
-    for attempt in start_attempt..=max_attempts {
-        let Some(remote_obj) = ctx.remote.get_object(remote_path)? else {
+    for attempt in request.start_attempt..=max_attempts {
+        let remote_obj_opt = match request.prefetched_remote.take() {
+            Some(obj) => Some(obj),
+            None => ctx.remote.get_object(remote_path)?,
+        };
+        let Some(remote_obj) = remote_obj_opt else {
             let sanitized = sanitize_local_shared_bytes(remote_path, local_bytes)?;
+            if sanitized != local_bytes
+                && !verify_live_local_shared_revision(ctx, remote_path, &local_rev)?
+            {
+                outcome.deferred_occ.push(remote_path.to_owned());
+                return Ok(());
+            }
             match ctx
                 .remote
                 .put_object(remote_path, &sanitized, PutCondition::IfNoneMatch)
             {
                 Ok(new_etag) => {
+                    if !write_sanitized_local_if_changed(
+                        ctx,
+                        outcome,
+                        remote_path,
+                        local_bytes,
+                        &sanitized,
+                        &local_rev,
+                    )? {
+                        return Ok(());
+                    }
                     save_shared_baseline(
                         ctx,
                         outcome,
@@ -563,15 +778,57 @@ fn reconcile_shared_with_cas_retry<A: SyncCoreAccess>(
         };
 
         if local_bytes == remote_bytes {
+            if sanitized_remote == remote_bytes {
+                save_shared_baseline(
+                    ctx,
+                    outcome,
+                    remote_path,
+                    &sanitized_remote,
+                    remote_etag,
+                    baseline,
+                )?;
+                outcome.unchanged.push(remote_path.to_owned());
+                outcome.cleanly_synced.insert(remote_path.to_owned());
+                return Ok(());
+            }
+            if !verify_live_local_shared_revision(ctx, remote_path, &local_rev)? {
+                outcome.deferred_occ.push(remote_path.to_owned());
+                return Ok(());
+            }
+            let new_etag = match ctx.remote.put_object(
+                remote_path,
+                &sanitized_remote,
+                PutCondition::IfMatch(remote_etag),
+            ) {
+                Ok(etag) => etag,
+                Err(RemoteError::PreconditionFailed { .. }) if attempt < max_attempts => continue,
+                Err(RemoteError::PreconditionFailed { .. }) => {
+                    return Err(SyncError::PublishRetriesExhausted {
+                        attempts: attempt,
+                        relative_path: remote_path.to_owned(),
+                    });
+                }
+                Err(error) => return Err(SyncError::Remote(error)),
+            };
+            if !write_sanitized_local_if_changed(
+                ctx,
+                outcome,
+                remote_path,
+                local_bytes,
+                &sanitized_remote,
+                &local_rev,
+            )? {
+                return Ok(());
+            }
             save_shared_baseline(
                 ctx,
                 outcome,
                 remote_path,
                 &sanitized_remote,
-                remote_etag,
+                new_etag,
                 baseline,
             )?;
-            outcome.unchanged.push(remote_path.to_owned());
+            outcome.pushed.push(remote_path.to_owned());
             outcome.cleanly_synced.insert(remote_path.to_owned());
             return Ok(());
         }
@@ -607,24 +864,24 @@ fn reconcile_shared_with_cas_retry<A: SyncCoreAccess>(
         }
 
         // Concurrent edits or concurrent offline first-create: 3-way/2-way merge via SettingsBlockMerger.
+        let sanitized_local = sanitize_local_shared_bytes(remote_path, local_bytes)?;
         let now_utc = ctx.core_access.with_core(|core| Ok(core.now_utc()))?;
         let reconcile_input = ReconcileInput {
             baseline: base_bytes.as_deref(),
             deletion_resolutions: &empty_resolutions,
-            local: local_bytes,
+            local: &sanitized_local,
             mode: ctx.engine.config.cleanup_mode,
             now_utc: now_utc.to_utc_seconds(),
             relative_path: remote_path,
             remote: &sanitized_remote,
             retention_days: ctx.retention_days,
         };
-        let reconciled = ctx
+        let final_bytes = match ctx
             .engine
             .nom_handler
-            .reconcile_with_layer2_merger(reconcile_input, Some(&merger))?;
-
-        match reconciled {
-            ReconcileResult::Conflict(mut report) => {
+            .reconcile_with_layer2_merger(reconcile_input, Some(&merger))
+        {
+            Ok(ReconcileResult::Conflict(mut report)) => {
                 if report.remote_etag.is_none() {
                     report.remote_etag = Some(remote_etag.as_str().to_owned());
                 }
@@ -638,73 +895,90 @@ fn reconcile_shared_with_cas_retry<A: SyncCoreAccess>(
                 )?;
                 return Ok(());
             }
-            ReconcileResult::Merged {
+            Ok(ReconcileResult::Merged {
                 bytes: merged_bytes,
                 ..
-            } => {
-                let final_bytes = sanitize_local_shared_bytes(remote_path, &merged_bytes)?;
-                if !verify_live_local_shared_revision(ctx, remote_path, &local_rev)? {
-                    outcome.deferred_occ.push(remote_path.to_owned());
-                    return Ok(());
-                }
-
-                let final_etag = if final_bytes == remote_bytes {
-                    remote_etag
-                } else {
-                    match ctx.remote.put_object(
-                        remote_path,
-                        &final_bytes,
-                        PutCondition::IfMatch(remote_etag),
-                    ) {
-                        Ok(new_etag) => new_etag,
-                        Err(RemoteError::PreconditionFailed { .. }) if attempt < max_attempts => {
-                            continue;
-                        }
-                        Err(RemoteError::PreconditionFailed { .. }) => {
-                            return Err(SyncError::PublishRetriesExhausted {
-                                attempts: attempt,
-                                relative_path: remote_path.to_owned(),
-                            });
-                        }
-                        Err(error) => return Err(SyncError::Remote(error)),
-                    }
-                };
-
-                if final_bytes != local_bytes {
-                    let apply_result = ctx.core_access.with_core(|core| {
-                        Ok(core.apply_synced_vault_shared_file_bytes(
-                            remote_path,
-                            &final_bytes,
-                            Some(&local_rev),
-                        ))
-                    })?;
-                    match apply_result {
-                        Ok(_) => {}
-                        Err(CoreError::RevisionConflict { .. }) => {
-                            outcome.deferred_occ.push(remote_path.to_owned());
-                            return Ok(());
-                        }
-                        Err(error) => return Err(SyncError::Core(error)),
-                    }
-                }
-
-                save_shared_baseline(
+            }) => match sanitize_local_shared_bytes(remote_path, &merged_bytes) {
+                Ok(bytes) => bytes,
+                Err(SyncError::Core(
+                    CoreError::ConfigValueTooLarge { .. }
+                    | CoreError::ConfigFileTooLarge { .. }
+                    | CoreError::ConfigMaxScopesExceeded { .. }
+                    | CoreError::ConfigMaxOptionsExceeded { .. },
+                )) => fallback_shared_merged_bytes_on_overflow(
                     ctx,
-                    outcome,
                     remote_path,
-                    &final_bytes,
-                    final_etag,
-                    baseline,
-                )?;
-                if treat_local_identical_as_push && final_bytes == local_bytes {
-                    outcome.pushed.push(remote_path.to_owned());
-                } else {
-                    outcome.merged.push(remote_path.to_owned());
-                }
-                outcome.cleanly_synced.insert(remote_path.to_owned());
-                return Ok(());
+                    reconcile_input,
+                    &sanitized_local,
+                    &sanitized_remote,
+                ),
+                Err(error) => return Err(error),
+            },
+            Err(SyncError::NomBase(nom_err)) if nom_err.code == NomBaseErrorCode::LimitExceeded => {
+                fallback_shared_merged_bytes_on_overflow(
+                    ctx,
+                    remote_path,
+                    reconcile_input,
+                    &sanitized_local,
+                    &sanitized_remote,
+                )
             }
+            Err(error) => return Err(error),
+        };
+
+        if !verify_live_local_shared_revision(ctx, remote_path, &local_rev)? {
+            outcome.deferred_occ.push(remote_path.to_owned());
+            return Ok(());
         }
+
+        let final_etag = if final_bytes == remote_bytes {
+            remote_etag
+        } else {
+            match ctx.remote.put_object(
+                remote_path,
+                &final_bytes,
+                PutCondition::IfMatch(remote_etag),
+            ) {
+                Ok(new_etag) => new_etag,
+                Err(RemoteError::PreconditionFailed { .. }) if attempt < max_attempts => {
+                    continue;
+                }
+                Err(RemoteError::PreconditionFailed { .. }) => {
+                    return Err(SyncError::PublishRetriesExhausted {
+                        attempts: attempt,
+                        relative_path: remote_path.to_owned(),
+                    });
+                }
+                Err(error) => return Err(SyncError::Remote(error)),
+            }
+        };
+
+        if !write_sanitized_local_if_changed(
+            ctx,
+            outcome,
+            remote_path,
+            local_bytes,
+            &final_bytes,
+            &local_rev,
+        )? {
+            return Ok(());
+        }
+
+        save_shared_baseline(
+            ctx,
+            outcome,
+            remote_path,
+            &final_bytes,
+            final_etag,
+            baseline,
+        )?;
+        if request.treat_local_identical_as_push && final_bytes == local_bytes {
+            outcome.pushed.push(remote_path.to_owned());
+        } else {
+            outcome.merged.push(remote_path.to_owned());
+        }
+        outcome.cleanly_synced.insert(remote_path.to_owned());
+        return Ok(());
     }
 
     Err(SyncError::PublishRetriesExhausted {
@@ -738,6 +1012,7 @@ fn check_and_record_shared_rollback<A: SyncCoreAccess>(
         return Ok(false);
     }
 
+    ctx.vault_rollback_detected = true;
     outcome.rollback_detected = true;
     let layer = if etag_rolled_back {
         "prior_etag"
@@ -922,6 +1197,63 @@ fn target_for_remote_path(remote_path: &str) -> VaultSharedFileTarget<'_> {
     }
 }
 
+/// Deterministically resolves a merged shared settings candidate that exceeded synced size or
+/// block bounds by falling back first to standard `NOM Sync 1.0.0` (Layer 2 winner per Top-Level
+/// Block without block-internal merge) and then to the deterministic file-level winner between
+/// `sanitized_local` and `sanitized_remote`.
+fn fallback_shared_merged_bytes_on_overflow<A: SyncCoreAccess>(
+    ctx: &mut Phase0Context<'_, A>,
+    remote_path: &str,
+    reconcile_input: ReconcileInput<'_>,
+    sanitized_local: &[u8],
+    sanitized_remote: &[u8],
+) -> Vec<u8> {
+    let _ = ctx.core_access.with_core(|core| {
+        core.record_sync_log_lazy(
+            LogLevel::Warn,
+            "sync.shared_settings.merge_limit_fallback",
+            Some(
+                "Merged synced settings exceeded size or block limits; falling back to deterministic winner.",
+            ),
+            |fields| {
+                fields.insert("path".to_owned(), remote_path.to_owned());
+            },
+        );
+        Ok(())
+    });
+    if let Ok(ReconcileResult::Merged { bytes, .. }) = ctx
+        .engine
+        .nom_handler
+        .reconcile_with_layer2_merger(reconcile_input, None)
+    {
+        if let Ok(sanitized) = sanitize_local_shared_bytes(remote_path, &bytes) {
+            return sanitized;
+        }
+    }
+    select_deterministic_shared_file_winner(remote_path, sanitized_local, sanitized_remote)
+}
+
+/// Selects the deterministic, commutative file-level winner between validated local and remote
+/// shared settings payloads when merged output exceeds synced file size or block bounds.
+#[must_use]
+fn select_deterministic_shared_file_winner(
+    remote_path: &str,
+    sanitized_local: &[u8],
+    sanitized_remote: &[u8],
+) -> Vec<u8> {
+    let (_, local_entity_mod, local_max_mod) =
+        extract_nom_baseline_metadata(remote_path, sanitized_local);
+    let (_, remote_entity_mod, remote_max_mod) =
+        extract_nom_baseline_metadata(remote_path, sanitized_remote);
+    let local_key = (local_max_mod, local_entity_mod, sanitized_local);
+    let remote_key = (remote_max_mod, remote_entity_mod, sanitized_remote);
+    if local_key >= remote_key {
+        sanitized_local.to_vec()
+    } else {
+        sanitized_remote.to_vec()
+    }
+}
+
 /// Verifies live local shared settings file still matches `expected_revision` (OCC).
 fn verify_live_local_shared_revision<A: SyncCoreAccess>(
     ctx: &mut Phase0Context<'_, A>,
@@ -935,4 +1267,31 @@ fn verify_live_local_shared_revision<A: SyncCoreAccess>(
             .map(|bytes| Revision::from_bytes(&bytes));
         Ok(live.as_ref() == Some(expected_revision))
     })
+}
+
+/// Writes `sanitized` back to local disk with OCC when `sanitized != local_bytes` so
+/// non-canonical or disallowed-scope local files converge without infinite re-pushes.
+/// Returns `Ok(false)` when a concurrent local edit triggered OCC deferral.
+fn write_sanitized_local_if_changed<A: SyncCoreAccess>(
+    ctx: &mut Phase0Context<'_, A>,
+    outcome: &mut Phase0Outcome,
+    remote_path: &str,
+    local_bytes: &[u8],
+    sanitized: &[u8],
+    local_rev: &Revision,
+) -> Result<bool, SyncError> {
+    if sanitized == local_bytes {
+        return Ok(true);
+    }
+    let apply_result = ctx.core_access.with_core(|core| {
+        Ok(core.apply_synced_vault_shared_file_bytes(remote_path, sanitized, Some(local_rev)))
+    })?;
+    match apply_result {
+        Ok(_) => Ok(true),
+        Err(CoreError::RevisionConflict { .. }) => {
+            outcome.deferred_occ.push(remote_path.to_owned());
+            Ok(false)
+        }
+        Err(error) => Err(SyncError::Core(error)),
+    }
 }

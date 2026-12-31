@@ -5,8 +5,9 @@
 //! sandboxed per-plugin persistent (`LOCAL_CACHE`) and ephemeral (`LOCAL_TEMP`) storage.
 
 use stratomicon_core::{
-    decode_base64_strict, Base64DecodeError, CacheWriteParams, CoreError, LogLevel, LogSubsystem,
-    PluginPermission,
+    decode_base64_strict, validate_cache_content_type, validate_cache_key, Base64DecodeError,
+    CacheWriteParams, CoreError, LogLevel, LogSubsystem, PluginPermission,
+    MAX_CACHE_ENTRY_BYTES_CORE,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -19,6 +20,14 @@ use crate::cache::{
 };
 
 impl CoreBridge {
+    /// Idempotently removes this session's `LOCAL_TEMP/<session_id>` cache directory on clean
+    /// exit, ignoring a poisoned core lock during teardown.
+    pub fn cleanup_temp_cache_session(&self) {
+        if let Ok(core) = self.lock_core() {
+            core.cleanup_temp_cache_session();
+        }
+    }
+
     /// Clears disposable `LOCAL_CACHE` and/or `LOCAL_TEMP` entries off the writer mutex.
     ///
     /// # Errors
@@ -91,9 +100,11 @@ impl CoreBridge {
                 "plugin_cache_clear",
             )
         })?;
-        let report = access
-            .runtime
-            .clear_namespace(&access.vault_key, scope, &access.namespace)?;
+        let guard = access.access_guard();
+        let report =
+            access
+                .runtime
+                .clear_checked(&access.vault_key, scope, &access.namespace, &guard)?;
         Ok(CacheClearReportDto::from(report))
     }
 
@@ -115,10 +126,14 @@ impl CoreBridge {
                 "plugin_cache_delete",
             )
         })?;
-        let report =
-            access
-                .runtime
-                .delete(&access.vault_key, scope, &access.namespace, &request.key)?;
+        let guard = access.access_guard();
+        let report = access.runtime.delete_checked(
+            &access.vault_key,
+            scope,
+            &access.namespace,
+            &request.key,
+            &guard,
+        )?;
         Ok(CacheDeleteReportDto::from(report))
     }
 
@@ -140,12 +155,14 @@ impl CoreBridge {
                 "plugin_cache_get",
             )
         })?;
-        let entry = access.runtime.get(
+        let guard = access.access_guard();
+        let entry = access.runtime.get_checked(
             &access.vault_key,
             scope,
             &access.namespace,
             &request.key,
             access.max_entry_bytes,
+            &guard,
         )?;
         Ok(CacheGetResponseDto {
             entry: entry.map(CacheEntryDto::from),
@@ -170,11 +187,13 @@ impl CoreBridge {
                 "plugin_cache_list",
             )
         })?;
-        let list = access.runtime.list(
+        let guard = access.access_guard();
+        let list = access.runtime.list_checked(
             &access.vault_key,
             scope,
             &access.namespace,
             request.prefix.as_deref(),
+            &guard,
         )?;
         Ok(CacheListDto::from(list))
     }
@@ -190,6 +209,22 @@ impl CoreBridge {
         request: &PluginCachePutRequestDto,
     ) -> Result<CacheEntryMetaDto, CoreBridgeError> {
         let scope = parse_cache_scope(&request.scope)?;
+        validate_cache_key(&request.key)?;
+        let normalized_content_type = match request.content_type.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_cache_content_type(raw)?),
+            Some(raw) if raw.contains(['\r', '\n', '\0']) => {
+                return Err(CoreBridgeError::Core(CoreError::CacheInvalidInput));
+            }
+            _ => None,
+        };
+        let decoded = decode_base64_strict(&request.data_base64, MAX_CACHE_ENTRY_BYTES_CORE)
+            .map_err(|err| match err {
+                Base64DecodeError::OutputTooLarge => CoreError::CacheEntryTooLarge {
+                    length: MAX_CACHE_ENTRY_BYTES_CORE.saturating_add(1),
+                    max_length: MAX_CACHE_ENTRY_BYTES_CORE,
+                },
+                _ => CoreError::InvalidBinaryContent,
+            })?;
         let access = self.read_core("plugin_cache_put_prepare", |core| {
             core.prepare_plugin_cache_access(
                 &request.plugin_id,
@@ -198,27 +233,27 @@ impl CoreBridge {
                 "plugin_cache_put",
             )
         })?;
-        let decoded =
-            decode_base64_strict(&request.data_base64, access.max_entry_bytes).map_err(|err| {
-                match err {
-                    Base64DecodeError::OutputTooLarge => CoreError::CacheEntryTooLarge {
-                        length: access.max_entry_bytes.saturating_add(1),
-                        max_length: access.max_entry_bytes,
-                    },
-                    _ => CoreError::InvalidBinaryContent,
-                }
-            })?;
-        let meta = access.runtime.put(&CacheWriteParams {
-            content_type: request.content_type.as_deref(),
-            data: &decoded,
-            key: &request.key,
-            max_entry_bytes: access.max_entry_bytes,
-            namespace: &access.namespace,
-            namespace_quota_bytes: access.quota_bytes,
-            scope,
-            updated_at_ms: access.updated_at_ms,
-            vault_key: &access.vault_key,
-        })?;
+        if decoded.len() > access.max_entry_bytes {
+            return Err(CoreBridgeError::Core(CoreError::CacheEntryTooLarge {
+                length: decoded.len(),
+                max_length: access.max_entry_bytes,
+            }));
+        }
+        let guard = access.access_guard();
+        let meta = access.runtime.put_checked(
+            &CacheWriteParams {
+                content_type: normalized_content_type.as_deref(),
+                data: &decoded,
+                key: &request.key,
+                max_entry_bytes: access.max_entry_bytes,
+                namespace: &access.namespace,
+                namespace_quota_bytes: access.quota_bytes,
+                scope,
+                updated_at_ms: access.updated_at_ms,
+                vault_key: &access.vault_key,
+            },
+            &guard,
+        )?;
         Ok(CacheEntryMetaDto::from(meta))
     }
 
@@ -239,10 +274,12 @@ impl CoreBridge {
                 "plugin_cache_stats",
             )
         })?;
-        let stats = access.runtime.plugin_stats(
+        let guard = access.access_guard();
+        let stats = access.runtime.plugin_stats_checked(
             &access.vault_key,
             &request.plugin_id,
             access.quota_bytes,
+            &guard,
         )?;
         Ok(PluginCacheStatsDto::from(stats))
     }

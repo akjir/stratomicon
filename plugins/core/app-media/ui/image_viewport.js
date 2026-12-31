@@ -14,6 +14,7 @@
  */
 
 import { createImageAnnotatorController } from "./image_annotator_controller.js";
+import { buildImageExportErrorDiagnostics } from "./image_export_diagnostics.js";
 import { createManagedImageLoader } from "./image_source_loader.js";
 import { createMediaIcon } from "./media_icons.js";
 import {
@@ -535,7 +536,11 @@ export function createImageViewportController(options) {
             typeof ClipboardItemCtor === "function" &&
             typeof globalObject?.navigator?.clipboard?.write === "function";
 
+        /** @type {ReturnType<typeof buildImageExportErrorDiagnostics> | null} */
+        let lastCopyDiagnostics = null;
         if (width > 0 && height > 0 && (canWriteNativeImage || canWriteBrowserImage)) {
+            /** @type {"canvas_export" | "clipboard_write"} */
+            let copyStage = "canvas_export";
             try {
                 /** @type {Blob | null} */
                 let blob = null;
@@ -575,6 +580,7 @@ export function createImageViewportController(options) {
                 if (isStaleCopy()) {
                     return false;
                 }
+                copyStage = "clipboard_write";
                 if (canWriteNativeImage && pngBytes !== null && pngBytes.length > 0) {
                     const pngBase64 = encodeUint8ArrayToBase64(pngBytes, globalObject);
                     const nativeCopied = Boolean(await shell?.clipboard?.writeImage?.(pngBase64));
@@ -600,12 +606,21 @@ export function createImageViewportController(options) {
                 if (isStaleCopy()) {
                     return false;
                 }
-                void log?.warn?.("media.image_copy_fallback", {
+                lastCopyDiagnostics = buildImageExportErrorDiagnostics({
+                    error,
                     extension: extractLowercaseExtension(
                         currentFile.fileName || currentFile.displayPath
                     ),
-                    reason: String(error?.name ?? "clipboard_png_failed"),
+                    imageElement: dom.image,
+                    operation: "image_copy",
+                    sourceKind: currentFile.sourceKind,
+                    stage: copyStage,
                 });
+                void log?.warn?.(
+                    "media.image_copy_fallback",
+                    lastCopyDiagnostics.fields,
+                    lastCopyDiagnostics.logMessage
+                );
             }
         }
         if (isStaleCopy()) {
@@ -638,6 +653,9 @@ export function createImageViewportController(options) {
             }
             shell?.notify?.(`Copied ${copiedFileName} to clipboard.`, "info");
             return true;
+        }
+        if (lastCopyDiagnostics !== null) {
+            shell?.notify?.(lastCopyDiagnostics.userMessage, "warn");
         }
         return false;
     };
@@ -1551,6 +1569,7 @@ function buildImageViewportDom(documentObject, options) {
 
     const image = documentObject.createElement("img");
     image.className = "media-viewer-img media-viewer-img-fit";
+    image.crossOrigin = "anonymous";
     image.draggable = false;
     canvas.appendChild(image);
     stage.appendChild(canvas);

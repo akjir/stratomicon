@@ -19,17 +19,19 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use stratomicon_core::{
-        CoreError, CoreEvent, HostSecretStore, HostSecretStoreError, IndexHealthStatus,
-        MutationSource, OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest, Revision,
+        encode_base64, CacheScope, CacheWriteParams, CoreError, CoreEvent, HostSecretStore,
+        HostSecretStoreError, IndexHealthStatus, MutationSource, OsThumbnailBackend,
+        OsThumbnailOutcome, OsThumbnailRequest, PluginError, PluginPermission, Revision,
         RuntimeMode, SecretString, SettingsBucket, SettingsScope, SettingsValue,
-        SettingsWriteOptions, LOCAL_SETTINGS_FILE_NAME, PLUGIN_SECRET_NAMESPACE,
+        SettingsWriteOptions, StorageRoots, LOCAL_SETTINGS_FILE_NAME, PLUGIN_SECRET_NAMESPACE,
         WEBDAV_SECRET_NAMESPACE,
     };
     use stratomicon_protocol::{
         ConditionalBinaryResponse, ConditionalThumbnailResponse, ConfigureWebDavSyncRequestDto,
         CoreBridge, CoreBridgeError, CreateEntityRequestDto, EntityFilterDto, NomArgTokenDto,
-        NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto, PluginSecretScopeDto,
-        ThumbnailResolutionDto, VaultFileFilterDto, WebDavSyncModeDto,
+        NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto, PluginCacheGetRequestDto,
+        PluginCachePutRequestDto, PluginSecretScopeDto, ThumbnailResolutionDto, VaultFileFilterDto,
+        WebDavSyncModeDto,
     };
 
     static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1640,5 +1642,229 @@ mod tests {
         let _ = fs::remove_dir_all(&vault_root);
         let _ = fs::remove_dir_all(&cache_root);
         let _ = fs::remove_dir_all(&config_root);
+    }
+
+    #[test]
+    fn core_bridge_cache_access_guard_rejects_stale_epoch_or_disabled_plugin_and_cleans_temp_session(
+    ) {
+        let workspace = unique_temp_vault("bridge-cache-guard");
+        let app_data = workspace.join("app-data");
+        let cache_root = workspace.join("cache");
+        let temp_root = workspace.join("temp");
+        let thumb_root = workspace.join("thumbs");
+        let vault_dir = workspace.join("vault");
+        let plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("bridge-cache-ext");
+        fs::create_dir_all(&plugin_dir).expect("create external cache plugin dir");
+        fs::write(
+            plugin_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7bRgCaCh01 2026-12-31T00:00:00Z {\n",
+                "    plugin_spec 0.5.0\n",
+                "    id bridge-cache-ext\n",
+                "    name \"Bridge cache ext\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n",
+                "    permissions cache:read cache:write\n",
+                "}\n",
+            ),
+        )
+        .expect("write plugin.nom");
+
+        let roots = StorageRoots::new(app_data.clone(), cache_root, temp_root.clone(), thumb_root)
+            .expect("construct storage roots");
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        bridge
+            .configure_storage_roots(roots)
+            .expect("configure storage roots");
+        let _ = bridge
+            .configure_settings_path(&app_data.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings path");
+        let _ = bridge
+            .set_allow_external_plugins(true)
+            .expect("allow external plugins");
+        let vault_path_str = vault_dir.to_str().expect("utf8 vault path");
+        let _ = bridge
+            .open_vault(vault_path_str, false)
+            .expect("open vault");
+        let initial_epoch = bridge
+            .get_runtime_status()
+            .expect("runtime status")
+            .vault_epoch;
+
+        let _ = bridge
+            .plugin_cache_put(&PluginCachePutRequestDto {
+                content_type: Some("text/plain".to_owned()),
+                data_base64: encode_base64(b"seed-value"),
+                expected_vault_epoch: Some(initial_epoch),
+                key: "seed:1".to_owned(),
+                plugin_id: "bridge-cache-ext".to_owned(),
+                scope: "persistent".to_owned(),
+            })
+            .expect("seed persistent cache entry");
+
+        // 1. Disabling the plugin mid-flight invalidates prepared off-lock CacheAccessGuard.
+        let prepared_before_disable = {
+            let core = bridge.lock_core().expect("lock core");
+            core.prepare_plugin_cache_access(
+                "bridge-cache-ext",
+                PluginPermission::CacheWrite,
+                Some(initial_epoch),
+                "test_disable",
+            )
+            .expect("prepare cache access")
+        };
+        let disable_guard = prepared_before_disable.access_guard();
+        let _ = bridge
+            .set_plugin_enabled("bridge-cache-ext", false)
+            .expect("disable bridge-cache-ext");
+
+        assert!(
+            matches!(
+                prepared_before_disable.runtime.put_checked(
+                    &CacheWriteParams {
+                        content_type: None,
+                        data: b"blocked-write",
+                        key: "after:disable",
+                        max_entry_bytes: prepared_before_disable.max_entry_bytes,
+                        namespace: &prepared_before_disable.namespace,
+                        namespace_quota_bytes: prepared_before_disable.quota_bytes,
+                        scope: CacheScope::Persistent,
+                        updated_at_ms: prepared_before_disable.updated_at_ms,
+                        vault_key: &prepared_before_disable.vault_key,
+                    },
+                    &disable_guard,
+                ),
+                Err(CoreError::Plugin(PluginError::PluginDisabled))
+            ),
+            "put_checked must reject off-lock write after plugin disable"
+        );
+        assert!(
+            matches!(
+                prepared_before_disable.runtime.delete_checked(
+                    &prepared_before_disable.vault_key,
+                    CacheScope::Persistent,
+                    &prepared_before_disable.namespace,
+                    "seed:1",
+                    &disable_guard,
+                ),
+                Err(CoreError::Plugin(PluginError::PluginDisabled))
+            ),
+            "delete_checked must reject off-lock delete after plugin disable"
+        );
+
+        let _ = bridge
+            .set_plugin_enabled("bridge-cache-ext", true)
+            .expect("re-enable bridge-cache-ext");
+        let preserved = bridge
+            .plugin_cache_get(&PluginCacheGetRequestDto {
+                key: "seed:1".to_owned(),
+                plugin_id: "bridge-cache-ext".to_owned(),
+                scope: "persistent".to_owned(),
+            })
+            .expect("get seed:1 after re-enable");
+        assert!(
+            preserved.entry.is_some(),
+            "rejected delete_checked must leave existing entry intact"
+        );
+
+        // 2. Closing the vault advances vault_epoch and invalidates prepared off-lock CacheAccessGuard.
+        let prepared_before_close = {
+            let core = bridge.lock_core().expect("lock core");
+            core.prepare_plugin_cache_access(
+                "bridge-cache-ext",
+                PluginPermission::CacheWrite,
+                Some(initial_epoch),
+                "test_vault_close",
+            )
+            .expect("prepare cache access before close")
+        };
+        let close_guard = prepared_before_close.access_guard();
+        let _ = bridge.close_vault().expect("close vault");
+
+        assert!(
+            matches!(
+                prepared_before_close.runtime.put_checked(
+                    &CacheWriteParams {
+                        content_type: None,
+                        data: b"stale-write",
+                        key: "after:close",
+                        max_entry_bytes: prepared_before_close.max_entry_bytes,
+                        namespace: &prepared_before_close.namespace,
+                        namespace_quota_bytes: prepared_before_close.quota_bytes,
+                        scope: CacheScope::Persistent,
+                        updated_at_ms: prepared_before_close.updated_at_ms,
+                        vault_key: &prepared_before_close.vault_key,
+                    },
+                    &close_guard,
+                ),
+                Err(CoreError::StaleVaultEpoch)
+            ),
+            "put_checked must reject off-lock write after vault epoch change"
+        );
+        assert!(
+            matches!(
+                prepared_before_close.runtime.delete_checked(
+                    &prepared_before_close.vault_key,
+                    CacheScope::Persistent,
+                    &prepared_before_close.namespace,
+                    "seed:1",
+                    &close_guard,
+                ),
+                Err(CoreError::StaleVaultEpoch)
+            ),
+            "delete_checked must reject off-lock delete after vault epoch change"
+        );
+
+        // 3. CoreBridge::cleanup_temp_cache_session removes LOCAL_TEMP/<session> while preserving persistent.
+        let _ = bridge
+            .open_vault(vault_path_str, false)
+            .expect("reopen vault");
+        let reopened_epoch = bridge
+            .get_runtime_status()
+            .expect("runtime status after reopen")
+            .vault_epoch;
+        let _ = bridge
+            .plugin_cache_put(&PluginCachePutRequestDto {
+                content_type: Some("application/octet-stream".to_owned()),
+                data_base64: encode_base64(b"temp-session-bytes"),
+                expected_vault_epoch: Some(reopened_epoch),
+                key: "scratch:1".to_owned(),
+                plugin_id: "bridge-cache-ext".to_owned(),
+                scope: "temp".to_owned(),
+            })
+            .expect("write temp cache entry");
+        let session_id = {
+            let core = bridge.lock_core().expect("lock core for session id");
+            core.cache_runtime().session_id().to_owned()
+        };
+        let session_dir = temp_root.join(&session_id);
+        assert!(
+            session_dir.is_dir(),
+            "LOCAL_TEMP/<session> directory must exist after temp cache put"
+        );
+
+        bridge.cleanup_temp_cache_session();
+        assert!(
+            !session_dir.exists(),
+            "CoreBridge::cleanup_temp_cache_session must remove LOCAL_TEMP/<session>"
+        );
+        let persistent_after_cleanup = bridge
+            .plugin_cache_get(&PluginCacheGetRequestDto {
+                key: "seed:1".to_owned(),
+                plugin_id: "bridge-cache-ext".to_owned(),
+                scope: "persistent".to_owned(),
+            })
+            .expect("read persistent entry after temp cleanup");
+        assert!(
+            persistent_after_cleanup.entry.is_some(),
+            "persistent cache entry must survive cleanup_temp_cache_session"
+        );
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

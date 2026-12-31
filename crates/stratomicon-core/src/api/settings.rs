@@ -228,6 +228,7 @@ impl CoreApi {
             });
         }
         if policy_changed {
+            self.cache.bump_plugin_generation();
             let open_vault = self.vault_session.optional_open_vault_mut();
             let mut sink = EventLogSink::new(
                 &mut self.events,
@@ -817,6 +818,9 @@ impl CoreApi {
         if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
             self.sync_exclusions_from_effective_settings();
         }
+        if matches!(scope, SettingsScope::Global(domain) if domain == "plugins") {
+            self.cache.bump_plugin_generation();
+        }
         self.emit_settings_mutation_event(scope, bucket, keys, plugin_id, log_event_name);
     }
 
@@ -827,10 +831,14 @@ impl CoreApi {
         previous_webdav: Option<(String, WebDavConfig)>,
     ) {
         let mut core_changed = false;
+        let mut plugins_changed = false;
         let mut sync_changed = false;
         for (scope, keys) in diffs {
             if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
                 core_changed = true;
+            }
+            if matches!(scope, SettingsScope::Global(domain) if domain == "plugins") {
+                plugins_changed = true;
             }
             if matches!(scope, SettingsScope::Global(domain) if domain == "sync") {
                 sync_changed = true;
@@ -845,6 +853,9 @@ impl CoreApi {
         }
         if core_changed {
             self.sync_exclusions_from_effective_settings();
+        }
+        if plugins_changed {
+            self.cache.bump_plugin_generation();
         }
         if sync_changed {
             self.clear_webdav_credentials_if_origin_changed(previous_webdav);

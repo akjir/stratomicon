@@ -42,13 +42,15 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.configure_core_plugins_dir_excluding(
+        let loaded = self.plugins.configure_core_plugins_dir_excluding(
             directory,
             excluded_ids,
             &self.settings,
             open_vault,
             &mut sink,
-        )
+        )?;
+        self.cache.bump_plugin_generation();
+        Ok(loaded)
     }
 
     /// Loads bundled Core plugins from `directory` enforcing `whitelist` ID and SHA-256 verification.
@@ -71,14 +73,16 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.configure_core_plugins_dir_verified(
+        let report = self.plugins.configure_core_plugins_dir_verified(
             directory,
             whitelist,
             excluded_ids,
             &self.settings,
             open_vault,
             &mut sink,
-        )
+        )?;
+        self.cache.bump_plugin_generation();
+        Ok(report)
     }
 
     /// Configures explicit desktop `--dev-plugin` root directories (at most
@@ -105,13 +109,15 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.configure_dev_plugin_dirs(
+        let descriptors = self.plugins.configure_dev_plugin_dirs(
             dirs,
             auto_trust_host_permissions,
             &self.settings,
             open_vault,
             &mut sink,
-        )
+        )?;
+        self.cache.bump_plugin_generation();
+        Ok(descriptors)
     }
 
     /// Returns true when `plugin_id` is registered and currently active.
@@ -143,8 +149,11 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins
-            .reload_external_plugins(&self.settings, open_vault, &mut sink)
+        let descriptors =
+            self.plugins
+                .reload_external_plugins(&self.settings, open_vault, &mut sink)?;
+        self.cache.bump_plugin_generation();
+        Ok(descriptors)
     }
 
     /// Enables or disables external plugin activation globally, atomically rescanning the active
@@ -175,6 +184,7 @@ impl CoreApi {
             now,
             &mut sink,
         )?;
+        self.cache.bump_plugin_generation();
         if !allowed {
             for descriptor in &result {
                 if descriptor.origin == PluginOrigin::External && !descriptor.dev_mode {
@@ -204,13 +214,15 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.set_global_wasm_enabled(
+        let descriptors = self.plugins.set_global_wasm_enabled(
             enabled,
             &mut self.settings,
             open_vault,
             now,
             &mut sink,
-        )
+        )?;
+        self.cache.bump_plugin_generation();
+        Ok(descriptors)
     }
 
     /// Enables or disables a registered plugin, persists to `settings.json`, and returns its updated descriptor.
@@ -240,6 +252,7 @@ impl CoreApi {
             now,
             &mut sink,
         )?;
+        self.cache.bump_plugin_generation();
         if !descriptor.enabled {
             self.plugin_secrets.wipe_plugin_cache(plugin_id);
         }
@@ -290,6 +303,7 @@ impl CoreApi {
             now,
             &mut sink,
         )?;
+        self.cache.bump_plugin_generation();
         let revoked_secrets = previously_approved_secrets
             .iter()
             .any(|permission| !descriptor.approved_host_permissions.contains(permission));
@@ -318,13 +332,15 @@ impl CoreApi {
             vault_epoch,
             self.active_source,
         );
-        self.plugins.set_plugin_wasm_approval(
+        let descriptor = self.plugins.set_plugin_wasm_approval(
             plugin_id,
             approved,
             &mut self.settings,
             open_vault,
             now,
             &mut sink,
-        )
+        )?;
+        self.cache.bump_plugin_generation();
+        Ok(descriptor)
     }
 }

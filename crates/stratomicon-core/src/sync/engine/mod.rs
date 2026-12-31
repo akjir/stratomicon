@@ -36,7 +36,7 @@ use self::cache_and_io::{
     scan_local_vault_handles,
 };
 use self::rollback::record_rollback_detected_log;
-use self::shared_settings::{sync_shared_vault_settings_phase0, Phase0Context};
+use self::shared_settings::{sync_shared_vault_settings_phase0, Phase0Context, Phase0Outcome};
 use self::types::{index_local_entity_paths, SyncCycleRunner};
 
 pub use self::types::{
@@ -110,7 +110,8 @@ impl SyncEngine {
         // Phase 0: Reconcile synced `.stratomicon/settings.nom` and
         // `.stratomicon/settings/plugins/<plugin_id>.nom` BEFORE Phase 1 vault sync so freshly
         // synced `core.excluded_paths` and `sync.tombstone_retention_days` take effect immediately.
-        let phase0 = {
+        let mut phase0 = Phase0Outcome::default();
+        let phase0_result = {
             let mut phase0_ctx = Phase0Context {
                 baseline_state: &mut baseline_state,
                 core_access,
@@ -121,7 +122,7 @@ impl SyncEngine {
                 unresolved_rollback_paths: &shared_unresolved_rollback_paths,
                 vault_rollback_detected: generation_rollback_detected,
             };
-            sync_shared_vault_settings_phase0(&mut phase0_ctx)?
+            sync_shared_vault_settings_phase0(&mut phase0_ctx, &mut phase0)
         };
 
         let mut initial_summary = SyncCycleSummary::default();
@@ -134,7 +135,27 @@ impl SyncEngine {
             .extend(phase0.deferred_occ);
         initial_summary.conflicts.extend(phase0.conflicts);
         let initial_cleanly_synced = phase0.cleanly_synced;
-        let handled_paths = phase0.handled_paths;
+        let mut handled_paths = phase0.handled_paths;
+
+        if let Err(phase0_error) = phase0_result {
+            persist_partial_cycle_state(
+                core_access,
+                &phase0_error,
+                phase0.baseline_dirty,
+                &baseline_state,
+                &initial_cleanly_synced,
+                &initial_summary,
+            );
+            return Err(phase0_error);
+        }
+
+        // Prevent overflowed shared-settings baseline entries beyond Phase 0's per-cycle cap from
+        // ever leaking into Phase 1 move planning or deletion sweeps.
+        for path in baseline_state.entries.keys() {
+            if is_allowed_shared_settings_remote_path(path) {
+                handled_paths.insert(path.clone());
+            }
+        }
 
         // Phase 1 snapshot: re-read exclusions, retention days, and visible vault files AFTER Phase 0.
         let (exclusions, local_handles, retention_days, unresolved_rollback_paths) =
@@ -390,7 +411,10 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 .baseline_state
                 .entries
                 .keys()
-                .filter(|path| !self.handled_paths.contains(path.as_str()))
+                .filter(|path| {
+                    !is_allowed_shared_settings_remote_path(path)
+                        && !self.handled_paths.contains(path.as_str())
+                })
                 .cloned()
                 .collect();
             let extras: BTreeSet<String> = self
@@ -398,7 +422,8 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 .keys()
                 .chain(self.remote_metas.keys())
                 .filter(|path| {
-                    !self.baseline_state.entries.contains_key(path.as_str())
+                    !is_allowed_shared_settings_remote_path(path)
+                        && !self.baseline_state.entries.contains_key(path.as_str())
                         && !self.handled_paths.contains(path.as_str())
                 })
                 .cloned()
@@ -410,7 +435,10 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 .keys()
                 .chain(self.remote_metas.keys())
                 .chain(self.baseline_state.entries.keys())
-                .filter(|path| !self.handled_paths.contains(path.as_str()))
+                .filter(|path| {
+                    !is_allowed_shared_settings_remote_path(path)
+                        && !self.handled_paths.contains(path.as_str())
+                })
                 .cloned()
                 .collect::<BTreeSet<String>>()
                 .into_iter()

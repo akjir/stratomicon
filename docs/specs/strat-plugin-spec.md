@@ -1,6 +1,6 @@
 # Stratomicon Plugin Architecture Specification
 
-**Version:** 0.33.0
+**Version:** 0.34.0
 **Status:** Active (manifest wire header `plugin_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `plugin`
@@ -424,8 +424,8 @@ Pure-Rust `WasmiEngine` (`wasm-runtime` feature, portable across Windows/Linux/A
   - `file:read`: Binds contained non-symlink `WasmFileInput::File(PathBuf)` (`OpenedScopedFile::open`); legacy `"fileBytesBase64"` removed.
   - `settings:read`: Injects read-only `"settings"` `{ own: { effective, buckets }, global }` under `STRAT-CONFIG-010`.
   - `settings:write`: Validates and applies `"settingsMutations"` (`<= 64` entries) to own `plugin:<id>` during `commit_plugin_command` after verifying unchanged `vault_epoch`, constant-time `package_sha256`, and active `wasm:execute`.
-  - `cache:read`: When input passes bounded `"cacheKeys"` (`<= 16` validated keys) and optional `"cacheScope"` (`"persistent"` default or `"temp"`), host prefetches own partition entries into `"cache"` up to `MAX_WASM_CACHE_PREFETCH_TOTAL_BYTES` (`2 MiB`) cumulative across prefetched entries (`CacheEntryTooLarge` if exceeded).
-  - `cache:write`: Validates and applies `"cacheMutations"` (`<= 32` put/delete entries) strictly to own `plugin:<id>` partition during `commit_plugin_command` after verifying unchanged `vault_epoch`, constant-time `package_sha256`, and active `wasm:execute`.
+  - `cache:read`: When input passes bounded `"cacheKeys"` (`<= 16` validated keys, deduplicated) and optional `"cacheScope"` (`"persistent"` default or `"temp"`), host prefetches own partition entries off-lock into `"cache"` after header-size verification up to `MAX_WASM_CACHE_PREFETCH_TOTAL_BYTES` (`2 MiB`) cumulative across prefetched entries (`CacheEntryTooLarge` if exceeded without mutating stored entries).
+  - `cache:write`: Validates and decodes all `"cacheMutations"` (`<= 16` put/delete entries) fail-closed before committing settings or cache writes strictly to own `plugin:<id>` partition during `commit_plugin_command` after verifying unchanged `vault_epoch`, constant-time `package_sha256`, and active `wasm:execute`.
   - `"logs"` (`<= 32` entries, `<= 24` fields) sanitize under `PLUGIN:<plugin_id>`.
 
 ### 5.6 `.nom` Entity/Block Handlers and Core Vault Seeds (`STRAT-PLUGIN-019`)
@@ -531,7 +531,7 @@ Every external JS UI plugin (windows, Top Bar, Settings, `.nom` handlers, file h
 
 1. **Permissions & Sandboxing:** `cache:read` and `cache:write` are standard non-host-privileged permissions (Core and External). Host pins `pluginId` immutably (`frontend/plugin-host/sandbox_cache.js`, `plugin-bridge/1` `cache.{clear,delete,get,list,put,stats}` RPCs ignore any iframe-supplied `pluginId`). Zero cross-plugin reads, writes, listings, or clears exist.
 2. **OS-Native Partitioning:** Entries store strictly outside synced vault data via `CacheRuntime` (`crates/stratomicon-core/src/cache/`) inside `<LOCAL_CACHE>/vaults/<vault_id>/plugins/<plugin_id>/` (`scope: "persistent"`) and `<LOCAL_TEMP>/<session_id>/vaults/<vault_id>/plugins/<plugin_id>/` (`scope: "temp"`, purged on clean exit plus stale-session GC on startup).
-3. **Keys, Bounds, & Quotas:** Keys match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` with zero `..` and zero Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`). Optional `contentType` is a bare ASCII `type/subtype` (`<= 128` bytes, zero control chars). Files persist atomically as `<sha256(key)>.entry` envelopes with symlink/containment checks. Caps: `16 MiB` per entry (`cache_entry_too_large`), `64 MiB` / `2_048` entries per External plugin persistent partition (`128 MiB` Core), `32 MiB` / `512` entries temp partition (`cache_quota_exceeded`), LRU eviction to `90%` hysteresis.
+3. **Keys, Bounds, & Quotas:** Keys match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` with zero `..` and zero Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`). Optional `contentType` is a bare ASCII `type/subtype` (`<= 128` bytes, zero control chars). Files persist atomically as `<sha256(key)>.entry` envelopes with symlink/containment checks. Caps: `8 MiB` Core / `2 MiB` External per entry (`cache_entry_too_large`), `128 MiB` Core / `32 MiB` External per-plugin partition (`1_024` entries/namespace), `256 MiB` vault persistent total and `128 MiB` vault session-temp total (`cache_quota_exceeded`), LRU eviction to `90%` hysteresis. Invalid Base64 payloads reject with `invalid_binary_content`.
 4. **Epoch & Transport Parity:** Mutating calls (`put`, `delete`, `clear`) guard against stale `expectedVaultEpoch` (`stale_vault_epoch`). Exposed over Tauri IPC and opt-in HTTP (`/api/plugins/cache/*`, `/api/cache/{stats,clear}`), and excluded from MCP.
 
 ## 6. Compatibility and Current Wire Baseline (`plugin_spec 0.5.0`)
@@ -555,9 +555,10 @@ Every external JS UI plugin (windows, Top Bar, Settings, `.nom` handlers, file h
 | Variant | Wire Code | Summary Meaning | Rules |
 | :--- | :--- | :--- | :--- |
 | `ArchiveTooLarge` | `plugin_archive_too_large` | `.nomp` archive exceeds `MAX_ARCHIVE_FILE_BYTES` (`32 MiB`). | `STRAT-PLUGIN-008` |
-| `CacheEntryTooLarge` (`CoreError`) | `cache_entry_too_large` | Cache payload or WASM cache prefetch exceeds per-entry (`16 MiB`) or prefetch (`2 MiB`) cap. | `018`, `028` |
-| `CacheInvalidInput` (`CoreError`) | `cache_invalid_input` | Invalid cache key, prefix, scope, content type, or Base64 payload. | `018`, `028` |
+| `CacheEntryTooLarge` (`CoreError`) | `cache_entry_too_large` | Cache payload or WASM cache prefetch exceeds per-entry (`8 MiB` Core / `2 MiB` External) or prefetch (`2 MiB`) cap. | `018`, `028` |
+| `CacheInvalidInput` (`CoreError`) | `cache_invalid_input` | Invalid cache key, prefix, scope, content type, or malformed WASM cache JSON type. | `018`, `028` |
 | `CacheQuotaExceeded` (`CoreError`) | `cache_quota_exceeded` | Partition quota or entry limit exceeded after LRU eviction. | `018`, `028` |
+| `InvalidBinaryContent` (`CoreError`) | `invalid_binary_content` | Strict RFC 4648 Base64 decode failure on binary file or cache write payload. | `018`, `028` |
 | `AssetNotFound` | `plugin_asset_not_found` | Requested asset path does not exist inside the package. | `007`, `016` |
 | `AssetTooLarge` | `plugin_asset_too_large` | Requested asset exceeds `MAX_PLUGIN_ASSET_BYTES` (`4 MiB`) or caller cap. | `006`, `008`, `016` |
 | `CorePluginHashMismatch` | `core_plugin_hash_mismatch` | Core plugin SHA-256 digest does not match compile-time whitelist. | `STRAT-PLUGIN-010` |

@@ -5981,4 +5981,157 @@ mod tests {
 
         let _ = fs::remove_dir_all(&workspace);
     }
+
+    #[tokio::test]
+    async fn http_cache_api_enforces_embedded_clear_lock_and_cache_body_size_cap() {
+        let workspace = unique_temp_dir("cache-api-embedded-hardening");
+        let vault_dir = workspace.join("vault");
+        let plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("http-cache-cap");
+        fs::create_dir_all(&plugin_dir).expect("create external plugin dir");
+        fs::write(
+            plugin_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7hTtPcAp01 2026-12-31T00:00:00Z {\n",
+                "    plugin_spec 0.5.0\n",
+                "    id http-cache-cap\n",
+                "    name \"HTTP cache cap\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n",
+                "    permissions cache:read cache:write\n",
+                "}\n",
+            ),
+        )
+        .expect("write plugin manifest");
+
+        let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let state = ServerState::from_shared_core(shared_core);
+        state
+            .core()
+            .configure_local_data_dir(&workspace.join("app-data"))
+            .expect("configure local data");
+        state
+            .core()
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("configure core plugins");
+        let _ = state
+            .core()
+            .set_allow_external_plugins(true)
+            .expect("enable external plugins");
+        let _ = state
+            .core()
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+
+        let router = build_router(state);
+        let host = [("host", "127.0.0.1:3847")];
+
+        let (seed_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/cache/put",
+            Some(json!({
+                "pluginId": "http-cache-cap",
+                "scope": "persistent",
+                "key": "k1",
+                "dataBase64": "aGVsbG8="
+            })),
+            &host,
+        )
+        .await;
+        assert_eq!(seed_status, StatusCode::OK);
+
+        // 1. Embedded mode rejects host-wide cache clears (vaultOnly: false or omitted) with 409.
+        let (locked_explicit_status, locked_explicit_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/cache/clear",
+            Some(json!({ "scope": "persistent", "vaultOnly": false })),
+            &host,
+        )
+        .await;
+        assert_eq!(locked_explicit_status, StatusCode::CONFLICT);
+        assert_eq!(
+            locked_explicit_body["code"],
+            json!("vault_switch_locked_by_app")
+        );
+
+        let (locked_default_status, locked_default_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/cache/clear",
+            Some(json!({ "scope": "all" })),
+            &host,
+        )
+        .await;
+        assert_eq!(locked_default_status, StatusCode::CONFLICT);
+        assert_eq!(
+            locked_default_body["code"],
+            json!("vault_switch_locked_by_app")
+        );
+
+        let (still_present_status, still_present_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/cache/get",
+            Some(json!({
+                "pluginId": "http-cache-cap",
+                "scope": "persistent",
+                "key": "k1"
+            })),
+            &host,
+        )
+        .await;
+        assert_eq!(still_present_status, StatusCode::OK);
+        assert_eq!(still_present_body["entry"]["dataBase64"], json!("aGVsbG8="));
+
+        // 2. Embedded mode allows vault-scoped clears (vaultOnly: true) with 200 OK.
+        let (vault_clear_status, vault_clear_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/cache/clear",
+            Some(json!({ "scope": "persistent", "vaultOnly": true })),
+            &host,
+        )
+        .await;
+        assert_eq!(vault_clear_status, StatusCode::OK);
+        assert_eq!(vault_clear_body["removedEntries"], json!(1));
+
+        // 3. POST /api/plugins/cache/put rejects >11 MiB JSON payloads with 413 payload_too_large.
+        let oversized_base64 = "A".repeat(11 * 1024 * 1024 + 512 * 1024);
+        let oversized_payload = format!(
+            concat!(
+                "{{\"pluginId\":\"http-cache-cap\",\"scope\":\"persistent\",",
+                "\"key\":\"huge\",\"dataBase64\":\"{data}\"}}"
+            ),
+            data = oversized_base64
+        );
+        let oversized_request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/plugins/cache/put")
+            .header("host", "127.0.0.1:3847")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(oversized_payload))
+            .expect("build oversized cache put request");
+        let oversized_response = router
+            .clone()
+            .oneshot(oversized_request)
+            .await
+            .expect("router oneshot for oversized cache put");
+        assert_eq!(oversized_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let oversized_bytes = oversized_response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect 413 body")
+            .to_bytes();
+        let oversized_json: Value =
+            serde_json::from_slice(&oversized_bytes).expect("parse 413 error json");
+        assert_eq!(oversized_json["code"], json!("payload_too_large"));
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

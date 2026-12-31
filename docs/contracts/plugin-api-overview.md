@@ -63,7 +63,7 @@ Top-level keys: `bridge`, `cache`, `documentObject`, `files`, `globalObject`, `l
 | `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
 | `context.secrets` | `delete`, `get`, `getStorageStatus`, `has`, `set` |
-| `context.settings` | `get`, `remove`, `set`, `setBatch`, `watch` |
+| `context.settings` | `get`, `getAll`, `remove`, `set`, `setBatch`, `watch` |
 | `context.shell` | `clipboard`, `closeSettings`, `closeWindow`, `copyText`, `createIcon`, `emit`, `focusWindow`, `getFocusedWindowId`, `getOpenWindows`, `getPlatformCapabilities`, `getTheme`, `getVaultEpoch`, `getVaultSnapshot`, `isContextMenuOpen`, `isModalOpen`, `mountWindowSlot`, `notify`, `on`, `openContextMenu`, `openEntity`, `openExternalLink`, `openSettings`, `openSystemFile`, `openVaultFile`, `registerAction`, `registerCommand`, `registerRibbonAction`, `registerSettingsSection`, `registerTopBarStatusItem`, `showConfirm`, `showPrompt`, `spawnWindow`, `watchVault` |
 | `context.shell.clipboard` | `clear`, `consumeCut`, `executeAction`, `getCutState`, `getInfo`, `onCutStateChange`, `paste`, `read`, `registerAction`, `resolvePasteMenu`, `syncFromOs`, `write`, `writeImage` |
 | `context.state` | `clear`, `isEnabled`, `load`, `markDirty`, `registerProvider`, `runRestore`, `save` |

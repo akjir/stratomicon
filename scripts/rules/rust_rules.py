@@ -42,20 +42,19 @@ CORE_LIB_CRATES = (
 
 RUST_DEBUG_MACRO_RE = re.compile(r"\b(?:println|eprintln|dbg)!")
 RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
-RUST_LEGACY_THUMB_CACHE_RE = re.compile(r'\.join\(\s*"caches"\s*\)\s*\.join\(\s*"thumbnails"\s*\)')
-RUST_LEGACY_WORKSPACE_FILE_RE = re.compile(r'"workspace_state\.json"')
-RUST_RAW_DOT_STRATOMICON_RE = re.compile(r'"\.stratomicon"')
+RUST_LEGACY_THUMB_CACHE_RE = re.compile(
+    r'\.join\(\s*"caches"\s*\)\s*\.join\(\s*"thumbnails"\s*\)|(?:r#*)?"[^"\n]*caches[/\\]thumbnails[^"\n]*"'
+)
+RUST_LEGACY_WORKSPACE_FILE_RE = re.compile(r'(?:r#*)?"[^"\n]*workspace_state\.json"')
+RUST_RAW_DOT_STRATOMICON_RE = re.compile(r'(?:r#*)?"[^"\n]*\.stratomicon(?:/|\\|")')
 STORAGE_DOT_STRATOMICON_ALLOWLIST = frozenset(
     {
-        "crates/stratomicon-app/src/vault_watcher/mod.rs",
         "crates/stratomicon-app/src/vault_watcher/platform.rs",
         "crates/stratomicon-core/src/runtime.rs",
         "crates/stratomicon-core/src/storage/layout.rs",
         "crates/stratomicon-core/src/sync/remote.rs",
         "crates/stratomicon-core/src/sync/webdav_config.rs",
         "crates/stratomicon-core/src/sync/webdav_remote.rs",
-        "crates/stratomicon-library/src/path.rs",
-        "crates/stratomicon-library/src/path_exclusion.rs",
         "crates/stratomicon-plugin-cli/src/dev.rs",
         "crates/stratomicon-plugin-cli/src/js_css_lint.rs",
     }
@@ -1165,9 +1164,9 @@ def check_rust_rules(
         )
         has_allow_cand = "[allow(" in prod_text
         has_storage_cand = (
-            '".stratomicon"' in prod_text
-            or '"workspace_state.json"' in prod_text
-            or '"caches"' in prod_text
+            ".stratomicon" in prod_text
+            or "workspace_state.json" in prod_text
+            or ("caches" in prod_text and "thumbnails" in prod_text)
         )
         has_use_check = False
         if "use crate::" in prod_text and (
@@ -1186,33 +1185,38 @@ def check_rust_rules(
                     has_use_check = True
         if not (has_debug_cand or has_allow_cand or has_use_check or has_storage_cand):
             continue
+        if has_storage_cand:
+            comment_free_full, _masked = _get_rust_scanned(path, text, rust_scan_cache)
+            prod_comment_free = comment_free_full[: len(prod_text)]
+            line_offsets = build_line_offsets(prod_text)
+            for match in RUST_LEGACY_WORKSPACE_FILE_RE.finditer(prod_comment_free):
+                line_no = offset_to_line(line_offsets, match.start())
+                errors.append(
+                    f"{rel}:{line_no}: [STORAGE-PATH-001] legacy workspace_state.json literal "
+                    "forbidden in production code. Fix: use StorageLayout state/workspace.json."
+                )
+            for match in RUST_LEGACY_THUMB_CACHE_RE.finditer(prod_comment_free):
+                line_no = offset_to_line(line_offsets, match.start())
+                errors.append(
+                    f"{rel}:{line_no}: [STORAGE-PATH-001] legacy caches/thumbnails path join "
+                    "forbidden in production code. Fix: use StorageRoots::local_thumbnails()."
+                )
+            if rel not in STORAGE_DOT_STRATOMICON_ALLOWLIST and not rel.endswith("_tests.rs"):
+                for match in RUST_RAW_DOT_STRATOMICON_RE.finditer(prod_comment_free):
+                    line_no = offset_to_line(line_offsets, match.start())
+                    errors.append(
+                        f"{rel}:{line_no}: [STORAGE-PATH-001] direct '.stratomicon' path literal "
+                        "forbidden outside StorageLayout authority. Fix: route through StorageLayout "
+                        "or public Config/Thumbnail/Cache APIs."
+                    )
+        if not (has_debug_cand or has_allow_cand or has_use_check):
+            continue
         prod_lines = prod_text.splitlines()
         seen_relative_use = False
         for idx, line in enumerate(prod_lines, 1):
             stripped = line.lstrip()
             if stripped.startswith("//"):
                 continue
-            if has_storage_cand:
-                if RUST_LEGACY_WORKSPACE_FILE_RE.search(line):
-                    errors.append(
-                        f"{rel}:{idx}: [STORAGE-PATH-001] legacy workspace_state.json literal "
-                        "forbidden in production code. Fix: use StorageLayout state/workspace.json."
-                    )
-                if RUST_LEGACY_THUMB_CACHE_RE.search(line):
-                    errors.append(
-                        f"{rel}:{idx}: [STORAGE-PATH-001] legacy caches/thumbnails path join "
-                        "forbidden in production code. Fix: use StorageRoots::local_thumbnails()."
-                    )
-                if (
-                    rel not in STORAGE_DOT_STRATOMICON_ALLOWLIST
-                    and not rel.endswith("_tests.rs")
-                    and RUST_RAW_DOT_STRATOMICON_RE.search(line)
-                ):
-                    errors.append(
-                        f"{rel}:{idx}: [STORAGE-PATH-001] direct '.stratomicon' path literal "
-                        "forbidden outside StorageLayout authority. Fix: route through StorageLayout "
-                        "or public Config/Thumbnail/Cache APIs."
-                    )
             if has_use_check:
                 if line.startswith(("use super::", "use self::")):
                     seen_relative_use = True

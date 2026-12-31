@@ -579,9 +579,26 @@ def _extract_js_object_top_level_keys(source: str, marker: str) -> set[str]:
     depth = 0
     end = brace
     in_str: str | None = None
+    in_line_comment = False
+    in_block_comment = False
     escaped = False
-    for pos in range(brace, len(source)):
+    pos = brace
+    length = len(source)
+    while pos < length:
         ch = source[pos]
+        nxt = source[pos + 1] if pos + 1 < length else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            pos += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                pos += 2
+                continue
+            pos += 1
+            continue
         if in_str is not None:
             if escaped:
                 escaped = False
@@ -589,9 +606,19 @@ def _extract_js_object_top_level_keys(source: str, marker: str) -> set[str]:
                 escaped = True
             elif ch == in_str:
                 in_str = None
+            pos += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            pos += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            pos += 2
             continue
         if ch in ('"', "'", "`"):
             in_str = ch
+            pos += 1
             continue
         if ch == "{":
             depth += 1
@@ -600,13 +627,34 @@ def _extract_js_object_top_level_keys(source: str, marker: str) -> set[str]:
             if depth == 0:
                 end = pos
                 break
+        pos += 1
     body = source[brace + 1 : end]
     items: list[str] = []
     cur: list[str] = []
     brace_d = paren_d = bracket_d = 0
     in_str = None
+    in_line_comment = False
+    in_block_comment = False
     escaped = False
-    for ch in body:
+    pos = 0
+    body_len = len(body)
+    while pos < body_len:
+        ch = body[pos]
+        nxt = body[pos + 1] if pos + 1 < body_len else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                cur.append("\n")
+            pos += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                cur.append(" ")
+                pos += 2
+                continue
+            pos += 1
+            continue
         if in_str is not None:
             cur.append(ch)
             if escaped:
@@ -615,10 +663,20 @@ def _extract_js_object_top_level_keys(source: str, marker: str) -> set[str]:
                 escaped = True
             elif ch == in_str:
                 in_str = None
+            pos += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            pos += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            pos += 2
             continue
         if ch in ('"', "'", "`"):
             in_str = ch
             cur.append(ch)
+            pos += 1
             continue
         if ch == "{":
             brace_d += 1
@@ -637,11 +695,13 @@ def _extract_js_object_top_level_keys(source: str, marker: str) -> set[str]:
             cur = []
         else:
             cur.append(ch)
+        pos += 1
     if cur:
         items.append("".join(cur).strip())
     keys: set[str] = set()
     for item in items:
-        cleaned = re.sub(r"//[^\n]*", "", item).strip()
+        cleaned = re.sub(r"/\*[\s\S]*?\*/", " ", item)
+        cleaned = re.sub(r"//[^\n]*", "", cleaned).strip()
         if not cleaned:
             continue
         match = re.match(r"^(?:async\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\b", cleaned)
@@ -725,10 +785,10 @@ def check_plugin_api_contract_parity(
                 marker_by_ns = {
                     "bridge": "const bridge = Object.freeze({",
                     "cache": "const cache = Object.freeze({",
-                    "config": "const config = Object.freeze({",
                     "files": "const files = Object.freeze({",
                     "previews": "const previews = Object.freeze({",
                     "secrets": "const secrets = Object.freeze({",
+                    "settings": "const settings = Object.freeze({",
                     "shell": "const shell = Object.freeze({",
                     "shell.clipboard": "const clipboard = Object.freeze({",
                     "state": "const state = Object.freeze({",
@@ -736,17 +796,26 @@ def check_plugin_api_contract_parity(
                     "thumbnails": "const thumbnails = Object.freeze({",
                     "transport": "const transport = Object.freeze({",
                 }
-                for ns_key, marker in marker_by_ns.items():
-                    if ns_key in ns_map:
-                        actual_ns = _extract_js_object_top_level_keys(ctx_text, marker)
-                        report_set_diff(
-                            f"plugin-api sandboxContext.{ns_key}",
-                            actual_ns,
-                            set(ns_map[ns_key]),
-                            errors,
-                            code="PLUGIN-CONTRACT-001",
-                            fix=_PLUGIN_CONTRACT_FIX,
+                for ns_key, expected_members in sorted(ns_map.items()):
+                    if ns_key == "log":
+                        continue
+                    marker = marker_by_ns.get(ns_key)
+                    if marker is None:
+                        errors.append(
+                            f"{PLUGIN_API_CONTRACT_REL_PATH}: [PLUGIN-CONTRACT-001] "
+                            f"unmapped sandboxContext namespace {ns_key!r} has no parity extractor in contracts.py. "
+                            f"Fix: add a marker entry for {ns_key!r} in check_plugin_api_contract_parity"
                         )
+                        continue
+                    actual_ns = _extract_js_object_top_level_keys(ctx_text, marker)
+                    report_set_diff(
+                        f"plugin-api sandboxContext.{ns_key}",
+                        actual_ns,
+                        set(expected_members),
+                        errors,
+                        code="PLUGIN-CONTRACT-001",
+                        fix=_PLUGIN_CONTRACT_FIX,
+                    )
                 log_idx = ctx_text.find("const buildSandboxLogApi")
                 if log_idx >= 0 and "log" in ns_map:
                     actual_log = _extract_js_object_top_level_keys(

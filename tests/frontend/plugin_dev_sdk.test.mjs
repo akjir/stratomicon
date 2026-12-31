@@ -881,3 +881,159 @@ test("createPluginTestHost exposes frozen context.cache over plugin-bridge/1 for
     await mounted.close();
     await host.dispose();
 });
+
+test("createPluginTestHost cache transport enforces permissions, active state, vault epoch, scope, strict base64, limits, LRU eviction, and host stats/clear", async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-sdk-cache-hardened-"));
+    t.after(() => fs.rmSync(tempDir, { force: true, recursive: true }));
+    fs.mkdirSync(path.join(tempDir, "ui"), { recursive: true });
+
+    fs.writeFileSync(
+        path.join(tempDir, "plugin.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "plugin 8cAcHeH001 2026-12-31T00:00:00Z {",
+            "    plugin_spec 0.5.0",
+            "    id cache-hardened",
+            '    name "Cache hardened"',
+            "    version 0.1.0",
+            "    origin external",
+            "    permissions cache:read cache:write",
+            "",
+            "    ui ui-main 2026-12-31T00:00:00Z {",
+            '        entry "ui/cache-hardened.js"',
+            "    }",
+            "",
+            "    ui_slot slot-main 2026-12-31T00:00:00Z {",
+            "        id cache-panel",
+            "        region window",
+            '        title "Cache hardened"',
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+    fs.writeFileSync(
+        path.join(tempDir, "ui", "cache-hardened.js"),
+        [
+            "// SPDX-License-Identifier: GPL-3.0-or-later",
+            "// Copyright (C) 2026 Stefan Stark",
+            "",
+            "export function activate(context) {",
+            '    const disposeSlot = context.shell.mountWindowSlot("cache-panel", ({ container }) => {',
+            '        const out = context.documentObject.createElement("div");',
+            '        out.setAttribute("data-big-cache", "pending");',
+            "        container.replaceChildren(out);",
+            "        void (async () => {",
+            "            const payload = new Uint8Array(1_572_864);",
+            "            payload[0] = 7;",
+            "            payload[payload.length - 1] = 9;",
+            '            const meta = await context.cache.put("big:blob", payload, { contentType: "application/octet-stream", scope: "persistent" });',
+            '            out.setAttribute("data-big-cache", String(meta.sizeBytes));',
+            "        })();",
+            "        return () => container.replaceChildren();",
+            "    });",
+            "    return { dispose: disposeSlot };",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    const host = await createPluginTestHost({
+        pluginDir: tempDir,
+        testContext: t,
+    });
+
+    // 1. Sandboxed 1.5 MiB Uint8Array round-trip over real iframe bridge.
+    const mounted = await host.mountWindow("cache-panel");
+    await host.settle();
+    const bigNode = mounted.container.querySelector("[data-big-cache]");
+    assert.equal(bigNode !== null, true);
+    assert.equal(bigNode.getAttribute("data-big-cache"), "1572864");
+    await mounted.close();
+
+    // 2. Host getCacheStats + clearCache parity.
+    const hostStatsBefore = await host.transport.getCacheStats();
+    assert.equal(hostStatsBefore.persistentEntries, 1);
+    assert.equal(hostStatsBefore.persistentBytes, 1_572_864);
+    assert.equal(hostStatsBefore.pluginPartitions.length, 1);
+    assert.equal(hostStatsBefore.pluginPartitions[0].pluginId, "cache-hardened");
+
+    const hostCleared = await host.transport.clearCache("persistent", false);
+    assert.equal(hostCleared.removedEntries, 1);
+    assert.equal(hostCleared.removedBytes, 1_572_864);
+
+    // 3. Stale vault epoch, invalid scope, strict Base64, and 2 MiB entry limit.
+    await assert.rejects(
+        () => host.transport.pluginCachePut("cache-hardened", "persistent", "k1", "YQ==", null, 999),
+        (error) => error?.code === "stale_vault_epoch"
+    );
+    await assert.rejects(
+        () => host.transport.pluginCachePut("cache-hardened", "synced", "k1", "YQ=="),
+        (error) => error?.code === "cache_invalid_input"
+    );
+    await assert.rejects(
+        () => host.transport.pluginCacheClear("cache-hardened", "invalid-scope"),
+        (error) => error?.code === "cache_invalid_input"
+    );
+    for (const badBase64 of ["not!base64!!", "abc", "AA=A", "====", "YR=="]) {
+        await assert.rejects(
+            () => host.transport.pluginCachePut("cache-hardened", "persistent", "k-bad", badBase64),
+            (error) => error?.code === "invalid_binary_content"
+        );
+    }
+    const overTwoMiBBase64 = Buffer.alloc(2 * 1024 * 1024 + 1, 1).toString("base64");
+    await assert.rejects(
+        () => host.transport.pluginCachePut("cache-hardened", "persistent", "k-big", overTwoMiBBase64),
+        (error) => error?.code === "cache_entry_too_large"
+    );
+
+    // 4. 1,024-entry namespace LRU eviction evicts oldest entry on the 1,025th put.
+    for (let index = 0; index < 1_025; index += 1) {
+        await host.transport.pluginCachePut("cache-hardened", "temp", `lru:${index}`, "YQ==");
+    }
+    const tempStats = await host.transport.pluginCacheStats("cache-hardened");
+    assert.equal(tempStats.tempEntries, 1_024, "namespace must cap at 1,024 entries via LRU");
+    const oldest = await host.transport.pluginCacheGet("cache-hardened", "temp", "lru:0");
+    assert.equal(oldest.entry, null, "oldest LRU entry must be evicted");
+    const newest = await host.transport.pluginCacheGet("cache-hardened", "temp", "lru:1024");
+    assert.equal(newest.entry !== null, true, "newest LRU entry must be retained");
+
+    // 5. Disabling descriptor blocks direct host.transport cache calls.
+    host.descriptor.active = false;
+    await assert.rejects(
+        () => host.transport.pluginCacheGet("cache-hardened", "temp", "lru:1024"),
+        (error) => error?.code === "plugin_disabled"
+    );
+    host.descriptor.active = true;
+    await host.dispose();
+
+    // 6. Quota overflow (cache_quota_exceeded) and missing permission (plugin_permission_denied).
+    const quotaHost = await createPluginTestHost({
+        cacheQuotaBytes: 64,
+        pluginDir: tempDir,
+        testContext: t,
+    });
+    const overQuotaBase64 = Buffer.alloc(128, 2).toString("base64");
+    await assert.rejects(
+        () => quotaHost.transport.pluginCachePut("cache-hardened", "persistent", "q1", overQuotaBase64),
+        (error) => error?.code === "cache_quota_exceeded"
+    );
+    await quotaHost.dispose();
+
+    const noPermHost = await createPluginTestHost({
+        pluginDir: MOCK_EXTERNAL_DIR,
+        testContext: t,
+    });
+    await assert.rejects(
+        () => noPermHost.transport.pluginCachePut("mock-external", "persistent", "k1", "YQ=="),
+        (error) => error?.code === "plugin_permission_denied"
+    );
+    await assert.rejects(
+        () => noPermHost.transport.pluginCacheGet("mock-external", "persistent", "k1"),
+        (error) => error?.code === "plugin_permission_denied"
+    );
+    await noPermHost.dispose();
+});

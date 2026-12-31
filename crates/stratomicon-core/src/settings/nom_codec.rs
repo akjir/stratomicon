@@ -252,8 +252,8 @@ impl StoredNomSettings {
     /// (`VaultSharedFileTarget::Global` or `VaultSharedFileTarget::Plugin(plugin_id)`).
     ///
     /// Rejects forged `tier != vault_shared`, wrong `settings_spec`, non-`settings` entities,
-    /// mismatched or missing `plugin_id` on plugin files, unexpected `plugin_id` on global files,
-    /// header attributes, and bound violations.
+    /// mismatched `<entity_id>`, mismatched or missing `plugin_id` on plugin files, unexpected
+    /// `plugin_id` on global files, header attributes, and bound violations.
     ///
     /// # Errors
     ///
@@ -772,9 +772,9 @@ pub(crate) const fn map_nom_base_error(error: NomBaseError) -> CoreError {
     }
 }
 
-/// Enforces `vault_shared` framing (`settings`, `settings_spec 1.0.0`, `tier vault_shared`,
-/// plus exact `plugin_id` match for plugin files), zero header attributes, no `vault_id` field,
-/// and all resource bounds before applying or saving.
+/// Enforces `vault_shared` framing (`settings`, deterministic `<entity_id>`, `settings_spec 1.0.0`,
+/// `tier vault_shared`, plus exact `plugin_id` match for plugin files), zero header attributes, no
+/// `vault_id` field, and all resource bounds before applying or saving.
 fn validate_nom_settings_file_node(
     file_node: &FileNode,
     target: VaultSharedFileTarget<'_>,
@@ -841,13 +841,14 @@ fn validate_nom_settings_file_node(
     }
     match target {
         VaultSharedFileTarget::Global => {
-            if declared_plugin_id.is_some() {
+            if declared_plugin_id.is_some() || file_node.entity.id != VAULT_SHARED_ROOT_ENTITY_ID {
                 return Err(CoreError::ConfigInvalidValue { line: 1 });
             }
         }
         VaultSharedFileTarget::Plugin(expected_plugin) => {
             if !is_valid_plugin_scope_name(expected_plugin)
                 || declared_plugin_id != Some(expected_plugin)
+                || file_node.entity.id != deterministic_plugin_settings_entity_id(expected_plugin)
             {
                 return Err(CoreError::ConfigInvalidValue { line: 1 });
             }

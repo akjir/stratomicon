@@ -36,6 +36,7 @@ import {
 } from "./image_annotator_model.js";
 import { exportAnnotatedPngBytes, renderAnnotationOverlay } from "./image_annotator_renderer.js";
 import { buildAnnotatorToolbar } from "./image_annotator_toolbar.js";
+import { buildImageExportErrorDiagnostics } from "./image_export_diagnostics.js";
 import {
     encodeUint8ArrayToBase64,
     extractLowercaseExtension,
@@ -454,7 +455,11 @@ export function createImageAnnotatorController(options) {
         if (disposed || isBusy) {
             return false;
         }
+        const sourceFile = getCurrentFile();
+        const extension = extractLowercaseExtension(sourceFile.fileName || sourceFile.relativePath);
         const capturedEpoch = shell?.getVaultEpoch?.() ?? null;
+        /** @type {"canvas_export" | "clipboard_write"} */
+        let copyStage = "canvas_export";
         isBusy = true;
         syncToolbar();
         try {
@@ -463,9 +468,23 @@ export function createImageAnnotatorController(options) {
                 return false;
             }
             if (pngBytes === null || pngBytes.length === 0) {
-                shell?.notify?.("Could not render annotated image.", "warn");
+                const diagnostics = buildImageExportErrorDiagnostics({
+                    extension,
+                    imageElement,
+                    operation: "annotate_copy",
+                    reasonOverride: "empty_png_export",
+                    sourceKind: sourceFile.sourceKind,
+                    stage: "canvas_export",
+                });
+                void log?.warn?.(
+                    "media.annotate_copy_failed",
+                    diagnostics.fields,
+                    diagnostics.logMessage
+                );
+                shell?.notify?.(diagnostics.userMessage, "warn");
                 return false;
             }
+            copyStage = "clipboard_write";
             const pngBase64 = encodeUint8ArrayToBase64(pngBytes, globalObject);
             let copied = false;
             if (typeof shell?.clipboard?.writeImage === "function") {
@@ -500,14 +519,37 @@ export function createImageAnnotatorController(options) {
                 }
                 return true;
             }
-            shell?.notify?.("Could not write annotated image to clipboard.", "warn");
+            const diagnostics = buildImageExportErrorDiagnostics({
+                extension,
+                imageElement,
+                operation: "annotate_copy",
+                reasonOverride: "clipboard_unavailable",
+                sourceKind: sourceFile.sourceKind,
+                stage: "clipboard_write",
+            });
+            void log?.warn?.(
+                "media.annotate_copy_failed",
+                diagnostics.fields,
+                diagnostics.logMessage
+            );
+            shell?.notify?.(diagnostics.userMessage, "warn");
             return false;
         } catch (error) {
             if (!disposed) {
-                void log?.warn?.("media.annotate_copy_failed", {
-                    reason: String(error?.name ?? "copy_failed"),
+                const diagnostics = buildImageExportErrorDiagnostics({
+                    error,
+                    extension,
+                    imageElement,
+                    operation: "annotate_copy",
+                    sourceKind: sourceFile.sourceKind,
+                    stage: copyStage,
                 });
-                shell?.notify?.("Could not copy annotated image.", "warn");
+                void log?.warn?.(
+                    "media.annotate_copy_failed",
+                    diagnostics.fields,
+                    diagnostics.logMessage
+                );
+                shell?.notify?.(diagnostics.userMessage, "warn");
             }
             return false;
         } finally {
@@ -529,12 +571,15 @@ export function createImageAnnotatorController(options) {
         }
         const sourceFile = getCurrentFile();
         const capturedPath = sourceFile.relativePath;
+        const extension = extractLowercaseExtension(capturedPath);
         const capturedEpoch = shell?.getVaultEpoch?.() ?? null;
         const isStale = () =>
             disposed ||
             getCurrentFile().relativePath !== capturedPath ||
             (shell?.getVaultEpoch?.() ?? null) !== capturedEpoch;
 
+        /** @type {"canvas_export" | "vault_write"} */
+        let saveStage = "canvas_export";
         isBusy = true;
         syncToolbar();
         try {
@@ -543,9 +588,23 @@ export function createImageAnnotatorController(options) {
                 return null;
             }
             if (pngBytes === null || pngBytes.length === 0) {
-                shell?.notify?.("Could not encode annotated PNG copy.", "warn");
+                const diagnostics = buildImageExportErrorDiagnostics({
+                    extension,
+                    imageElement,
+                    operation: "annotate_save",
+                    reasonOverride: "empty_png_export",
+                    sourceKind: sourceFile.sourceKind,
+                    stage: "canvas_export",
+                });
+                void log?.warn?.(
+                    "media.annotate_save_failed",
+                    diagnostics.fields,
+                    diagnostics.logMessage
+                );
+                shell?.notify?.(diagnostics.userMessage, "warn");
                 return null;
             }
+            saveStage = "vault_write";
             const pngBase64 = encodeUint8ArrayToBase64(pngBytes, globalObject);
             const existingPaths = [
                 ...(getExistingVaultPaths?.() ?? [capturedPath]),
@@ -563,13 +622,37 @@ export function createImageAnnotatorController(options) {
             onAnnotatedCopySaved?.(createdPath);
 
             if (alsoCopy && typeof shell?.clipboard?.writeImage === "function") {
-                const copied = Boolean(await shell.clipboard.writeImage(pngBase64));
+                let copied = false;
+                try {
+                    copied = Boolean(await shell.clipboard.writeImage(pngBase64));
+                } catch (copyError) {
+                    if (!isStale()) {
+                        const copyDiagnostics = buildImageExportErrorDiagnostics({
+                            error: copyError,
+                            extension,
+                            imageElement,
+                            operation: "annotate_copy",
+                            sourceKind: sourceFile.sourceKind,
+                            stage: "clipboard_write",
+                        });
+                        void log?.warn?.(
+                            "media.annotate_copy_failed",
+                            copyDiagnostics.fields,
+                            copyDiagnostics.logMessage
+                        );
+                        shell?.notify?.(
+                            `Saved annotated copy to ${createdPath}, but could not copy it to clipboard.`,
+                            "warn"
+                        );
+                    }
+                    return createdPath;
+                }
                 if (!isStale()) {
                     shell?.notify?.(
                         copied
                             ? `Saved annotated copy to ${createdPath} and copied to clipboard.`
-                            : `Saved annotated copy to ${createdPath}.`,
-                        "success"
+                            : `Saved annotated copy to ${createdPath}, but could not copy it to clipboard.`,
+                        copied ? "success" : "warn"
                     );
                 }
             } else {
@@ -578,11 +661,20 @@ export function createImageAnnotatorController(options) {
             return createdPath;
         } catch (error) {
             if (!isStale()) {
-                void log?.warn?.("media.annotate_save_failed", {
-                    extension: extractLowercaseExtension(capturedPath),
-                    reason: String(error?.code ?? error?.name ?? "save_failed"),
+                const diagnostics = buildImageExportErrorDiagnostics({
+                    error,
+                    extension,
+                    imageElement,
+                    operation: "annotate_save",
+                    sourceKind: sourceFile.sourceKind,
+                    stage: saveStage,
                 });
-                shell?.notify?.("Could not save annotated image copy.", "error");
+                void log?.warn?.(
+                    "media.annotate_save_failed",
+                    diagnostics.fields,
+                    diagnostics.logMessage
+                );
+                shell?.notify?.(diagnostics.userMessage, "error");
             }
             return null;
         } finally {

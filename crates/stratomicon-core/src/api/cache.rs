@@ -34,6 +34,11 @@ impl CoreApi {
         Arc::clone(&self.cache)
     }
 
+    /// Idempotently removes this session's `LOCAL_TEMP/<session_id>` cache directory on clean exit.
+    pub fn cleanup_temp_cache_session(&self) {
+        self.cache.cleanup_temp_session();
+    }
+
     /// Clears disposable `LOCAL_CACHE` and/or `LOCAL_TEMP` entries across all vaults or strictly
     /// the currently open vault (`vault_only = true`).
     ///
@@ -193,9 +198,10 @@ impl CoreApi {
             expected_vault_epoch,
             "plugin_cache_clear",
         )?;
+        let guard = access.access_guard();
         access
             .runtime
-            .clear_namespace(&access.vault_key, scope, &access.namespace)
+            .clear_checked(&access.vault_key, scope, &access.namespace, &guard)
     }
 
     /// Deletes one key from a plugin's isolated cache partition (`cache:write`, optional `expected_vault_epoch`).
@@ -216,9 +222,10 @@ impl CoreApi {
             expected_vault_epoch,
             "plugin_cache_delete",
         )?;
+        let guard = access.access_guard();
         access
             .runtime
-            .delete(&access.vault_key, scope, &access.namespace, key)
+            .delete_checked(&access.vault_key, scope, &access.namespace, key, &guard)
     }
 
     /// Reads one entry from a plugin's isolated cache partition (`cache:read`).
@@ -238,12 +245,14 @@ impl CoreApi {
             None,
             "plugin_cache_get",
         )?;
-        access.runtime.get(
+        let guard = access.access_guard();
+        access.runtime.get_checked(
             &access.vault_key,
             scope,
             &access.namespace,
             key,
             access.max_entry_bytes,
+            &guard,
         )
     }
 
@@ -264,9 +273,10 @@ impl CoreApi {
             None,
             "plugin_cache_list",
         )?;
+        let guard = access.access_guard();
         access
             .runtime
-            .list(&access.vault_key, scope, &access.namespace, prefix)
+            .list_checked(&access.vault_key, scope, &access.namespace, prefix, &guard)
     }
 
     /// Writes one entry into a plugin's isolated cache partition (`cache:write`, optional `expected_vault_epoch`).
@@ -289,17 +299,21 @@ impl CoreApi {
             expected_vault_epoch,
             "plugin_cache_put",
         )?;
-        access.runtime.put(&CacheWriteParams {
-            content_type,
-            data,
-            key,
-            max_entry_bytes: access.max_entry_bytes,
-            namespace: &access.namespace,
-            namespace_quota_bytes: access.quota_bytes,
-            scope,
-            updated_at_ms: access.updated_at_ms,
-            vault_key: &access.vault_key,
-        })
+        let guard = access.access_guard();
+        access.runtime.put_checked(
+            &CacheWriteParams {
+                content_type,
+                data,
+                key,
+                max_entry_bytes: access.max_entry_bytes,
+                namespace: &access.namespace,
+                namespace_quota_bytes: access.quota_bytes,
+                scope,
+                updated_at_ms: access.updated_at_ms,
+                vault_key: &access.vault_key,
+            },
+            &guard,
+        )
     }
 
     /// Returns isolated disk usage telemetry for one plugin (`cache:read`).
@@ -314,9 +328,13 @@ impl CoreApi {
             None,
             "plugin_cache_stats",
         )?;
-        access
-            .runtime
-            .plugin_stats(&access.vault_key, plugin_id, access.quota_bytes)
+        let guard = access.access_guard();
+        access.runtime.plugin_stats_checked(
+            &access.vault_key,
+            plugin_id,
+            access.quota_bytes,
+            &guard,
+        )
     }
 
     /// Validates active plugin status, `cache:read`/`cache:write` permission, open vault, and
@@ -336,21 +354,27 @@ impl CoreApi {
             self.log_plugin_permission_denied_readonly(plugin_id, permission, operation, &error);
             return Err(error);
         }
+        let prepared_vault_epoch = self.vault_session.vault_epoch();
         if let Some(expected_epoch) = expected_vault_epoch {
-            if expected_epoch != self.vault_session.vault_epoch() {
+            if expected_epoch != prepared_vault_epoch {
                 return Err(CoreError::StaleVaultEpoch);
             }
         }
         let vault_key = self.active_vault_cache_partition_key()?;
         let namespace = CacheNamespace::plugin(plugin_id)?;
         let is_core = self.plugins.registry().is_core_plugin(plugin_id);
+        let prepared_plugin_generation = self.cache.current_plugin_generation();
         Ok(PreparedPluginCacheAccess {
+            expected_vault_epoch,
             max_entry_bytes: if is_core {
                 MAX_CACHE_ENTRY_BYTES_CORE
             } else {
                 MAX_CACHE_ENTRY_BYTES_EXTERNAL
             },
             namespace,
+            plugin_id: plugin_id.to_owned(),
+            prepared_plugin_generation,
+            prepared_vault_epoch,
             quota_bytes: if is_core {
                 MAX_PLUGIN_CACHE_BYTES_CORE
             } else {

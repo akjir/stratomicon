@@ -1489,3 +1489,221 @@ fn vault_shared_splits_global_and_per_plugin_files_with_strict_isolation_and_fai
         );
     }
 }
+
+#[test]
+fn corrupt_vault_shared_files_fail_closed_read_only_reject_forged_ids_and_split_warnings() {
+    let temp = TempDirGuard::new("fail-closed-readonly").expect("temp dir");
+    let app_dir = temp.path.join("app");
+    let vault_dir = temp.path.join("vault");
+    fs::create_dir_all(&app_dir).expect("app dir");
+    fs::create_dir_all(&vault_dir).expect("vault dir");
+
+    // Verify deterministic plugin settings entity ID follows STRAT-CONFIG-004 prefix.
+    let expected_docs_id = deterministic_plugin_settings_entity_id("app-docs");
+    let mut sha = stratomicon_library::Sha256::new();
+    sha.update(b"stratomicon-plugin-settings-v1:app-docs");
+    let digest = sha.finalize();
+    let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let manual_id: String = digest
+        .iter()
+        .take(10)
+        .map(|byte| char::from(alphabet[usize::from(*byte) % alphabet.len()]))
+        .collect();
+    assert_eq!(
+        expected_docs_id, manual_id,
+        "deterministic_plugin_settings_entity_id must match STRAT-CONFIG-004 #2 prefix"
+    );
+
+    let mut core = CoreApi::with_clock(
+        RuntimeMode::LocalVault,
+        fixed_clock("2026-12-31T09:00:00Z").expect("valid utc"),
+    );
+    let _ = core
+        .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("attach device settings");
+    let _ = core
+        .open_vault(vault_dir.to_string_lossy().as_ref(), false)
+        .expect("open vault");
+
+    let editor_scope = SettingsScope::global("editor").expect("editor scope");
+    let docs_scope = SettingsScope::plugin("app-docs").expect("app-docs scope");
+    let ext_scope = SettingsScope::plugin("sample-ext").expect("sample-ext scope");
+    let shared_opts = SettingsWriteOptions::new(SettingsBucket::VaultShared);
+
+    let dot_dir = vault_dir.join(".stratomicon");
+    let plugins_dir = dot_dir.join("settings").join("plugins");
+    fs::create_dir_all(&plugins_dir).expect("create settings/plugins");
+    let global_file = dot_dir.join(VAULT_SHARED_SETTINGS_FILE_NAME);
+    let ext_file = plugins_dir.join("sample-ext.nom");
+
+    // 1. Unparsed file created on disk while in-memory slot is None must fail closed without overwrite.
+    let unparsed_bytes = "UNPARSED CORRUPT {{{";
+    fs::write(&global_file, unparsed_bytes).expect("write unparsed settings.nom");
+    assert!(
+        matches!(
+            core.settings_set(
+                &editor_scope,
+                "tab_width",
+                SettingsValue::Int(2),
+                shared_opts,
+            ),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ),
+        "writing to unparsed settings.nom on disk must fail closed"
+    );
+    assert_eq!(
+        fs::read_to_string(&global_file).expect("read untouched unparsed global"),
+        unparsed_bytes
+    );
+
+    // 2. After reload flags corrupt settings.nom, set_batch, remove, and reset_scope all fail closed
+    //    without overwriting or deleting the user's file, while healthy plugin files still work.
+    let _ = core
+        .reload_vault_shared_settings()
+        .expect("reload flags corrupt global");
+    assert_eq!(
+        core.settings_snapshot().vault_shared_warning.as_deref(),
+        Some("invalid_vault_shared_settings")
+    );
+    assert!(matches!(
+        core.settings_set_batch(
+            &editor_scope,
+            &[("tab_width".to_owned(), Some(SettingsValue::Int(2)))],
+            shared_opts,
+        ),
+        Err(CoreError::ConfigInvalidValue { .. })
+    ));
+    assert!(matches!(
+        core.settings_remove(&editor_scope, "tab_width", shared_opts),
+        Err(CoreError::ConfigInvalidValue { .. })
+    ));
+    assert!(matches!(
+        core.settings_reset_scope(&editor_scope, shared_opts),
+        Err(CoreError::ConfigInvalidValue { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&global_file).expect("corrupt global must survive untouched"),
+        unparsed_bytes
+    );
+    let _ = core
+        .settings_set(
+            &docs_scope,
+            "default_view",
+            SettingsValue::String("outline".to_owned()),
+            shared_opts,
+        )
+        .expect("healthy plugin file remains writable while global settings.nom is corrupt");
+
+    // 3. Forged/mismatched entity.id in global settings.nom and plugin file are strictly rejected.
+    let forged_global = concat!(
+        "NOM 1.0.0\n\n",
+        "settings ForgedId01 2026-12-31T09:05:00Z {\n",
+        "    settings_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-31T09:05:00Z {\n",
+        "        tab_width 2\n",
+        "    }\n",
+        "}\n"
+    );
+    fs::write(&global_file, forged_global).expect("write forged global entity id");
+    let _ = core
+        .reload_vault_shared_settings()
+        .expect("reload forged global");
+    assert_eq!(
+        core.settings_document()
+            .get_global_i64("editor", "tab_width"),
+        Some(4),
+        "forged global entity.id must not load"
+    );
+    assert_eq!(
+        core.settings_snapshot().vault_shared_warning.as_deref(),
+        Some("invalid_vault_shared_settings")
+    );
+
+    fs::remove_file(&global_file).expect("remove forged global");
+    let forged_plugin = concat!(
+        "NOM 1.0.0\n\n",
+        "settings ForgedId02 2026-12-31T09:05:00Z {\n",
+        "    settings_spec 1.0.0\n",
+        "    tier vault_shared\n",
+        "    plugin_id sample-ext\n\n",
+        "    sample-ext::settings p-sample-ext 2026-12-31T09:05:00Z {\n",
+        "        mode \"forged\"\n",
+        "    }\n",
+        "}\n"
+    );
+    fs::write(&ext_file, forged_plugin).expect("write forged plugin entity id");
+    let _ = core
+        .reload_vault_shared_settings()
+        .expect("reload forged plugin");
+    assert_eq!(
+        core.settings_document().get(&ext_scope, "mode"),
+        None,
+        "forged plugin entity.id must not load"
+    );
+    assert_eq!(
+        core.settings_snapshot().vault_shared_warning.as_deref(),
+        Some("invalid_vault_shared_settings")
+    );
+    assert!(matches!(
+        core.settings_set(
+            &ext_scope,
+            "mode",
+            SettingsValue::String("overwrite".to_owned()),
+            shared_opts,
+        ),
+        Err(CoreError::ConfigInvalidValue { .. })
+    ));
+    assert!(matches!(
+        core.settings_remove(&ext_scope, "mode", shared_opts),
+        Err(CoreError::ConfigInvalidValue { .. })
+    ));
+    assert!(matches!(
+        core.settings_reset_scope(&ext_scope, shared_opts),
+        Err(CoreError::ConfigInvalidValue { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&ext_file).expect("forged plugin file must stay untouched"),
+        forged_plugin
+    );
+
+    // 4. Split plugins_dir_warning survives global settings.nom writes without being wiped.
+    #[cfg(unix)]
+    {
+        let settings_dir = dot_dir.join("settings");
+        fs::remove_dir_all(&settings_dir).expect("remove real settings dir");
+        let outside_dir = temp.path.join("outside-plugins-dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        std::os::unix::fs::symlink(&outside_dir, &settings_dir).expect("symlink settings dir");
+        let _ = core
+            .reload_vault_shared_settings()
+            .expect("reload detects symlinked settings dir");
+        assert_eq!(
+            core.settings_snapshot().vault_shared_warning.as_deref(),
+            Some("vault_shared_read_failed")
+        );
+
+        let _ = core
+            .settings_set(
+                &editor_scope,
+                "tab_width",
+                SettingsValue::Int(2),
+                shared_opts,
+            )
+            .expect("global write succeeds while plugins dir warning is active");
+        assert_eq!(
+            core.settings_snapshot().vault_shared_warning.as_deref(),
+            Some("vault_shared_read_failed"),
+            "global write must never wipe vault_shared_plugins_dir_warning"
+        );
+        assert!(matches!(
+            core.settings_set(
+                &docs_scope,
+                "default_view",
+                SettingsValue::String("blocked".to_owned()),
+                shared_opts,
+            ),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+    }
+}

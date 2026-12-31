@@ -19,7 +19,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use stratomicon_core::{LogLevel, LogSubsystem, MAX_VAULT_BINARY_BYTES};
+use stratomicon_core::{
+    LogLevel, LogSubsystem, MAX_CACHE_ENTRY_BYTES_CORE, MAX_VAULT_BINARY_BYTES,
+};
 use tokio::sync::watch;
 
 use crate::config::LOG_LEVEL_ENV_VAR;
@@ -33,6 +35,10 @@ pub(super) const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum permitted HTTP JSON request body size for binary vault uploads (32 MiB base64 + framing).
 pub(super) const MAX_BINARY_HTTP_BODY_BYTES: usize =
     MAX_VAULT_BINARY_BYTES.div_ceil(3) * 4 + 64 * 1024;
+
+/// Maximum permitted HTTP JSON request body size for plugin cache writes (8 MiB base64 + framing).
+pub(super) const MAX_CACHE_HTTP_BODY_BYTES: usize =
+    MAX_CACHE_ENTRY_BYTES_CORE.div_ceil(3) * 4 + 64 * 1024;
 
 /// Maximum permitted HTTP JSON request body size (4 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -56,6 +62,29 @@ where
             &mut shutdown_receiver,
             HTTP_BODY_READ_TIMEOUT,
             MAX_BINARY_HTTP_BODY_BYTES,
+        )
+        .await?;
+        let parsed = serde_json::from_slice(&bytes).map_err(|_| ServerError::InvalidJsonPayload)?;
+        Ok(Self(parsed))
+    }
+}
+
+/// Axum extractor reading a bounded plugin cache JSON request body up to [`MAX_CACHE_HTTP_BODY_BYTES`].
+pub(super) struct BoundedCacheJson<T>(pub(super) T);
+
+impl<T> FromRequest<ServerState> for BoundedCacheJson<T>
+where
+    T: DeserializeOwned,
+{
+    type Rejection = ServerError;
+
+    async fn from_request(request: Request, state: &ServerState) -> Result<Self, Self::Rejection> {
+        let mut shutdown_receiver = state.subscribe_shutdown();
+        let bytes = read_bounded_body_with_timeout_and_limit(
+            request,
+            &mut shutdown_receiver,
+            HTTP_BODY_READ_TIMEOUT,
+            MAX_CACHE_HTTP_BODY_BYTES,
         )
         .await?;
         let parsed = serde_json::from_slice(&bytes).map_err(|_| ServerError::InvalidJsonPayload)?;

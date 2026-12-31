@@ -1703,36 +1703,80 @@ export function createSandboxPluginContext(runtimeDeps) {
         };
     };
 
-    const MAX_SANDBOX_CACHE_ENTRY_BYTES = 16 * 1024 * 1024;
+    const SANDBOX_CACHE_BASE64_CHUNK_BYTES = 24_576;
+    const MAX_SANDBOX_CACHE_ENTRY_BYTES = 2 * 1024 * 1024;
     const MAX_SANDBOX_CACHE_BASE64_CHARS = Math.ceil(MAX_SANDBOX_CACHE_ENTRY_BYTES / 3) * 4;
+
+    /**
+     * @param {unknown} value
+     * @returns {value is Uint8Array}
+     */
+    const isSandboxUint8ArrayLike = (value) =>
+        ArrayBuffer.isView(value) &&
+        Object.prototype.toString.call(value) === "[object Uint8Array]";
 
     const encodeCachePayloadBase64 = (rawData) => {
         if (typeof rawData === "string") {
             if (rawData.length > MAX_SANDBOX_CACHE_BASE64_CHARS) {
-                const error = new Error(
+                throw makeSandboxRuntimeError(
+                    "cache_entry_too_large",
                     `Cache payload exceeds the ${MAX_SANDBOX_CACHE_ENTRY_BYTES}-byte per-entry limit.`
                 );
-                /** @type {any} */ (error).code = "cache_entry_too_large";
-                throw error;
             }
             return rawData;
         }
-        if (rawData instanceof Uint8Array) {
+        if (isSandboxUint8ArrayLike(rawData)) {
             if (rawData.byteLength > MAX_SANDBOX_CACHE_ENTRY_BYTES) {
-                const error = new Error(
+                throw makeSandboxRuntimeError(
+                    "cache_entry_too_large",
                     `Cache payload exceeds the ${MAX_SANDBOX_CACHE_ENTRY_BYTES}-byte per-entry limit.`
                 );
-                /** @type {any} */ (error).code = "cache_entry_too_large";
-                throw error;
             }
-            let binary = "";
-            for (let offset = 0; offset < rawData.length; offset += 16384) {
-                const chunk = rawData.subarray(offset, offset + 16384);
-                binary += String.fromCharCode(...chunk);
+            if (rawData.byteLength === 0) {
+                return "";
             }
-            return windowObject.btoa(binary);
+            const btoaFn =
+                typeof windowObject?.btoa === "function"
+                    ? windowObject.btoa.bind(windowObject)
+                    : globalThis.btoa;
+            if (typeof btoaFn !== "function") {
+                throw makeSandboxRuntimeError(
+                    "cache_invalid_input",
+                    "Base64 encoding is unavailable in this sandbox runtime."
+                );
+            }
+            /** @type {Array<string>} */
+            const parts = [];
+            for (
+                let offset = 0;
+                offset < rawData.byteLength;
+                offset += SANDBOX_CACHE_BASE64_CHUNK_BYTES
+            ) {
+                const chunk = rawData.subarray(
+                    offset,
+                    offset + SANDBOX_CACHE_BASE64_CHUNK_BYTES
+                );
+                parts.push(btoaFn(String.fromCharCode(...chunk)));
+            }
+            return parts.join("");
         }
-        return rawData;
+        throw makeSandboxRuntimeError(
+            "cache_invalid_input",
+            "Cache payload must be a Base64 string or Uint8Array."
+        );
+    };
+
+    const resolveSandboxCacheWriteEpoch = (options) => {
+        if (
+            options &&
+            typeof options === "object" &&
+            !Array.isArray(options) &&
+            Object.hasOwn(options, "expectedVaultEpoch") &&
+            options.expectedVaultEpoch !== undefined
+        ) {
+            return options.expectedVaultEpoch;
+        }
+        return runtime.activeVaultEpoch;
     };
 
     const normalizeCacheScopeOption = (options, fallback = "persistent") => {
@@ -1750,23 +1794,23 @@ export function createSandboxPluginContext(runtimeDeps) {
         typeof options === "object" && options !== null ? (options[fieldName] ?? null) : null;
 
     const cache = Object.freeze({
-        clear: (/** @type {any} */ options = null) =>
+        clear: async (/** @type {any} */ options = null) =>
             sendRpcRequest("cache.clear", {
-                expectedVaultEpoch: cacheOptionField(options, "expectedVaultEpoch"),
+                expectedVaultEpoch: resolveSandboxCacheWriteEpoch(options),
                 scope: normalizeCacheScopeOption(options, "persistent"),
             }),
-        delete: (key, /** @type {any} */ options = null) =>
+        delete: async (key, /** @type {any} */ options = null) =>
             sendRpcRequest("cache.delete", {
-                expectedVaultEpoch: cacheOptionField(options, "expectedVaultEpoch"),
+                expectedVaultEpoch: resolveSandboxCacheWriteEpoch(options),
                 key,
                 scope: normalizeCacheScopeOption(options, "persistent"),
             }),
-        get: (key, /** @type {any} */ options = null) =>
+        get: async (key, /** @type {any} */ options = null) =>
             sendRpcRequest("cache.get", {
                 key,
                 scope: normalizeCacheScopeOption(options, "persistent"),
             }),
-        list: (/** @type {any} */ options = null) =>
+        list: async (/** @type {any} */ options = null) =>
             sendRpcRequest("cache.list", {
                 prefix: cacheOptionField(options, "prefix"),
                 scope: normalizeCacheScopeOption(options, "persistent"),
@@ -1775,11 +1819,11 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("cache.put", {
                 contentType: cacheOptionField(options, "contentType"),
                 dataBase64: encodeCachePayloadBase64(data),
-                expectedVaultEpoch: cacheOptionField(options, "expectedVaultEpoch"),
+                expectedVaultEpoch: resolveSandboxCacheWriteEpoch(options),
                 key,
                 scope: normalizeCacheScopeOption(options, "persistent"),
             }),
-        stats: () => sendRpcRequest("cache.stats", {}),
+        stats: async () => sendRpcRequest("cache.stats", {}),
     });
 
     const previews = Object.freeze({

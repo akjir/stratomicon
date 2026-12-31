@@ -11,10 +11,12 @@
 import { TransportError } from "../transport/errors.js";
 import { isPluginActive } from "./helpers.js";
 
-const BASE64_CHUNK_BYTES = 16_384;
-const MAX_CACHE_BASE64_CHARS = Math.ceil((16 * 1024 * 1024) / 3) * 4;
+const BASE64_CHUNK_BYTES = 24_576;
+const MAX_CACHE_BASE64_CHARS_CORE = Math.ceil((8 * 1024 * 1024) / 3) * 4;
+const MAX_CACHE_BASE64_CHARS_EXTERNAL = Math.ceil((2 * 1024 * 1024) / 3) * 4;
 const MAX_CACHE_CONTENT_TYPE_BYTES = 128;
-const MAX_CACHE_ENTRY_BYTES = 16 * 1024 * 1024;
+export const MAX_CACHE_ENTRY_BYTES_CORE = 8 * 1024 * 1024;
+export const MAX_CACHE_ENTRY_BYTES_EXTERNAL = 2 * 1024 * 1024;
 const MAX_CACHE_KEY_BYTES = 128;
 const MAX_CACHE_PREFIX_BYTES = 128;
 const VALID_CACHE_CLEAR_SCOPES = new Set(["all", "persistent", "temp"]);
@@ -207,24 +209,41 @@ export function normalizePluginCacheClearScope(options, transportKind = "plugin"
  * Encodes raw `Uint8Array` or validates a Base64 string payload for `cache.put`.
  * @param {unknown} rawData Base64 string or `Uint8Array`.
  * @param {string} [transportKind] Transport identifier for structured errors.
+ * @param {number} [maxEntryBytes] Maximum decoded entry payload bytes (defaults to External 2 MiB cap).
  * @returns {string}
  */
-export function normalizePluginCacheDataBase64(rawData, transportKind = "plugin") {
+export function normalizePluginCacheDataBase64(
+    rawData,
+    transportKind = "plugin",
+    maxEntryBytes = MAX_CACHE_ENTRY_BYTES_EXTERNAL
+) {
+    const effectiveMaxBytes =
+        typeof maxEntryBytes === "number" &&
+        Number.isSafeInteger(maxEntryBytes) &&
+        maxEntryBytes > 0
+            ? maxEntryBytes
+            : MAX_CACHE_ENTRY_BYTES_EXTERNAL;
+    const maxBase64Chars =
+        effectiveMaxBytes === MAX_CACHE_ENTRY_BYTES_CORE
+            ? MAX_CACHE_BASE64_CHARS_CORE
+            : effectiveMaxBytes === MAX_CACHE_ENTRY_BYTES_EXTERNAL
+              ? MAX_CACHE_BASE64_CHARS_EXTERNAL
+              : Math.ceil(effectiveMaxBytes / 3) * 4;
     if (typeof rawData === "string") {
-        if (rawData.length > MAX_CACHE_BASE64_CHARS) {
+        if (rawData.length > maxBase64Chars) {
             throw new TransportError(
                 "cache_entry_too_large",
-                `Cache payload exceeds the ${MAX_CACHE_ENTRY_BYTES}-byte per-entry limit.`,
+                `Cache payload exceeds the ${effectiveMaxBytes}-byte per-entry limit.`,
                 transportKind
             );
         }
         return rawData;
     }
-    if (rawData instanceof Uint8Array) {
-        if (rawData.byteLength > MAX_CACHE_ENTRY_BYTES) {
+    if (isUint8ArrayLike(rawData)) {
+        if (rawData.byteLength > effectiveMaxBytes) {
             throw new TransportError(
                 "cache_entry_too_large",
-                `Cache payload exceeds the ${MAX_CACHE_ENTRY_BYTES}-byte per-entry limit.`,
+                `Cache payload exceeds the ${effectiveMaxBytes}-byte per-entry limit.`,
                 transportKind
             );
         }
@@ -273,13 +292,28 @@ export function createScopedPluginCacheApi(rawTransport, plugin, options = null)
     };
 
     const resolveVaultEpoch = (explicitEpoch) => {
-        if (Number.isSafeInteger(explicitEpoch) && explicitEpoch >= 0) {
-            return explicitEpoch;
+        if (explicitEpoch !== null && explicitEpoch !== undefined) {
+            if (
+                typeof explicitEpoch === "number" &&
+                Number.isSafeInteger(explicitEpoch) &&
+                explicitEpoch >= 0
+            ) {
+                return explicitEpoch;
+            }
+            throw new TransportError(
+                "cache_invalid_input",
+                "Cache expectedVaultEpoch must be a non-negative safe integer.",
+                transportKind
+            );
         }
         if (typeof getVaultEpoch === "function") {
             const liveEpoch = getVaultEpoch();
-            if (Number.isSafeInteger(liveEpoch) && /** @type {number} */ (liveEpoch) >= 0) {
-                return /** @type {number} */ (liveEpoch);
+            if (
+                typeof liveEpoch === "number" &&
+                Number.isSafeInteger(liveEpoch) &&
+                liveEpoch >= 0
+            ) {
+                return liveEpoch;
             }
         }
         return null;
@@ -302,6 +336,7 @@ export function createScopedPluginCacheApi(rawTransport, plugin, options = null)
                 transportKind
             );
         }
+        return live;
     };
 
     const requireTransportMethod = (methodName) => {
@@ -366,9 +401,13 @@ export function createScopedPluginCacheApi(rawTransport, plugin, options = null)
             return invoke(pluginId, scope, prefix);
         },
         async put(key, data, putOptions = null) {
-            requireCachePermission("cache:write", "cache.put");
+            const livePlugin = requireCachePermission("cache:write", "cache.put");
             const safeKey = assertValidPluginCacheKey(key, transportKind);
-            const dataBase64 = normalizePluginCacheDataBase64(data, transportKind);
+            const maxEntryBytes =
+                livePlugin.origin === "core"
+                    ? MAX_CACHE_ENTRY_BYTES_CORE
+                    : MAX_CACHE_ENTRY_BYTES_EXTERNAL;
+            const dataBase64 = normalizePluginCacheDataBase64(data, transportKind, maxEntryBytes);
             const scope = normalizePluginCacheScope(putOptions, transportKind);
             const contentType = normalizePluginCacheContentType(
                 typeof putOptions === "object" && putOptions !== null
@@ -401,18 +440,32 @@ export function createScopedPluginCacheApi(rawTransport, plugin, options = null)
 }
 
 /**
- * Encodes a `Uint8Array` into standard RFC 4648 Base64 without stack overflow on large payloads.
+ * Encodes a `Uint8Array` into standard RFC 4648 Base64 in multiple-of-3 chunks so every
+ * non-final chunk encodes without padding and avoids ConsString memory amplification.
  * @param {Uint8Array} bytes Raw payload bytes.
  * @returns {string}
  */
 function encodeUint8ArrayToBase64(bytes) {
-    if (bytes.length === 0) {
+    if (bytes.byteLength === 0) {
         return "";
     }
-    let binary = "";
-    for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK_BYTES) {
+    /** @type {Array<string>} */
+    const parts = [];
+    for (let offset = 0; offset < bytes.byteLength; offset += BASE64_CHUNK_BYTES) {
         const chunk = bytes.subarray(offset, offset + BASE64_CHUNK_BYTES);
-        binary += String.fromCharCode(...chunk);
+        parts.push(btoa(String.fromCharCode(...chunk)));
     }
-    return btoa(binary);
+    return parts.join("");
+}
+
+/**
+ * Cross-realm `Uint8Array` guard (`vm` / `iframe` safe; excludes `DataView` and other TypedArrays).
+ * @param {unknown} value Candidate payload value.
+ * @returns {value is Uint8Array}
+ */
+function isUint8ArrayLike(value) {
+    return (
+        ArrayBuffer.isView(value) &&
+        Object.prototype.toString.call(value) === "[object Uint8Array]"
+    );
 }

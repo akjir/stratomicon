@@ -137,7 +137,8 @@ impl CoreBridge {
     }
 
     /// Executes a declared WASM plugin command under trust policy and sandbox limits without
-    /// holding the core state mutex during module loading, file streaming, or guest execution.
+    /// holding the core state mutex during cache prefetch, module loading, file streaming, or
+    /// guest execution.
     ///
     /// # Errors
     ///

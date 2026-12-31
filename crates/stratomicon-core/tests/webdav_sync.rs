@@ -2901,6 +2901,77 @@ mod tests {
     }
 
     #[test]
+    fn webdav_phase0_persists_partial_cycle_baseline_when_later_plugin_settings_put_fails() {
+        let temp = TempDir::new("phase0-partial-persist");
+        let server = TestWebDavServer::start();
+        server.seed_collection("vault-partial");
+
+        let initial_utc = utc("2026-12-31T12:00:00Z");
+        let mut dev_a = WebDavDevice::new(
+            temp.path(),
+            "dev-a",
+            server.endpoint_url(),
+            "vault-partial",
+            WebDavAuth::None,
+            initial_utc,
+            SyncEngineConfig::default(),
+        );
+
+        let editor_scope = SettingsScope::global("editor").expect("editor scope");
+        let docs_scope = SettingsScope::plugin("app-docs").expect("docs scope");
+        let docs_remote_path = shared_plugin_settings_remote_path("app-docs");
+
+        let _ = dev_a
+            .core
+            .settings_set(
+                &editor_scope,
+                "tab_width",
+                SettingsValue::Int(2),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("write global settings.nom");
+        let _ = dev_a
+            .core
+            .plugin_settings_set(
+                "app-docs",
+                &docs_scope,
+                "default_view",
+                SettingsValue::String("outline".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("write plugin app-docs.nom");
+
+        // Fail PUT for app-docs.nom with non-retryable HTTP 500 AFTER settings.nom (which sorts
+        // earlier) has already pushed cleanly.
+        server.inject_fault(InjectedFault::HttpStatus {
+            method_filter: Some("PUT".to_owned()),
+            path_contains: Some("app-docs.nom".to_owned()),
+            retry_after: None,
+            status: 500,
+        });
+
+        let failed_sync = dev_a.sync();
+        assert!(
+            matches!(failed_sync, Err(CoreError::SyncRemoteUnavailable { .. })),
+            "expected Phase 0 plugin PUT failure after settings.nom pushed, got {failed_sync:?}"
+        );
+
+        // Next sync must treat settings.nom as unchanged (partial baseline persisted!) and only
+        // push app-docs.nom.
+        let recovery_sync = dev_a.sync().expect("recovery sync succeeds");
+        assert!(
+            recovery_sync
+                .unchanged
+                .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()),
+            "partial Phase 0 persistence must retain committed settings.nom baseline: {recovery_sync:?}"
+        );
+        assert!(
+            recovery_sync.pushed.contains(&docs_remote_path),
+            "remaining app-docs.nom must push on recovery sync: {recovery_sync:?}"
+        );
+    }
+
+    #[test]
     fn webdav_put_404_creates_missing_parent_collections_and_returns_not_found_at_root() {
         let server = TestWebDavServer::start();
         let nested_remote = WebDavRemote::new(

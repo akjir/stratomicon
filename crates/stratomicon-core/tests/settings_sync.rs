@@ -20,8 +20,8 @@ mod tests {
         shared_plugin_settings_remote_path, ArgumentToken, BlockMember, BlockNode, ConflictKind,
         CreateEntityRequest, DeviceConfig, FieldNode, NomUtcTimestamp, PutCondition, RemoteError,
         ResolveSyncConflictRequest, SettingsBucket, SettingsReadView, SettingsScope, SettingsValue,
-        SettingsWriteOptions, SyncConflictResolutionStrategy, SyncRemote, SyncSimulator,
-        SHARED_VAULT_SETTINGS_REMOTE_PATH,
+        SettingsWriteOptions, SimulatedRemote, SyncConflictResolutionStrategy, SyncEngine,
+        SyncRemote, SyncSimulator, SHARED_VAULT_SETTINGS_REMOTE_PATH,
     };
 
     static SETTINGS_SYNC_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -998,5 +998,255 @@ mod tests {
         )
         .expect("read dev-b app-docs.nom");
         assert_eq!(bytes_a, bytes_b);
+    }
+
+    #[test]
+    fn phase0_rollback_prescan_protects_post_backup_plugin_file_and_omits_keep_both() {
+        let dir = TempDirGuard::new("phase0-rollback-prescan");
+        let mut sim = new_two_device_simulator(dir.path(), "2026-12-31T10:00:00Z");
+
+        let alpha_scope = SettingsScope::plugin("alpha-plugin").expect("alpha-plugin");
+        let zeta_scope = SettingsScope::plugin("zeta-plugin").expect("zeta-plugin");
+        let alpha_remote_path = shared_plugin_settings_remote_path("alpha-plugin");
+        let zeta_remote_path = shared_plugin_settings_remote_path("zeta-plugin");
+
+        // 1. Sync zeta-plugin v1 and capture its remote bytes (before alpha-plugin existed).
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &zeta_scope,
+                "mode",
+                SettingsValue::String("v1".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set zeta v1");
+        let _ = sim.sync_device("dev-a").expect("sync zeta v1");
+        let zeta_v1_bytes = sim
+            .remote()
+            .get_object(&zeta_remote_path)
+            .expect("get zeta v1")
+            .expect("zeta v1 exists")
+            .bytes;
+
+        // 2. Advance clock, create post-backup alpha-plugin (sorts BEFORE zeta-plugin!) and update
+        //    zeta-plugin to v2, then sync cleanly so both exist in baseline.
+        let _ = sim.advance_all_clocks(Duration::from_mins(5));
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &alpha_scope,
+                "flag",
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set post-backup alpha");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &zeta_scope,
+                "mode",
+                SettingsValue::String("v2".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set zeta v2");
+        let _ = sim.sync_device("dev-a").expect("sync alpha + zeta v2");
+
+        // 3. Build a fresh remote with HIGHER sync_generation (no Layer A) and unseen ETag (no Layer B),
+        //    holding ONLY older zeta-plugin v1 while omitting post-backup alpha-plugin.nom.
+        //    Phase 0 Layer C pre-scan on zeta-plugin.nom must propagate rollback BEFORE alpha-plugin.nom
+        //    is processed so alpha-plugin.nom is preserved rather than deleted!
+        let rolled_back_remote = SimulatedRemote::with_default_clock();
+        let mut etag = rolled_back_remote
+            .put_object(&zeta_remote_path, &zeta_v1_bytes, PutCondition::IfNoneMatch)
+            .expect("seed zeta v1");
+        for _ in 0..8 {
+            etag = rolled_back_remote
+                .put_object(
+                    &zeta_remote_path,
+                    &zeta_v1_bytes,
+                    PutCondition::IfMatch(etag),
+                )
+                .expect("bump remote sync_generation past baseline");
+        }
+
+        let engine = SyncEngine::new();
+        let summary = engine
+            .sync_once(
+                sim.device_mut("dev-a").expect("dev-a").core_mut(),
+                &rolled_back_remote,
+            )
+            .expect("rollback sync succeeds read-only");
+
+        let alpha_disk = sim
+            .device("dev-a")
+            .expect("dev-a")
+            .vault_dir()
+            .join(&alpha_remote_path);
+        assert!(
+            alpha_disk.is_file(),
+            "post-backup alpha-plugin.nom must NEVER be deleted when zeta-plugin.nom triggers Layer C rollback"
+        );
+        assert!(
+            summary.conflicts.iter().any(|c| {
+                c.kind == ConflictKind::SyncGenerationRollback
+                    && c.relative_path == alpha_remote_path
+            }),
+            "expected SyncGenerationRollback conflict protecting alpha-plugin.nom: {summary:?}"
+        );
+        let zeta_conflict = summary
+            .conflicts
+            .iter()
+            .find(|c| {
+                c.kind == ConflictKind::SyncGenerationRollback
+                    && c.relative_path == zeta_remote_path
+            })
+            .expect("expected SyncGenerationRollback conflict on zeta-plugin.nom");
+
+        let detail = sim
+            .device("dev-a")
+            .expect("dev-a")
+            .core()
+            .get_sync_conflict(&zeta_conflict.conflict_id)
+            .expect("get zeta rollback conflict detail");
+        assert!(
+            !detail
+                .allowed_strategies
+                .contains(&SyncConflictResolutionStrategy::KeepBoth),
+            "KeepBoth must be omitted from allowed_strategies for per-plugin shared settings: {:?}",
+            detail.allowed_strategies
+        );
+    }
+
+    #[test]
+    fn phase0_non_canonical_files_converge_without_infinite_push_and_recover_live_corrupt_local() {
+        let dir = TempDirGuard::new("phase0-canonical-and-live-recovery");
+        let mut sim = new_two_device_simulator(dir.path(), "2026-12-31T11:00:00Z");
+
+        let dev_a_global = sim
+            .device("dev-a")
+            .expect("dev-a")
+            .vault_dir()
+            .join(SHARED_VAULT_SETTINGS_REMOTE_PATH);
+        fs::create_dir_all(dev_a_global.parent().expect("parent")).expect("create .stratomicon");
+
+        // 1. Corrupt file triggers cached warning, then external repair on disk without explicit
+        //    reload must allow Phase 0 to reload, clear warning, strip disallowed blocks, and converge.
+        fs::write(&dev_a_global, "CORRUPT {{{{").expect("write corrupt settings.nom");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .reload_vault_shared_settings()
+            .expect("reload flags corrupt");
+        assert!(sim
+            .device("dev-a")
+            .expect("dev-a")
+            .core()
+            .settings_snapshot()
+            .vault_shared_warning
+            .is_some());
+
+        // Fix file on disk externally with non-canonical formatting + disallowed server block.
+        let non_canonical_nom = concat!(
+            "NOM 1.0.0\n\n",
+            "settings VaultCfg01 2026-12-31T11:00:00Z {\n",
+            "    settings_spec 1.0.0\n",
+            "    tier vault_shared\n\n",
+            "    editor g-editor 2026-12-31T11:00:00Z {\n",
+            "        tab_width 2\n",
+            "    }\n\n",
+            "    server g-server 2026-12-31T11:00:00Z {\n",
+            "        auto_start true\n",
+            "    }\n",
+            "}\n"
+        );
+        fs::write(&dev_a_global, non_canonical_nom).expect("repair settings.nom externally");
+
+        let first_sync = sim.sync_device("dev-a").expect("first sync after repair");
+        assert!(first_sync
+            .pushed
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert_eq!(
+            sim.device("dev-a")
+                .expect("dev-a")
+                .core()
+                .settings_snapshot()
+                .vault_shared_warning,
+            None,
+            "Phase 0 live check must clear stale warning after external repair"
+        );
+        let rewritten_local =
+            fs::read_to_string(&dev_a_global).expect("read canonicalized local settings.nom");
+        assert!(
+            !rewritten_local.contains("g-server"),
+            "Phase 0 must rewrite local file to sanitized canonical bytes:\n{rewritten_local}"
+        );
+
+        // Second sync MUST see unchanged (no infinite re-push loop!).
+        let second_sync = sim.sync_device("dev-a").expect("second sync must be idle");
+        assert!(
+            second_sync
+                .unchanged
+                .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()),
+            "second sync must converge to unchanged: {second_sync:?}"
+        );
+        assert!(
+            second_sync.pushed.is_empty(),
+            "canonicalized file must not trigger infinite push loop: {second_sync:?}"
+        );
+
+        // 2. Identical non-canonical bytes on BOTH local and remote sanitize and converge cleanly.
+        let equal_remote = SimulatedRemote::with_default_clock();
+        let _ = equal_remote
+            .put_object(
+                SHARED_VAULT_SETTINGS_REMOTE_PATH,
+                non_canonical_nom.as_bytes(),
+                PutCondition::IfNoneMatch,
+            )
+            .expect("seed non-canonical remote");
+        let peer_global_path = sim
+            .device("dev-b")
+            .expect("dev-b")
+            .vault_dir()
+            .join(SHARED_VAULT_SETTINGS_REMOTE_PATH);
+        fs::create_dir_all(peer_global_path.parent().expect("parent"))
+            .expect("create dev-b .stratomicon");
+        fs::write(&peer_global_path, non_canonical_nom)
+            .expect("write identical non-canonical local");
+
+        let engine = SyncEngine::new();
+        let eq_first = engine
+            .sync_once(
+                sim.device_mut("dev-b").expect("dev-b").core_mut(),
+                &equal_remote,
+            )
+            .expect("first equal-bytes sync strips both sides");
+        assert!(eq_first
+            .pushed
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        let eq_remote_after = equal_remote
+            .get_object(SHARED_VAULT_SETTINGS_REMOTE_PATH)
+            .expect("get remote")
+            .expect("remote exists");
+        assert!(
+            !String::from_utf8_lossy(&eq_remote_after.bytes).contains("g-server"),
+            "remote must be updated with stripped canonical bytes"
+        );
+        let eq_second = engine
+            .sync_once(
+                sim.device_mut("dev-b").expect("dev-b").core_mut(),
+                &equal_remote,
+            )
+            .expect("second equal-bytes sync converges");
+        assert!(eq_second
+            .unchanged
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert_eq!(eq_second.pushed, Vec::<String>::new());
     }
 }

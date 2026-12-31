@@ -4,13 +4,16 @@
 //! Thin [`CoreApi`] facade delegating vault lifecycle, registry management, and runtime status
 //! methods to [`crate::services::VaultSession`].
 
+use std::fs;
 use std::path::PathBuf;
 
 use crate::api::{CoreApi, RuntimeStatus};
 use crate::error::CoreError;
+use crate::fs_util::is_symlink_or_reparse_point;
 use crate::logging::LogLevel;
 use crate::runtime::CoreVaultPhase;
 use crate::services::{MemoryTrimReport, QueryService, VaultSession};
+use crate::storage::layout::StorageLayout;
 use crate::storage::vault::{VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot};
 
 impl CoreApi {
@@ -19,6 +22,7 @@ impl CoreApi {
     ///
     /// Returns `true` when an open vault was unloaded and `false` when no vault was open.
     pub fn close_vault(&mut self) -> bool {
+        self.bind_vault_disposable_runtimes();
         self.with_vault_lifecycle(VaultSession::close_vault)
     }
 
@@ -34,6 +38,7 @@ impl CoreApi {
         vault_name: &str,
         seed_if_empty: bool,
     ) -> Result<VaultMutationResult, CoreError> {
+        self.bind_vault_disposable_runtimes();
         self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.create_vault(parent_path, vault_name, seed_if_empty, deps)
         })
@@ -83,6 +88,7 @@ impl CoreApi {
         vault_id: &str,
         new_parent_path: &str,
     ) -> Result<VaultMutationResult, CoreError> {
+        self.bind_vault_disposable_runtimes();
         self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.move_vault(vault_id, new_parent_path, deps)
         })
@@ -94,6 +100,7 @@ impl CoreApi {
     ///
     /// Returns [`CoreError::VaultNotFound`] when the directory does not exist, or [`CoreError`] on path/index failure.
     pub fn open_existing_vault(&mut self, raw_path: &str) -> Result<VaultSnapshot, CoreError> {
+        self.bind_vault_disposable_runtimes();
         self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.open_existing_vault(raw_path, deps)
         })
@@ -112,6 +119,7 @@ impl CoreApi {
         raw_path: &str,
         seed_if_empty: bool,
     ) -> Result<VaultSnapshot, CoreError> {
+        self.bind_vault_disposable_runtimes();
         self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.open_vault(raw_path, seed_if_empty, deps)
         })
@@ -133,13 +141,29 @@ impl CoreApi {
         &mut self,
         vault_id: &str,
     ) -> Result<VaultRegistrySnapshot, CoreError> {
+        self.bind_vault_disposable_runtimes();
         let removed_active_vault_local = self.settings.vault_local_id() == Some(vault_id);
+        let removed_fallback_key =
+            self.resolve_vault_directory_path(vault_id)
+                .ok()
+                .and_then(|dir| {
+                    let meta = fs::symlink_metadata(&dir).ok()?;
+                    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                        return None;
+                    }
+                    let canonical = fs::canonicalize(&dir).ok()?;
+                    Some(StorageLayout::deterministic_vault_path_key(&canonical))
+                });
         let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.remove_vault_from_list(vault_id, deps)
         })?;
         let _ = self.thumbnails.clear_vault(vault_id);
-        self.storage_layout.purge_vault_cache_and_temp(vault_id);
+        self.cache.purge_vault(vault_id);
+        if let Some(ref fallback_key) = removed_fallback_key {
+            let _ = self.thumbnails.clear_vault(fallback_key);
+            self.cache.purge_vault(fallback_key);
+        }
         self.plugin_secrets.wipe_vault_cache(vault_id);
         if let Err(sync_error) = self.sync_credentials.clear(vault_id) {
             let core_error = sync_error.into_core_error();
@@ -184,6 +208,7 @@ impl CoreApi {
         vault_id: &str,
         new_name: &str,
     ) -> Result<VaultMutationResult, CoreError> {
+        self.bind_vault_disposable_runtimes();
         self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.rename_vault(vault_id, new_name, deps)
         })
@@ -208,6 +233,7 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when `raw_path` fails validation, leaving current state unchanged.
     pub fn set_vault_path(&mut self, raw_path: &str) -> Result<RuntimeStatus, CoreError> {
+        self.bind_vault_disposable_runtimes();
         self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.set_vault_path(raw_path, deps)
         })?;
@@ -240,5 +266,11 @@ impl CoreApi {
     #[must_use]
     pub const fn vault_phase(&self) -> CoreVaultPhase {
         self.vault_session.vault_phase()
+    }
+
+    /// Binds shared cache and thumbnail runtimes onto [`VaultSession`] before lifecycle transitions.
+    fn bind_vault_disposable_runtimes(&mut self) {
+        self.vault_session
+            .bind_disposable_runtimes(&self.cache, &self.thumbnails);
     }
 }

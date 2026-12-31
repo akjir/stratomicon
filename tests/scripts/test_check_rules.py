@@ -1624,9 +1624,18 @@ mod tests {
                         "// Copyright (C) 2026 Stefan Stark",
                         "",
                         "fn bypass(root: &std::path::Path) {",
+                        '    // ".stratomicon" and "caches/thumbnails" and "workspace_state.json" in comments stay allowed',
+                        '    /* multi-line comment ".stratomicon/config.nom" and root.join("caches").join("thumbnails") */',
+                        '    let _ok_prefix = ".stratomicon-cache-";',
                         '    let _a = root.join(".stratomicon");',
+                        '    let _a_sub = root.join(".stratomicon/config.nom");',
+                        '    let _a_raw = r#".stratomicon\\cache"#;',
                         '    let _b = root.join("workspace_state.json");',
                         '    let _c = root.join("caches").join("thumbnails");',
+                        "    let _d = root",
+                        '        .join("caches")',
+                        '        .join("thumbnails");',
+                        '    let _e = root.join("caches/thumbnails");',
                         "}",
                         "",
                     ]
@@ -1642,10 +1651,66 @@ mod tests {
                 advisories,
                 rel_map={bad_file: "crates/stratomicon-core/src/rogue.rs"},
             )
+            dot_errors = [err for err in errors if "direct '.stratomicon' path literal" in err]
+            ws_errors = [err for err in errors if "legacy workspace_state.json literal" in err]
+            thumb_errors = [err for err in errors if "legacy caches/thumbnails path join" in err]
+            self.assertEqual(len(dot_errors), 3, f"expected 3 .stratomicon errors, got: {errors}")
+            self.assertEqual(len(ws_errors), 1, f"expected 1 workspace_state error, got: {errors}")
+            self.assertEqual(len(thumb_errors), 3, f"expected 3 caches/thumbnails errors, got: {errors}")
+
+    def test_plugin_contract_extractor_handles_jsdoc_comments_and_unmapped_namespaces(self) -> None:
+        from scripts.rules import contracts as contracts_mod
+
+        js_sample = """\
+const settings = Object.freeze({
+    get: getSandboxSettings,
+    /** @param {PluginSettingsReadOptions | null} [readOptions] */
+    getAll: (readOptions = null) => getSandboxSettings(null, readOptions),
+    /**
+     * Removes one key. Example { brace: "not real" } and 'quote'.
+     * @param {string} key
+     */
+    remove: (key, writeOptions = null) => {
+        return sendRpcRequest("settings.remove", { key });
+    },
+    // Line comment with { fake: 1 }
+    set: (key, value) => sendRpcRequest("settings.set", { key, value }),
+    setBatch: (entries) => sendRpcRequest("settings.setBatch", { entries }),
+    watch: watchSandboxSettings,
+});
+"""
+        extracted = contracts_mod._extract_js_object_top_level_keys(
+            js_sample, "const settings = Object.freeze({"
+        )
+        self.assertEqual(extracted, {"get", "getAll", "remove", "set", "setBatch", "watch"})
+
+        with tempfile.TemporaryDirectory(prefix="stratomicon-contract-unmapped-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            (root / "docs" / "contracts").mkdir(parents=True, exist_ok=True)
+            (root / "frontend" / "plugin-host").mkdir(parents=True, exist_ok=True)
+            (root / "docs" / "contracts" / "plugin-api-contract.json").write_text(
+                '{\n'
+                '  "sandboxContext": {\n'
+                '    "topLevelKeys": ["settings"],\n'
+                '    "namespaces": {\n'
+                '      "settings": ["get", "set"],\n'
+                '      "mysteryNs": ["foo"]\n'
+                '    }\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "frontend" / "plugin-host" / "sandbox_context.js").write_text(
+                js_sample + "\nconst sandboxContext = Object.freeze({ settings });\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            contracts_mod.check_plugin_api_contract_parity(errors, root=root)
             joined = "\n".join(errors)
-            self.assertIn("direct '.stratomicon' path literal", joined)
-            self.assertIn("legacy workspace_state.json literal", joined)
-            self.assertIn("legacy caches/thumbnails path join", joined)
+            self.assertIn("unmapped sandboxContext namespace 'mysteryNs'", joined)
+            self.assertIn("plugin-api sandboxContext.settings has undeclared entry 'getAll'", joined)
 
 
 if __name__ == "__main__":

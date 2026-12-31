@@ -24,14 +24,15 @@ impl CoreApi {
         self.plugins.approved_host_permissions_for_active(plugin_id)
     }
 
-    /// Applies validated `"settingsMutations"` and structured `"logs"` from an off-lock WASM command
-    /// response after re-verifying the vault lifecycle epoch, active plugin status, `wasm:execute`,
-    /// global WASM enablement, and hash-pinned external WASM approval.
+    /// Applies validated `"settingsMutations"`, `"cacheMutations"`, and structured `"logs"` from
+    /// an off-lock WASM command response after re-verifying the vault lifecycle epoch, active
+    /// plugin status, `wasm:execute`, global WASM enablement, and hash-pinned external WASM
+    /// approval. All `"cacheMutations"` are validated and decoded before persisting settings.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::StaleVaultEpoch`] when the vault changed mid-flight, or [`CoreError`]
-    /// when the plugin or WASM execution policy was revoked mid-flight or settings mutations fail.
+    /// when the plugin or WASM execution policy was revoked mid-flight or settings/cache mutations fail.
     pub fn commit_plugin_command(
         &mut self,
         prepared: &PreparedCorePluginCommand,
@@ -86,8 +87,9 @@ impl CoreApi {
         Ok(response)
     }
 
-    /// Validates trust policy, permissions, and optional vault file containment to produce an
-    /// off-lock [`PreparedCorePluginCommand`] handle without performing disk reads or WASM work.
+    /// Validates trust policy, permissions, cache prefetch parameters, and optional vault file
+    /// containment to produce an off-lock [`PreparedCorePluginCommand`] handle without performing
+    /// cache reads, file reads, or WASM execution under the core lock.
     ///
     /// # Errors
     ///

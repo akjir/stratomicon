@@ -5,18 +5,22 @@
 //! epoch progression, known-vault registry operations, off-lock index rebuilds, and memory trim.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use stratomicon_library::is_valid_entity_id;
 
+use crate::cache::CacheRuntime;
 use crate::clock::SyncClock;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::fs_util::{
-    is_symlink_or_reparse_point, strip_path_prefix_with_case, verify_existing_non_symlink_directory,
+    ensure_dir_not_symlinked, is_symlink_or_reparse_point, segments_eq_case_insensitive,
+    strip_path_prefix_with_case, verify_existing_non_symlink_directory,
 };
 use crate::history::HistoryStore;
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
@@ -29,12 +33,15 @@ use crate::storage::index::{
     cleanup_index_runtime_files, sanitize_index_error, BuiltIndexRebuild, IndexRepairReport,
     PreparedIndexRebuild, StartupRecoveryOutcome,
 };
-use crate::storage::layout::{StorageLayout, VAULTS_PARTITION_SUBDIRECTORY};
+use crate::storage::layout::{
+    is_valid_vault_partition_key, StorageLayout, VAULTS_PARTITION_SUBDIRECTORY,
+};
 use crate::storage::vault::registry::{
     self, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
 };
 use crate::storage::vault::{OpenVault, VaultRuntimeStateTarget, VaultSnapshot};
 use crate::sync::store::SyncLocalStore;
+use crate::thumbnails::ThumbnailRuntime;
 use crate::workspace_state::delete_workspace_state_file;
 
 use super::change_group::ChangeGroupService;
@@ -73,13 +80,15 @@ pub(crate) struct VaultLifecycleDeps<'a> {
 /// Owns Stratomicon's single-vault state machine (`CoreSession`) and active [`OpenVault`] resources.
 pub(crate) struct VaultSession {
     active: Option<OpenVault>,
+    cache: Option<Arc<CacheRuntime>>,
     committed_rebuild_watermark: u64,
     in_flight_rebuilds: BTreeSet<u64>,
     next_rebuild_id: u64,
-    pending_removed_vault_state_dir: Option<(String, PathBuf)>,
+    pending_removed_vault: Option<PendingRemovedVaultCleanup>,
     read_handle: CoreReadHandle,
     rebuild_started_at: BTreeMap<u64, Instant>,
     session: CoreSession,
+    thumbnails: Option<Arc<ThumbnailRuntime>>,
 }
 
 impl VaultSession {
@@ -88,13 +97,30 @@ impl VaultSession {
     pub(crate) fn new(mode: RuntimeMode, read_handle: CoreReadHandle) -> Self {
         Self {
             active: None,
+            cache: None,
             committed_rebuild_watermark: 0,
             in_flight_rebuilds: BTreeSet::new(),
             next_rebuild_id: 0,
-            pending_removed_vault_state_dir: None,
+            pending_removed_vault: None,
             read_handle,
             rebuild_started_at: BTreeMap::new(),
             session: CoreSession::new(mode),
+            thumbnails: None,
+        }
+    }
+
+    /// Binds shared cache and thumbnail runtimes for epoch synchronization and deferred teardown
+    /// cleanup of removed active vaults.
+    pub(crate) fn bind_disposable_runtimes(
+        &mut self,
+        cache: &Arc<CacheRuntime>,
+        thumbnails: &Arc<ThumbnailRuntime>,
+    ) {
+        if self.cache.is_none() {
+            self.cache = Some(Arc::clone(cache));
+        }
+        if self.thumbnails.is_none() {
+            self.thumbnails = Some(Arc::clone(thumbnails));
         }
     }
 
@@ -176,19 +202,20 @@ impl VaultSession {
             vault.index_mut().prepare_for_close();
         }
         self.active = None;
-        if let Some((removed_id, removed_dir)) = self.pending_removed_vault_state_dir.take() {
-            if resolve_vault_local_dir(deps.settings, &removed_id).as_deref()
-                == Some(removed_dir.as_path())
-            {
-                let mut sink = EventLogSink::new(
-                    deps.events,
-                    deps.logging.store_mut(),
-                    outgoing_epoch,
-                    deps.active_source,
-                );
-                cleanup_removed_vault_runtime_files(&removed_dir, &removed_id, &mut sink);
-                let _ = fs::remove_dir(&removed_dir);
-            }
+        deps.storage_layout.cleanup_retired_ephemeral_roots();
+        if let Some(pending) = self.pending_removed_vault.take() {
+            let mut sink = EventLogSink::new(
+                deps.events,
+                deps.logging.store_mut(),
+                outgoing_epoch,
+                deps.active_source,
+            );
+            cleanup_pending_removed_vault(
+                &pending,
+                self.cache.as_deref(),
+                self.thumbnails.as_deref(),
+                Some(&mut sink),
+            );
         }
         self.in_flight_rebuilds.clear();
         self.rebuild_started_at.clear();
@@ -203,12 +230,14 @@ impl VaultSession {
                 deps.active_source,
             );
             deps.plugins.sync_active_rulesets(None, &mut sink);
+            if let Some(cache) = &self.cache {
+                cache.bump_plugin_generation();
+            }
         }
         deps.workspace.detach_vault();
         deps.change_groups.clear_for_vault_close();
         self.session.mark_vault_closed();
-        self.read_handle
-            .publish_vault_epoch(self.session.vault_epoch());
+        self.sync_vault_epoch_to_runtimes();
         let stream_switched = deps.logging.set_vault_context_with_id(None, None);
 
         let closed_epoch = self.session.vault_epoch();
@@ -915,6 +944,10 @@ impl VaultSession {
         vault_id: &str,
         deps: &mut VaultLifecycleDeps<'_>,
     ) -> Result<VaultRegistrySnapshot, CoreError> {
+        let removed_entry_path = self
+            .find_registered_vault_with_snapshot(deps.settings, vault_id)
+            .ok()
+            .map(|(_, entry)| entry.path);
         let open_path = self
             .active
             .as_ref()
@@ -957,22 +990,60 @@ impl VaultSession {
         if plugin_policy_changed {
             deps.plugins
                 .sync_active_rulesets(self.active.as_mut(), &mut sink);
+            if let Some(cache) = &self.cache {
+                cache.bump_plugin_generation();
+            }
             sink.emit(CoreEvent::PluginsChanged);
         }
-        let local_dir = resolve_vault_local_dir(deps.settings, vault_id);
-        let is_active_vault = local_dir.as_deref().is_some_and(|dir| {
-            self.active
-                .as_ref()
-                .is_some_and(|vault| vault.runtime_state_dir() == dir)
+        let local_app_data_root = deps.storage_layout.roots().local_app_data().to_path_buf();
+        let local_dir = resolve_vault_local_dir(deps.storage_layout, vault_id);
+        let active_fallback_key = self.active.as_ref().map(|vault| {
+            StorageLayout::deterministic_vault_path_key(vault.files().canonical_root())
         });
-        if let Some(ref dir) = local_dir {
-            cleanup_removed_vault_config_and_workspace_files(dir, vault_id, &mut sink);
-            if is_active_vault {
-                self.pending_removed_vault_state_dir = Some((vault_id.to_owned(), dir.clone()));
-            } else {
-                cleanup_removed_vault_runtime_files(dir, vault_id, &mut sink);
-                let _ = fs::remove_dir(dir);
+        let active_matches_removed = self.active.as_ref().is_some_and(|vault| {
+            vault_local_detached
+                || local_dir
+                    .as_deref()
+                    .is_some_and(|dir| vault.runtime_state_dir() == dir)
+                || removed_entry_path.as_deref().is_some_and(|removed_path| {
+                    registry::is_same_vault_path(vault.files().vault_path().as_str(), removed_path)
+                })
+        });
+        if active_matches_removed {
+            if let Some(ref dir) = local_dir {
+                cleanup_removed_vault_config_and_workspace_files(dir, vault_id, &mut sink);
             }
+            let pending_state_dir = if let Some(ref dir) = local_dir {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|vault| vault.runtime_state_dir() == dir)
+                {
+                    Some((vault_id.to_owned(), dir.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                let fallback_key = active_fallback_key.as_deref()?;
+                let fallback_dir = resolve_vault_local_dir(deps.storage_layout, fallback_key)?;
+                self.active
+                    .as_ref()
+                    .is_some_and(|vault| vault.runtime_state_dir() == fallback_dir)
+                    .then_some((fallback_key.to_owned(), fallback_dir))
+            });
+            self.pending_removed_vault = Some(PendingRemovedVaultCleanup {
+                fallback_key: active_fallback_key,
+                local_app_data_root,
+                state_dir: pending_state_dir,
+                vault_id: vault_id.to_owned(),
+            });
+        } else if let Some(ref dir) = local_dir {
+            cleanup_removed_vault_config_and_workspace_files(dir, vault_id, &mut sink);
+            cleanup_removed_vault_runtime_files(dir, vault_id, &mut sink);
+            let _ = fs::remove_dir(dir);
         }
         sink.record_log_lazy(
             LogLevel::Info,
@@ -1546,7 +1617,12 @@ impl VaultSession {
         self.committed_rebuild_watermark = 0;
 
         if let Some(id) = vault_id {
-            let state_path = resolve_vault_local_dir(deps.settings, id)
+            let workspace_state_key = if deps.settings.device_path().is_some() {
+                id.to_owned()
+            } else {
+                StorageLayout::deterministic_vault_path_key(files_arc.canonical_root())
+            };
+            let state_path = resolve_vault_local_dir(deps.storage_layout, &workspace_state_key)
                 .map(|dir| StorageLayout::vault_workspace_state_path_under(&dir));
             let restore_enabled = deps.settings.is_workspace_state_enabled();
             let mut sink = EventLogSink::new(
@@ -1564,8 +1640,13 @@ impl VaultSession {
             );
         }
         self.session.mark_vault_open(opened_vault_path);
+        let open_epoch = self.session.vault_epoch();
         self.read_handle
-            .publish_active_vault(self.session.vault_epoch(), files_arc, read_pool_arc);
+            .publish_active_vault(open_epoch, files_arc, read_pool_arc);
+        if let Some(cache) = &self.cache {
+            cache.sync_vault_epoch(open_epoch);
+            cache.bump_plugin_generation();
+        }
         Ok((snapshot, external_count, recovery, stream_switched))
     }
 
@@ -1632,21 +1713,53 @@ impl VaultSession {
         let outgoing_epoch = self.session.vault_epoch();
         self.read_handle.clear_active_vault();
         self.active = None;
+        deps.storage_layout.cleanup_retired_ephemeral_roots();
         self.in_flight_rebuilds.clear();
         self.rebuild_started_at.clear();
         self.committed_rebuild_watermark = 0;
         deps.workspace.detach_vault();
         self.session.mark_vault_closed();
-        self.read_handle
-            .publish_vault_epoch(self.session.vault_epoch());
+        self.sync_vault_epoch_to_runtimes();
+        if let Some(cache) = &self.cache {
+            cache.bump_plugin_generation();
+        }
         rollback_failed_vault_open(deps, outgoing_epoch);
+    }
+
+    /// Publishes the current `vault_epoch` to both [`CoreReadHandle`] and [`CacheRuntime`].
+    fn sync_vault_epoch_to_runtimes(&self) {
+        let epoch = self.session.vault_epoch();
+        self.read_handle.publish_vault_epoch(epoch);
+        if let Some(cache) = &self.cache {
+            cache.sync_vault_epoch(epoch);
+        }
     }
 }
 
 impl Drop for VaultSession {
     fn drop(&mut self) {
         self.read_handle.clear_active_vault();
+        if let Some(vault) = self.active.as_mut() {
+            vault.index_mut().prepare_for_close();
+        }
+        self.active = None;
+        if let Some(pending) = self.pending_removed_vault.take() {
+            cleanup_pending_removed_vault(
+                &pending,
+                self.cache.as_deref(),
+                self.thumbnails.as_deref(),
+                None,
+            );
+        }
     }
+}
+
+/// Deferred teardown targets for an active vault removed from the registry while still open.
+struct PendingRemovedVaultCleanup {
+    fallback_key: Option<String>,
+    local_app_data_root: PathBuf,
+    state_dir: Option<(String, PathBuf)>,
+    vault_id: String,
 }
 
 /// Relationship between the currently open vault and a registered vault being relocated on disk.
@@ -1736,6 +1849,40 @@ fn classify_active_vault_relocation(
     Ok(ActiveVaultRelocation::NotAffected)
 }
 
+/// Cleans up a removed active vault's deferred local state directory and purges both `vault_id`
+/// and `path-<16-hex>` fallback keys across cache and thumbnail partitions after `self.active` drops.
+fn cleanup_pending_removed_vault(
+    pending: &PendingRemovedVaultCleanup,
+    cache: Option<&CacheRuntime>,
+    thumbnails: Option<&ThumbnailRuntime>,
+    sink: Option<&mut EventLogSink<'_>>,
+) {
+    if let Some((ref state_key, ref removed_dir)) = pending.state_dir {
+        if resolve_vault_local_dir_under(&pending.local_app_data_root, state_key).as_deref()
+            == Some(removed_dir.as_path())
+        {
+            if let Some(event_sink) = sink {
+                cleanup_removed_vault_runtime_files(removed_dir, &pending.vault_id, event_sink);
+            } else {
+                cleanup_removed_vault_runtime_files_silent(removed_dir);
+            }
+            let _ = fs::remove_dir(removed_dir);
+        }
+    }
+    if let Some(cache_runtime) = cache {
+        cache_runtime.purge_vault(&pending.vault_id);
+        if let Some(ref fallback_key) = pending.fallback_key {
+            cache_runtime.purge_vault(fallback_key);
+        }
+    }
+    if let Some(thumb_runtime) = thumbnails {
+        let _ = thumb_runtime.clear_vault(&pending.vault_id);
+        if let Some(ref fallback_key) = pending.fallback_key {
+            let _ = thumb_runtime.clear_vault(fallback_key);
+        }
+    }
+}
+
 /// Best-effort deletes disposable device-local `state/workspace.json` and `vault_local` `settings.json`.
 fn cleanup_removed_vault_config_and_workspace_files(
     local_dir: &Path,
@@ -1810,6 +1957,21 @@ fn cleanup_removed_vault_runtime_files(
     }
 }
 
+/// Best-effort silent variant of runtime file cleanup used inside [`VaultSession::drop`].
+fn cleanup_removed_vault_runtime_files_silent(local_dir: &Path) {
+    let workspace_path = StorageLayout::vault_workspace_state_path_under(local_dir);
+    let _ = delete_workspace_state_file(&workspace_path);
+    let _ = fs::remove_dir(StorageLayout::vault_state_dir_under(local_dir));
+    let _ = delete_regular_file_checked(&local_dir.join(LOCAL_SETTINGS_FILE_NAME));
+    let db_dir = StorageLayout::vault_db_dir_under(local_dir);
+    cleanup_index_runtime_files(&db_dir);
+    let _ = fs::remove_dir(&db_dir);
+    let mut history_store = HistoryStore::new(local_dir);
+    let _ = history_store.purge_vault();
+    let sync_store = SyncLocalStore::new(local_dir);
+    let _ = sync_store.purge_all_files();
+}
+
 /// Verifies via `symlink_metadata` that `path` does not exist on disk (catching dangling symlinks).
 fn ensure_target_path_absent(path: &Path) -> Result<(), CoreError> {
     match fs::symlink_metadata(path) {
@@ -1871,37 +2033,53 @@ fn remove_created_vault_dir_if_present(path: &Path) {
 }
 
 /// Resolves the device-local runtime state strategy (`db/`, `history/`, `sync/`, `state/`)
-/// strictly under `LOCAL_APP_DATA` (never falling back inside `<vault_root>/.stratomicon`):
-/// 1. `FixedDir(<settings_parent>/vaults/<vault_id>)` when a `device` `settings.json` path is
-///    attached and `vault_id` is a valid 10-character Base62 identifier.
-/// 2. `LocalDataRoot(<storage_layout.local_app_data()>)` otherwise (explicit host root or
-///    isolated ephemeral process root for unconfigured library/test sessions).
+/// strictly under `LOCAL_APP_DATA` (`storage_layout.roots().local_app_data()`), never falling back
+/// inside `<vault_root>/.stratomicon`:
+/// 1. `FixedDir(<local_app_data>/vaults/<vault_id>)` when a persistent `device` `settings.json`
+///    registry is attached and `vault_id` is a valid 10-character `Base62` identifier.
+/// 2. `LocalDataRoot(<local_app_data>)` otherwise (deterministic `path-<16-hex>` key under the
+///    configured `LOCAL_APP_DATA` or isolated ephemeral root).
 fn resolve_vault_runtime_state_target(
     settings: &SettingsService,
     storage_layout: &StorageLayout,
     vault_id: Option<&str>,
 ) -> VaultRuntimeStateTarget {
-    if let Some(settings_parent) = settings.device_path().and_then(Path::parent) {
+    let local_app_data = storage_layout.roots().local_app_data();
+    if settings.device_path().is_some() {
         if let Some(id) = vault_id.filter(|candidate| is_valid_entity_id(candidate)) {
             return VaultRuntimeStateTarget::FixedDir(StorageLayout::vault_app_data_dir_under(
-                settings_parent,
+                local_app_data,
                 id,
             ));
         }
     }
-    VaultRuntimeStateTarget::LocalDataRoot(storage_layout.roots().local_app_data().to_path_buf())
+    VaultRuntimeStateTarget::LocalDataRoot(local_app_data.to_path_buf())
 }
 
-/// Resolves `<state_root>/vaults/<vault_id>` for a validated 10-character Base62 `vault_id`,
-/// rejecting symlinked, reparse-point, non-directory, or escaping `vaults/` or `<vault_id>/` paths.
-fn resolve_vault_local_dir(settings: &SettingsService, vault_id: &str) -> Option<PathBuf> {
-    if !is_valid_entity_id(vault_id) {
+/// Resolves `<local_app_data>/vaults/<vault_key>` anchored on `storage_layout.roots().local_app_data()`,
+/// rejecting symlinked, reparse-point, non-directory, or escaping `vaults/` or `<vault_key>/` paths.
+fn resolve_vault_local_dir(storage_layout: &StorageLayout, vault_key: &str) -> Option<PathBuf> {
+    resolve_vault_local_dir_under(storage_layout.roots().local_app_data(), vault_key)
+}
+
+/// Resolves `<local_app_data>/vaults/<vault_key>` for a validated 10-char `Base62` ID or
+/// `path-<16-hex>` fallback key with non-symlink single-segment canonical containment verification.
+fn resolve_vault_local_dir_under(local_app_data: &Path, vault_key: &str) -> Option<PathBuf> {
+    if !is_valid_vault_partition_key(vault_key) {
         return None;
     }
-    let parent = settings.device_path()?.parent()?;
-    let canonical_parent = fs::canonicalize(parent).ok()?;
-    let vaults_dir = parent.join(VAULTS_PARTITION_SUBDIRECTORY);
-    let local_dir = vaults_dir.join(vault_id);
+    ensure_dir_not_symlinked(
+        local_app_data,
+        "LOCAL_APP_DATA root must not be a symbolic link.",
+    )
+    .ok()?;
+    let root_meta = fs::symlink_metadata(local_app_data).ok()?;
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return None;
+    }
+    let canonical_parent = fs::canonicalize(local_app_data).ok()?;
+    let vaults_dir = local_app_data.join(VAULTS_PARTITION_SUBDIRECTORY);
+    let local_dir = vaults_dir.join(vault_key);
 
     let canonical_vaults = match verify_non_symlink_subdir(&canonical_parent, &vaults_dir) {
         SubdirVerification::Missing => return Some(local_dir),
@@ -1938,8 +2116,29 @@ fn rollback_failed_vault_open(deps: &mut VaultLifecycleDeps<'_>, vault_epoch: u6
     let _ = deps.logging.set_vault_context_with_id(None, None);
 }
 
+/// Returns `true` when `relative` consists of exactly one [`Component::Normal`] segment matching `expected`.
+fn is_single_normal_segment_matching(relative: &Path, expected: Option<&OsStr>) -> bool {
+    let Some(expected_name) = expected.and_then(OsStr::to_str) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(Component::Normal(segment)) = components.next() else {
+        return false;
+    };
+    if components.next().is_some() {
+        return false;
+    }
+    segment.to_str().is_some_and(|actual| {
+        if cfg!(windows) {
+            segments_eq_case_insensitive(actual, expected_name)
+        } else {
+            actual == expected_name
+        }
+    })
+}
+
 /// Verifies that `child`, when present under `canonical_parent`, is a real non-symlink directory
-/// canonically contained beneath `canonical_parent`.
+/// canonically contained as a single child segment beneath `canonical_parent`.
 fn verify_non_symlink_subdir(canonical_parent: &Path, child: &Path) -> SubdirVerification {
     match fs::symlink_metadata(child) {
         Ok(metadata) => {
@@ -1949,9 +2148,12 @@ fn verify_non_symlink_subdir(canonical_parent: &Path, child: &Path) -> SubdirVer
             let Ok(canonical_child) = fs::canonicalize(child) else {
                 return SubdirVerification::Rejected;
             };
-            if strip_path_prefix_with_case(&canonical_child, canonical_parent, cfg!(windows))
-                .is_none()
-            {
+            let Some(relative) =
+                strip_path_prefix_with_case(&canonical_child, canonical_parent, cfg!(windows))
+            else {
+                return SubdirVerification::Rejected;
+            };
+            if !is_single_normal_segment_matching(&relative, child.file_name()) {
                 return SubdirVerification::Rejected;
             }
             SubdirVerification::Valid(canonical_child)

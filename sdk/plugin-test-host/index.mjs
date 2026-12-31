@@ -36,11 +36,49 @@ import { loadPluginDescriptorFromDir } from "./manifest_loader.mjs";
 
 const DEFAULT_MOUNT_TIMEOUT_MS = 3000;
 const FORBIDDEN_SETTINGS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_CACHE_CONTENT_TYPE_BYTES = 128;
+const MAX_CACHE_ENTRIES_PER_NAMESPACE = 1_024;
+const MAX_CACHE_ENTRY_BYTES_CORE = 8 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES_EXTERNAL = 2 * 1024 * 1024;
+const MAX_CACHE_KEY_BYTES = 128;
+const MAX_CACHE_PREFIX_BYTES = 128;
+const MAX_PLUGIN_CACHE_BYTES_CORE = 128 * 1024 * 1024;
+const MAX_PLUGIN_CACHE_BYTES_EXTERNAL = 32 * 1024 * 1024;
+const MAX_VAULT_CACHE_TOTAL_BYTES = 256 * 1024 * 1024;
 const PRIVILEGED_GLOBAL_DOMAINS = new Set(["plugins", "vaults"]);
 const PUBLIC_READABLE_GLOBAL_DOMAINS = new Set(["editor", "global"]);
 const SETTINGS_BUCKETS = Object.freeze(["device", "vault_local", "vault_shared"]);
+const VALID_CACHE_CLEAR_SCOPES = new Set(["all", "persistent", "temp"]);
+const VALID_CACHE_CONTENT_TYPE_PATTERN = /^[A-Za-z0-9.+_-]+\/[A-Za-z0-9.+_-]+$/;
+const VALID_CACHE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const VALID_CACHE_PREFIX_PATTERN = /^[A-Za-z0-9._:-]{0,128}$/;
+const VALID_CACHE_SCOPES = new Set(["persistent", "temp"]);
 const VALID_SETTINGS_BUCKETS = new Set(SETTINGS_BUCKETS);
 const VALID_SETTINGS_VIEWS = new Set(["effective", "device", "vault_local", "vault_shared"]);
+const WINDOWS_RESERVED_CACHE_NAMES = new Set([
+    "AUX",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "CON",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "NUL",
+    "PRN",
+]);
 
 export {
     MockElement,
@@ -64,6 +102,7 @@ export {
  * @param {{
  *   allowExternalPlugins?: boolean,
  *   approvedHostPermissions?: ReadonlyArray<string>,
+ *   cacheQuotaBytes?: number,
  *   initialSettings?: Readonly<Record<string, unknown>>,
  *   pluginDir: string,
  *   testContext?: { after?: (callback: () => void | Promise<void>) => void },
@@ -194,17 +233,11 @@ export async function createPluginTestHost(options) {
         settingsStore.writeBatch(scope, bucket, [{ key, remove: true }], null, "host");
     };
 
-    /** @type {Map<string, Map<string, { contentType: string, dataBase64: string, key: string, sizeBytes: number, updatedAtMs: number }>>} */
-    const cachePartitions = new Map();
-    const resolveCacheBucketMap = (targetPluginId, scope) => {
-        const partitionKey = `${String(targetPluginId)}::${scope === "temp" ? "temp" : "persistent"}`;
-        if (!cachePartitions.has(partitionKey)) {
-            cachePartitions.set(partitionKey, new Map());
-        }
-        return /** @type {Map<string, { contentType: string, dataBase64: string, key: string, sizeBytes: number, updatedAtMs: number }>} */ (
-            cachePartitions.get(partitionKey)
-        );
-    };
+    const cacheStore = createInMemoryCacheStore({
+        cacheQuotaBytes: options.cacheQuotaBytes,
+        descriptor,
+        getVaultEpoch: () => liveVaultEpoch,
+    });
 
     const timers = createSafeTestTimers(options.testContext);
     const documentObject = createMockDocumentFromIndexHtml();
@@ -253,6 +286,9 @@ export async function createPluginTestHost(options) {
     };
 
     const baseTransport = createSkeletonTransport({
+        async clearCache(scope = "persistent", vaultOnly = false) {
+            return cacheStore.clearAll(scope, vaultOnly);
+        },
         async getActiveSchema() {
             return {
                 blockRules: schema.blockRules,
@@ -260,6 +296,9 @@ export async function createPluginTestHost(options) {
                 rulesets: schema.rulesets,
                 subBlockRules: schema.subBlockRules ?? [],
             };
+        },
+        async getCacheStats() {
+            return cacheStore.getHostStats();
         },
         async getSettings() {
             return settingsStore.snapshot();
@@ -270,7 +309,7 @@ export async function createPluginTestHost(options) {
                 files: [...vaultFiles],
                 folders: [],
                 stats: createEmptyVaultStats(),
-                vaultEpoch: 1,
+                vaultEpoch: liveVaultEpoch,
                 vaultPath,
             };
         },
@@ -280,90 +319,37 @@ export async function createPluginTestHost(options) {
         async listVaultFiles() {
             return [...vaultFiles];
         },
-        async pluginCacheClear(targetPluginId, scope = "persistent") {
-            const scopes = scope === "all" ? ["persistent", "temp"] : [scope === "temp" ? "temp" : "persistent"];
-            let removedEntries = 0;
-            let removedBytes = 0;
-            for (const targetScope of scopes) {
-                const map = resolveCacheBucketMap(targetPluginId, targetScope);
-                for (const entry of map.values()) {
-                    removedEntries += 1;
-                    removedBytes += entry.sizeBytes;
-                }
-                map.clear();
-            }
-            return { removedBytes, removedEntries, scope };
+        async pluginCacheClear(targetPluginId, scope = "persistent", expectedVaultEpoch = null) {
+            return cacheStore.pluginClear(targetPluginId, scope, expectedVaultEpoch);
         },
-        async pluginCacheDelete(targetPluginId, scope, key) {
-            const map = resolveCacheBucketMap(targetPluginId, scope);
-            const deleted = map.delete(String(key));
-            return { deleted, key: String(key) };
+        async pluginCacheDelete(targetPluginId, scope, key, expectedVaultEpoch = null) {
+            return cacheStore.pluginDelete(targetPluginId, scope, key, expectedVaultEpoch);
         },
         async pluginCacheGet(targetPluginId, scope, key) {
-            const map = resolveCacheBucketMap(targetPluginId, scope);
-            const found = map.get(String(key)) ?? null;
-            return { entry: found ? { ...found } : null };
+            return cacheStore.pluginGet(targetPluginId, scope, key);
         },
         async pluginCacheList(targetPluginId, scope, prefix = null) {
-            const map = resolveCacheBucketMap(targetPluginId, scope);
-            const entries = [];
-            let totalBytes = 0;
-            for (const entry of map.values()) {
-                if (typeof prefix === "string" && prefix.length > 0 && !entry.key.startsWith(prefix)) {
-                    continue;
-                }
-                entries.push({
-                    contentType: entry.contentType,
-                    key: entry.key,
-                    sizeBytes: entry.sizeBytes,
-                    updatedAtMs: entry.updatedAtMs,
-                });
-                totalBytes += entry.sizeBytes;
-            }
-            entries.sort((left, right) => left.key.localeCompare(right.key));
-            return { entries, totalBytes };
+            return cacheStore.pluginList(targetPluginId, scope, prefix);
         },
-        async pluginCachePut(targetPluginId, scope, key, dataBase64, contentType = null) {
-            const map = resolveCacheBucketMap(targetPluginId, scope);
-            const decodedLen = Buffer.from(String(dataBase64), "base64").length;
-            const record = {
-                contentType:
-                    typeof contentType === "string" && contentType.trim().length > 0
-                        ? contentType.trim().toLowerCase()
-                        : "application/octet-stream",
-                dataBase64: String(dataBase64),
-                key: String(key),
-                sizeBytes: decodedLen,
-                updatedAtMs: Date.now(),
-            };
-            map.set(record.key, record);
-            return {
-                contentType: record.contentType,
-                key: record.key,
-                sizeBytes: record.sizeBytes,
-                updatedAtMs: record.updatedAtMs,
-            };
+        async pluginCachePut(
+            targetPluginId,
+            scope,
+            key,
+            dataBase64,
+            contentType = null,
+            expectedVaultEpoch = null
+        ) {
+            return cacheStore.pluginPut(
+                targetPluginId,
+                scope,
+                key,
+                dataBase64,
+                contentType,
+                expectedVaultEpoch
+            );
         },
         async pluginCacheStats(targetPluginId) {
-            const persistentMap = resolveCacheBucketMap(targetPluginId, "persistent");
-            const tempMap = resolveCacheBucketMap(targetPluginId, "temp");
-            let persistentBytes = 0;
-            for (const entry of persistentMap.values()) {
-                persistentBytes += entry.sizeBytes;
-            }
-            let tempBytes = 0;
-            for (const entry of tempMap.values()) {
-                tempBytes += entry.sizeBytes;
-            }
-            return {
-                persistentBytes,
-                persistentEntries: persistentMap.size,
-                persistentQuotaBytes: 32 * 1024 * 1024,
-                pluginId: String(targetPluginId),
-                tempBytes,
-                tempEntries: tempMap.size,
-                tempQuotaBytes: 32 * 1024 * 1024,
-            };
+            return cacheStore.pluginStats(targetPluginId);
         },
         async pluginSettingsGet(requestOrPluginId, maybeScope, maybeKey = null, maybeView = null) {
             const request = normalizePluginGetArgs(
@@ -1243,6 +1229,488 @@ function createCodedError(code, message) {
     const error = new Error(message);
     /** @type {any} */ (error).code = code;
     return error;
+}
+
+function decodeBase64SextetCode(charCode) {
+    if (charCode >= 65 && charCode <= 90) {
+        return charCode - 65;
+    }
+    if (charCode >= 97 && charCode <= 122) {
+        return charCode - 71;
+    }
+    if (charCode >= 48 && charCode <= 57) {
+        return charCode + 4;
+    }
+    if (charCode === 43) {
+        return 62;
+    }
+    if (charCode === 47) {
+        return 63;
+    }
+    return -1;
+}
+
+function validateStrictBase64DecodedLength(rawBase64, maxDecodedBytes) {
+    if (typeof rawBase64 !== "string") {
+        throw createCodedError("invalid_binary_content", "Cache payload must be a Base64 string.");
+    }
+    const length = rawBase64.length;
+    if (length === 0) {
+        return 0;
+    }
+    if (length % 4 !== 0) {
+        throw createCodedError(
+            "invalid_binary_content",
+            "Base64 input length must be a multiple of four."
+        );
+    }
+    let padding = 0;
+    if (rawBase64.charCodeAt(length - 1) === 61) {
+        padding = 1;
+        if (rawBase64.charCodeAt(length - 2) === 61) {
+            padding = 2;
+        }
+    }
+    const decodedLength = (length / 4) * 3 - padding;
+    if (decodedLength > maxDecodedBytes) {
+        throw createCodedError(
+            "cache_entry_too_large",
+            `Cache payload exceeds the ${maxDecodedBytes}-byte per-entry limit.`
+        );
+    }
+    const dataEnd = length - padding;
+    for (let index = 0; index < dataEnd; index += 1) {
+        if (decodeBase64SextetCode(rawBase64.charCodeAt(index)) < 0) {
+            throw createCodedError(
+                "invalid_binary_content",
+                "Base64 input contains an invalid character or misplaced padding."
+            );
+        }
+    }
+    if (padding === 1) {
+        const lastSextet = decodeBase64SextetCode(rawBase64.charCodeAt(length - 2));
+        if ((lastSextet & 0x03) !== 0) {
+            throw createCodedError(
+                "invalid_binary_content",
+                "Base64 input contains non-zero trailing padding bits."
+            );
+        }
+    } else if (padding === 2) {
+        const lastSextet = decodeBase64SextetCode(rawBase64.charCodeAt(length - 3));
+        if ((lastSextet & 0x0f) !== 0) {
+            throw createCodedError(
+                "invalid_binary_content",
+                "Base64 input contains non-zero trailing padding bits."
+            );
+        }
+    }
+    return decodedLength;
+}
+
+function createInMemoryCacheStore({
+    cacheQuotaBytes = undefined,
+    descriptor,
+    getVaultEpoch = () => 1,
+}) {
+    const pluginId = descriptor.id;
+    const isCore = descriptor.origin === "core";
+    const maxEntryBytes = isCore ? MAX_CACHE_ENTRY_BYTES_CORE : MAX_CACHE_ENTRY_BYTES_EXTERNAL;
+    const defaultQuotaBytes = isCore
+        ? MAX_PLUGIN_CACHE_BYTES_CORE
+        : MAX_PLUGIN_CACHE_BYTES_EXTERNAL;
+    const quotaBytes =
+        typeof cacheQuotaBytes === "number" &&
+        Number.isSafeInteger(cacheQuotaBytes) &&
+        cacheQuotaBytes > 0
+            ? cacheQuotaBytes
+            : defaultQuotaBytes;
+    const currentVaultEpoch = () => {
+        const epoch = typeof getVaultEpoch === "function" ? getVaultEpoch() : 1;
+        return Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : 1;
+    };
+
+    /** @type {Map<string, Map<string, { contentType: string, dataBase64: string, key: string, sizeBytes: number, updatedAtMs: number }>>} */
+    const partitions = new Map();
+
+    const getBucketMap = (targetPluginId, scope) => {
+        const partitionKey = `${targetPluginId}::${scope}`;
+        let map = partitions.get(partitionKey);
+        if (!map) {
+            map = new Map();
+            partitions.set(partitionKey, map);
+        }
+        return map;
+    };
+
+    const assertValidCacheScope = (scope) => {
+        if (typeof scope !== "string" || !VALID_CACHE_SCOPES.has(scope)) {
+            throw createCodedError(
+                "cache_invalid_input",
+                'Cache scope must be "persistent" or "temp".'
+            );
+        }
+        return scope;
+    };
+
+    const assertValidCacheClearScope = (scope) => {
+        if (typeof scope !== "string" || !VALID_CACHE_CLEAR_SCOPES.has(scope)) {
+            throw createCodedError(
+                "cache_invalid_input",
+                'Cache clear scope must be "persistent", "temp", or "all".'
+            );
+        }
+        return scope;
+    };
+
+    const assertValidCacheKey = (rawKey) => {
+        if (
+            typeof rawKey !== "string" ||
+            rawKey.length === 0 ||
+            rawKey.length > MAX_CACHE_KEY_BYTES ||
+            rawKey.includes("..") ||
+            !VALID_CACHE_KEY_PATTERN.test(rawKey)
+        ) {
+            throw createCodedError(
+                "cache_invalid_input",
+                "Cache key must be 1 to 128 ASCII characters ([A-Za-z0-9._:-], no leading '.' or '-', no '..')."
+            );
+        }
+        const stem = rawKey.split(".")[0].toUpperCase();
+        if (WINDOWS_RESERVED_CACHE_NAMES.has(stem)) {
+            throw createCodedError(
+                "cache_invalid_input",
+                "Cache key must not use a reserved OS device name."
+            );
+        }
+        return rawKey;
+    };
+
+    const normalizeCachePrefix = (rawPrefix) => {
+        if (rawPrefix === null || rawPrefix === undefined || rawPrefix === "") {
+            return null;
+        }
+        if (
+            typeof rawPrefix !== "string" ||
+            rawPrefix.length > MAX_CACHE_PREFIX_BYTES ||
+            rawPrefix.includes("..") ||
+            !VALID_CACHE_PREFIX_PATTERN.test(rawPrefix)
+        ) {
+            throw createCodedError(
+                "cache_invalid_input",
+                "Cache prefix must be up to 128 safe ASCII characters without '..'."
+            );
+        }
+        return rawPrefix;
+    };
+
+    const normalizeCacheContentType = (rawContentType) => {
+        if (rawContentType === null || rawContentType === undefined) {
+            return "application/octet-stream";
+        }
+        if (typeof rawContentType !== "string") {
+            throw createCodedError(
+                "cache_invalid_input",
+                "Cache contentType must be a valid bare MIME type string."
+            );
+        }
+        if (/[\u0000-\u001F\u007F]/.test(rawContentType)) {
+            throw createCodedError(
+                "cache_invalid_input",
+                "Cache contentType must not contain control characters."
+            );
+        }
+        const trimmed = rawContentType.trim();
+        if (trimmed.length === 0) {
+            return "application/octet-stream";
+        }
+        if (
+            trimmed.length > MAX_CACHE_CONTENT_TYPE_BYTES ||
+            !VALID_CACHE_CONTENT_TYPE_PATTERN.test(trimmed)
+        ) {
+            throw createCodedError(
+                "cache_invalid_input",
+                "Cache contentType must be a bare MIME type such as application/json."
+            );
+        }
+        return trimmed.toLowerCase();
+    };
+
+    const assertPluginCacheAccess = (targetPluginId, permission, expectedVaultEpoch = null) => {
+        if (typeof targetPluginId !== "string" || targetPluginId !== pluginId) {
+            throw createCodedError("plugin_not_found", `Unknown plugin '${String(targetPluginId)}'.`);
+        }
+        const isActive =
+            descriptor.active !== false &&
+            descriptor.enabled !== false &&
+            (descriptor.status === undefined || descriptor.status === "active");
+        if (!isActive) {
+            throw createCodedError(
+                "plugin_disabled",
+                `Plugin '${targetPluginId}' is not active.`
+            );
+        }
+        if (!Array.isArray(descriptor.permissions) || !descriptor.permissions.includes(permission)) {
+            throw createCodedError(
+                "plugin_permission_denied",
+                `Plugin '${targetPluginId}' does not declare permission '${permission}'.`
+            );
+        }
+        if (expectedVaultEpoch !== null && expectedVaultEpoch !== undefined) {
+            if (
+                typeof expectedVaultEpoch !== "number" ||
+                !Number.isSafeInteger(expectedVaultEpoch) ||
+                expectedVaultEpoch < 0
+            ) {
+                throw createCodedError(
+                    "cache_invalid_input",
+                    "Cache expectedVaultEpoch must be a non-negative safe integer."
+                );
+            }
+            if (expectedVaultEpoch !== currentVaultEpoch()) {
+                throw createCodedError(
+                    "stale_vault_epoch",
+                    "Active vault changed before cache mutation."
+                );
+            }
+        }
+    };
+
+    const clearAll = (rawScope = "persistent", _vaultOnly = false) => {
+        const normalizedScope =
+            rawScope === null || rawScope === undefined
+                ? "persistent"
+                : assertValidCacheClearScope(rawScope);
+        const scopes = normalizedScope === "all" ? ["persistent", "temp"] : [normalizedScope];
+        let removedEntries = 0;
+        let removedBytes = 0;
+        for (const [partitionKey, map] of partitions.entries()) {
+            const scopePart = partitionKey.split("::")[1];
+            if (!scopes.includes(scopePart)) {
+                continue;
+            }
+            for (const entry of map.values()) {
+                removedEntries += 1;
+                removedBytes += entry.sizeBytes;
+            }
+            map.clear();
+        }
+        return { removedBytes, removedEntries, scope: normalizedScope };
+    };
+
+    const getHostStats = () => {
+        /** @type {Map<string, { persistentBytes: number, persistentEntries: number, pluginId: string, tempBytes: number, tempEntries: number }>} */
+        const byPlugin = new Map();
+        let persistentBytes = 0;
+        let persistentEntries = 0;
+        let tempBytes = 0;
+        let tempEntries = 0;
+        for (const [partitionKey, map] of partitions.entries()) {
+            const sepIndex = partitionKey.indexOf("::");
+            const ownerPluginId = sepIndex >= 0 ? partitionKey.slice(0, sepIndex) : partitionKey;
+            const scopePart = sepIndex >= 0 ? partitionKey.slice(sepIndex + 2) : "persistent";
+            let bucketBytes = 0;
+            for (const entry of map.values()) {
+                bucketBytes += entry.sizeBytes;
+            }
+            const bucketEntries = map.size;
+            if (bucketEntries === 0 && bucketBytes === 0) {
+                continue;
+            }
+            let pluginSlot = byPlugin.get(ownerPluginId);
+            if (!pluginSlot) {
+                pluginSlot = {
+                    persistentBytes: 0,
+                    persistentEntries: 0,
+                    pluginId: ownerPluginId,
+                    tempBytes: 0,
+                    tempEntries: 0,
+                };
+                byPlugin.set(ownerPluginId, pluginSlot);
+            }
+            if (scopePart === "temp") {
+                tempEntries += bucketEntries;
+                tempBytes += bucketBytes;
+                pluginSlot.tempEntries += bucketEntries;
+                pluginSlot.tempBytes += bucketBytes;
+            } else {
+                persistentEntries += bucketEntries;
+                persistentBytes += bucketBytes;
+                pluginSlot.persistentEntries += bucketEntries;
+                pluginSlot.persistentBytes += bucketBytes;
+            }
+        }
+        const pluginPartitions = [...byPlugin.values()].sort((left, right) =>
+            left.pluginId.localeCompare(right.pluginId)
+        );
+        return {
+            persistentBytes,
+            persistentEntries,
+            persistentQuotaBytes: MAX_VAULT_CACHE_TOTAL_BYTES,
+            pluginPartitions,
+            tempBytes,
+            tempEntries,
+            vaultPersistentBytes: persistentBytes,
+            vaultPersistentEntries: persistentEntries,
+            vaultTempBytes: tempBytes,
+            vaultTempEntries: tempEntries,
+        };
+    };
+
+    const pluginClear = (targetPluginId, rawScope = "persistent", expectedVaultEpoch = null) => {
+        const scope = assertValidCacheClearScope(rawScope);
+        assertPluginCacheAccess(targetPluginId, "cache:write", expectedVaultEpoch);
+        const scopes = scope === "all" ? ["persistent", "temp"] : [scope];
+        let removedEntries = 0;
+        let removedBytes = 0;
+        for (const targetScope of scopes) {
+            const map = getBucketMap(targetPluginId, targetScope);
+            for (const entry of map.values()) {
+                removedEntries += 1;
+                removedBytes += entry.sizeBytes;
+            }
+            map.clear();
+        }
+        return { removedBytes, removedEntries, scope };
+    };
+
+    const pluginDelete = (targetPluginId, rawScope, rawKey, expectedVaultEpoch = null) => {
+        const scope = assertValidCacheScope(rawScope);
+        assertPluginCacheAccess(targetPluginId, "cache:write", expectedVaultEpoch);
+        const safeKey = assertValidCacheKey(rawKey);
+        const map = getBucketMap(targetPluginId, scope);
+        const deleted = map.delete(safeKey);
+        return { deleted, key: safeKey };
+    };
+
+    const pluginGet = (targetPluginId, rawScope, rawKey) => {
+        const scope = assertValidCacheScope(rawScope);
+        assertPluginCacheAccess(targetPluginId, "cache:read", null);
+        const safeKey = assertValidCacheKey(rawKey);
+        const map = getBucketMap(targetPluginId, scope);
+        const found = map.get(safeKey) ?? null;
+        return { entry: found ? { ...found } : null };
+    };
+
+    const pluginList = (targetPluginId, rawScope, rawPrefix = null) => {
+        const scope = assertValidCacheScope(rawScope);
+        assertPluginCacheAccess(targetPluginId, "cache:read", null);
+        const prefix = normalizeCachePrefix(rawPrefix);
+        const map = getBucketMap(targetPluginId, scope);
+        const entries = [];
+        let totalBytes = 0;
+        for (const entry of map.values()) {
+            if (prefix !== null && !entry.key.startsWith(prefix)) {
+                continue;
+            }
+            entries.push({
+                contentType: entry.contentType,
+                key: entry.key,
+                sizeBytes: entry.sizeBytes,
+                updatedAtMs: entry.updatedAtMs,
+            });
+            totalBytes += entry.sizeBytes;
+        }
+        entries.sort((left, right) => left.key.localeCompare(right.key));
+        return { entries, totalBytes };
+    };
+
+    const pluginPut = (
+        targetPluginId,
+        rawScope,
+        rawKey,
+        dataBase64,
+        rawContentType = null,
+        expectedVaultEpoch = null
+    ) => {
+        const scope = assertValidCacheScope(rawScope);
+        assertPluginCacheAccess(targetPluginId, "cache:write", expectedVaultEpoch);
+        const safeKey = assertValidCacheKey(rawKey);
+        const contentType = normalizeCacheContentType(rawContentType);
+        const decodedLen = validateStrictBase64DecodedLength(dataBase64, maxEntryBytes);
+        if (decodedLen > quotaBytes) {
+            throw createCodedError(
+                "cache_quota_exceeded",
+                `Cache entry exceeds the ${quotaBytes}-byte per-plugin quota.`
+            );
+        }
+        const map = getBucketMap(targetPluginId, scope);
+        const record = {
+            contentType,
+            dataBase64,
+            key: safeKey,
+            sizeBytes: decodedLen,
+            updatedAtMs: Date.now(),
+        };
+        map.delete(safeKey);
+        map.set(safeKey, record);
+
+        let totalBytes = 0;
+        for (const entry of map.values()) {
+            totalBytes += entry.sizeBytes;
+        }
+        if (map.size > MAX_CACHE_ENTRIES_PER_NAMESPACE || totalBytes > quotaBytes) {
+            for (const candidateKey of [...map.keys()]) {
+                if (map.size <= MAX_CACHE_ENTRIES_PER_NAMESPACE && totalBytes <= quotaBytes) {
+                    break;
+                }
+                if (candidateKey === safeKey) {
+                    continue;
+                }
+                const evicted = map.get(candidateKey);
+                if (evicted) {
+                    map.delete(candidateKey);
+                    totalBytes = Math.max(0, totalBytes - evicted.sizeBytes);
+                }
+            }
+        }
+        if (totalBytes > quotaBytes) {
+            map.delete(safeKey);
+            throw createCodedError(
+                "cache_quota_exceeded",
+                `Cache partition exceeds the ${quotaBytes}-byte per-plugin quota.`
+            );
+        }
+        return {
+            contentType: record.contentType,
+            key: record.key,
+            sizeBytes: record.sizeBytes,
+            updatedAtMs: record.updatedAtMs,
+        };
+    };
+
+    const pluginStats = (targetPluginId) => {
+        assertPluginCacheAccess(targetPluginId, "cache:read", null);
+        const persistentMap = getBucketMap(targetPluginId, "persistent");
+        const tempMap = getBucketMap(targetPluginId, "temp");
+        let persistentBytes = 0;
+        for (const entry of persistentMap.values()) {
+            persistentBytes += entry.sizeBytes;
+        }
+        let tempBytes = 0;
+        for (const entry of tempMap.values()) {
+            tempBytes += entry.sizeBytes;
+        }
+        return {
+            persistentBytes,
+            persistentEntries: persistentMap.size,
+            persistentQuotaBytes: quotaBytes,
+            pluginId: targetPluginId,
+            tempBytes,
+            tempEntries: tempMap.size,
+            tempQuotaBytes: quotaBytes,
+        };
+    };
+
+    return {
+        clearAll,
+        getHostStats,
+        pluginClear,
+        pluginDelete,
+        pluginGet,
+        pluginList,
+        pluginPut,
+        pluginStats,
+    };
 }
 
 function createInMemorySettingsStore({

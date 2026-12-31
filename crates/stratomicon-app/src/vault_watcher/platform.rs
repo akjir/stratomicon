@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use stratomicon_core::{
-    VaultWatchTarget, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS, MAX_SETTINGS_SCOPES,
+    SettingsScope, VaultWatchTarget, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS, MAX_SETTINGS_SCOPES,
     MAX_SYNCED_SETTINGS_FILE_BYTES, VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY,
     VAULT_SHARED_SETTINGS_FILE_NAME, VAULT_SHARED_SETTINGS_SUBDIRECTORY,
 };
@@ -32,6 +32,9 @@ pub(super) const MAX_SUBTREE_SCAN_DIRS: usize = 50_000;
 /// Maximum non-recursive `inotify` directory watches attached on Linux per open vault.
 #[cfg(not(windows))]
 pub(super) const MAX_VAULT_WATCH_DIRS: usize = 8_192;
+
+/// Maximum directory entries inspected inside `<vault>/.stratomicon/settings/plugins/` per probe.
+const MAX_VAULT_SHARED_PLUGIN_DIR_ENTRIES_SCANNED: usize = MAX_SETTINGS_SCOPES * 16;
 
 /// Classification of one Linux `inotify` watch attachment error.
 #[cfg(not(windows))]
@@ -184,7 +187,7 @@ pub(super) struct ConfiguredWatches {
     pub(super) degraded: bool,
     pub(super) known_folders: BTreeSet<String>,
     #[cfg(not(windows))]
-    pub(super) vault_shared_dirs_watched: BTreeSet<PathBuf>,
+    pub(super) vault_shared_dirs_watched: BTreeMap<PathBuf, Option<(u64, u64)>>,
     #[cfg(not(windows))]
     pub(super) watched_dirs: BTreeMap<PathBuf, String>,
 }
@@ -258,11 +261,13 @@ pub(super) fn configure_platform_watches(
                 }
             }
         }
-        let mut vault_shared_dirs_watched = BTreeSet::new();
-        for shared_dir in resolve_contained_vault_shared_dirs_no_symlinks(&target.canonical_root) {
+        let mut vault_shared_dirs_watched = BTreeMap::new();
+        for (shared_dir, dir_id) in
+            resolve_contained_vault_shared_dirs_no_symlinks(&target.canonical_root)
+        {
             match driver.watch(&shared_dir, RecursiveMode::NonRecursive) {
                 Ok(()) => {
-                    vault_shared_dirs_watched.insert(shared_dir);
+                    vault_shared_dirs_watched.insert(shared_dir, dir_id);
                 }
                 Err(error) => {
                     if classify_linux_watch_error(&error).marks_degraded {
@@ -335,7 +340,8 @@ pub(super) fn has_contained_non_symlink_entry(canonical_root: &Path, relative_pa
 
 /// Probes `<canonical_root>/.stratomicon/settings.nom` and all valid non-symlink
 /// `<canonical_root>/.stratomicon/settings/plugins/<plugin_id>.nom` files without following
-/// symlinks or blocking on FIFOs, returning a combined bounded SHA-256 fingerprint.
+/// symlinks or blocking on FIFOs, folding per-item status (`present:<hash>`, `oversized`,
+/// `blocked`) into one combined SHA-256 fingerprint so a single bad file never blinds siblings.
 pub(super) fn probe_vault_shared_config_digest(canonical_root: &Path) -> VaultSharedFileDigest {
     let dot_candidate = canonical_root.join(".stratomicon");
     match fs::symlink_metadata(&dot_candidate) {
@@ -354,90 +360,137 @@ pub(super) fn probe_vault_shared_config_digest(canonical_root: &Path) -> VaultSh
     };
 
     let mut combined = Sha256::new();
-    let mut found_any = false;
+    let mut observed_any = false;
 
     match probe_single_shared_file_digest(&dot_dir, VAULT_SHARED_SETTINGS_FILE_NAME) {
         VaultSharedFileDigest::Absent => {}
-        VaultSharedFileDigest::Oversized => return VaultSharedFileDigest::Oversized,
-        VaultSharedFileDigest::SymlinkOrBlocked => return VaultSharedFileDigest::SymlinkOrBlocked,
+        VaultSharedFileDigest::Oversized => {
+            observed_any = true;
+            combined.update(b"global:oversized\0");
+        }
+        VaultSharedFileDigest::SymlinkOrBlocked => {
+            observed_any = true;
+            combined.update(b"global:blocked\0");
+        }
         VaultSharedFileDigest::Present(file_hash) => {
-            found_any = true;
-            combined.update(b"global:");
+            observed_any = true;
+            combined.update(b"global:present:");
             combined.update(&file_hash);
+            combined.update(b"\0");
         }
     }
 
-    let settings_dir_candidate = dot_dir.join(VAULT_SHARED_SETTINGS_SUBDIRECTORY);
-    match fs::symlink_metadata(&settings_dir_candidate) {
-        Ok(meta) => {
-            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
-                return VaultSharedFileDigest::SymlinkOrBlocked;
-            }
-            let Some(settings_dir) =
-                resolve_contained_direct_subdir(&dot_dir, VAULT_SHARED_SETTINGS_SUBDIRECTORY)
-            else {
-                return VaultSharedFileDigest::SymlinkOrBlocked;
-            };
-            let plugins_dir_candidate =
-                settings_dir.join(VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY);
-            match fs::symlink_metadata(&plugins_dir_candidate) {
-                Ok(p_meta) => {
-                    if is_symlink_or_reparse_point(&p_meta) || !p_meta.is_dir() {
-                        return VaultSharedFileDigest::SymlinkOrBlocked;
-                    }
-                    let Some(plugins_dir) = resolve_contained_direct_subdir(
-                        &settings_dir,
-                        VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY,
-                    ) else {
-                        return VaultSharedFileDigest::SymlinkOrBlocked;
-                    };
-                    let Ok(entries) = fs::read_dir(&plugins_dir) else {
-                        return VaultSharedFileDigest::SymlinkOrBlocked;
-                    };
-                    let mut names: Vec<String> = Vec::new();
-                    for entry in entries.flatten() {
-                        if let Some(name) = entry.file_name().to_str() {
-                            if Path::new(name)
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("nom"))
-                                && !name.starts_with('.')
-                            {
-                                names.push(name.to_owned());
-                            }
-                        }
-                    }
-                    names.sort();
-                    for file_name in names.into_iter().take(MAX_SETTINGS_SCOPES) {
-                        match probe_single_shared_file_digest(&plugins_dir, &file_name) {
-                            VaultSharedFileDigest::Absent => {}
-                            VaultSharedFileDigest::Oversized => {
-                                return VaultSharedFileDigest::Oversized;
-                            }
-                            VaultSharedFileDigest::SymlinkOrBlocked => {
-                                return VaultSharedFileDigest::SymlinkOrBlocked;
-                            }
-                            VaultSharedFileDigest::Present(file_hash) => {
-                                found_any = true;
-                                combined.update(b"plugin:");
-                                combined.update(file_name.as_bytes());
-                                combined.update(b":");
-                                combined.update(&file_hash);
-                            }
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return VaultSharedFileDigest::SymlinkOrBlocked,
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return VaultSharedFileDigest::SymlinkOrBlocked,
-    }
+    fold_shared_plugins_dir_digest(&dot_dir, &mut combined, &mut observed_any);
 
-    if found_any {
+    if observed_any {
         VaultSharedFileDigest::Present(combined.finalize())
     } else {
         VaultSharedFileDigest::Absent
+    }
+}
+
+/// Folds per-item status (`present:<hash>`, `oversized`, `blocked`) for `.stratomicon/settings/`,
+/// `.stratomicon/settings/plugins/`, and each valid `<plugin_id>.nom` into `combined` without
+/// short-circuiting or masking healthy siblings.
+fn fold_shared_plugins_dir_digest(dot_dir: &Path, combined: &mut Sha256, observed_any: &mut bool) {
+    let settings_dir_candidate = dot_dir.join(VAULT_SHARED_SETTINGS_SUBDIRECTORY);
+    match fs::symlink_metadata(&settings_dir_candidate) {
+        Ok(meta) if !is_symlink_or_reparse_point(&meta) && meta.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Ok(_) | Err(_) => {
+            *observed_any = true;
+            combined.update(b"settings_dir:blocked\0");
+            return;
+        }
+    }
+    let Some(settings_dir) =
+        resolve_contained_direct_subdir(dot_dir, VAULT_SHARED_SETTINGS_SUBDIRECTORY)
+    else {
+        *observed_any = true;
+        combined.update(b"settings_dir:blocked\0");
+        return;
+    };
+
+    let plugins_dir_candidate = settings_dir.join(VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY);
+    match fs::symlink_metadata(&plugins_dir_candidate) {
+        Ok(meta) if !is_symlink_or_reparse_point(&meta) && meta.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Ok(_) | Err(_) => {
+            *observed_any = true;
+            combined.update(b"plugins_dir:blocked\0");
+            return;
+        }
+    }
+    let Some(plugins_dir) =
+        resolve_contained_direct_subdir(&settings_dir, VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY)
+    else {
+        *observed_any = true;
+        combined.update(b"plugins_dir:blocked\0");
+        return;
+    };
+
+    let Ok(entries) = fs::read_dir(&plugins_dir) else {
+        *observed_any = true;
+        combined.update(b"plugins_dir:blocked\0");
+        return;
+    };
+
+    let mut plugin_ids: BTreeSet<String> = BTreeSet::new();
+    for entry in entries
+        .take(MAX_VAULT_SHARED_PLUGIN_DIR_ENTRIES_SCANNED)
+        .flatten()
+    {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(plugin_id) = name_str.strip_suffix(".nom") else {
+            continue;
+        };
+        if SettingsScope::plugin(plugin_id).is_err() {
+            continue;
+        }
+        if plugin_ids.len() >= MAX_SETTINGS_SCOPES
+            && plugin_ids
+                .last()
+                .is_some_and(|last| plugin_id >= last.as_str())
+        {
+            continue;
+        }
+        plugin_ids.insert(plugin_id.to_owned());
+        if plugin_ids.len() > MAX_SETTINGS_SCOPES {
+            let _ = plugin_ids.pop_last();
+        }
+    }
+
+    let mut file_name = String::with_capacity(36);
+    for plugin_id in plugin_ids {
+        file_name.clear();
+        file_name.push_str(&plugin_id);
+        file_name.push_str(".nom");
+        match probe_single_shared_file_digest(&plugins_dir, &file_name) {
+            VaultSharedFileDigest::Absent => {}
+            VaultSharedFileDigest::Oversized => {
+                *observed_any = true;
+                combined.update(b"plugin:oversized:");
+                combined.update(file_name.as_bytes());
+                combined.update(b"\0");
+            }
+            VaultSharedFileDigest::SymlinkOrBlocked => {
+                *observed_any = true;
+                combined.update(b"plugin:blocked:");
+                combined.update(file_name.as_bytes());
+                combined.update(b"\0");
+            }
+            VaultSharedFileDigest::Present(file_hash) => {
+                *observed_any = true;
+                combined.update(b"plugin:present:");
+                combined.update(file_name.as_bytes());
+                combined.update(b":");
+                combined.update(&file_hash);
+                combined.update(b"\0");
+            }
+        }
     }
 }
 
@@ -512,29 +565,52 @@ fn probe_single_shared_file_digest(parent_dir: &Path, file_name: &str) -> VaultS
     VaultSharedFileDigest::Present(hasher.finalize())
 }
 
-/// Resolves all existing verified non-symlink directories in the shared settings chain:
-/// `.stratomicon`, `.stratomicon/settings`, and `.stratomicon/settings/plugins`.
+/// Resolves all existing verified non-symlink directories in the shared settings chain
+/// (`.stratomicon`, `.stratomicon/settings`, `.stratomicon/settings/plugins`) mapped to their
+/// Unix `(dev, ino)` identity (`None` on non-Unix) so recreated directories re-attach cleanly.
 #[cfg(not(windows))]
 pub(super) fn resolve_contained_vault_shared_dirs_no_symlinks(
     canonical_root: &Path,
-) -> BTreeSet<PathBuf> {
-    let mut dirs = BTreeSet::new();
-    let Some(dot_dir) = resolve_contained_dot_stratomicon_dir_no_symlinks(canonical_root) else {
-        return dirs;
-    };
-    dirs.insert(dot_dir.clone());
-    let Some(settings_dir) =
-        resolve_contained_direct_subdir(&dot_dir, VAULT_SHARED_SETTINGS_SUBDIRECTORY)
+) -> BTreeMap<PathBuf, Option<(u64, u64)>> {
+    let mut dirs = BTreeMap::new();
+    let Some((dot_dir, dot_id)) =
+        resolve_contained_direct_subdir_with_id(canonical_root, ".stratomicon")
     else {
         return dirs;
     };
-    dirs.insert(settings_dir.clone());
-    if let Some(plugins_dir) =
-        resolve_contained_direct_subdir(&settings_dir, VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY)
-    {
-        dirs.insert(plugins_dir);
+    dirs.insert(dot_dir.clone(), dot_id);
+    let Some((settings_dir, settings_id)) =
+        resolve_contained_direct_subdir_with_id(&dot_dir, VAULT_SHARED_SETTINGS_SUBDIRECTORY)
+    else {
+        return dirs;
+    };
+    dirs.insert(settings_dir.clone(), settings_id);
+    if let Some((plugins_dir, plugins_id)) = resolve_contained_direct_subdir_with_id(
+        &settings_dir,
+        VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY,
+    ) {
+        dirs.insert(plugins_dir, plugins_id);
     }
     dirs
+}
+
+/// Resolves one verified non-symlink direct child directory and its OS inode identity beneath
+/// `canonical_parent`.
+#[cfg(not(windows))]
+fn resolve_contained_direct_subdir_with_id(
+    canonical_parent: &Path,
+    segment: &str,
+) -> Option<(PathBuf, Option<(u64, u64)>)> {
+    let canonical_dir = resolve_contained_direct_subdir(canonical_parent, segment)?;
+    let canonical_meta = fs::symlink_metadata(&canonical_dir).ok()?;
+    if is_symlink_or_reparse_point(&canonical_meta) || !canonical_meta.file_type().is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    let inode_id = Some((canonical_meta.dev(), canonical_meta.ino()));
+    #[cfg(not(unix))]
+    let inode_id = None;
+    Some((canonical_dir, inode_id))
 }
 
 /// Resolves one verified non-symlink direct child directory beneath `canonical_parent`.
@@ -933,19 +1009,48 @@ mod tests {
         assert!(matches!(third, VaultSharedFileDigest::Present(_)));
         assert_ne!(second, third);
 
-        let oversized = vec![b'a'; MAX_SYNCED_SETTINGS_FILE_BYTES + 1];
-        fs::write(&plugin_file, &oversized).expect("write oversized plugin settings");
+        // Invalid plugin filenames inside settings/plugins/ are ignored without altering digest.
+        fs::write(plugins_dir.join("core.nom"), "NOM 1.0.0\n").expect("write reserved core.nom");
+        fs::write(plugins_dir.join("BAD_NAME.NOM"), "NOM 1.0.0\n").expect("write invalid name");
         assert_eq!(
             probe_vault_shared_config_digest(&canonical_vault),
-            VaultSharedFileDigest::Oversized
+            third,
+            "invalid plugin filenames must not alter the combined digest"
+        );
+
+        // Oversized plugin file folds per-item status without blinding changes to settings.nom.
+        let oversized = vec![b'a'; MAX_SYNCED_SETTINGS_FILE_BYTES + 1];
+        fs::write(&plugin_file, &oversized).expect("write oversized plugin settings");
+        let oversized_plugin_digest = probe_vault_shared_config_digest(&canonical_vault);
+        assert!(matches!(
+            oversized_plugin_digest,
+            VaultSharedFileDigest::Present(_)
+        ));
+        assert_ne!(oversized_plugin_digest, third);
+
+        fs::write(
+            &settings_file,
+            "NOM 1.0.0\n# updated while plugin oversized\n",
+        )
+        .expect("update settings.nom while plugin is oversized");
+        let updated_with_oversized_plugin = probe_vault_shared_config_digest(&canonical_vault);
+        assert!(matches!(
+            updated_with_oversized_plugin,
+            VaultSharedFileDigest::Present(_)
+        ));
+        assert_ne!(
+            updated_with_oversized_plugin, oversized_plugin_digest,
+            "oversized plugin file must not suppress digest transitions on healthy settings.nom"
         );
         fs::remove_file(&plugin_file).expect("remove oversized plugin settings");
 
         fs::write(&settings_file, &oversized).expect("write oversized settings.nom");
-        assert_eq!(
-            probe_vault_shared_config_digest(&canonical_vault),
-            VaultSharedFileDigest::Oversized
-        );
+        let oversized_global_digest = probe_vault_shared_config_digest(&canonical_vault);
+        assert!(matches!(
+            oversized_global_digest,
+            VaultSharedFileDigest::Present(_)
+        ));
+        assert_ne!(oversized_global_digest, second);
 
         #[cfg(unix)]
         {
@@ -953,17 +1058,29 @@ mod tests {
             fs::write(&target_file, "NOM 1.0.0\n").expect("write external target");
             fs::remove_file(&settings_file).expect("remove regular settings.nom");
             std::os::unix::fs::symlink(&target_file, &settings_file).expect("symlink settings.nom");
-            assert_eq!(
-                probe_vault_shared_config_digest(&canonical_vault),
-                VaultSharedFileDigest::SymlinkOrBlocked
-            );
+            let symlink_global = probe_vault_shared_config_digest(&canonical_vault);
+            assert!(matches!(symlink_global, VaultSharedFileDigest::Present(_)));
+
+            // Healthy sibling plugin edit still changes combined digest even while settings.nom is symlinked.
+            fs::write(&plugin_file, "NOM 1.0.0\n# healthy sibling\n")
+                .expect("write healthy sibling plugin");
+            let symlink_global_with_plugin = probe_vault_shared_config_digest(&canonical_vault);
+            assert_ne!(symlink_global_with_plugin, symlink_global);
 
             fs::remove_file(&settings_file).expect("remove symlink settings.nom");
+            fs::write(&settings_file, "NOM 1.0.0\n# healthy global\n")
+                .expect("restore healthy global");
+            fs::remove_file(&plugin_file).expect("remove regular plugin file");
             std::os::unix::fs::symlink(&target_file, &plugin_file)
                 .expect("symlink plugin settings");
-            assert_eq!(
+            let symlink_plugin = probe_vault_shared_config_digest(&canonical_vault);
+            assert!(matches!(symlink_plugin, VaultSharedFileDigest::Present(_)));
+            fs::write(&settings_file, "NOM 1.0.0\n# healthy global v2\n")
+                .expect("update healthy global while plugin is symlinked");
+            assert_ne!(
                 probe_vault_shared_config_digest(&canonical_vault),
-                VaultSharedFileDigest::SymlinkOrBlocked
+                symlink_plugin,
+                "symlinked plugin file must not blind healthy settings.nom"
             );
 
             fs::remove_dir_all(&dot_dir).expect("remove .stratomicon");

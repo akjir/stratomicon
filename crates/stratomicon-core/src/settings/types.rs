@@ -142,7 +142,7 @@ const BASE62_ALPHABET: &[u8; 62] =
 const NOM_PLUGIN_DIRECTIVE_SUFFIX: &str = "::settings";
 
 /// Domain separation prefix for deterministic per-plugin synced settings `<entity_id>` derivation.
-const PLUGIN_SETTINGS_ENTITY_ID_PREFIX: &str = "strat-plugin-settings-v1:";
+const PLUGIN_SETTINGS_ENTITY_ID_PREFIX: &str = "stratomicon-plugin-settings-v1:";
 
 /// Finite IEEE-754 floating-point number with canonical `-0.0 -> 0.0` normalization and `Eq`/`Hash`.
 #[derive(Clone, Copy, Debug)]

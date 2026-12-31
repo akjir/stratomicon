@@ -193,9 +193,13 @@ export function mountSandboxedPluginIframe(container, options) {
             : createScopedPluginCacheApi(options.transport, plugin, {
                   getLiveDescriptor: getPluginDescriptor,
                   getVaultEpoch: () =>
-                      typeof options.shellApi?.getVaultEpoch === "function"
-                          ? options.shellApi.getVaultEpoch()
-                          : null,
+                      typeof options.getVaultEpoch === "function"
+                          ? options.getVaultEpoch()
+                          : Number.isSafeInteger(options.vaultEpoch)
+                            ? /** @type {number} */ (options.vaultEpoch)
+                            : typeof options.shellApi?.getVaultEpoch === "function"
+                              ? options.shellApi.getVaultEpoch()
+                              : null,
               });
     const scopedSecrets =
         options.scopedSecrets !== undefined

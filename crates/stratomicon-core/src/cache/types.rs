@@ -4,10 +4,12 @@
 //! Pure data model, validation rules, and resource quota constants for the Stratomicon Cache API
 //! (`LOCAL_CACHE` persistent and `LOCAL_TEMP` session-ephemeral partitions).
 
-use stratomicon_library::{is_forbidden_control_or_bidi, is_valid_entity_id};
+use stratomicon_library::is_forbidden_control_or_bidi;
 
 use crate::error::CoreError;
-use crate::storage::layout::{is_valid_plugin_scope_id, is_valid_settings_domain_id};
+use crate::storage::layout::{
+    is_valid_plugin_scope_id, is_valid_settings_domain_id, is_valid_vault_partition_key,
+};
 
 /// Default MIME content type assigned when a cache `put` omits an explicit content type.
 pub const DEFAULT_CACHE_CONTENT_TYPE: &str = "application/octet-stream";
@@ -38,6 +40,9 @@ pub const MAX_PLUGIN_CACHE_BYTES_EXTERNAL: u64 = 32 * 1024 * 1024;
 
 /// Maximum total persistent cache bytes retained across all namespaces in one vault (`256 MiB`).
 pub const MAX_VAULT_CACHE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum total ephemeral temp cache bytes retained across all namespaces in one vault (`128 MiB`).
+pub const MAX_VAULT_TEMP_CACHE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Windows case-insensitive reserved device names rejected as standalone cache keys or stems.
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
@@ -189,7 +194,7 @@ impl CacheNamespace {
 }
 
 /// Storage lifetime partition for a cache entry (`persistent` vs session-ephemeral `temp`).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CacheScope {
     /// Stored under `LOCAL_CACHE/vaults/<vault_key>/...` and retained across restarts.
     Persistent,
@@ -353,23 +358,14 @@ pub fn validate_cache_prefix(prefix: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Validates a vault partition key (`10`-char Base62 vault ID or deterministic `path-<16-hex>`).
+/// Validates a vault partition key (`10`-char `Base62` vault ID or deterministic `path-<16-hex>`).
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::InvalidVaultPathSegment`] when `vault_key` is invalid.
 pub(crate) fn validate_vault_partition_key(vault_key: &str) -> Result<(), CoreError> {
-    if is_valid_entity_id(vault_key) {
+    if is_valid_vault_partition_key(vault_key) {
         return Ok(());
-    }
-    if let Some(hex) = vault_key.strip_prefix("path-") {
-        if hex.len() == 16
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Ok(());
-        }
     }
     Err(CoreError::InvalidVaultPathSegment)
 }

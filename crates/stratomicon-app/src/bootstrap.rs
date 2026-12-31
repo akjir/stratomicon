@@ -1000,10 +1000,7 @@ fn resolve_app_storage_roots(app_handle: &AppHandle) -> Result<StorageRoots, Cor
         } else {
             RELEASE_STORAGE_DIRECTORY_NAME
         };
-        StorageRoots::resolve_os_defaults(dir_name).map_or_else(
-            |_| env::temp_dir().join(dir_name),
-            |defaults| defaults.local_temp().to_path_buf(),
-        )
+        StorageRoots::resolve_os_temp_dir(dir_name).unwrap_or_else(|_| local_cache.join("temp"))
     };
     StorageRoots::new(
         local_app_data.clone(),

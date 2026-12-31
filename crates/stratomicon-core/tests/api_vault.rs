@@ -3290,3 +3290,95 @@ fn explicit_storage_roots_survive_settings_attach_and_clean_all_four_local_roots
 
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn dropping_core_after_removing_active_vault_cleans_deferred_state_and_fallback_cache_keys() {
+    use stratomicon_core::{CacheScope, StorageRoots};
+
+    let workspace = common::unique_temp_vault("drop-pending-removed-vault");
+    let app_data = workspace.join("app-data");
+    let cache_dir = workspace.join("cache");
+    let temp_dir = workspace.join("temp");
+    let thumbs_dir = workspace.join("thumbs");
+    let vault_dir = workspace.join("active-vault");
+    fs::create_dir_all(&vault_dir).expect("create active vault dir");
+
+    let roots = StorageRoots::new(
+        app_data.clone(),
+        cache_dir.clone(),
+        temp_dir.clone(),
+        thumbs_dir.clone(),
+    )
+    .expect("construct roots");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_storage_roots(roots)
+        .expect("configure storage roots");
+    let _ = core
+        .configure_settings_path(&app_data.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open active vault");
+    let vault_id = core
+        .list_vaults()
+        .active_vault_id
+        .expect("registered active vault id");
+    let state_dir = app_data.join("vaults").join(&vault_id);
+    assert!(
+        state_dir.join("db").join("index.sqlite3").is_file(),
+        "active vault db must exist before removal"
+    );
+
+    // Remove the vault from the registry while it is STILL open.
+    let _ = core
+        .remove_vault_from_list(&vault_id)
+        .expect("remove active vault from list");
+    assert!(
+        state_dir.join("db").join("index.sqlite3").is_file(),
+        "active vault db must stay intact while open"
+    );
+
+    // Subsequent cache write while still open lands under deterministic path-<16-hex> fallback key.
+    let fallback_key = core
+        .active_vault_cache_key()
+        .expect("fallback cache key while removed vault remains open");
+    assert!(
+        fallback_key.starts_with("path-"),
+        "detached open vault must resolve path-<16-hex> fallback cache key, got `{fallback_key}`"
+    );
+    let _ = core
+        .core_cache_put(
+            "indexer",
+            CacheScope::Persistent,
+            "late-write",
+            None,
+            b"late",
+        )
+        .expect("write late persistent entry under fallback key");
+    let fallback_cache_dir = cache_dir.join("vaults").join(&fallback_key);
+    let fallback_thumbs_dir = thumbs_dir.join("vaults").join(&fallback_key);
+    fs::create_dir_all(&fallback_thumbs_dir).expect("seed fallback thumbnail dir");
+    fs::write(fallback_thumbs_dir.join("sample.png"), b"png").expect("seed fallback thumb");
+    assert!(
+        fallback_cache_dir.is_dir(),
+        "fallback persistent cache dir must exist before drop"
+    );
+
+    // Dropping CoreApi without calling close_vault() must close SQLite first, then clean up BOTH
+    // pending_removed_vault state_dir and fallback path-<16-hex> cache/thumbnail partitions.
+    drop(core);
+    assert!(
+        !state_dir.exists(),
+        "VaultSession::drop must clean up deferred removed vault state_dir"
+    );
+    assert!(
+        !fallback_cache_dir.exists(),
+        "VaultSession::drop must purge fallback path-<16-hex> persistent cache dir"
+    );
+    assert!(
+        !fallback_thumbs_dir.exists(),
+        "VaultSession::drop must purge fallback path-<16-hex> thumbnail dir"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}

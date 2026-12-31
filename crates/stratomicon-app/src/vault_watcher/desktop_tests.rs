@@ -1150,3 +1150,220 @@ fn live_watcher_reloads_vault_shared_settings_externally_and_suppresses_self_wri
     watcher.shutdown();
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn live_watcher_isolates_bad_plugin_files_rewatches_recreated_dirs_and_defers_during_sync() {
+    let WatcherTestHarness {
+        bridge,
+        vault_dir,
+        watcher,
+        workspace,
+        ..
+    } = open_test_vault_with_watcher("shared-fault-isolation").expect("open watcher harness");
+
+    let dot_dir = vault_dir.join(".stratomicon");
+    let plugins_dir = dot_dir.join("settings").join("plugins");
+    fs::create_dir_all(&plugins_dir).expect("create settings/plugins");
+
+    let shared_path = dot_dir.join(VAULT_SHARED_SETTINGS_FILE_NAME);
+    let plugin_path = plugins_dir.join("app-docs.nom");
+    let plugin_scope = SettingsScope::plugin("app-docs").expect("app-docs scope");
+    let plugin_entity_id = stratomicon_core::deterministic_plugin_settings_entity_id("app-docs");
+
+    let global_v1 = concat!(
+        "NOM 1.0.0\n\n",
+        "settings VaultCfg01 2026-12-31T10:00:00Z {\n",
+        "    settings_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-31T10:00:00Z {\n",
+        "        tab_width 2\n",
+        "    }\n",
+        "}\n",
+    );
+    let plugin_v1 = format!(
+        "NOM 1.0.0\n\nsettings {plugin_entity_id} 2026-12-31T10:00:00Z {{\n    settings_spec 1.0.0\n    tier vault_shared\n    plugin_id app-docs\n\n    app-docs::settings p-app-docs 2026-12-31T10:00:00Z {{\n        default_view \"outline\"\n    }}\n}}\n"
+    );
+    fs::write(&shared_path, global_v1).expect("write initial settings.nom");
+    fs::write(&plugin_path, &plugin_v1).expect("write initial app-docs.nom");
+
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().is_ok_and(|core| {
+                core.settings_document()
+                    .get_global_i64("editor", "tab_width")
+                    == Some(2)
+                    && core.settings_document().get(&plugin_scope, "default_view")
+                        == Some(&SettingsValue::String("outline".to_owned()))
+            })
+        }),
+        "initial global and plugin shared settings must reload live"
+    );
+
+    // 1. Replacing app-docs.nom with an oversized file (or symlink on Unix) must detach app-docs,
+    //    surface vault_shared_warning, and NEVER blind subsequent external edits to settings.nom.
+    let oversized = vec![b'x'; stratomicon_core::MAX_SYNCED_SETTINGS_FILE_BYTES + 1];
+    fs::write(&plugin_path, &oversized).expect("write oversized app-docs.nom");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().is_ok_and(|core| {
+                core.settings_document()
+                    .get(&plugin_scope, "default_view")
+                    .is_none()
+                    && core.settings_snapshot().vault_shared_warning.as_deref()
+                        == Some("vault_shared_too_large")
+            })
+        }),
+        "transition to oversized plugin file must trigger reload, detach overlay, and surface warning"
+    );
+
+    let global_v2 = concat!(
+        "NOM 1.0.0\n\n",
+        "settings VaultCfg01 2026-12-31T10:05:00Z {\n",
+        "    settings_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-31T10:05:00Z {\n",
+        "        tab_width 8\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&shared_path, global_v2).expect("update settings.nom while plugin is oversized");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().ok().and_then(|core| {
+                core.settings_document()
+                    .get_global_i64("editor", "tab_width")
+            }) == Some(8)
+        }),
+        "oversized plugin file must not blind live reloads of healthy settings.nom"
+    );
+
+    #[cfg(unix)]
+    {
+        let outside_file = workspace.join("outside.nom");
+        fs::write(&outside_file, &plugin_v1).expect("write outside target");
+        fs::remove_file(&plugin_path).expect("remove oversized plugin");
+        std::os::unix::fs::symlink(&outside_file, &plugin_path).expect("symlink app-docs.nom");
+        assert!(
+            wait_until(WAIT_TIMEOUT, || {
+                bridge.lock_core().is_ok_and(|core| {
+                    core.settings_snapshot().vault_shared_warning.as_deref()
+                        == Some("vault_shared_read_failed")
+                })
+            }),
+            "transition to symlinked plugin file must trigger reload and surface vault_shared_read_failed"
+        );
+        let global_v3 = concat!(
+            "NOM 1.0.0\n\n",
+            "settings VaultCfg01 2026-12-31T10:06:00Z {\n",
+            "    settings_spec 1.0.0\n",
+            "    tier vault_shared\n\n",
+            "    editor g-editor 2026-12-31T10:06:00Z {\n",
+            "        tab_width 3\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(&shared_path, global_v3).expect("update settings.nom while plugin is symlinked");
+        assert!(
+            wait_until(WAIT_TIMEOUT, || {
+                bridge.lock_core().ok().and_then(|core| {
+                    core.settings_document()
+                        .get_global_i64("editor", "tab_width")
+                }) == Some(3)
+            }),
+            "symlinked plugin file must not blind live reloads of healthy settings.nom"
+        );
+    }
+
+    // 2. Deleting and immediately recreating .stratomicon/settings/plugins on Linux (new inode at
+    //    same path) must re-attach inotify and reload subsequent writes live.
+    #[cfg(target_os = "linux")]
+    {
+        fs::remove_dir_all(dot_dir.join("settings")).expect("delete settings subtree");
+        assert!(
+            wait_until(WAIT_TIMEOUT, || {
+                bridge
+                    .lock_core()
+                    .is_ok_and(|core| core.settings_snapshot().vault_shared_warning.is_none())
+            }),
+            "deleting bad plugin directory must clear warning"
+        );
+        fs::create_dir_all(&plugins_dir).expect("recreate settings/plugins at same path");
+        let plugin_v2 = format!(
+            "NOM 1.0.0\n\nsettings {plugin_entity_id} 2026-12-31T10:10:00Z {{\n    settings_spec 1.0.0\n    tier vault_shared\n    plugin_id app-docs\n\n    app-docs::settings p-app-docs 2026-12-31T10:10:00Z {{\n        default_view \"cards\"\n    }}\n}}\n"
+        );
+        fs::write(&plugin_path, plugin_v2).expect("write app-docs.nom inside recreated dir");
+        assert!(
+            wait_until(WAIT_TIMEOUT, || {
+                bridge.lock_core().ok().and_then(|core| {
+                    core.settings_document()
+                        .get(&plugin_scope, "default_view")
+                        .cloned()
+                }) == Some(SettingsValue::String("cards".to_owned()))
+            }),
+            "recreated .stratomicon/settings/plugins inode must re-attach inotify and reload live"
+        );
+    }
+
+    // 3. External settings.nom edit arriving during SyncInProgress must be deferred and reload
+    //    automatically once sync finishes.
+    let prepared_sync = {
+        let mut core = bridge.lock_core().expect("lock core");
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: true,
+                base_path: "vault".to_owned(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "http://127.0.0.1:8080/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure webdav");
+        core.prepare_sync_run("manual").expect("start sync run")
+    };
+    let global_during_sync = concat!(
+        "NOM 1.0.0\n\n",
+        "settings VaultCfg01 2026-12-31T10:15:00Z {\n",
+        "    settings_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-31T10:15:00Z {\n",
+        "        tab_width 6\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&shared_path, global_during_sync).expect("write settings.nom during sync");
+    assert_condition_holds(
+        TEST_DEBOUNCE * 3,
+        || {
+            bridge.lock_core().ok().and_then(|core| {
+                core.settings_document()
+                    .get_global_i64("editor", "tab_width")
+            }) != Some(6)
+        },
+        "watcher must defer settings.nom reload while WebDAV sync is in progress",
+    );
+    {
+        let mut core = bridge.lock_core().expect("lock core");
+        core.commit_sync_run_failure(
+            &prepared_sync,
+            &CoreError::SyncRemoteUnavailable {
+                detail: "simulated end".to_owned(),
+            },
+        );
+    }
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().ok().and_then(|core| {
+                core.settings_document()
+                    .get_global_i64("editor", "tab_width")
+            }) == Some(6)
+        }),
+        "deferred vault_shared settings.nom reload must flush automatically once sync finishes"
+    );
+
+    watcher.shutdown();
+    let _ = fs::remove_dir_all(&workspace);
+}

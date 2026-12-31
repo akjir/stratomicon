@@ -271,12 +271,19 @@ export function createShellSettingsController(options) {
             state.vaultContextKey !== previousVaultKey;
         if (vaultTransitioned) {
             state.vaultContextRevision += 1;
+            fileHandlingPane.invalidateRefresh();
+            state.cacheClearingScope = null;
+            state.cacheError = null;
+            state.cacheStats = null;
             state.imageTagStorageSaving = false;
             state.imageTagStorageError = null;
             state.vaultExcludedPathsSaving = false;
             state.vaultExcludedPathsError = null;
             state.vaultWatchSaving = false;
             state.vaultWatchError = null;
+            if (state.activeTab === "file_handling") {
+                void fileHandlingPane.refreshFileHandlers();
+            }
         }
         return vaultTransitioned;
     };

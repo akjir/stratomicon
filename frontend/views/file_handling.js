@@ -47,7 +47,7 @@ const MOUNT_STATE_BY_CONTAINER = new WeakMap();
  *   onVaultExcludedPathsChanged?: (patterns: Array<string>) => void,
  *   state: Record<string, any>,
  * }} context Pane dependencies.
- * @returns {{ refreshFileHandlers: () => Promise<Array<FileHandlerPreference>>, refreshLinkHandlers: () => Promise<Array<LinkHandlerPreference>>, renderFileHandlers: () => void }}
+ * @returns {{ invalidateRefresh: () => void, refreshFileHandlers: () => Promise<Array<FileHandlerPreference>>, refreshLinkHandlers: () => Promise<Array<LinkHandlerPreference>>, renderFileHandlers: () => void }}
  */
 export function createSettingsFileHandlingController(context) {
     const {
@@ -61,6 +61,13 @@ export function createSettingsFileHandlingController(context) {
         onVaultExcludedPathsChanged,
         state,
     } = context;
+
+    let refreshGeneration = 0;
+    let cacheClearGeneration = 0;
+
+    const invalidateRefresh = () => {
+        refreshGeneration += 1;
+    };
 
     const renderFileHandlers = () => {
         if (state.disposed || !elements.fileHandlingListContainer) {
@@ -162,6 +169,15 @@ export function createSettingsFileHandlingController(context) {
         if (!canListFiles && !canListLinks && !canReadThumbStats && !canReadCacheStats) {
             return state.fileHandlers;
         }
+        refreshGeneration += 1;
+        const generation = refreshGeneration;
+        const savedVaultKey = state.vaultContextKey ?? null;
+        const savedVaultRevision = state.vaultContextRevision ?? 0;
+        const isStaleRefresh = () =>
+            state.disposed ||
+            generation !== refreshGeneration ||
+            (state.vaultContextKey ?? null) !== savedVaultKey ||
+            (state.vaultContextRevision ?? 0) !== savedVaultRevision;
         try {
             const [nextHandlers, nextLinkHandlers, nextThumbStats, nextCacheStats] =
                 await Promise.all([
@@ -174,7 +190,7 @@ export function createSettingsFileHandlingController(context) {
                         ? state.transport.getCacheStats().catch(() => null)
                         : Promise.resolve(null),
                 ]);
-            if (state.disposed) {
+            if (isStaleRefresh()) {
                 return state.fileHandlers;
             }
             if (Array.isArray(nextHandlers)) {
@@ -192,7 +208,7 @@ export function createSettingsFileHandlingController(context) {
             }
             renderFileHandlers();
         } catch (error) {
-            if (!state.disposed) {
+            if (!isStaleRefresh()) {
                 onNotify(formatError(error), "error");
             }
         }
@@ -209,31 +225,38 @@ export function createSettingsFileHandlingController(context) {
         ) {
             return;
         }
+        refreshGeneration += 1;
+        cacheClearGeneration += 1;
+        const clearGeneration = cacheClearGeneration;
         const savedVaultKey = state.vaultContextKey ?? null;
         const savedVaultRevision = state.vaultContextRevision ?? 0;
+        const isStaleClear = () =>
+            state.disposed ||
+            (state.vaultContextKey ?? null) !== savedVaultKey ||
+            (state.vaultContextRevision ?? 0) !== savedVaultRevision;
+        const releaseStaleClearingState = () => {
+            if (clearGeneration === cacheClearGeneration) {
+                state.cacheClearingScope = null;
+            }
+            if (!state.disposed) {
+                renderFileHandlers();
+            }
+        };
         state.cacheClearingScope = scope;
         state.cacheError = null;
         renderFileHandlers();
         try {
             const report = await state.transport.clearCache(scope, false);
-            if (
-                state.disposed ||
-                (state.vaultContextKey ?? null) !== savedVaultKey ||
-                (state.vaultContextRevision ?? 0) !== savedVaultRevision
-            ) {
-                state.cacheClearingScope = null;
+            if (isStaleClear()) {
+                releaseStaleClearingState();
                 return;
             }
             if (typeof state.transport.getCacheStats === "function") {
                 const refreshedStats = await state.transport
                     .getCacheStats()
                     .catch(() => state.cacheStats);
-                if (
-                    state.disposed ||
-                    (state.vaultContextKey ?? null) !== savedVaultKey ||
-                    (state.vaultContextRevision ?? 0) !== savedVaultRevision
-                ) {
-                    state.cacheClearingScope = null;
+                if (isStaleClear()) {
+                    releaseStaleClearingState();
                     return;
                 }
                 state.cacheStats = refreshedStats;
@@ -249,12 +272,8 @@ export function createSettingsFileHandlingController(context) {
                 "info"
             );
         } catch (error) {
-            if (
-                state.disposed ||
-                (state.vaultContextKey ?? null) !== savedVaultKey ||
-                (state.vaultContextRevision ?? 0) !== savedVaultRevision
-            ) {
-                state.cacheClearingScope = null;
+            if (isStaleClear()) {
+                releaseStaleClearingState();
                 return;
             }
             state.cacheClearingScope = null;
@@ -638,7 +657,7 @@ export function createSettingsFileHandlingController(context) {
         }
     };
 
-    return { refreshFileHandlers, refreshLinkHandlers, renderFileHandlers };
+    return { invalidateRefresh, refreshFileHandlers, refreshLinkHandlers, renderFileHandlers };
 }
 
 /**

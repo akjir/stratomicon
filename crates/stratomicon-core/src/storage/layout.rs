@@ -14,17 +14,19 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::{is_forbidden_control_or_bidi, is_valid_entity_id, Sha256};
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    ensure_dir_not_symlinked, is_symlink_or_reparse_point, strip_path_prefix_with_case,
+    ensure_dir_not_symlinked, is_symlink_or_reparse_point, segments_eq_case_insensitive,
+    strip_path_prefix_with_case,
 };
 
 /// Default application directory name used by installed release builds on desktop.
@@ -148,6 +150,24 @@ impl StorageRoots {
         )
     }
 
+    /// Resolves the OS-native temporary storage directory (`XDG_RUNTIME_DIR` on Linux,
+    /// `%TEMP%`/`%TMP%` on Windows, or per-user `<temp_dir>/<dir_name>-uid-<uid>` fallback on
+    /// Unix) independent of `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `HOME`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVaultPathSegment`] when `dir_name` or the resolved path fails
+    /// safety validation.
+    pub fn resolve_os_temp_dir(dir_name: &str) -> Result<PathBuf, CoreError> {
+        resolve_os_temp_dir_with_env(
+            dir_name,
+            cfg!(windows),
+            &env::temp_dir(),
+            &current_unix_user_tag(),
+            |key| env::var_os(key),
+        )
+    }
+
     /// Returns the configured `LOCAL_APP_DATA` root directory.
     #[must_use]
     pub fn local_app_data(&self) -> &Path {
@@ -190,6 +210,7 @@ impl StorageRoots {
 pub(crate) struct StorageLayout {
     ephemeral_root: Option<PathBuf>,
     explicit: bool,
+    retired_ephemeral_roots: Mutex<Vec<PathBuf>>,
     roots: StorageRoots,
 }
 
@@ -217,20 +238,37 @@ impl StorageLayout {
         Self {
             ephemeral_root: Some(root),
             explicit: false,
+            retired_ephemeral_roots: Mutex::new(Vec::new()),
             roots,
         }
     }
 
-    /// Replaces the active roots with host-configured [`StorageRoots`], cleaning up any prior
-    /// unused ephemeral directory.
+    /// Best-effort deletes any previously retired ephemeral storage roots after active vault
+    /// handles (such as `SQLite` connections) have been closed.
+    pub(crate) fn cleanup_retired_ephemeral_roots(&self) {
+        let retired = {
+            let mut guard = self
+                .retired_ephemeral_roots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for root in retired {
+            remove_ephemeral_dir_best_effort(&root);
+        }
+    }
+
+    /// Replaces the active roots with host-configured [`StorageRoots`], deferring cleanup of any
+    /// prior ephemeral directory until vault teardown or drop.
     pub(crate) fn configure(&mut self, roots: StorageRoots) {
-        self.cleanup_ephemeral_root();
+        self.retire_ephemeral_root();
         self.roots = roots;
         self.explicit = true;
     }
 
     /// Configures roots derived from `parent` only when no explicit host [`StorageRoots`] have
-    /// been attached yet (for example standalone tests calling only `configure_settings_path`).
+    /// been attached yet (for example standalone tests calling only `configure_settings_path`),
+    /// deferring cleanup of any prior ephemeral directory until vault teardown or drop.
     ///
     /// # Errors
     ///
@@ -243,7 +281,7 @@ impl StorageLayout {
             return Ok(false);
         }
         let derived = StorageRoots::from_override_root(parent)?;
-        self.cleanup_ephemeral_root();
+        self.retire_ephemeral_root();
         self.roots = derived;
         Ok(true)
     }
@@ -269,33 +307,14 @@ impl StorageLayout {
     }
 
     /// Best-effort purges non-symlink `LOCAL_CACHE/vaults/<vault_id>` and any
-    /// `LOCAL_TEMP/*/vaults/<vault_id>` directories belonging to a removed vault.
+    /// `LOCAL_TEMP/*/vaults/<vault_id>` directories belonging to a removed vault (unit tests).
+    #[cfg(test)]
     pub(crate) fn purge_vault_cache_and_temp(&self, vault_id: &str) {
-        if !is_valid_entity_id(vault_id) {
-            return;
-        }
-        remove_contained_vault_subdir(self.roots.local_cache(), vault_id);
-
-        let temp_root = self.roots.local_temp();
-        let Ok(temp_meta) = fs::symlink_metadata(temp_root) else {
-            return;
-        };
-        if is_symlink_or_reparse_point(&temp_meta) || !temp_meta.is_dir() {
-            return;
-        }
-        let Ok(entries) = fs::read_dir(temp_root) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let session_path = entry.path();
-            let Ok(session_meta) = fs::symlink_metadata(&session_path) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&session_meta) || !session_meta.is_dir() {
-                continue;
-            }
-            remove_contained_vault_subdir(&session_path, vault_id);
-        }
+        purge_vault_under_roots(
+            Some(self.roots.local_cache()),
+            Some(self.roots.local_temp()),
+            vault_id,
+        );
     }
 
     /// Resolves `<local_app_data>/vaults/<vault_key>` inside an explicit `LOCAL_APP_DATA` root.
@@ -369,60 +388,57 @@ impl StorageLayout {
         Self::vault_state_dir_under(vault_local_dir).join(WORKSPACE_STATE_BASENAME)
     }
 
-    /// Removes the auto-allocated ephemeral root directory if present.
-    fn cleanup_ephemeral_root(&mut self) {
+    /// Defers removal of the auto-allocated ephemeral root directory until vault teardown or drop
+    /// so active `SQLite` handles are never unlinked while open.
+    fn retire_ephemeral_root(&mut self) {
         let Some(ephemeral) = self.ephemeral_root.take() else {
             return;
         };
-        if let Ok(meta) = fs::symlink_metadata(&ephemeral) {
-            if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
-                let _ = fs::remove_dir_all(&ephemeral);
-            }
-        }
+        let mut guard = self
+            .retired_ephemeral_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.push(ephemeral);
     }
 }
 
 impl Drop for StorageLayout {
     fn drop(&mut self) {
-        self.cleanup_ephemeral_root();
+        self.cleanup_retired_ephemeral_roots();
+        if let Some(ephemeral) = self.ephemeral_root.take() {
+            remove_ephemeral_dir_best_effort(&ephemeral);
+        }
     }
 }
 
-/// Ensures `directory` exists as a private (`0700` on Unix), non-symlink directory suitable for
-/// `LOCAL_TEMP` session storage.
+/// Ensures `directory` exists as a private (`0700` on Unix), non-symlink directory owned by the
+/// current user suitable for `LOCAL_TEMP` session storage.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] when the path is a symlink, not owned by the current Unix user, or
-/// directory creation fails.
+/// Returns [`CoreError`] when the path is a symlink, not owned by the current Unix user, fails
+/// `0700` permission hardening, or directory creation fails.
 pub fn ensure_private_temp_directory(directory: &Path) -> Result<(), CoreError> {
     validate_storage_root_path(directory)?;
-    match fs::symlink_metadata(directory) {
-        Ok(metadata) => {
-            if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
-                return Err(CoreError::InvalidVaultPathSegment);
-            }
-            #[cfg(unix)]
-            {
-                if let Some(current_uid) = current_unix_uid() {
-                    if metadata.uid() != current_uid {
-                        return Err(CoreError::InvalidVaultPathSegment);
-                    }
-                }
-            }
-            Ok(())
-        }
+    let normalized: PathBuf = directory.components().collect();
+    let target = if normalized.as_os_str().is_empty() {
+        directory
+    } else {
+        normalized.as_path()
+    };
+    match fs::symlink_metadata(target) {
+        Ok(_) => verify_and_harden_private_temp_dir(target),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
             builder.mode(0o700);
-            builder.create(directory)?;
-            ensure_dir_not_symlinked(
-                directory,
-                "Temporary storage directory must be a non-symlink directory.",
-            )?;
-            Ok(())
+            match builder.create(target) {
+                Ok(()) => {}
+                Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {}
+                Err(create_error) => return Err(CoreError::Io(create_error)),
+            }
+            verify_and_harden_private_temp_dir(target)
         }
         Err(error) => Err(CoreError::Io(error)),
     }
@@ -450,6 +466,79 @@ pub(crate) fn is_valid_settings_domain_id(name: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+/// Returns `true` when `vault_key` is a valid 10-char `Base62` vault ID or `path-<16-hex>` key.
+#[must_use]
+pub(crate) fn is_valid_vault_partition_key(vault_key: &str) -> bool {
+    if is_valid_entity_id(vault_key) {
+        return true;
+    }
+    if let Some(hex) = vault_key.strip_prefix(PATH_STATE_KEY_PREFIX) {
+        return hex.len() == 16
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    }
+    false
+}
+
+/// Best-effort purges `<cache_root>/vaults/<vault_key>` and `<temp_root>/*/vaults/<vault_key>`
+/// after verifying non-symlink roots and single-segment canonical child containment.
+pub(crate) fn purge_vault_under_roots(
+    cache_root: Option<&Path>,
+    temp_root: Option<&Path>,
+    vault_key: &str,
+) {
+    if !is_valid_vault_partition_key(vault_key) {
+        return;
+    }
+    if let Some(cache) = cache_root {
+        remove_contained_vault_subdir(cache, vault_key);
+    }
+    let Some(temp) = temp_root else {
+        return;
+    };
+    if ensure_dir_not_symlinked(temp, "LOCAL_TEMP root must not be a symbolic link.").is_err() {
+        return;
+    }
+    let Ok(temp_meta) = fs::symlink_metadata(temp) else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&temp_meta) || !temp_meta.is_dir() {
+        return;
+    }
+    let Ok(canonical_temp) = fs::canonicalize(temp) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten().take(512) {
+        let session_name = entry.file_name();
+        let Some(session_name_str) = session_name.to_str() else {
+            continue;
+        };
+        let session_path = entry.path();
+        let Ok(session_meta) = fs::symlink_metadata(&session_path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&session_meta) || !session_meta.is_dir() {
+            continue;
+        }
+        let Ok(canonical_session) = fs::canonicalize(&session_path) else {
+            continue;
+        };
+        let Some(session_relative) =
+            strip_path_prefix_with_case(&canonical_session, &canonical_temp, cfg!(windows))
+        else {
+            continue;
+        };
+        if !is_single_normal_segment(&session_relative, session_name_str) {
+            continue;
+        }
+        remove_contained_vault_subdir(&session_path, vault_key);
+    }
 }
 
 /// Validates a host-provided storage root path against empty inputs, NUL/control/`BiDi` scalars,
@@ -523,6 +612,24 @@ fn is_safe_app_dir_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Returns `true` when `relative` consists of exactly one [`Component::Normal`] segment matching `expected`.
+fn is_single_normal_segment(relative: &Path, expected: &str) -> bool {
+    let mut components = relative.components();
+    let Some(Component::Normal(segment)) = components.next() else {
+        return false;
+    };
+    if components.next().is_some() {
+        return false;
+    }
+    segment.to_str().is_some_and(|actual| {
+        if cfg!(windows) {
+            segments_eq_case_insensitive(actual, expected)
+        } else {
+            actual == expected
+        }
+    })
+}
+
 /// Resolves an absolute path from an environment variable lookup closure.
 fn lookup_absolute_env_path<F>(env_lookup: &F, key: &str) -> Option<PathBuf>
 where
@@ -546,8 +653,12 @@ where
     Some(path)
 }
 
-/// Best-effort deletes `<root>/vaults/<vault_id>` only after verifying non-symlink containment.
-fn remove_contained_vault_subdir(root: &Path, vault_id: &str) {
+/// Best-effort deletes `<root>/vaults/<vault_key>` only after verifying non-symlink roots and
+/// single-segment canonical child containment for both `vaults` and `<vault_key>`.
+fn remove_contained_vault_subdir(root: &Path, vault_key: &str) {
+    if ensure_dir_not_symlinked(root, "Storage root must not be a symbolic link.").is_err() {
+        return;
+    }
     let Ok(canonical_root) = fs::canonicalize(root) else {
         return;
     };
@@ -561,10 +672,15 @@ fn remove_contained_vault_subdir(root: &Path, vault_id: &str) {
     let Ok(canonical_vaults) = fs::canonicalize(&vaults_dir) else {
         return;
     };
-    if strip_path_prefix_with_case(&canonical_vaults, &canonical_root, cfg!(windows)).is_none() {
+    let Some(vaults_relative) =
+        strip_path_prefix_with_case(&canonical_vaults, &canonical_root, cfg!(windows))
+    else {
+        return;
+    };
+    if !is_single_normal_segment(&vaults_relative, VAULTS_PARTITION_SUBDIRECTORY) {
         return;
     }
-    let target = vaults_dir.join(vault_id);
+    let target = vaults_dir.join(vault_key);
     let Ok(target_meta) = fs::symlink_metadata(&target) else {
         return;
     };
@@ -574,10 +690,24 @@ fn remove_contained_vault_subdir(root: &Path, vault_id: &str) {
     let Ok(canonical_target) = fs::canonicalize(&target) else {
         return;
     };
-    if strip_path_prefix_with_case(&canonical_target, &canonical_vaults, cfg!(windows)).is_none() {
+    let Some(target_relative) =
+        strip_path_prefix_with_case(&canonical_target, &canonical_vaults, cfg!(windows))
+    else {
+        return;
+    };
+    if !is_single_normal_segment(&target_relative, vault_key) {
         return;
     }
     let _ = fs::remove_dir_all(&target);
+}
+
+/// Best-effort deletes a retired auto-allocated ephemeral directory when non-symlinked.
+fn remove_ephemeral_dir_best_effort(directory: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(directory) {
+        if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
 }
 
 /// Pure testable OS default resolver mapping `LOCAL_APP_DATA`, `LOCAL_CACHE`, `LOCAL_TEMP`,
@@ -595,16 +725,19 @@ where
     if !is_safe_app_dir_name(app_dir_name) {
         return Err(CoreError::InvalidVaultPathSegment);
     }
+    let local_temp = resolve_os_temp_dir_with_env(
+        app_dir_name,
+        is_windows,
+        os_temp_dir,
+        unix_user_tag,
+        |key| env_lookup(key),
+    )?;
     if is_windows {
         let local_app_data_base = lookup_absolute_env_path(&env_lookup, "LOCALAPPDATA")
             .ok_or(CoreError::InvalidVaultPathSegment)?;
         let local_app_data = local_app_data_base.join(app_dir_name);
         let local_cache = local_app_data.join(OVERRIDE_CACHE_SUBDIRECTORY);
         let local_thumbnails = local_cache.join(THUMBNAILS_SUBDIRECTORY);
-        let temp_base = lookup_absolute_env_path(&env_lookup, "TEMP")
-            .or_else(|| lookup_absolute_env_path(&env_lookup, "TMP"))
-            .unwrap_or_else(|| os_temp_dir.to_path_buf());
-        let local_temp = temp_base.join(app_dir_name);
         return StorageRoots::new(local_app_data, local_cache, local_temp, local_thumbnails);
     }
 
@@ -627,13 +760,67 @@ where
         };
 
     let local_thumbnails = local_cache.join(THUMBNAILS_SUBDIRECTORY);
-    let local_temp =
-        if let Some(xdg_runtime_dir) = lookup_absolute_env_path(&env_lookup, "XDG_RUNTIME_DIR") {
-            xdg_runtime_dir.join(app_dir_name)
-        } else {
-            os_temp_dir.join(format!("{app_dir_name}-{unix_user_tag}"))
-        };
     StorageRoots::new(local_app_data, local_cache, local_temp, local_thumbnails)
+}
+
+/// Pure testable OS temp resolver using `XDG_RUNTIME_DIR` (Unix), `%TEMP%`/`%TMP%` (Windows), or
+/// per-user `<os_temp_dir>/<dir_name>-<unix_user_tag>` fallback independent of data/cache/home env.
+pub(crate) fn resolve_os_temp_dir_with_env<F>(
+    dir_name: &str,
+    is_windows: bool,
+    os_temp_dir: &Path,
+    unix_user_tag: &str,
+    env_lookup: F,
+) -> Result<PathBuf, CoreError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if !is_safe_app_dir_name(dir_name) {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    let local_temp = if is_windows {
+        let temp_base = lookup_absolute_env_path(&env_lookup, "TEMP")
+            .or_else(|| lookup_absolute_env_path(&env_lookup, "TMP"))
+            .unwrap_or_else(|| os_temp_dir.to_path_buf());
+        temp_base.join(dir_name)
+    } else if let Some(xdg_runtime_dir) = lookup_absolute_env_path(&env_lookup, "XDG_RUNTIME_DIR") {
+        xdg_runtime_dir.join(dir_name)
+    } else {
+        os_temp_dir.join(format!("{dir_name}-{unix_user_tag}"))
+    };
+    validate_storage_root_path(&local_temp)?;
+    Ok(local_temp)
+}
+
+/// Re-stats `target` via `symlink_metadata`, rejects symlinks/non-directories and wrong/missing
+/// Unix UIDs, and tightens overly permissive Unix directory modes to `0700` with post-chmod re-stat.
+fn verify_and_harden_private_temp_dir(target: &Path) -> Result<(), CoreError> {
+    let metadata = fs::symlink_metadata(target)?;
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    #[cfg(unix)]
+    {
+        let current_uid = current_unix_uid().ok_or(CoreError::InvalidVaultPathSegment)?;
+        if metadata.uid() != current_uid {
+            return Err(CoreError::InvalidVaultPathSegment);
+        }
+        if (metadata.mode() & 0o077) != 0 {
+            if fs::set_permissions(target, fs::Permissions::from_mode(0o700)).is_err() {
+                return Err(CoreError::InvalidVaultPathSegment);
+            }
+            let verified =
+                fs::symlink_metadata(target).map_err(|_| CoreError::InvalidVaultPathSegment)?;
+            if is_symlink_or_reparse_point(&verified)
+                || !verified.is_dir()
+                || verified.uid() != current_uid
+                || (verified.mode() & 0o077) != 0
+            {
+                return Err(CoreError::InvalidVaultPathSegment);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -830,7 +1017,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ensure_private_temp_directory_enforces_0700_and_rejects_symlinks() {
+    fn ensure_private_temp_directory_enforces_0700_tightens_existing_and_rejects_symlinks() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let base = unique_test_dir("private-temp");
@@ -843,6 +1030,22 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o700, "private temp dir must use 0700 permissions");
 
+        // Pre-existing overly permissive directory owned by current UID must be tightened to 0700.
+        let permissive_dir = base.join("existing-0755");
+        fs::create_dir_all(&permissive_dir).expect("create permissive dir");
+        fs::set_permissions(&permissive_dir, fs::Permissions::from_mode(0o755))
+            .expect("set 0755 permissions");
+        ensure_private_temp_directory(&permissive_dir).expect("tighten pre-existing 0755 temp dir");
+        let tightened_mode = fs::symlink_metadata(&permissive_dir)
+            .expect("stat tightened dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            tightened_mode, 0o700,
+            "existing permissive temp dir must be tightened to 0700"
+        );
+
         let outside = base.join("outside");
         fs::create_dir_all(&outside).expect("create outside");
         let link = base.join("linked-temp");
@@ -851,6 +1054,88 @@ mod tests {
             ensure_private_temp_directory(&link),
             Err(CoreError::InvalidVaultPathSegment)
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_contained_vault_subdir_refuses_symlinked_root_without_external_deletion() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_test_dir("symlinked-root-purge");
+        let victim = base.join("victim");
+        let victim_vault = victim.join("vaults").join("8pQr2mK4nV");
+        fs::create_dir_all(&victim_vault).expect("create victim vault dir");
+        fs::write(victim_vault.join("keep.bin"), b"intact").expect("write victim file");
+
+        let linked_root = base.join("linked-cache-root");
+        symlink(&victim, &linked_root).expect("symlink cache root to victim");
+        remove_contained_vault_subdir(&linked_root, "8pQr2mK4nV");
+
+        assert!(
+            victim_vault.join("keep.bin").is_file(),
+            "symlinked root must never delete external victim files"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_os_temp_dir_with_env_works_without_data_cache_or_home() {
+        let base = unique_test_dir("resolve-temp-only");
+        let runtime_dir = base.join("runtime");
+        let fallback_tmp = base.join("sys-tmp");
+
+        let linux_runtime =
+            resolve_os_temp_dir_with_env("stratomicon", false, &fallback_tmp, "uid-1000", |key| {
+                if key == "XDG_RUNTIME_DIR" {
+                    Some(runtime_dir.as_os_str().to_os_string())
+                } else {
+                    None
+                }
+            })
+            .expect("resolve linux runtime dir without HOME");
+        assert_eq!(linux_runtime, runtime_dir.join("stratomicon"));
+
+        let linux_fallback =
+            resolve_os_temp_dir_with_env("stratomicon", false, &fallback_tmp, "uid-1000", |_| None)
+                .expect("resolve linux fallback temp dir without HOME");
+        assert_eq!(linux_fallback, fallback_tmp.join("stratomicon-uid-1000"));
+
+        let windows_tmp =
+            resolve_os_temp_dir_with_env("stratomicon", true, &fallback_tmp, "ignored", |key| {
+                if key == "TMP" {
+                    Some(runtime_dir.as_os_str().to_os_string())
+                } else {
+                    None
+                }
+            })
+            .expect("resolve windows TMP dir");
+        assert_eq!(windows_tmp, runtime_dir.join("stratomicon"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retired_ephemeral_roots_defer_deletion_until_cleanup_or_drop() {
+        let base = unique_test_dir("retired-ephemeral");
+        let mut layout = StorageLayout::new_ephemeral();
+        let ephemeral_dir = layout.roots().local_app_data().to_path_buf();
+        fs::create_dir_all(&ephemeral_dir).expect("materialize ephemeral dir");
+        let marker = ephemeral_dir.join("live-handle.marker");
+        fs::write(&marker, b"active").expect("write marker");
+
+        layout.configure(StorageRoots::from_override_root(&base).expect("override roots"));
+        assert!(
+            marker.is_file(),
+            "configure must defer ephemeral root deletion while vault handles may still be open"
+        );
+
+        layout.cleanup_retired_ephemeral_roots();
+        assert!(
+            !ephemeral_dir.exists(),
+            "cleanup_retired_ephemeral_roots must delete retired ephemeral root"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

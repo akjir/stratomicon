@@ -303,6 +303,7 @@
       ],
       "settings": [
         "get",
+        "getAll",
         "remove",
         "set",
         "setBatch",

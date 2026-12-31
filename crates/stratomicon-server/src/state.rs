@@ -19,8 +19,9 @@ use stratomicon_core::{
 };
 use stratomicon_library::constant_time_eq_bytes;
 use stratomicon_protocol::{
-    CoreBridge, RuntimeStatusDto, ServerStatusDto, SettingsBatchEntryDto, SettingsScopeDto,
-    SettingsSnapshotDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    CacheClearReportDto, CacheClearRequestDto, CoreBridge, RuntimeStatusDto, ServerStatusDto,
+    SettingsBatchEntryDto, SettingsScopeDto, SettingsSnapshotDto, VaultMutationResultDto,
+    VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -160,6 +161,40 @@ impl ServerState {
     ) -> Self {
         let bridge = CoreBridge::from_shared(core, MutationSource::Api);
         Self::from_shared_bridge(&bridge, host_mode)
+    }
+
+    /// Clears disposable `LOCAL_CACHE` and/or `LOCAL_TEMP` entries, rejecting host-wide
+    /// (`vault_only = false`) clears in embedded mode unless remote vault switching is allowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::VaultSwitchLockedByApp`] when embedded mode disallows cross-vault
+    /// clears, or [`ServerError`] on invalid scope, missing open vault, or disk I/O error.
+    pub fn clear_cache(
+        &self,
+        request: &CacheClearRequestDto,
+    ) -> Result<CacheClearReportDto, ServerError> {
+        if self.inner.host_mode == ServerHostMode::Embedded && !request.vault_only {
+            let allowed = {
+                let core = self.lock_core()?;
+                self.ensure_remote_vault_switch_allowed(&core)
+            };
+            if let Err(error) = allowed {
+                let _ = self.bridge.log_event_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Transport,
+                    "server.cache.clear_locked_by_app",
+                    None,
+                    |fields| {
+                        fields.insert("route".to_owned(), "/api/cache/clear".to_owned());
+                        fields.insert("status".to_owned(), "409".to_owned());
+                        fields.insert("vault_only".to_owned(), "false".to_owned());
+                    },
+                );
+                return Err(error);
+            }
+        }
+        Ok(self.bridge.clear_cache(request)?)
     }
 
     /// Cleanly unloads the currently active vault when permitted by host mode policy.

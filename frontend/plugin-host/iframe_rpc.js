@@ -64,6 +64,7 @@ const LIFECYCLE_CORE_EVENTS = new Set([
     "vault_closing",
     "vault_opened",
 ]);
+export const MAX_CACHE_PUT_RPC_PAYLOAD_BYTES = Math.ceil((2 * 1024 * 1024) / 3) * 4 + 4_096;
 const MAX_ERROR_MESSAGE_CHARS = 512;
 export const MAX_INFLIGHT_RPC_REQUESTS = 32;
 const MAX_LABEL_CHARS = 80;
@@ -802,7 +803,11 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
             ok: false,
         };
     }
-    const inspection = inspectUntrustedPayloadBounds(rawParams, maxPayloadBytes);
+    const effectiveMaxPayloadBytes =
+        messageRecord.method === "cache.put" && maxPayloadBytes >= MAX_RPC_PAYLOAD_BYTES
+            ? Math.max(maxPayloadBytes, MAX_CACHE_PUT_RPC_PAYLOAD_BYTES)
+            : maxPayloadBytes;
+    const inspection = inspectUntrustedPayloadBounds(rawParams, effectiveMaxPayloadBytes);
     if (!inspection.ok) {
         return {
             code: inspection.code ?? "invalid_params",

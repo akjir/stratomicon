@@ -34,6 +34,7 @@ import {
     exportAnnotatedPngBytes,
     renderAnnotationOverlay,
 } from "../../plugins/core/app-media/ui/image_annotator_renderer.js";
+import { createManagedImageLoader } from "../../plugins/core/app-media/ui/image_source_loader.js";
 import { createImageViewportController } from "../../plugins/core/app-media/ui/image_viewport.js";
 import { createMediaViewerWorkspaceController } from "../../plugins/core/app-media/ui/media_viewer_workspace.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
@@ -919,4 +920,302 @@ test("annotator handles rapid consecutive saves, cancelled move rollback, inline
     assert.equal(sysAnnotator.elements.toolbar.saveCopyButton.disabled, true);
     assert.equal(sysAnnotator.elements.toolbar.saveAndCopyButton.disabled, true);
     assert.equal(sysAnnotator.elements.toolbar.copyButton.disabled, false);
+});
+
+test("image viewport and managed image loader set crossOrigin='anonymous' before assigning src", (t) => {
+    const doc = createMockDocument();
+    const originalCreateElement = doc.createElement.bind(doc);
+    /** @type {Array<{ crossOriginAtSrcWrite: unknown, srcValue: string }>} */
+    const srcAssignments = [];
+
+    doc.createElement = (tagName) => {
+        const element = originalCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "img") {
+            let storedSrc = "";
+            Object.defineProperty(element, "src", {
+                configurable: true,
+                get() {
+                    return storedSrc;
+                },
+                set(nextValue) {
+                    srcAssignments.push({
+                        crossOriginAtSrcWrite: element.crossOrigin,
+                        srcValue: String(nextValue),
+                    });
+                    storedSrc = String(nextValue);
+                    element.setAttribute("src", storedSrc);
+                },
+            });
+        }
+        return element;
+    };
+
+    const container = doc.createElement("div");
+    const controller = createImageViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "capture.png",
+            mimeType: "image/png",
+            relativePath: "Screenshots/capture.png",
+            sizeBytes: 1024,
+            sourceKind: "vault",
+        },
+        globalObject: /** @type {any} */ ({ document: doc }),
+        transport: /** @type {any} */ ({
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        }),
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    assert.equal(controller.elements.image.crossOrigin, "anonymous");
+    assert.equal(srcAssignments.length, 1);
+    assert.equal(srcAssignments[0].crossOriginAtSrcWrite, "anonymous");
+    assert.equal(srcAssignments[0].srcValue, "stratomicon-plugin://localhost/vault/Screenshots/capture.png");
+
+    // Standalone createManagedImageLoader also sets crossOrigin before assigning src on a bare <img>.
+    const standaloneImage = doc.createElement("img");
+    const loader = createManagedImageLoader({
+        globalObject: /** @type {any} */ ({ document: doc }),
+        imageElement: standaloneImage,
+        transport: /** @type {any} */ ({
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        }),
+    });
+    t.after(() => loader.dispose());
+    loader.load("Photos/demo.png");
+
+    assert.equal(standaloneImage.crossOrigin, "anonymous");
+    assert.equal(srcAssignments.length, 2);
+    assert.equal(srcAssignments[1].crossOriginAtSrcWrite, "anonymous");
+    assert.equal(srcAssignments[1].srcValue, "stratomicon-plugin://localhost/vault/Photos/demo.png");
+});
+
+test("annotator copy/save and system image copy emit descriptive redacted diagnostics instead of numeric DOM codes", async (t) => {
+    const { doc } = createCanvasEnabledDocument();
+    /** @type {(() => void) | null} */
+    let toBlobBehavior = null;
+    const baseCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const element = baseCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "canvas") {
+            const defaultToBlob = element.toBlob;
+            element.toBlob = (callback, mimeType) => {
+                if (typeof toBlobBehavior === "function") {
+                    toBlobBehavior();
+                }
+                defaultToBlob(callback, mimeType);
+            };
+        }
+        return element;
+    };
+
+    /** @type {Array<{ event: string, fields: Record<string, any>, message: string | null }>} */
+    const warnings = [];
+    /** @type {Array<{ message: string, tone: string }>} */
+    const notifications = [];
+    /** @type {(() => Promise<any>) | null} */
+    let writeVaultOverride = null;
+    /** @type {(() => Promise<boolean>) | null} */
+    let writeClipboardOverride = null;
+
+    const container = doc.createElement("div");
+    const controller = createImageViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "capture.png",
+            mimeType: "image/png",
+            relativePath: "Screenshots/capture.png",
+            sizeBytes: 2048,
+            sourceKind: "vault",
+        },
+        files: /** @type {any} */ ({
+            async createBinaryVaultFile(relativePath) {
+                if (typeof writeVaultOverride === "function") {
+                    return writeVaultOverride();
+                }
+                return { relativePath };
+            },
+        }),
+        getExistingVaultPaths: () => ["Screenshots/capture.png"],
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL,
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            devicePixelRatio: 1,
+        }),
+        initialEditMode: true,
+        log: /** @type {any} */ ({
+            warn(event, fields, message = null) {
+                warnings.push({ event, fields, message });
+            },
+        }),
+        shell: /** @type {any} */ ({
+            clipboard: {
+                async writeImage() {
+                    if (typeof writeClipboardOverride === "function") {
+                        return writeClipboardOverride();
+                    }
+                    return true;
+                },
+            },
+            getVaultEpoch: () => 1,
+            notify(message, tone) {
+                notifications.push({ message, tone });
+            },
+        }),
+        transport: /** @type {any} */ ({
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        }),
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    controller.elements.image.naturalWidth = 800;
+    controller.elements.image.naturalHeight = 400;
+    controller.elements.image.getBoundingClientRect = () => ({
+        height: 400,
+        left: 0,
+        top: 0,
+        width: 800,
+    });
+    controller.elements.image.dispatchEvent({ type: "load" });
+    const annotator = controller.getAnnotatorController();
+    assert.ok(annotator !== null);
+
+    // 1. Tainted-canvas DOMException (name=SecurityError, numeric code=18) produces clear reason and UI message.
+    toBlobBehavior = () => {
+        const error = Object.assign(
+            new Error("The operation is insecure for stratomicon-plugin://localhost/vault/secret.png"),
+            { code: 18, name: "SecurityError" }
+        );
+        throw error;
+    };
+
+    assert.equal(await annotator.copyAnnotatedPng(), false);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].event, "media.annotate_copy_failed");
+    assert.equal(warnings[0].fields.reason, "canvas_tainted_cross_origin");
+    assert.equal(warnings[0].fields.stage, "canvas_export");
+    assert.equal(warnings[0].fields.errorName, "SecurityError");
+    assert.equal(warnings[0].fields.domCode, 18);
+    assert.equal(warnings[0].fields.extension, ".png");
+    assert.equal(warnings[0].fields.sourceKind, "vault");
+    assert.equal(warnings[0].fields.urlScheme, "stratomicon-plugin");
+    assert.equal(warnings[0].fields.crossOrigin, "anonymous");
+    assert.equal(String(warnings[0].fields.errorMessage).includes("secret.png"), false);
+    assert.equal(String(warnings[0].fields.errorMessage).includes("[redacted-url]"), true);
+    assert.equal(typeof warnings[0].message, "string");
+    assert.equal(String(warnings[0].message).includes("cross-origin canvas"), true);
+    assert.equal(notifications.at(-1)?.message.includes("cross-origin canvas"), true);
+
+    assert.equal(await annotator.saveAnnotatedCopy(), null);
+    assert.equal(warnings.length, 2);
+    assert.equal(warnings[1].event, "media.annotate_save_failed");
+    assert.equal(warnings[1].fields.reason, "canvas_tainted_cross_origin");
+    assert.notEqual(warnings[1].fields.reason, "18");
+    assert.equal(warnings[1].fields.stage, "canvas_export");
+    assert.equal(warnings[1].fields.domCode, 18);
+    assert.equal(warnings[1].fields.extension, ".png");
+    assert.equal(String(warnings[1].message).includes("canvas_tainted_cross_origin"), true);
+    assert.equal(notifications.at(-1)?.tone, "error");
+    assert.equal(notifications.at(-1)?.message.includes("cross-origin canvas"), true);
+
+    // 2. Vault write rejection preserves string TransportError code and redacts host OS paths.
+    toBlobBehavior = null;
+    writeVaultOverride = async () => {
+        throw Object.assign(
+            new Error("Denied write under /home/alice/private/capture.png"),
+            { code: "path_excluded", name: "TransportError" }
+        );
+    };
+    assert.equal(await annotator.saveAnnotatedCopy(), null);
+    assert.equal(warnings.length, 3);
+    assert.equal(warnings[2].event, "media.annotate_save_failed");
+    assert.equal(warnings[2].fields.stage, "vault_write");
+    assert.equal(warnings[2].fields.reason, "path_excluded");
+    assert.equal(String(warnings[2].fields.errorMessage).includes("alice"), false);
+    assert.equal(String(warnings[2].fields.errorMessage).includes("[redacted-path]"), true);
+    assert.equal(notifications.at(-1)?.message.includes("excluded by vault settings"), true);
+
+    // 3. Save & copy reports saved file even if post-save clipboard write throws.
+    writeVaultOverride = null;
+    writeClipboardOverride = async () => {
+        throw Object.assign(new Error("Clipboard denied"), { name: "NotAllowedError" });
+    };
+    const savedPath = await annotator.saveAnnotatedCopy({ alsoCopy: true });
+    assert.equal(savedPath, "Screenshots/capture-annotated.png");
+    assert.equal(warnings.length, 4);
+    assert.equal(warnings[3].event, "media.annotate_copy_failed");
+    assert.equal(warnings[3].fields.stage, "clipboard_write");
+    assert.equal(warnings[3].fields.reason, "clipboard_permission_denied");
+    assert.equal(notifications.at(-1)?.tone, "warn");
+    assert.equal(notifications.at(-1)?.message.includes("capture-annotated.png"), true);
+    assert.equal(notifications.at(-1)?.message.includes("clipboard"), true);
+
+    // 4. Non-annotator Copy on a system image notifies the user when PNG export fails.
+    writeClipboardOverride = null;
+    toBlobBehavior = () => {
+        throw Object.assign(new Error("The operation is insecure."), {
+            code: 18,
+            name: "SecurityError",
+        });
+    };
+    const sysWarnings = [];
+    const sysNotifications = [];
+    const sysContainer = doc.createElement("div");
+    const sysController = createImageViewportController({
+        container: sysContainer,
+        documentObject: doc,
+        file: {
+            displayPath: "/tmp/external.png",
+            fileName: "external.png",
+            fileUrl: "stratomicon-plugin://localhost/system-file/token-1",
+            grantToken: "token-1",
+            mimeType: "image/png",
+            relativePath: "/tmp/external.png",
+            sizeBytes: 1024,
+            sourceKind: "system",
+        },
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL,
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            devicePixelRatio: 1,
+        }),
+        log: /** @type {any} */ ({
+            warn(event, fields, message = null) {
+                sysWarnings.push({ event, fields, message });
+            },
+        }),
+        shell: /** @type {any} */ ({
+            clipboard: { async writeImage() { return true; } },
+            getVaultEpoch: () => 1,
+            notify(message, tone) {
+                sysNotifications.push({ message, tone });
+            },
+        }),
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => sysController.dispose());
+
+    sysController.elements.image.naturalWidth = 400;
+    sysController.elements.image.naturalHeight = 300;
+    sysController.elements.image.dispatchEvent({ type: "load" });
+    sysController.elements.copyImageButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    assert.equal(sysWarnings.length, 1);
+    assert.equal(sysWarnings[0].event, "media.image_copy_fallback");
+    assert.equal(sysWarnings[0].fields.stage, "canvas_export");
+    assert.equal(sysWarnings[0].fields.reason, "canvas_tainted_cross_origin");
+    assert.equal(sysWarnings[0].fields.sourceKind, "system");
+    assert.equal(sysWarnings[0].fields.urlScheme, "stratomicon-plugin");
+    assert.equal(sysNotifications.length, 1);
+    assert.equal(sysNotifications[0].tone, "warn");
+    assert.equal(sysNotifications[0].message.includes("cross-origin canvas"), true);
 });

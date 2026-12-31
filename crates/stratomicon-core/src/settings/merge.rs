@@ -19,8 +19,8 @@ use crate::sync::nom_reconcile::{Layer2BlockMergeOutcome, Layer2BlockMerger};
 
 use super::nom_codec::{NOM_LIST_SUB_BLOCK_DIRECTIVE, NOM_RECORD_SUB_BLOCK_DIRECTIVE};
 use super::types::{
-    MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_TOTAL_BLOCKS,
-    VAULT_SHARED_ENTITY_DIRECTIVE,
+    MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_SETTINGS_FILE_BYTES,
+    MAX_SYNCED_TOTAL_BLOCKS, VAULT_SHARED_ENTITY_DIRECTIVE,
 };
 
 /// Deterministic tie-break winner side (`NOM-SYNC-013` Step 4).
@@ -84,11 +84,22 @@ impl Layer2BlockMerger for SettingsBlockMerger {
         ) else {
             return Layer2BlockMergeOutcome::Fallback;
         };
-        let mut sub_blocks_total = 0usize;
+        let mut sub_blocks_total = 1usize;
         if !validate_merged_members(&merged_children, 2, &mut sub_blocks_total) {
             return Layer2BlockMergeOutcome::Fallback;
         }
-        Layer2BlockMergeOutcome::Merged(merged_children)
+        let merged_block = BlockNode {
+            attributes: BTreeMap::new(),
+            children: merged_children,
+            directive: local_block.directive.clone(),
+            id: local_block.id.clone(),
+            modified: local_block.modified.max(remote_block.modified),
+            span: None,
+        };
+        if format_canonical_top_level_block(&merged_block).len() > MAX_SYNCED_SETTINGS_FILE_BYTES {
+            return Layer2BlockMergeOutcome::Fallback;
+        }
+        Layer2BlockMergeOutcome::Merged(merged_block.children)
     }
 }
 
