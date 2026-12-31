@@ -691,6 +691,9 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
 
     let pdf_asset = resolve_protocol_response(&state, "/plugins/app-pdf/ui/app-pdf.js");
     assert_eq!(pdf_asset.status_code, 200);
+    let optional_screenshot =
+        resolve_protocol_response(&state, "/plugins/app-screenshot/ui/app-screenshot.js");
+    assert_eq!(optional_screenshot.status_code, 200);
     let optional_table = resolve_protocol_response(&state, "/plugins/app-table/ui/app-table.js");
     assert_eq!(optional_table.status_code, 200);
 
@@ -721,6 +724,14 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     );
     assert_eq!(
         resolve_protocol_response(&skeleton_state, "/plugins/app-pdf/ui/app-pdf.js").status_code,
+        404
+    );
+    assert_eq!(
+        resolve_protocol_response(
+            &skeleton_state,
+            "/plugins/app-screenshot/ui/app-screenshot.js"
+        )
+        .status_code,
         404
     );
     assert_eq!(
@@ -781,11 +792,21 @@ fn protocol_resolver_blocks_disabled_plugin_assets_with_forbidden() {
         resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js").status_code,
         403
     );
+    assert_eq!(
+        resolve_protocol_response(&state, "/plugins/app-screenshot/ui/app-screenshot.js")
+            .status_code,
+        403
+    );
     let _ = state
         .set_plugin_enabled("app-media", true)
         .expect("re-enabling app-media must succeed");
     assert_eq!(
         resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js").status_code,
+        200
+    );
+    assert_eq!(
+        resolve_protocol_response(&state, "/plugins/app-screenshot/ui/app-screenshot.js")
+            .status_code,
         200
     );
 }

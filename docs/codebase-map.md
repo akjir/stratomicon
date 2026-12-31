@@ -43,7 +43,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `stratomicon-core` | `0.61.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.38.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.32.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.81.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.82.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.14.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
@@ -54,6 +54,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `app-log` | Diagnostic logs | `0.22.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
 | `app-media` | Media | `0.34.0` | `core` | `false` | [`plugins/core/app-media/plugin.nom`](../plugins/core/app-media/plugin.nom) |
 | `app-pdf` | PDF viewer | `0.22.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
+| `app-screenshot` | Screenshot | `0.1.0` | `core` | `false` | [`plugins/core/app-screenshot/plugin.nom`](../plugins/core/app-screenshot/plugin.nom) |
 | `app-sync` | Sync | `0.10.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
 | `app-table` | Tables | `0.7.0` | `core` | `false` | [`plugins/core/app-table/plugin.nom`](../plugins/core/app-table/plugin.nom) |
 | `mock-external` | Mock external plugin | `0.6.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |
@@ -176,6 +177,7 @@ Authoritative versions live in Section 1.2; `plugins/examples/` ships unwhitelis
 | `app-sync/` (`required true`) | Top Bar pill + `Settings -> Sync`, `sync:manage` | `app-sync`, `sync_settings_view`, `sync_conflict_{controller,model,view}` (WebDAV configuration, Conflict Center, Phase 0 `tombstone_retention_days`). |
 | `app-log/` (`required true`) | `single` (Core-only `placement bottom`), `global_write_domains logging` | `app-log`, `log_runtime`, `log_registrations`, `log_settings_view`, `log_viewer*` (`Logs` + `Bridge inspector` switcher), `log_bridge_inspector_view`, `log_diagnostics_drawer`, `log_filter_model`, `log_virtual_console`. |
 | `app-pdf/` (`required false`) | `multi` (`placement none`), optional `pdf_toolkit.wasm` | `app-pdf`, `pdf_model`, `pdf_assembler`, `pdf_source_loader`, `pdf_viewer_workspace`, `pdf_viewport`, `pdf_inspector_view`, `pdf_toolkit_panel`, `pdf_viewer_element`, plus standalone zero-dep Rust WASM crate `wasm/src/{lib,abi,json,inflate,pdf_*}.rs`. |
+| `app-screenshot/` (`required false`) | `ribbon_action` (`placement top`) + `settings`, `requires app-media` | Shell-wide Omasnap-style screenshot tool: `app-screenshot`, `screenshot_model`, `screenshot_overlay` (frozen scrim/cutout/crosshair/tile highlight/aspect lock), `screenshot_preview_card` (timed bottom-right Copy/Edit/Pin card), `screenshot_settings_view`. |
 | `app-table/` (`required false`) | Zero `ui_slot`, `rulesets/table.nom` (`app-table::{table,query}`) | `app-table`, `table_model`, `table_markdown`, `table_grip_menus`, `table_editor_view`, `table_block_element`, `query_table_{model,render,editor_view,element}`. |
 
 ## 5. Platform Overlays, Build Layout, Tests, and Tooling (`platforms/`, `tests/`, `scripts/`)

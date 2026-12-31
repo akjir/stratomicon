@@ -1003,6 +1003,46 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         "app-gallery config section must use device storage bucket"
     );
 
+    let app_screenshot = plugins
+        .iter()
+        .find(|entry| entry.id == "app-screenshot")
+        .expect("bundled optional core app-screenshot plugin must be discovered");
+    assert_eq!(app_screenshot.name, "Screenshot");
+    assert_eq!(app_screenshot.version, "0.1.0");
+    assert_eq!(app_screenshot.origin, PluginOrigin::Core);
+    assert!(
+        !app_screenshot.required,
+        "app-screenshot must be optional Core"
+    );
+    assert_eq!(app_screenshot.requires, vec!["app-media".to_owned()]);
+    assert_eq!(app_screenshot.missing_dependencies, Vec::<String>::new());
+    assert!(app_screenshot.active);
+    assert!(!app_screenshot.wasm_declared);
+    assert!(app_screenshot
+        .permissions
+        .contains(&PluginPermission::ClipboardWrite));
+    assert!(app_screenshot
+        .permissions
+        .contains(&PluginPermission::FileWrite));
+    assert!(app_screenshot.ui_slots.iter().any(|slot| {
+        slot.region == UiRegion::RibbonAction
+            && slot.id == "capture"
+            && slot.placement == Some(stratomicon_plugin::SlotPlacement::Top)
+    }));
+    assert!(app_screenshot
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::Settings && slot.id == "screenshot-settings"));
+    assert_eq!(
+        app_screenshot
+            .config_sections
+            .iter()
+            .find(|spec| spec.section == "config")
+            .map(|spec| spec.storage_bucket),
+        Some(stratomicon_plugin::SettingsSectionBucket::Device),
+        "app-screenshot config section must use device storage bucket"
+    );
+
     let app_pdf = plugins
         .iter()
         .find(|entry| entry.id == "app-pdf")
@@ -1205,8 +1245,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must still load optional core plugins");
     assert!(
-        loaded >= 5,
-        "expected optional core plugins (app-gallery, app-graph, app-media, app-pdf, app-table) to load"
+        loaded >= 6,
+        "expected optional core plugins (app-gallery, app-graph, app-media, app-pdf, app-screenshot, app-table) to load"
     );
 
     let plugins = registry.list_plugins();
@@ -1220,6 +1260,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     assert!(registry.is_known_core_plugin("app-log"));
     assert!(registry.is_known_core_plugin("app-media"));
     assert!(registry.is_known_core_plugin("app-pdf"));
+    assert!(registry.is_known_core_plugin("app-screenshot"));
     assert!(registry.is_known_core_plugin("app-sync"));
     assert!(registry.is_known_core_plugin("app-table"));
     assert!(
@@ -1231,6 +1272,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         "app-graph",
         "app-media",
         "app-pdf",
+        "app-screenshot",
         "app-table",
     ] {
         assert!(
@@ -1291,6 +1333,7 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
         "app-log",
         "app-media",
         "app-pdf",
+        "app-screenshot",
         "app-sync",
         "app-table",
     ] {
@@ -1313,17 +1356,18 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     ));
 
     // In contrast, @required excludes only required Core plugins while keeping optional Core
-    // app-* plugins (app-gallery, app-graph, app-media, app-pdf, app-table) active.
+    // app-* plugins (app-gallery, app-graph, app-media, app-pdf, app-screenshot, app-table) active.
     let mut optional_only_registry = PluginRegistry::new(PluginTrustPolicy::new());
     let optional_loaded = optional_only_registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must keep optional core app-* plugins active");
-    assert_eq!(optional_loaded, 5);
+    assert_eq!(optional_loaded, 6);
     for optional_id in [
         "app-gallery",
         "app-graph",
         "app-media",
         "app-pdf",
+        "app-screenshot",
         "app-table",
     ] {
         assert!(
@@ -3626,14 +3670,16 @@ fn disabling_app_media_automatically_deactivates_app_gallery_and_handles_chains_
 
     assert!(registry.is_plugin_active("app-media"));
     assert!(registry.is_plugin_active("app-gallery"));
+    assert!(registry.is_plugin_active("app-screenshot"));
 
-    // Disabling app-media automatically transitions app-gallery to DisabledByDependency.
+    // Disabling app-media automatically transitions app-gallery and app-screenshot to DisabledByDependency.
     let disabled_media = registry
         .set_plugin_enabled("app-media", false)
         .expect("optional app-media must disable cleanly");
     assert_eq!(disabled_media.status, PluginStatus::Disabled);
     assert!(!disabled_media.active);
     assert!(!registry.is_plugin_active("app-gallery"));
+    assert!(!registry.is_plugin_active("app-screenshot"));
     assert!(!registry.has_permission("app-gallery", PluginPermission::FileWrite));
     assert!(matches!(
         registry.read_plugin_asset("app-gallery", "ui/app-gallery.js", 65_536),
@@ -3662,12 +3708,13 @@ fn disabling_app_media_automatically_deactivates_app_gallery_and_handles_chains_
         vec!["app-media".to_owned()]
     );
 
-    // Re-enabling app-media automatically reactivates app-gallery.
+    // Re-enabling app-media automatically reactivates app-gallery and app-screenshot.
     let reenabled_media = registry
         .set_plugin_enabled("app-media", true)
         .expect("re-enable app-media");
     assert!(reenabled_media.active);
     assert!(registry.is_plugin_active("app-gallery"));
+    assert!(registry.is_plugin_active("app-screenshot"));
     let gallery_restored = registry
         .list_plugins()
         .into_iter()

@@ -31,6 +31,7 @@ const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &[
     "app-log",
     "app-media",
     "app-pdf",
+    "app-screenshot",
     "app-sync",
     "app-table",
 ];

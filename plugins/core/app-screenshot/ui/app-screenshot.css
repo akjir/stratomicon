@@ -1,0 +1,396 @@
+/* Optional Core app-screenshot plugin styles (STRAT-UI Tier 2 tokens only) */
+
+.app-screenshot-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1900;
+    cursor: crosshair;
+    user-select: none;
+    touch-action: none;
+    overflow: hidden;
+    outline: none;
+}
+
+.app-screenshot-frozen-bg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: fill;
+    pointer-events: none;
+    user-select: none;
+}
+
+.app-screenshot-scrim {
+    position: absolute;
+    background: color-mix(in srgb, var(--bg) 62%, transparent);
+    pointer-events: none;
+}
+
+.app-screenshot-guide {
+    position: absolute;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--text) 35%, transparent);
+}
+
+.app-screenshot-guide-horizontal {
+    left: 0;
+    right: 0;
+    height: 1px;
+}
+
+.app-screenshot-guide-vertical {
+    top: 0;
+    bottom: 0;
+    width: 1px;
+}
+
+.app-screenshot-cutout {
+    position: absolute;
+    pointer-events: none;
+    border: 1.5px solid var(--accent);
+    box-sizing: border-box;
+}
+
+.app-screenshot-cutout.is-window-target {
+    border-style: dashed;
+}
+
+.app-screenshot-corner {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    border-color: var(--accent);
+    border-style: solid;
+    border-width: 0;
+}
+
+.app-screenshot-corner.is-nw {
+    top: -2px;
+    left: -2px;
+    border-top-width: 3px;
+    border-left-width: 3px;
+}
+
+.app-screenshot-corner.is-ne {
+    top: -2px;
+    right: -2px;
+    border-top-width: 3px;
+    border-right-width: 3px;
+}
+
+.app-screenshot-corner.is-sw {
+    bottom: -2px;
+    left: -2px;
+    border-bottom-width: 3px;
+    border-left-width: 3px;
+}
+
+.app-screenshot-corner.is-se {
+    bottom: -2px;
+    right: -2px;
+    border-bottom-width: 3px;
+    border-right-width: 3px;
+}
+
+.app-screenshot-hud {
+    position: absolute;
+    z-index: 4;
+    pointer-events: none;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    box-shadow: var(--shadow-popover);
+}
+
+.app-screenshot-bar {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 5;
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+    cursor: default;
+}
+
+.app-screenshot-bar-btn {
+    padding: 4px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-alt);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.app-screenshot-bar-btn:hover,
+.app-screenshot-bar-btn:focus-visible {
+    background: var(--surface-hover);
+    border-color: var(--accent);
+    outline: none;
+}
+
+.app-screenshot-bar-btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.app-screenshot-help-card {
+    position: absolute;
+    top: 58px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 6;
+    min-width: 280px;
+    max-width: min(380px, calc(100vw - 32px));
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+    cursor: default;
+}
+
+.app-screenshot-help-title {
+    margin-bottom: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.app-screenshot-help-list {
+    margin: 0;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 5px 12px;
+    font-size: 12px;
+}
+
+.app-screenshot-help-list dd {
+    margin: 0;
+    color: var(--text-muted);
+}
+
+.app-screenshot-help-note {
+    margin: 10px 0 0;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+/* Floating bottom-right timed preview card */
+
+.app-screenshot-preview-host {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 1330;
+    pointer-events: none;
+}
+
+.app-screenshot-preview-card {
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 280px;
+    max-width: calc(100vw - 32px);
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+    contain: layout paint;
+}
+
+.app-screenshot-preview-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.app-screenshot-preview-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.app-screenshot-preview-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.app-screenshot-preview-size {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.app-screenshot-preview-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.app-screenshot-preview-icon-btn {
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.app-screenshot-preview-icon-btn:hover,
+.app-screenshot-preview-icon-btn:focus-visible {
+    color: var(--text);
+    border-color: var(--accent);
+    outline: none;
+}
+
+.app-screenshot-preview-icon-btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.app-screenshot-preview-thumb-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 132px;
+    padding: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--surface-alt);
+    overflow: hidden;
+    cursor: pointer;
+}
+
+.app-screenshot-preview-thumb-btn:disabled {
+    cursor: default;
+}
+
+.app-screenshot-preview-thumb {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+}
+
+.app-screenshot-preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.app-screenshot-preview-btn.is-copied {
+    border-color: var(--success);
+    color: var(--success);
+}
+
+.app-screenshot-preview-timer {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.app-screenshot-preview-progress-track {
+    width: 100%;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--border-subtle);
+    overflow: hidden;
+}
+
+.app-screenshot-preview-progress-fill {
+    height: 100%;
+    width: 100%;
+    background: var(--accent);
+}
+
+/* Settings -> Screenshot */
+
+.app-screenshot-settings-root {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.app-screenshot-settings-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.app-screenshot-settings-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.app-screenshot-settings-field-control {
+    min-width: 210px;
+}
+
+.app-screenshot-settings-preview {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+@media (max-width: 639px) {
+    .app-screenshot-preview-host {
+        right: 10px;
+        bottom: calc(54px + 12px + env(safe-area-inset-bottom, 0px));
+    }
+}
+
+@media (forced-colors: active) {
+    .app-screenshot-cutout,
+    .app-screenshot-bar,
+    .app-screenshot-hud,
+    .app-screenshot-help-card,
+    .app-screenshot-preview-card {
+        forced-color-adjust: auto;
+        border: 1px solid CanvasText;
+    }
+
+    .app-screenshot-cutout {
+        border: 2px solid Highlight;
+    }
+
+    .app-screenshot-bar-btn.is-active,
+    .app-screenshot-preview-icon-btn.is-active {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+    }
+}

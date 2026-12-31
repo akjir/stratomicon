@@ -1,0 +1,39 @@
+NOM 1.0.0
+
+plugin 7sCrShOt01 2026-12-31T00:00:00Z {
+    plugin_spec 0.5.0
+    id app-screenshot
+    name "Screenshot"
+    version 0.1.0
+    description "Optional core shell-wide screenshot capture tool with region and window selection, timed preview overlay, OS image clipboard copy, and direct handoff to Media viewer annotation."
+    origin core
+    requires app-media
+    permissions clipboard:write file:read file:write settings:read settings:write
+
+    ui ui-main 2026-12-31T00:00:00Z {
+        entry "ui/app-screenshot.js"
+        styles "ui/app-screenshot.css"
+    }
+
+    ui_slot slot-screenshot-capture 2026-12-31T00:00:00Z {
+        id capture
+        region ribbon_action
+        title "Capture screenshot"
+        icon camera
+        placement top
+        order 25
+    }
+
+    ui_slot slot-screenshot-settings 2026-12-31T00:00:00Z {
+        id screenshot-settings
+        region settings
+        title "Screenshot"
+        order 27
+    }
+
+    config_section cfg-config 2026-12-31T00:00:00Z {
+        section config
+        storage_bucket device
+        description "Default screenshot folder and filename pattern (synced with vault) and preview overlay duration and auto-copy behavior (this device)."
+    }
+}

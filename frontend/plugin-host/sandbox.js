@@ -628,6 +628,15 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
         () => requirePermission("file:write")
     );
 
+    const captureWindowScreenshot = rawTransport?.captureWindowScreenshot;
+    if (typeof captureWindowScreenshot === "function") {
+        scoped.captureWindowScreenshot = async () => {
+            requireOrigin();
+            guards.requireLiveActive();
+            return captureWindowScreenshot.call(rawTransport);
+        };
+    }
+
     const pickFiles = rawTransport?.pickFiles;
     if (rawTransport?.kind !== "http" && typeof pickFiles === "function") {
         scoped.pickFiles = async (options = {}) => {

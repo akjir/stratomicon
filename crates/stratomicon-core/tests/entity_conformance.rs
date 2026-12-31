@@ -274,6 +274,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
                 "app-graph",
                 "app-media",
                 "app-pdf",
+                "app-screenshot",
                 "app-table",
             ],
         )

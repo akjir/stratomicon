@@ -37,12 +37,13 @@ mod tests {
 
     use crate::webdav_server::{ExpectedAuth, InjectedFault, TestWebDavServer, XmlNamespaceMode};
 
-    const NON_DOC_CORE_PLUGINS: [&str; 7] = [
+    const NON_DOC_CORE_PLUGINS: [&str; 8] = [
         "app-gallery",
         "app-graph",
         "app-log",
         "app-media",
         "app-pdf",
+        "app-screenshot",
         "app-sync",
         "app-table",
     ];

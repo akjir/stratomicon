@@ -752,6 +752,7 @@
                     "plugins/core/app-log",
                     "plugins/core/app-media",
                     "plugins/core/app-pdf",
+                    "plugins/core/app-screenshot",
                     "plugins/core/app-sync",
                     "plugins/core/app-table"
                 ],
