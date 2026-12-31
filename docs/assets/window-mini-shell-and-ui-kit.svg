@@ -186,7 +186,7 @@
   <!-- Row 2 -->
   <rect x="676" y="376" width="234" height="36" rx="5" class="ns-tile" />
   <text x="688" y="392" class="mono-green">dom</text>
-  <text x="688" y="406" class="label-muted">16 safe DOM, lifecycle &amp; SVG helpers</text>
+  <text x="688" y="406" class="label-muted">17 safe DOM, lifecycle &amp; SVG helpers</text>
 
   <rect x="922" y="376" width="234" height="36" rx="5" class="ns-tile" />
   <text x="934" y="392" class="mono-green">overlays</text>

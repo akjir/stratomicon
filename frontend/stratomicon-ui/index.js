@@ -42,6 +42,7 @@ import {
     createKbdBadge,
     createSvgIcon,
     isEditableTarget,
+    preserveScrollPosition,
     readBoundingRect,
     replaceChildrenSafe,
 } from "./dom_helpers.js";
@@ -132,6 +133,7 @@ export function createStratomiconUiApi() {
             isEditableTarget,
             observeTileVisibility,
             patchNomBlockFields,
+            preserveScrollPosition,
             readBoundingRect,
             replaceChildrenSafe,
             splitVaultPath,

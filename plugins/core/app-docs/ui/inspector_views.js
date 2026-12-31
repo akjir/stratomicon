@@ -20,6 +20,7 @@ import {
     getEntityAliases,
     getEntityTags,
 } from "./nom_ast_helpers.js";
+import { preservePanelScrollPosition } from "./panel_dom.js";
 
 export const BLOCK_TYPE_LABELS = new Map([
     ["callout", "Callout"],
@@ -179,7 +180,9 @@ export function renderBacklinks(container, backlinks, onNavigateLink) {
         const empty = documentObject.createElement("p");
         empty.className = "muted-note";
         empty.textContent = "No incoming backlinks yet.";
-        container.replaceChildren(empty);
+        preservePanelScrollPosition(container, () => {
+            container.replaceChildren(empty);
+        });
         return;
     }
 
@@ -221,7 +224,9 @@ export function renderBacklinks(container, backlinks, onNavigateLink) {
         });
         fragment.appendChild(button);
     }
-    container.replaceChildren(fragment);
+    preservePanelScrollPosition(container, () => {
+        container.replaceChildren(fragment);
+    });
 }
 
 /**
@@ -257,7 +262,9 @@ export function renderBlockOutline(
             typeof options?.emptyMessage === "string" && options.emptyMessage.length > 0
                 ? options.emptyMessage
                 : "No building blocks yet.";
-        container.replaceChildren(empty);
+        preservePanelScrollPosition(container, () => {
+            container.replaceChildren(empty);
+        });
         return;
     }
 
@@ -296,7 +303,9 @@ export function renderBlockOutline(
         itemByBlockId,
         signature: nextSignature,
     });
-    container.replaceChildren(fragment);
+    preservePanelScrollPosition(container, () => {
+        container.replaceChildren(fragment);
+    });
 }
 
 /**
@@ -357,7 +366,9 @@ export function renderEntityList(
         const empty = documentObject.createElement("p");
         empty.className = "muted-note";
         empty.textContent = "No matching entities.";
-        container.replaceChildren(empty);
+        preservePanelScrollPosition(container, () => {
+            container.replaceChildren(empty);
+        });
         return;
     }
 
@@ -379,7 +390,9 @@ export function renderEntityList(
     if (footer !== null) {
         fragment.appendChild(footer);
     }
-    container.replaceChildren(fragment);
+    preservePanelScrollPosition(container, () => {
+        container.replaceChildren(fragment);
+    });
 }
 
 /**
@@ -394,7 +407,9 @@ export function renderOutgoingLinks(container, outgoingLinks, onNavigateLink) {
         const empty = documentObject.createElement("p");
         empty.className = "muted-note";
         empty.textContent = "No outgoing interlinks in this entity.";
-        container.replaceChildren(empty);
+        preservePanelScrollPosition(container, () => {
+            container.replaceChildren(empty);
+        });
         return;
     }
 
@@ -443,7 +458,9 @@ export function renderOutgoingLinks(container, outgoingLinks, onNavigateLink) {
         });
         fragment.appendChild(button);
     }
-    container.replaceChildren(fragment);
+    preservePanelScrollPosition(container, () => {
+        container.replaceChildren(fragment);
+    });
 }
 
 /**

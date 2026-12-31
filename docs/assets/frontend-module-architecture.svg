@@ -92,7 +92,7 @@
   <text x="40" y="170" class="mono-green">17 JS + 1 CSS (0 cross-deps)</text>
   <line x1="40" y1="179" x2="218" y2="179" stroke="#2c5345" />
   <text x="40" y="197" class="label-muted">• Frozen context.ui v1.0.0</text>
-  <text x="40" y="213" class="label-muted">• dom (16) / theme (30 tokens)</text>
+  <text x="40" y="213" class="label-muted">• dom (17) / theme (30 tokens)</text>
   <text x="40" y="229" class="label-muted">• components (25 builders)</text>
   <text x="40" y="245" class="label-muted">• overlays / selection_engine</text>
   <text x="40" y="261" class="label-muted">• pointer_drag / shortcuts</text>

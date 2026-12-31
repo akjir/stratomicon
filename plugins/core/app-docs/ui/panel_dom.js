@@ -7,6 +7,8 @@
 
 import { formatDirectiveLabel } from "./nom_ast_helpers.js";
 
+const MAX_PANEL_SCROLL_ANCESTOR_DEPTH = 64;
+
 /**
  * Builds the Left drawer `Files` explorer DOM inside `container`.
  * @param {Document} documentObject DOM document factory.
@@ -310,6 +312,60 @@ export function syncSearchDirectiveFilters(
 }
 
 /**
+ * Preserves scroll offsets across `target` and scrolled ancestor panel containers during DOM
+ * replacement, delegating to `options.uiDom.preserveScrollPosition` when provided or locking
+ * descendant `minHeight` and restoring scroll offsets in `finally`.
+ * @template T
+ * @param {ParentNode | Element | null | undefined} target Mutated list or panel container.
+ * @param {() => T} mutate Synchronous DOM replacement callback.
+ * @param {{ lockMinHeight?: boolean, scrollContainer?: Element | null, uiDom?: { preserveScrollPosition?: Function } | null } | null} [options] Optional scroll container and UI kit delegate.
+ * @returns {T | undefined}
+ */
+export function preservePanelScrollPosition(target, mutate, options = null) {
+    if (typeof mutate !== "function") {
+        return undefined;
+    }
+    if (typeof options?.uiDom?.preserveScrollPosition === "function") {
+        return options.uiDom.preserveScrollPosition(target, mutate, options);
+    }
+    if (!target || typeof target !== "object") {
+        return mutate();
+    }
+    const scrolledContainers = collectScrolledPanelContainers(
+        target,
+        options?.scrollContainer ?? null
+    );
+    if (scrolledContainers.length === 0) {
+        return mutate();
+    }
+
+    const lockMinHeight = options?.lockMinHeight !== false;
+    const targetElement = /** @type {HTMLElement} */ (target);
+    const hasScrolledAncestor = scrolledContainers.some(
+        (entry) => entry.element !== targetElement && entry.scrollTop > 0
+    );
+    let lockedMinHeight = false;
+    let previousMinHeight = "";
+    if (lockMinHeight && hasScrolledAncestor && targetElement.style) {
+        const currentHeight = measurePanelElementHeightPx(targetElement);
+        if (currentHeight > 0) {
+            previousMinHeight = targetElement.style.minHeight ?? "";
+            targetElement.style.minHeight = `${Math.ceil(currentHeight)}px`;
+            lockedMinHeight = true;
+        }
+    }
+
+    try {
+        return mutate();
+    } finally {
+        if (lockedMinHeight && targetElement.style) {
+            targetElement.style.minHeight = previousMinHeight;
+        }
+        restoreScrolledPanelContainers(scrolledContainers);
+    }
+}
+
+/**
  * Builds the collapsible New entity / template drawer for the explorer sidebar.
  * @param {Document} documentObject DOM document factory.
  * @param {(baseId: string) => string} elementId Scoped element ID builder.
@@ -480,4 +536,111 @@ function buildExplorerToolbar(documentObject, createIcon, elementId) {
         toggleCreateDrawerButton,
         toolbar,
     };
+}
+
+/**
+ * Collects unique scrolled ancestor panel elements up to `MAX_PANEL_SCROLL_ANCESTOR_DEPTH`.
+ * @param {ParentNode | Element} target Mutated panel container.
+ * @param {Element | null} explicitScrollContainer Optional explicit scroll container.
+ * @returns {Array<{ element: HTMLElement, scrollLeft: number, scrollTop: number }>}
+ */
+function collectScrolledPanelContainers(target, explicitScrollContainer) {
+    /** @type {Array<{ element: HTMLElement, scrollLeft: number, scrollTop: number }>} */
+    const snapshots = [];
+    /** @type {Set<object>} */
+    const recorded = new Set();
+
+    const recordIfScrolled = (candidate) => {
+        if (!candidate || typeof candidate !== "object" || recorded.has(candidate)) {
+            return;
+        }
+        recorded.add(candidate);
+        const element = /** @type {HTMLElement} */ (candidate);
+        const scrollTop =
+            typeof element.scrollTop === "number" &&
+            Number.isFinite(element.scrollTop) &&
+            element.scrollTop > 0
+                ? element.scrollTop
+                : 0;
+        const scrollLeft =
+            typeof element.scrollLeft === "number" &&
+            Number.isFinite(element.scrollLeft) &&
+            element.scrollLeft > 0
+                ? element.scrollLeft
+                : 0;
+        if (scrollTop > 0 || scrollLeft > 0) {
+            snapshots.push({ element, scrollLeft, scrollTop });
+        }
+    };
+
+    if (explicitScrollContainer !== null && explicitScrollContainer !== undefined) {
+        recordIfScrolled(explicitScrollContainer);
+    }
+
+    /** @type {Set<object>} */
+    const visited = new Set();
+    let current = /** @type {any} */ (target);
+    for (
+        let depth = 0;
+        depth < MAX_PANEL_SCROLL_ANCESTOR_DEPTH && current !== null && current !== undefined;
+        depth += 1
+    ) {
+        if (typeof current !== "object" || visited.has(current)) {
+            break;
+        }
+        visited.add(current);
+        if (current.nodeType === 1) {
+            recordIfScrolled(current);
+        }
+        current = current.parentElement ?? current.parentNode ?? null;
+    }
+    return snapshots;
+}
+
+/**
+ * Reads an element's positive rendered height in pixels for temporary `minHeight` locking.
+ * @param {HTMLElement} element Target element.
+ * @returns {number}
+ */
+function measurePanelElementHeightPx(element) {
+    if (typeof element.getBoundingClientRect === "function") {
+        const rect = element.getBoundingClientRect();
+        if (rect && typeof rect.height === "number" && Number.isFinite(rect.height) && rect.height > 0) {
+            return rect.height;
+        }
+    }
+    const offsetHeight = /** @type {{ offsetHeight?: unknown }} */ (element)?.offsetHeight;
+    return typeof offsetHeight === "number" && Number.isFinite(offsetHeight) && offsetHeight > 0
+        ? offsetHeight
+        : 0;
+}
+
+/**
+ * Restores saved positive scroll offsets across captured panel containers, batching reads before writes.
+ * @param {Array<{ element: HTMLElement, scrollLeft: number, scrollTop: number }>} snapshots Captured scroll states.
+ */
+function restoreScrolledPanelContainers(snapshots) {
+    /** @type {Array<{ element: HTMLElement, nextLeft: number | null, nextTop: number | null }>} */
+    const pendingWrites = [];
+    for (const entry of snapshots) {
+        const nextTop =
+            entry.scrollTop > 0 && entry.element.scrollTop !== entry.scrollTop
+                ? entry.scrollTop
+                : null;
+        const nextLeft =
+            entry.scrollLeft > 0 && entry.element.scrollLeft !== entry.scrollLeft
+                ? entry.scrollLeft
+                : null;
+        if (nextTop !== null || nextLeft !== null) {
+            pendingWrites.push({ element: entry.element, nextLeft, nextTop });
+        }
+    }
+    for (const write of pendingWrites) {
+        if (write.nextTop !== null) {
+            write.element.scrollTop = write.nextTop;
+        }
+        if (write.nextLeft !== null) {
+            write.element.scrollLeft = write.nextLeft;
+        }
+    }
 }

@@ -18,7 +18,7 @@
 | Bridge protocol | `plugin-bridge/1` |
 | WASM ABI version | `2` |
 | `windowShell` methods | `19` |
-| `context.ui` namespaces / symbols | `7` / `64` |
+| `context.ui` namespaces / symbols | `7` / `65` |
 | `plugin-bridge/1` RPC allowlist | `177` methods |
 | Host-to-sandbox events | `21` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
@@ -77,7 +77,7 @@ Top-level keys: `bridge`, `documentObject`, `files`, `globalObject`, `log`, `plu
 | Namespace | Exported Symbols |
 | :--- | :--- |
 | `context.ui.components` | `createBadge`, `createBanner`, `createButton`, `createCard`, `createChipList`, `createConfigForm`, `createEmptyState`, `createField`, `createFramedCard`, `createIconButton`, `createInput`, `createKeyValueList`, `createListRow`, `createProgressBar`, `createSearchInput`, `createSection`, `createSelect`, `createStatusPill`, `createSurface`, `createTabs`, `createTextarea`, `createToggle`, `createToolbar`, `createVirtualGrid`, `createVirtualList` |
-| `context.ui.dom` | `SVG_NAMESPACE`, `appendChildren`, `clampNumber`, `composeClasses`, `createDisposableScope`, `createElement`, `createKbdBadge`, `createSvgIcon`, `defineNomElement`, `formatByteSize`, `isEditableTarget`, `observeTileVisibility`, `patchNomBlockFields`, `readBoundingRect`, `replaceChildrenSafe`, `splitVaultPath` |
+| `context.ui.dom` | `SVG_NAMESPACE`, `appendChildren`, `clampNumber`, `composeClasses`, `createDisposableScope`, `createElement`, `createKbdBadge`, `createSvgIcon`, `defineNomElement`, `formatByteSize`, `isEditableTarget`, `observeTileVisibility`, `patchNomBlockFields`, `preserveScrollPosition`, `readBoundingRect`, `replaceChildrenSafe`, `splitVaultPath` |
 | `context.ui.overlays` | `createOverlayService` |
 | `context.ui.pointerDrag` | `createPointerDragController` |
 | `context.ui.selection` | `clearSelection`, `computeNormalizedRect`, `createSelectionState`, `getSelectedIds`, `moveCursor`, `reconcileSelection`, `selectAll`, `selectByMarqueeRect`, `selectRange`, `selectSingle`, `toggleItem` |

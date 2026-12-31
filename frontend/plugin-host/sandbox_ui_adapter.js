@@ -225,6 +225,11 @@ export function createSandboxUiAdapter(runtimeDeps) {
             ? fn(firstArg, secondArg, thirdArg)
             : fn(documentObject, firstArg, secondArg);
 
+    const wrapDocThreeArg = (fn) => (firstArg, secondArg, thirdArg, fourthArg) =>
+        isDocumentLike(firstArg)
+            ? fn(firstArg, secondArg, thirdArg, fourthArg)
+            : fn(documentObject, firstArg, secondArg, thirdArg);
+
     const el = (tagName, attrs = {}, children = []) => {
         const normalizedTagName = typeof tagName === "string" ? tagName.trim().toLowerCase() : "";
         if (normalizedTagName.length === 0 || BLOCKED_TAG_NAMES.has(normalizedTagName)) {
@@ -295,8 +300,9 @@ export function createSandboxUiAdapter(runtimeDeps) {
         isEditableTarget: baseDom.isEditableTarget,
         observeTileVisibility: baseDom.observeTileVisibility,
         patchNomBlockFields: baseDom.patchNomBlockFields,
+        preserveScrollPosition: baseDom.preserveScrollPosition,
         readBoundingRect: baseDom.readBoundingRect,
-        replaceChildrenSafe: wrapDocTwoArg(baseDom.replaceChildrenSafe),
+        replaceChildrenSafe: wrapDocThreeArg(baseDom.replaceChildrenSafe),
         splitVaultPath: baseDom.splitVaultPath,
         text: (value) => documentObject.createTextNode(String(value ?? "")),
     });

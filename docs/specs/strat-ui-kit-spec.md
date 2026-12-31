@@ -1,6 +1,6 @@
 # Stratomicon UI Kit Specification
 
-**Version:** 0.19.0
+**Version:** 0.20.0
 **Status:** Active (runtime namespace `context.ui` v`1.0.0`)
 **Normative Rule Prefix:** `STRAT-UIKIT-*`
 **Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0`)
@@ -12,7 +12,7 @@ This specification defines **Stratomicon UI Kit (`stratomicon-ui`)**, the zero-d
 | Dimension | Contract Summary |
 | :--- | :--- |
 | **Runtime & Source** | `context.ui` v`1.0.0` from single canonical `frontend/stratomicon-ui/` + `.skit-*` stylesheet (`z-index <= 1200`) |
-| **7 Frozen Namespaces** | `components` (25 builders), `dom` (16 helpers), `theme` (30 `UI_TOKENS` + `UI_Z_INDEX`), `overlays`, `selection`, `shortcuts`, `pointerDrag` |
+| **7 Frozen Namespaces** | `components` (25 builders), `dom` (17 helpers), `theme` (30 `UI_TOKENS` + `UI_Z_INDEX`), `overlays`, `selection`, `shortcuts`, `pointerDrag` |
 | **Security & Hygiene** | Zero HTML sinks, blocked executable tags, attribute filtering, SVG shape allowlist, `Number.isFinite` bounds, `AbortSignal`/`dispose()` |
 | **Normative Rules** | `STRAT-UIKIT-001`..`009` (`STRAT-UIKIT-010` retired), trace index `STRAT-UIKIT-TRACE-001` ([Appendix A](#appendix-a-normative-rule-id-index-strat-uikit-trace-001)) |
 | **Companion Docs** | [UI Design Language](strat-ui-design-spec.md), [UI Framework](strat-ui-framework-spec.md), [UI Kit Guide](../guides/ui-kit.md), [API Reference](../guides/shell-and-plugin-api-reference.md#5-built-in-ui-kit-contextui--stratomicon-ui-v100) |
@@ -80,7 +80,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 ### 3.1 Safe DOM and Geometry (`context.ui.dom`, `STRAT-UIKIT-005`)
 
-16 frozen exports:
+17 frozen exports:
 
 | Export | Contract |
 | :--- | :--- |
@@ -89,7 +89,8 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 | `createSvgIcon(doc, shapes, opts?)` | Allowlisted monochrome `<svg class="skit-icon ...">` (`size`: `"md" \| "sm" \| "xs"`, `className`, `viewBox`, `fill`, `strokeWidth`). |
 | `createKbdBadge(doc, keyLabel)` | Builds `<kbd class="skit-kbd">`. |
 | `appendChildren(doc, parent, children)` | Flattens iterables (`MAX_CHILD_DEPTH = 16`, cycle-safe), batches multi-node/text inserts via `DocumentFragment`. |
-| `replaceChildrenSafe(doc, parent, children)` | Atomically replaces children with safe nodes and text nodes. |
+| `preserveScrollPosition(target, mutate, opts?)` | Captures scrolled ancestors (depth `<= 64`, cycle-safe), temporarily locks descendant `minHeight` during `mutate()`, and restores inline `minHeight` plus scroll offsets in `finally`. |
+| `replaceChildrenSafe(doc, parent, children, opts?)` | Atomically replaces children with safe nodes and text nodes while preserving ancestor scroll offsets by default (`preserveScroll: false` opts out). |
 | `composeClasses(...inputs)` | Flattens, trims, and deduplicates CSS class tokens in insertion order. |
 | `isEditableTarget(target)` | `true` for `INPUT`, `SELECT`, `TEXTAREA`, `isContentEditable`, or text child of editable element. |
 | `readBoundingRect(el)` | Returns finite `{ bottom, height, left, right, top, width }` or `null`. |
@@ -186,7 +187,7 @@ Declarative `.nom` view renderers (`frontend/declarative/*.js`) consume these ex
 
 ## 4. Compatibility and Current Baseline
 
-- **Additive `1.0.0` Runtime:** `STRATOMICON_UI_VERSION` (`context.ui.version`) remains `"1.0.0"` with full backward compatibility across all 7 frozen namespaces, 25 `components` builders, 16 `dom` helpers, 30 `UI_TOKENS`, and `.skit-*` classes.
+- **Additive `1.0.0` Runtime:** `STRATOMICON_UI_VERSION` (`context.ui.version`) remains `"1.0.0"` with full backward compatibility across all 7 frozen namespaces, 25 `components` builders, 17 `dom` helpers, 30 `UI_TOKENS`, and `.skit-*` classes.
 - **Feature Detection:** Plugins targeting older hosts MAY feature-detect newer builders (`typeof context.ui.components.createVirtualGrid === "function"`) before calling them.
 - **Lifecycle Teardown:** Always pass `context.signal` / `windowContext.signal` or call `dispose()` on stateful builders (`createConfigForm`, `createSearchInput`, `createTabs`, `createVirtualGrid`, `createVirtualList`, overlays, drag controllers) so timers, watchers, rAF loops, and `ResizeObserver` handles release on unload.
 - **Automatic Motion & Polarity Sync:** Rely exclusively on `.skit-*` classes and Tier 2 tokens; `data-theme="light"` and `data-motion="reduce"` synchronize automatically across Host Views, Core plugins, and external sandboxed iframes.
@@ -199,7 +200,7 @@ Declarative `.nom` view renderers (`frontend/declarative/*.js`) consume these ex
 | `STRAT-UIKIT-002` | [1.3](#13-frozen-namespace-injection-and-module-isolation-strat-uikit-002) | Subtree isolation, deep immutability, universal `context.ui` injection (7 namespaces), version, and `types/frontend/stratomicon_ui.d.ts` parity. |
 | `STRAT-UIKIT-003` | [2.1](#21-safe-dom-construction-and-prototype-hardening-strat-uikit-003) | Forbidden sinks, blocked tags, attribute trimming/filtering, SVG shape allowlist, text-safe children, and finite bounds. |
 | `STRAT-UIKIT-004` | [2.2](#22-stylesheet-ownership-token-compliance-and-extensibility-strat-uikit-004) | `.skit-*` stylesheet load order, Tier 2 token exclusivity, `<= 1200` z-index ceiling, `STRAT-UI` metrics, `html[data-motion="reduce"]` parity, and non-destructive extension. |
-| `STRAT-UIKIT-005` | [3.1](#31-safe-dom-and-geometry-contextuidom-strat-uikit-005) | Safe DOM construction, class composition, SVG icons, keycaps, editable-target checks, and 16 `dom` helpers. |
+| `STRAT-UIKIT-005` | [3.1](#31-safe-dom-and-geometry-contextuidom-strat-uikit-005) | Safe DOM construction, class composition, SVG icons, keycaps, editable-target checks, and 17 `dom` helpers. |
 | `STRAT-UIKIT-006` | [3.2](#32-theme-tokens-stacking-tiers-and-style-scoping-contextuitheme-strat-uikit-006) | Frozen `UI_TOKENS` (30 tokens including `backdrop` and `scrim`) / `UI_Z_INDEX`, validated `createStyleScope`, active polarity, and batched computed token snapshots. |
 | `STRAT-UIKIT-007` | [3.3](#33-composable-ui-components-contextuicomponents-strat-uikit-007) | 25 composable safe-DOM builders including `AbortSignal` teardown, compact options (`size: "sm"`, `compact: true`), `createSearchInput`, `createKeyValueList`, `createChipList`, `createStatusPill`, `createFramedCard`, `createConfigForm`, `createTabs`, `createProgressBar`, `createVirtualGrid`, and `createVirtualList`. |
 | `STRAT-UIKIT-008` | [3.4](#34-overlays-contextuioverlays-strat-uikit-008) | Optional-shell overlay controller, `{ actionId, applyToAll }` choices, `"bottom"` popover default, width allowlist, and disposal. |

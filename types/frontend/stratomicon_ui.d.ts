@@ -48,6 +48,17 @@ interface UiBoundingRect {
     width: number;
 }
 
+/** Options accepted by `context.ui.dom.preserveScrollPosition`. */
+interface UiPreserveScrollOptions {
+    lockMinHeight?: boolean;
+    scrollContainer?: Element | null;
+}
+
+/** Options accepted by `context.ui.dom.replaceChildrenSafe`. */
+interface UiReplaceChildrenOptions extends UiPreserveScrollOptions {
+    preserveScroll?: boolean;
+}
+
 /** Leak-safe disposable resource scope returned by `context.ui.dom.createDisposableScope`. */
 interface UiDisposableScope {
     add: (disposer: (() => void) | null | undefined) => () => void;
@@ -970,11 +981,17 @@ interface StratomiconUiDomApi {
         options?: UiSvgIconOptions | null
     ) => Element;
     isEditableTarget: (target: unknown) => boolean;
+    preserveScrollPosition: <T>(
+        target: ParentNode | Element | null | undefined,
+        mutate: () => T,
+        options?: UiPreserveScrollOptions | null
+    ) => T | undefined;
     readBoundingRect: (element: Element | null | undefined) => UiBoundingRect | null;
     replaceChildrenSafe: (
         documentObject: Document,
         parent: ParentNode,
-        children: UiChildInput
+        children: UiChildInput,
+        options?: UiReplaceChildrenOptions | null
     ) => void;
     createDisposableScope: (parentSignal?: AbortSignal | null) => Readonly<UiDisposableScope>;
     defineNomElement: (

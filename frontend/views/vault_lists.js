@@ -6,6 +6,7 @@
  */
 
 import { createShellIcon } from "../shared/icons.js";
+import { preserveScrollPosition } from "../stratomicon-ui/dom_helpers.js";
 
 const TRAILING_SEPARATOR_PATTERN = /[\\/]+$/;
 
@@ -114,7 +115,9 @@ export function renderQuickSwitcherList(documentObject, popoverElement, state, h
     manageButton.appendChild(manageLabel);
     manageButton.addEventListener("click", handlers.onManage);
     fragment.appendChild(manageButton);
-    popoverElement.replaceChildren(fragment);
+    preserveScrollPosition(popoverElement, () => {
+        popoverElement.replaceChildren(fragment);
+    });
 }
 
 /**
@@ -132,7 +135,9 @@ export function renderVaultSidebarList(documentObject, listElement, state, handl
         const emptyNote = documentObject.createElement("p");
         emptyNote.className = "muted-note vault-list-empty";
         emptyNote.textContent = "No vaults in list yet.";
-        listElement.replaceChildren(emptyNote);
+        preserveScrollPosition(listElement, () => {
+            listElement.replaceChildren(emptyNote);
+        });
         return;
     }
     const fragment = documentObject.createDocumentFragment();
@@ -148,7 +153,9 @@ export function renderVaultSidebarList(documentObject, listElement, state, handl
             )
         );
     }
-    listElement.replaceChildren(fragment);
+    preserveScrollPosition(listElement, () => {
+        listElement.replaceChildren(fragment);
+    });
 }
 
 /**

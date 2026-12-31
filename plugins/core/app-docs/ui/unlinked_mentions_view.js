@@ -6,7 +6,7 @@
  * drawer `Unlinked mentions` section.
  */
 
-import { buildIconButton, buildTextButton } from "./panel_dom.js";
+import { buildIconButton, buildTextButton, preservePanelScrollPosition } from "./panel_dom.js";
 
 /**
  * @typedef {import("./wiki_aids_model.js").UnlinkedMentionOccurrence} UnlinkedMentionOccurrence
@@ -136,7 +136,9 @@ export function renderUnlinkedMentionsSection(documentObject, dom, viewState, ca
     if (!viewState.hasActiveDetail) {
         dom.countNode.textContent = "0";
         dom.statusNode.hidden = true;
-        dom.listNode.replaceChildren();
+        preservePanelScrollPosition(dom.listNode, () => {
+            dom.listNode.replaceChildren();
+        });
         return;
     }
 
@@ -146,7 +148,9 @@ export function renderUnlinkedMentionsSection(documentObject, dom, viewState, ca
     if (viewState.loading && allItems.length === 0) {
         dom.statusNode.hidden = false;
         dom.statusNode.textContent = "Scanning unlinked mentions...";
-        dom.listNode.replaceChildren();
+        preservePanelScrollPosition(dom.listNode, () => {
+            dom.listNode.replaceChildren();
+        });
         return;
     }
 
@@ -165,7 +169,9 @@ export function renderUnlinkedMentionsSection(documentObject, dom, viewState, ca
             viewState.filterText.trim().length > 0 && allItems.length > 0
                 ? "No matching unlinked mentions."
                 : "No unlinked mentions found.";
-        dom.listNode.replaceChildren(empty);
+        preservePanelScrollPosition(dom.listNode, () => {
+            dom.listNode.replaceChildren(empty);
+        });
         return;
     }
 
@@ -187,7 +193,9 @@ export function renderUnlinkedMentionsSection(documentObject, dom, viewState, ca
             buildMentionGroupCard(documentObject, sourceEntityId, groupItems, isLinking, callbacks)
         );
     }
-    dom.listNode.replaceChildren(fragment);
+    preservePanelScrollPosition(dom.listNode, () => {
+        dom.listNode.replaceChildren(fragment);
+    });
 }
 
 /**

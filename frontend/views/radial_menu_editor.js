@@ -31,6 +31,7 @@ import {
     createInput,
     createSelect,
 } from "../stratomicon-ui/components.js";
+import { preserveScrollPosition } from "../stratomicon-ui/dom_helpers.js";
 
 const PREVIEW_CENTER_PX = 160;
 const PREVIEW_DEADZONE_PX = 34;
@@ -670,9 +671,11 @@ export function createRadialMenuEditorController(options) {
             }
         );
 
-        workspace.replaceChildren(stageCol, inspectorCol);
-        syncStatusLine();
-        restoreFocusedEditorControl(container, capturedFocus);
+        preserveScrollPosition(workspace, () => {
+            workspace.replaceChildren(stageCol, inspectorCol);
+            syncStatusLine();
+            restoreFocusedEditorControl(container, capturedFocus);
+        });
     };
 
     render({ syncToolbarControls: true });
@@ -1296,7 +1299,7 @@ function restoreFocusedEditorControl(container, capturedFocus) {
     if (!target || typeof target.focus !== "function") {
         return;
     }
-    target.focus();
+    target.focus({ preventScroll: true });
     if (
         capturedFocus.selectionStart !== null &&
         capturedFocus.selectionEnd !== null &&

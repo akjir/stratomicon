@@ -14,6 +14,7 @@ import {
     createSearchInput,
     createSelect,
 } from "../stratomicon-ui/components.js";
+import { preserveScrollPosition } from "../stratomicon-ui/dom_helpers.js";
 import {
     createImageTagStorageSettingsSection,
     normalizeImageTagStorageMode,
@@ -644,37 +645,54 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     const existing = MOUNT_STATE_BY_CONTAINER.get(container) ?? null;
 
     if (existing !== null && existing.fileSection.parentNode === container) {
-        existing.currentEntries = sortedEntries;
-        existing.currentLinkEntries = sortedLinkEntries;
-        existing.currentOptions = options;
-        if (documentObject.activeElement === existing.searchInput) {
-            existing.currentQuery = String(existing.searchInput.value ?? "");
-        } else {
-            existing.currentQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
-            existing.searchControl.setValue(existing.currentQuery);
-        }
-        syncLinkHandlingSection(
-            existing.linkSection,
-            existing.linkRowList,
-            existing.currentLinkEntries
-        );
-        existing.exclusionsSection.element.hidden = !showExclusionsSection;
-        if (showExclusionsSection) {
-            existing.exclusionsSection.sync(exclusionSnapshot);
-        }
-        existing.imageTagStorageSection.element.hidden = !showImageTagStorageSection;
-        if (showImageTagStorageSection) {
-            existing.imageTagStorageSection.sync(imageTagStorageSnapshot);
-        }
-        existing.vaultWatcherSection.element.hidden = !showVaultWatcherSection;
-        if (showVaultWatcherSection) {
-            existing.vaultWatcherSection.sync(vaultWatcherSnapshot);
-        }
-        existing.thumbnailsSection.element.hidden = !showThumbnailsSection;
-        if (showThumbnailsSection) {
-            existing.thumbnailsSection.sync(thumbnailSnapshot);
-        }
-        renderFileHandlingRows(existing.rowList, existing.currentEntries, existing.currentQuery);
+        preserveScrollPosition(container, () => {
+            const capturedFocus = captureFocusedFileHandlingControl(
+                existing.linkRowList,
+                existing.rowList,
+                documentObject
+            );
+            existing.currentEntries = sortedEntries;
+            existing.currentLinkEntries = sortedLinkEntries;
+            existing.currentOptions = options;
+            if (documentObject.activeElement === existing.searchInput) {
+                existing.currentQuery = String(existing.searchInput.value ?? "");
+            } else {
+                existing.currentQuery =
+                    typeof options.searchQuery === "string" ? options.searchQuery : "";
+                existing.searchControl.setValue(existing.currentQuery);
+            }
+            syncLinkHandlingSection(
+                existing.linkSection,
+                existing.linkRowList,
+                existing.currentLinkEntries
+            );
+            existing.exclusionsSection.element.hidden = !showExclusionsSection;
+            if (showExclusionsSection) {
+                existing.exclusionsSection.sync(exclusionSnapshot);
+            }
+            existing.imageTagStorageSection.element.hidden = !showImageTagStorageSection;
+            if (showImageTagStorageSection) {
+                existing.imageTagStorageSection.sync(imageTagStorageSnapshot);
+            }
+            existing.vaultWatcherSection.element.hidden = !showVaultWatcherSection;
+            if (showVaultWatcherSection) {
+                existing.vaultWatcherSection.sync(vaultWatcherSnapshot);
+            }
+            existing.thumbnailsSection.element.hidden = !showThumbnailsSection;
+            if (showThumbnailsSection) {
+                existing.thumbnailsSection.sync(thumbnailSnapshot);
+            }
+            renderFileHandlingRows(
+                existing.rowList,
+                existing.currentEntries,
+                existing.currentQuery
+            );
+            restoreFocusedFileHandlingControl(
+                existing.linkRowList,
+                existing.rowList,
+                capturedFocus
+            );
+        });
         return;
     }
 
@@ -788,7 +806,9 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
             if (typeof onSearchChange === "function") {
                 onSearchChange(mountState.currentQuery);
             }
-            renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
+            preserveScrollPosition(container, () => {
+                renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
+            });
         },
         placeholder: "Search file extensions...",
         size: "sm",
@@ -876,7 +896,9 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         thumbnailsSection.sync(thumbnailSnapshot);
     }
     renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
-    container.replaceChildren(fragment);
+    preserveScrollPosition(container, () => {
+        container.replaceChildren(fragment);
+    });
     MOUNT_STATE_BY_CONTAINER.set(container, mountState);
 }
 
@@ -961,6 +983,36 @@ function buildLinkHandlingRow(documentObject, entry) {
 
     row.appendChild(selectElement);
     return row;
+}
+
+/**
+ * Captures identity metadata for a focused handler `<select>` inside File or Link handling rows.
+ * @param {HTMLElement} linkRowList Link handler rows container.
+ * @param {HTMLElement} rowList Extension handler rows container.
+ * @param {Document} documentObject Owning document.
+ * @returns {{ action: string, keyAttr: "data-extension" | "data-target", keyValue: string } | null}
+ */
+function captureFocusedFileHandlingControl(linkRowList, rowList, documentObject) {
+    const activeElement = /** @type {HTMLElement | null} */ (documentObject?.activeElement ?? null);
+    if (!activeElement) {
+        return null;
+    }
+    const inFileRows = typeof rowList.contains === "function" && rowList.contains(activeElement);
+    const inLinkRows =
+        !inFileRows && typeof linkRowList.contains === "function" && linkRowList.contains(activeElement);
+    if (!inFileRows && !inLinkRows) {
+        return null;
+    }
+    const action = activeElement.getAttribute?.("data-action") ?? "";
+    if (action === "select-file-handler") {
+        const extension = activeElement.getAttribute?.("data-extension") ?? "";
+        return extension.length > 0 ? { action, keyAttr: "data-extension", keyValue: extension } : null;
+    }
+    if (action === "select-link-handler") {
+        const target = activeElement.getAttribute?.("data-target") ?? "";
+        return target.length > 0 ? { action, keyAttr: "data-target", keyValue: target } : null;
+    }
+    return null;
 }
 
 /**
@@ -1092,6 +1144,37 @@ function resolveEffectiveOptionValue(entry, fallbackHandler) {
         }
     }
     return fallbackHandler;
+}
+
+/**
+ * Restores focus to a replaced File or Link handler `<select>` using `{ preventScroll: true }`.
+ * @param {HTMLElement} linkRowList Link handler rows container.
+ * @param {HTMLElement} rowList Extension handler rows container.
+ * @param {{ action: string, keyAttr: "data-extension" | "data-target", keyValue: string } | null} capturedFocus Captured select descriptor.
+ */
+function restoreFocusedFileHandlingControl(linkRowList, rowList, capturedFocus) {
+    if (capturedFocus === null) {
+        return;
+    }
+    const host = capturedFocus.keyAttr === "data-target" ? linkRowList : rowList;
+    const selector =
+        capturedFocus.keyAttr === "data-target"
+            ? LINK_HANDLER_SELECT_SELECTOR
+            : HANDLER_SELECT_SELECTOR;
+    if (typeof host.querySelectorAll !== "function") {
+        return;
+    }
+    for (const candidate of host.querySelectorAll(selector)) {
+        const element = /** @type {HTMLElement & { disabled?: boolean }} */ (candidate);
+        if (
+            !element.disabled &&
+            element.getAttribute(capturedFocus.keyAttr) === capturedFocus.keyValue &&
+            typeof element.focus === "function"
+        ) {
+            element.focus({ preventScroll: true });
+            return;
+        }
+    }
 }
 
 /**

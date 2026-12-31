@@ -505,6 +505,7 @@
         "isEditableTarget",
         "observeTileVisibility",
         "patchNomBlockFields",
+        "preserveScrollPosition",
         "readBoundingRect",
         "replaceChildrenSafe",
         "splitVaultPath"

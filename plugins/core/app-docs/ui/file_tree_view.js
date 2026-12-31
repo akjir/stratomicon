@@ -7,6 +7,7 @@
 
 import { resolveEntityDirectiveBadge } from "./block_ui_helpers.js";
 import { classifyVaultMediaPath } from "./hover_preview_model.js";
+import { preservePanelScrollPosition } from "./panel_dom.js";
 
 /**
  * @typedef {import("./workspace_model.js").VaultTreeFolder} VaultTreeFolder
@@ -58,7 +59,9 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
         const empty = documentObject.createElement("p");
         empty.className = "muted-note tree-empty-note";
         empty.textContent = "No files in this vault yet.";
-        container.replaceChildren(empty);
+        preservePanelScrollPosition(container, () => {
+            container.replaceChildren(empty);
+        });
         return;
     }
 
@@ -86,7 +89,9 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
     cache.truncatedFolderPaths.clear();
     const fragment = documentObject.createDocumentFragment();
     appendTreeChildren(documentObject, fragment, tree, viewState, callbacks, cache, "");
-    container.replaceChildren(fragment);
+    preservePanelScrollPosition(container, () => {
+        container.replaceChildren(fragment);
+    });
 
     cache.treeRef = tree;
     cache.collapsedKey = collapsedKey;

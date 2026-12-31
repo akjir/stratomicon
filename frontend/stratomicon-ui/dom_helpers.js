@@ -47,6 +47,7 @@ const ICON_SIZE_CLASSES = Object.freeze({
     xs: "skit-icon-xs",
 });
 const MAX_CHILD_DEPTH = 16;
+const MAX_SCROLL_ANCESTOR_DEPTH = 64;
 const MAX_SVG_ATTR_LENGTH = 128;
 const SAFE_SVG_FILL_PATTERN =
     /^(?:none|currentcolor|transparent|#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]{2,32}|var\(--[a-z0-9_-]{1,64}\)|(?:rgb|rgba|hsl|hsla)\([0-9a-z.,%/\s+-]{1,64}\))$/i;
@@ -303,6 +304,58 @@ export function isEditableTarget(target) {
 }
 
 /**
+ * Preserves scroll offsets across `target` and its scrolled ancestors while `mutate` updates DOM
+ * children, locking descendant `minHeight` during replacement to prevent height-collapse clamping
+ * and restoring previous inline styles and scroll offsets in `finally`.
+ * @template T
+ * @param {ParentNode | Element | null | undefined} target Target container being mutated.
+ * @param {() => T} mutate Synchronous DOM mutation callback.
+ * @param {UiPreserveScrollOptions | null} [options] Optional explicit scroll container and minHeight lock toggle.
+ * @returns {T | undefined}
+ */
+export function preserveScrollPosition(target, mutate, options = {}) {
+    if (typeof mutate !== "function") {
+        return undefined;
+    }
+    if (!target || typeof target !== "object") {
+        return mutate();
+    }
+    const safeOptions = options ?? {};
+    const scrolledContainers = collectScrolledContainers(
+        target,
+        safeOptions.scrollContainer ?? null
+    );
+    if (scrolledContainers.length === 0) {
+        return mutate();
+    }
+
+    const lockMinHeight = safeOptions.lockMinHeight !== false;
+    const targetElement = /** @type {HTMLElement} */ (target);
+    const hasScrolledAncestor = scrolledContainers.some(
+        (entry) => entry.element !== targetElement && entry.scrollTop > 0
+    );
+    let lockedMinHeight = false;
+    let previousMinHeight = "";
+    if (lockMinHeight && hasScrolledAncestor && targetElement.style) {
+        const currentHeight = measureElementHeightPx(targetElement);
+        if (currentHeight > 0) {
+            previousMinHeight = targetElement.style.minHeight ?? "";
+            targetElement.style.minHeight = `${Math.ceil(currentHeight)}px`;
+            lockedMinHeight = true;
+        }
+    }
+
+    try {
+        return mutate();
+    } finally {
+        if (lockedMinHeight && targetElement.style) {
+            targetElement.style.minHeight = previousMinHeight;
+        }
+        restoreScrolledContainers(scrolledContainers);
+    }
+}
+
+/**
  * Reads an element's viewport bounding rectangle safely, returning `null` if unavailable.
  * @param {Element | null | undefined} element Target DOM element.
  * @returns {UiBoundingRect | null}
@@ -332,14 +385,26 @@ export function readBoundingRect(element) {
 }
 
 /**
- * Replaces all children of `parent` safely without parsing strings as HTML.
+ * Replaces all children of `parent` safely without parsing strings as HTML, preserving ancestor
+ * scroll positions by default (`options.preserveScroll !== false`).
  * @param {Document} documentObject DOM document factory.
  * @param {ParentNode} parent Target container element.
  * @param {UiChildInput} children Replacement children.
+ * @param {UiReplaceChildrenOptions | null} [options] Optional scroll-preservation controls.
  */
-export function replaceChildrenSafe(documentObject, parent, children) {
+export function replaceChildrenSafe(documentObject, parent, children, options = null) {
     const nodes = collectSafeChildNodes(documentObject, children);
-    parent.replaceChildren(...nodes);
+    if (options?.preserveScroll === false) {
+        parent.replaceChildren(...nodes);
+        return;
+    }
+    preserveScrollPosition(
+        parent,
+        () => {
+            parent.replaceChildren(...nodes);
+        },
+        options
+    );
 }
 
 /**
@@ -502,6 +567,59 @@ function collectSafeChildNodes(documentObject, input) {
 }
 
 /**
+ * Collects unique scrolled ancestor (and optional explicit) elements with positive finite scroll offsets.
+ * @param {ParentNode | Element} target Starting DOM container.
+ * @param {Element | null} explicitScrollContainer Optional caller-supplied scroll container.
+ * @returns {Array<{ element: HTMLElement, scrollLeft: number, scrollTop: number }>}
+ */
+function collectScrolledContainers(target, explicitScrollContainer) {
+    /** @type {Array<{ element: HTMLElement, scrollLeft: number, scrollTop: number }>} */
+    const snapshots = [];
+    /** @type {Set<object>} */
+    const recorded = new Set();
+
+    const recordIfScrolled = (candidate) => {
+        if (!candidate || typeof candidate !== "object" || recorded.has(candidate)) {
+            return;
+        }
+        recorded.add(candidate);
+        const element = /** @type {HTMLElement} */ (candidate);
+        const rawTop = element.scrollTop;
+        const rawLeft = element.scrollLeft;
+        const scrollTop =
+            typeof rawTop === "number" && Number.isFinite(rawTop) && rawTop > 0 ? rawTop : 0;
+        const scrollLeft =
+            typeof rawLeft === "number" && Number.isFinite(rawLeft) && rawLeft > 0 ? rawLeft : 0;
+        if (scrollTop > 0 || scrollLeft > 0) {
+            snapshots.push({ element, scrollLeft, scrollTop });
+        }
+    };
+
+    if (explicitScrollContainer !== null && explicitScrollContainer !== undefined) {
+        recordIfScrolled(explicitScrollContainer);
+    }
+
+    /** @type {Set<object>} */
+    const visited = new Set();
+    let current = /** @type {any} */ (target);
+    for (
+        let depth = 0;
+        depth < MAX_SCROLL_ANCESTOR_DEPTH && current !== null && current !== undefined;
+        depth += 1
+    ) {
+        if (typeof current !== "object" || visited.has(current)) {
+            break;
+        }
+        visited.add(current);
+        if (current.nodeType === 1) {
+            recordIfScrolled(current);
+        }
+        current = current.parentElement ?? current.parentNode ?? null;
+    }
+    return snapshots;
+}
+
+/**
  * Returns true when a trimmed attribute name is syntactically invalid or blocked for security
  * or prototype safety.
  * @param {string} trimmedName Trimmed attribute name.
@@ -575,4 +693,51 @@ function isValidSvgViewBox(rawViewBox) {
         !CONTROL_CHAR_PATTERN.test(trimmed) &&
         SVG_VIEWBOX_PATTERN.test(trimmed)
     );
+}
+
+/**
+ * Reads an element's positive rendered height in pixels without forcing style computations.
+ * @param {Element} element Target element.
+ * @returns {number}
+ */
+function measureElementHeightPx(element) {
+    const rect = readBoundingRect(element);
+    if (rect !== null && rect.height > 0) {
+        return rect.height;
+    }
+    const offsetHeight = /** @type {{ offsetHeight?: unknown }} */ (element)?.offsetHeight;
+    return typeof offsetHeight === "number" && Number.isFinite(offsetHeight) && offsetHeight > 0
+        ? offsetHeight
+        : 0;
+}
+
+/**
+ * Restores saved positive scroll offsets when DOM replacement shifted or clamped scroll state,
+ * batching all scroll-offset reads before applying writes across nested scroll containers.
+ * @param {Array<{ element: HTMLElement, scrollLeft: number, scrollTop: number }>} snapshots Captured scroll states.
+ */
+function restoreScrolledContainers(snapshots) {
+    /** @type {Array<{ element: HTMLElement, nextLeft: number | null, nextTop: number | null }>} */
+    const pendingWrites = [];
+    for (const entry of snapshots) {
+        const nextTop =
+            entry.scrollTop > 0 && entry.element.scrollTop !== entry.scrollTop
+                ? entry.scrollTop
+                : null;
+        const nextLeft =
+            entry.scrollLeft > 0 && entry.element.scrollLeft !== entry.scrollLeft
+                ? entry.scrollLeft
+                : null;
+        if (nextTop !== null || nextLeft !== null) {
+            pendingWrites.push({ element: entry.element, nextLeft, nextTop });
+        }
+    }
+    for (const write of pendingWrites) {
+        if (write.nextTop !== null) {
+            write.element.scrollTop = write.nextTop;
+        }
+        if (write.nextLeft !== null) {
+            write.element.scrollLeft = write.nextLeft;
+        }
+    }
 }

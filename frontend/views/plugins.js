@@ -14,6 +14,7 @@ import {
     createEmptyState,
     createSearchInput,
 } from "../stratomicon-ui/components.js";
+import { preserveScrollPosition } from "../stratomicon-ui/dom_helpers.js";
 import {
     CODE_AUDITABILITY_LABELS,
     EXECUTION_MODEL_LABELS,
@@ -153,6 +154,7 @@ export function renderPluginsOverview(container, plugins, options) {
         onToggleAllowExternal: options.onToggleAllowExternal ?? null,
         onToggleGlobalWasm: options.onToggleGlobalWasm,
     };
+    const nextPolicySignature = buildPolicySignature(policyState);
 
     const existing = MOUNT_STATE_BY_CONTAINER.get(container) ?? null;
     if (
@@ -161,32 +163,52 @@ export function renderPluginsOverview(container, plugins, options) {
         existing.loadErrorsPanel.parentNode === container &&
         existing.panel.parentNode === container
     ) {
-        existing.currentPlugins = sortedPlugins;
-        existing.currentRowOptions = rowOptions;
-        existing.onReloadPlugins =
-            typeof options.onReloadPlugins === "function" ? options.onReloadPlugins : null;
-        existing.onSearchChange = options.onSearchChange ?? null;
-        if (existing.reloadButton) {
-            existing.reloadButton.disabled = existing.onReloadPlugins === null;
-        }
-        renderPolicyRows(documentObject, existing.policyList, policyState);
-        renderExternalPluginErrorsPanel(
-            documentObject,
-            existing.loadErrorsPanel,
-            externalPluginErrors
-        );
-        if (documentObject.activeElement === existing.searchInput) {
-            existing.currentQuery = String(existing.searchInput.value ?? "");
-        } else {
-            existing.currentQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
-            existing.searchControl.setValue(existing.currentQuery);
-        }
-        renderPluginRows(
-            existing.rowList,
-            existing.currentPlugins,
-            existing.currentQuery,
-            existing.currentRowOptions
-        );
+        preserveScrollPosition(container, () => {
+            const capturedFocus = captureFocusedPluginControl(
+                container,
+                documentObject,
+                existing
+            );
+            existing.currentPlugins = sortedPlugins;
+            existing.currentRowOptions = rowOptions;
+            existing.onReloadPlugins =
+                typeof options.onReloadPlugins === "function" ? options.onReloadPlugins : null;
+            existing.onSearchChange = options.onSearchChange ?? null;
+            existing.policyState = policyState;
+            if (existing.reloadButton) {
+                existing.reloadButton.disabled = existing.onReloadPlugins === null;
+            }
+            if (existing.policySignature !== nextPolicySignature) {
+                existing.policySignature = nextPolicySignature;
+                renderPolicyRows(documentObject, existing.policyList, existing);
+            }
+            if (
+                externalPluginErrors.length > 0 ||
+                existing.loadErrorsCount > 0 ||
+                !existing.loadErrorsPanel.hidden
+            ) {
+                existing.loadErrorsCount = externalPluginErrors.length;
+                renderExternalPluginErrorsPanel(
+                    documentObject,
+                    existing.loadErrorsPanel,
+                    externalPluginErrors
+                );
+            }
+            if (documentObject.activeElement === existing.searchInput) {
+                existing.currentQuery = String(existing.searchInput.value ?? "");
+            } else {
+                existing.currentQuery =
+                    typeof options.searchQuery === "string" ? options.searchQuery : "";
+                existing.searchControl.setValue(existing.currentQuery);
+            }
+            renderPluginRows(
+                existing.rowList,
+                existing.currentPlugins,
+                existing.currentQuery,
+                existing.currentRowOptions
+            );
+            restoreFocusedPluginControl(container, capturedFocus);
+        });
         return;
     }
 
@@ -197,8 +219,6 @@ export function renderPluginsOverview(container, plugins, options) {
         className: "plugins-policy-list",
         padding: "none",
     });
-    renderPolicyRows(documentObject, policyList, policyState);
-    fragment.appendChild(policyList);
 
     const loadErrorsPanel = createBanner(documentObject, {
         attrs: { "data-role": "external-plugin-load-errors" },
@@ -206,7 +226,6 @@ export function renderPluginsOverview(container, plugins, options) {
         tone: "danger",
     });
     renderExternalPluginErrorsPanel(documentObject, loadErrorsPanel, externalPluginErrors);
-    fragment.appendChild(loadErrorsPanel);
 
     const searchRow = documentObject.createElement("div");
     searchRow.className = "settings-search-row plugins-search-row";
@@ -222,12 +241,14 @@ export function renderPluginsOverview(container, plugins, options) {
             if (typeof mountState.onSearchChange === "function") {
                 mountState.onSearchChange(mountState.currentQuery);
             }
-            renderPluginRows(
-                rowList,
-                mountState.currentPlugins,
-                mountState.currentQuery,
-                mountState.currentRowOptions
-            );
+            preserveScrollPosition(container, () => {
+                renderPluginRows(
+                    rowList,
+                    mountState.currentPlugins,
+                    mountState.currentQuery,
+                    mountState.currentRowOptions
+                );
+            });
         },
         placeholder: "Search plugins...",
         size: "sm",
@@ -258,17 +279,24 @@ export function renderPluginsOverview(container, plugins, options) {
         currentPlugins: sortedPlugins,
         currentQuery: initialQuery,
         currentRowOptions: rowOptions,
+        loadErrorsCount: externalPluginErrors.length,
         loadErrorsPanel,
         onReloadPlugins:
             typeof options.onReloadPlugins === "function" ? options.onReloadPlugins : null,
         onSearchChange: options.onSearchChange ?? null,
         panel,
         policyList,
+        policySignature: nextPolicySignature,
+        policyState,
         reloadButton,
         rowList,
         searchControl,
         searchInput,
     };
+
+    renderPolicyRows(documentObject, policyList, mountState);
+    fragment.appendChild(policyList);
+    fragment.appendChild(loadErrorsPanel);
 
     reloadButton.addEventListener("click", () => {
         if (!reloadButton.disabled && typeof mountState.onReloadPlugins === "function") {
@@ -278,7 +306,9 @@ export function renderPluginsOverview(container, plugins, options) {
 
     renderPluginRows(rowList, mountState.currentPlugins, mountState.currentQuery, rowOptions);
     fragment.appendChild(panel);
-    container.replaceChildren(fragment);
+    preserveScrollPosition(container, () => {
+        container.replaceChildren(fragment);
+    });
     MOUNT_STATE_BY_CONTAINER.set(container, mountState);
 }
 
@@ -310,6 +340,15 @@ function appendRuntimeErrorBanner(documentObject, card, errorMessage) {
     } else {
         card.appendChild(banner);
     }
+}
+
+/**
+ * Builds a deterministic signature for policy rows so unchanged policy DOM stays mounted.
+ * @param {{ allowExternalPlugins: boolean, externalPluginsPath: string | null, globalWasmEnabled: boolean }} policyState Current policy state.
+ * @returns {string}
+ */
+function buildPolicySignature(policyState) {
+    return `${policyState.allowExternalPlugins ? "1" : "0"}|${policyState.globalWasmEnabled ? "1" : "0"}|${policyState.externalPluginsPath ?? ""}`;
 }
 
 /**
@@ -392,6 +431,35 @@ function buildPolicyToggleRow(documentObject, rowSpec) {
         })
     );
     return row;
+}
+
+/**
+ * Captures an identity descriptor for the currently focused replaceable control inside `container`
+ * so keyboard focus can be restored without scrolling after row or policy list replacement.
+ * @param {HTMLElement} container Plugins overview container.
+ * @param {Document} documentObject Owning document.
+ * @param {{ reloadButton: HTMLElement | null, searchControl: { clearButton?: HTMLElement | null }, searchInput: HTMLElement | null }} mountState Mounted persistent controls.
+ * @returns {{ action: string, permission: string | null, pluginId: string | null } | null}
+ */
+function captureFocusedPluginControl(container, documentObject, mountState) {
+    const activeElement = /** @type {HTMLElement | null} */ (documentObject?.activeElement ?? null);
+    if (!activeElement || typeof container.contains !== "function" || !container.contains(activeElement)) {
+        return null;
+    }
+    if (
+        activeElement === mountState.searchInput ||
+        activeElement === mountState.searchControl?.clearButton ||
+        activeElement === mountState.reloadButton
+    ) {
+        return null;
+    }
+    const action = activeElement.getAttribute?.("data-action") ?? "";
+    if (action.length === 0) {
+        return null;
+    }
+    const pluginId = resolveControlPluginId(activeElement);
+    const permission = activeElement.getAttribute?.("data-permission") ?? null;
+    return { action, permission, pluginId };
 }
 
 /**
@@ -542,12 +610,14 @@ function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
 }
 
 /**
- * Renders the top global external-plugin and WASM policy rows inside `policyList`.
+ * Renders the top global external-plugin and WASM policy rows inside `policyList`, reading live
+ * toggle callbacks from `mountState.policyState` so surviving rows never invoke stale closures.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} policyList Target policy list element.
- * @param {{ allowExternalPlugins: boolean, externalPluginsPath: string | null, globalWasmEnabled: boolean, onToggleAllowExternal: ((allowed: boolean) => void) | null, onToggleGlobalWasm: (enabled: boolean) => void }} policyState Policy values and callbacks.
+ * @param {{ policyState: { allowExternalPlugins: boolean, externalPluginsPath: string | null, globalWasmEnabled: boolean, onToggleAllowExternal: ((allowed: boolean) => void) | null, onToggleGlobalWasm: (enabled: boolean) => void } }} mountState Live mount state.
  */
-function renderPolicyRows(documentObject, policyList, policyState) {
+function renderPolicyRows(documentObject, policyList, mountState) {
+    const policyState = mountState.policyState;
     const fragment = documentObject.createDocumentFragment();
     fragment.appendChild(
         buildPolicyToggleRow(documentObject, {
@@ -556,8 +626,9 @@ function renderPolicyRows(documentObject, policyList, policyState) {
             description:
                 "Load plugins installed inside the active vault. External JS UI plugins run inside a sandboxed iframe over permission-checked RPC (remaining risks: granted permissions and panel UI spoofing); WASM modules still require individual approval.",
             onToggle: () => {
-                if (typeof policyState.onToggleAllowExternal === "function") {
-                    policyState.onToggleAllowExternal(!policyState.allowExternalPlugins);
+                const live = mountState.policyState;
+                if (typeof live.onToggleAllowExternal === "function") {
+                    live.onToggleAllowExternal(!live.allowExternalPlugins);
                 }
             },
             pathFallbackText: "Open a vault to view the .stratomicon/plugins folder.",
@@ -575,13 +646,109 @@ function renderPolicyRows(documentObject, policyList, policyState) {
             description:
                 "Run sandboxed WebAssembly modules in trusted plugins. Plugins requiring WASM disable automatically when off.",
             onToggle: () => {
-                policyState.onToggleGlobalWasm(!policyState.globalWasmEnabled);
+                const live = mountState.policyState;
+                live.onToggleGlobalWasm(!live.globalWasmEnabled);
             },
             scopeBucket: "device",
             title: "Allow WASM execution",
         })
     );
     policyList.replaceChildren(fragment);
+}
+
+/**
+ * Resolves the paired counterpart action name when an in-place toggle changes a button's `data-action`.
+ * @param {string} action Captured action name.
+ * @returns {string | null}
+ */
+function resolveAlternatePluginAction(action) {
+    if (action === "approve-wasm") {
+        return "revoke-wasm";
+    }
+    if (action === "revoke-wasm") {
+        return "approve-wasm";
+    }
+    if (action === "approve-host-permissions") {
+        return "revoke-host-permissions";
+    }
+    if (action === "revoke-host-permissions") {
+        return "approve-host-permissions";
+    }
+    return null;
+}
+
+/**
+ * Resolves the owning `pluginId` for an interactive control inside a plugin card.
+ * @param {HTMLElement} control Candidate interactive element.
+ * @returns {string | null}
+ */
+function resolveControlPluginId(control) {
+    const direct = control.getAttribute?.("data-plugin-id");
+    if (typeof direct === "string" && direct.length > 0) {
+        return direct;
+    }
+    const card = typeof control.closest === "function" ? control.closest(".plugin-row-card") : null;
+    const fromCard = card?.getAttribute?.("data-plugin-id") ?? null;
+    return typeof fromCard === "string" && fromCard.length > 0 ? fromCard : null;
+}
+
+/**
+ * Restores keyboard focus to the replacement plugin control using `{ preventScroll: true }`,
+ * falling back to the same plugin card's disclosure button when the original control disappeared.
+ * @param {HTMLElement} container Plugins overview container.
+ * @param {{ action: string, permission: string | null, pluginId: string | null } | null} capturedFocus Captured control identity.
+ */
+function restoreFocusedPluginControl(container, capturedFocus) {
+    if (capturedFocus === null || typeof container.querySelectorAll !== "function") {
+        return;
+    }
+    const alternateAction = resolveAlternatePluginAction(capturedFocus.action);
+    /** @type {HTMLElement | null} */
+    let exactMatch = null;
+    /** @type {HTMLElement | null} */
+    let alternateMatch = null;
+    /** @type {HTMLElement | null} */
+    let cardFallback = null;
+
+    for (const candidate of container.querySelectorAll("[data-action]")) {
+        const element = /** @type {HTMLElement & { disabled?: boolean }} */ (candidate);
+        if (element.disabled || typeof element.focus !== "function") {
+            continue;
+        }
+        const candidateAction = element.getAttribute("data-action") ?? "";
+        const candidatePluginId = resolveControlPluginId(element);
+        if (candidatePluginId !== capturedFocus.pluginId) {
+            continue;
+        }
+        const candidatePermission = element.getAttribute("data-permission") ?? null;
+        if (
+            candidateAction === capturedFocus.action &&
+            candidatePermission === capturedFocus.permission
+        ) {
+            exactMatch = element;
+            break;
+        }
+        if (
+            alternateMatch === null &&
+            alternateAction !== null &&
+            candidateAction === alternateAction &&
+            candidatePermission === capturedFocus.permission
+        ) {
+            alternateMatch = element;
+        }
+        if (
+            cardFallback === null &&
+            capturedFocus.pluginId !== null &&
+            candidateAction === "toggle-plugin-details"
+        ) {
+            cardFallback = element;
+        }
+    }
+
+    const target = exactMatch ?? alternateMatch ?? cardFallback;
+    if (target !== null) {
+        target.focus({ preventScroll: true });
+    }
 }
 
 /**
