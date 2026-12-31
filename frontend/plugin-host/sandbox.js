@@ -22,6 +22,7 @@ import {
 import { createPluginMediaUrlPool } from "../shared/plugin_media_urls.js";
 import { TransportError } from "../transport/errors.js";
 import { isPluginActive } from "./helpers.js";
+import { createScopedPluginCacheApi } from "./sandbox_cache.js";
 import { dispatchScopedPluginCall } from "./sandbox_dispatch.js";
 import { createScopedPluginSecretsApi } from "./sandbox_secrets.js";
 import { createScopedPluginSystemFsApi } from "./sandbox_system_fs.js";
@@ -1385,6 +1386,7 @@ function createPluginPermissionGuards(rawTransport, plugin, getLivePluginDescrip
 }
 
 export {
+    createScopedPluginCacheApi,
     createScopedPluginSecretsApi,
     createScopedPluginSystemFsApi,
     dispatchScopedPluginCall,

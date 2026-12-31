@@ -19,7 +19,7 @@
 | WASM ABI version | `2` |
 | `windowShell` methods | `19` |
 | `context.ui` namespaces / symbols | `7` / `65` |
-| `plugin-bridge/1` RPC allowlist | `178` methods |
+| `plugin-bridge/1` RPC allowlist | `184` methods |
 | Host-to-sandbox events | `21` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
 | State quota (per plugin / total) | `65536 B` / `262144 B` |
@@ -29,6 +29,8 @@
 
 | Permission | Host Privileged | Core Only | Scope |
 | :--- | :--- | :--- | :--- |
+| `cache:read` | `no` | `no` | Read, list, and inspect isolated cache entries inside this plugin's sandboxed persistent and temp cache partitions. |
+| `cache:write` | `no` | `no` | Write, delete, and clear isolated cache entries inside this plugin's sandboxed persistent and temp cache partitions. |
 | `file:read` | `no` | `no` | Read vault entities, files, folders, queries, link graphs, thumbnails, and previews. |
 | `file:write` | `no` | `no` | Create, update, move, copy, and delete vault entities, files, and folders. |
 | `settings:read` | `no` | `no` | Read own plugin settings scope and allowed Global Store domains. |
@@ -51,11 +53,12 @@
 
 ## 3. External Sandbox `context` Surface
 
-Top-level keys: `bridge`, `documentObject`, `files`, `globalObject`, `log`, `plugin`, `pluginId`, `previews`, `secrets`, `settings`, `shell`, `signal`, `state`, `systemFs`, `thumbnails`, `transport`, `ui`.
+Top-level keys: `bridge`, `cache`, `documentObject`, `files`, `globalObject`, `log`, `plugin`, `pluginId`, `previews`, `secrets`, `settings`, `shell`, `signal`, `state`, `systemFs`, `thumbnails`, `transport`, `ui`.
 
 | Namespace | Methods and Properties |
 | :--- | :--- |
 | `context.bridge` | `on`, `protocol`, `request` |
+| `context.cache` | `clear`, `delete`, `get`, `list`, `put`, `stats` |
 | `context.files` | `batchUpdateVaultFileTags`, `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `getVaultFileTags`, `listVaultFileTags`, `moveFolder`, `moveVaultFile`, `renameFolder`, `setVaultFileTags` |
 | `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
@@ -88,6 +91,7 @@ Top-level keys: `bridge`, `documentObject`, `files`, `globalObject`, `log`, `plu
 
 | Prefix | Count | Methods |
 | :--- | :--- | :--- |
+| `cache.*` | `6` | `cache.clear`, `cache.delete`, `cache.get`, `cache.list`, `cache.put`, `cache.stats` |
 | `file.*` | `1` | `file.openExternally` |
 | `files.*` | `13` | `files.batchUpdateVaultFileTags`, `files.copyFolder`, `files.copyVaultFile`, `files.createBinaryVaultFile`, `files.createRawTextFile`, `files.deleteFolder`, `files.deleteVaultFile`, `files.getVaultFileTags`, `files.listVaultFileTags`, `files.moveFolder`, `files.moveVaultFile`, `files.renameFolder`, `files.setVaultFileTags` |
 | `log.*` | `2` | `log.batch`, `log.event` |

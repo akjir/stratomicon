@@ -64,6 +64,7 @@ EXTERNAL_SDK_ROOT_TYPES = (
     "LinkGraphRequest",
     "LinkGraphResponse",
     "NomHandlerViewContext",
+    "PluginCacheApi",
     "PluginConfigApi",
     "PluginDescriptor",
     "PluginFilesApi",

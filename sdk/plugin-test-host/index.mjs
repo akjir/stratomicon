@@ -194,6 +194,18 @@ export async function createPluginTestHost(options) {
         settingsStore.writeBatch(scope, bucket, [{ key, remove: true }], null, "host");
     };
 
+    /** @type {Map<string, Map<string, { contentType: string, dataBase64: string, key: string, sizeBytes: number, updatedAtMs: number }>>} */
+    const cachePartitions = new Map();
+    const resolveCacheBucketMap = (targetPluginId, scope) => {
+        const partitionKey = `${String(targetPluginId)}::${scope === "temp" ? "temp" : "persistent"}`;
+        if (!cachePartitions.has(partitionKey)) {
+            cachePartitions.set(partitionKey, new Map());
+        }
+        return /** @type {Map<string, { contentType: string, dataBase64: string, key: string, sizeBytes: number, updatedAtMs: number }>} */ (
+            cachePartitions.get(partitionKey)
+        );
+    };
+
     const timers = createSafeTestTimers(options.testContext);
     const documentObject = createMockDocumentFromIndexHtml();
 
@@ -267,6 +279,91 @@ export async function createPluginTestHost(options) {
         },
         async listVaultFiles() {
             return [...vaultFiles];
+        },
+        async pluginCacheClear(targetPluginId, scope = "persistent") {
+            const scopes = scope === "all" ? ["persistent", "temp"] : [scope === "temp" ? "temp" : "persistent"];
+            let removedEntries = 0;
+            let removedBytes = 0;
+            for (const targetScope of scopes) {
+                const map = resolveCacheBucketMap(targetPluginId, targetScope);
+                for (const entry of map.values()) {
+                    removedEntries += 1;
+                    removedBytes += entry.sizeBytes;
+                }
+                map.clear();
+            }
+            return { removedBytes, removedEntries, scope };
+        },
+        async pluginCacheDelete(targetPluginId, scope, key) {
+            const map = resolveCacheBucketMap(targetPluginId, scope);
+            const deleted = map.delete(String(key));
+            return { deleted, key: String(key) };
+        },
+        async pluginCacheGet(targetPluginId, scope, key) {
+            const map = resolveCacheBucketMap(targetPluginId, scope);
+            const found = map.get(String(key)) ?? null;
+            return { entry: found ? { ...found } : null };
+        },
+        async pluginCacheList(targetPluginId, scope, prefix = null) {
+            const map = resolveCacheBucketMap(targetPluginId, scope);
+            const entries = [];
+            let totalBytes = 0;
+            for (const entry of map.values()) {
+                if (typeof prefix === "string" && prefix.length > 0 && !entry.key.startsWith(prefix)) {
+                    continue;
+                }
+                entries.push({
+                    contentType: entry.contentType,
+                    key: entry.key,
+                    sizeBytes: entry.sizeBytes,
+                    updatedAtMs: entry.updatedAtMs,
+                });
+                totalBytes += entry.sizeBytes;
+            }
+            entries.sort((left, right) => left.key.localeCompare(right.key));
+            return { entries, totalBytes };
+        },
+        async pluginCachePut(targetPluginId, scope, key, dataBase64, contentType = null) {
+            const map = resolveCacheBucketMap(targetPluginId, scope);
+            const decodedLen = Buffer.from(String(dataBase64), "base64").length;
+            const record = {
+                contentType:
+                    typeof contentType === "string" && contentType.trim().length > 0
+                        ? contentType.trim().toLowerCase()
+                        : "application/octet-stream",
+                dataBase64: String(dataBase64),
+                key: String(key),
+                sizeBytes: decodedLen,
+                updatedAtMs: Date.now(),
+            };
+            map.set(record.key, record);
+            return {
+                contentType: record.contentType,
+                key: record.key,
+                sizeBytes: record.sizeBytes,
+                updatedAtMs: record.updatedAtMs,
+            };
+        },
+        async pluginCacheStats(targetPluginId) {
+            const persistentMap = resolveCacheBucketMap(targetPluginId, "persistent");
+            const tempMap = resolveCacheBucketMap(targetPluginId, "temp");
+            let persistentBytes = 0;
+            for (const entry of persistentMap.values()) {
+                persistentBytes += entry.sizeBytes;
+            }
+            let tempBytes = 0;
+            for (const entry of tempMap.values()) {
+                tempBytes += entry.sizeBytes;
+            }
+            return {
+                persistentBytes,
+                persistentEntries: persistentMap.size,
+                persistentQuotaBytes: 32 * 1024 * 1024,
+                pluginId: String(targetPluginId),
+                tempBytes,
+                tempEntries: tempMap.size,
+                tempQuotaBytes: 32 * 1024 * 1024,
+            };
         },
         async pluginSettingsGet(requestOrPluginId, maybeScope, maybeKey = null, maybeView = null) {
             const request = normalizePluginGetArgs(

@@ -724,6 +724,7 @@ def check_plugin_api_contract_parity(
             if isinstance(ns_map, dict):
                 marker_by_ns = {
                     "bridge": "const bridge = Object.freeze({",
+                    "cache": "const cache = Object.freeze({",
                     "config": "const config = Object.freeze({",
                     "files": "const files = Object.freeze({",
                     "previews": "const previews = Object.freeze({",

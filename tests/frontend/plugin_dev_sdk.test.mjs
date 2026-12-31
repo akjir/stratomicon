@@ -803,3 +803,81 @@ test("createPluginTestHost.openSettings renders native Host Settings auto_form w
     await settings.close();
     await host.dispose();
 });
+
+test("createPluginTestHost exposes frozen context.cache over plugin-bridge/1 for cache:read/cache:write plugins", async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-sdk-cache-"));
+    t.after(() => fs.rmSync(tempDir, { force: true, recursive: true }));
+    fs.mkdirSync(path.join(tempDir, "ui"), { recursive: true });
+
+    fs.writeFileSync(
+        path.join(tempDir, "plugin.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "plugin 8cAcHeT001 2026-12-31T00:00:00Z {",
+            "    plugin_spec 0.5.0",
+            "    id cache-demo",
+            '    name "Cache demo"',
+            "    version 0.1.0",
+            "    origin external",
+            "    permissions cache:read cache:write",
+            "",
+            "    ui ui-main 2026-12-31T00:00:00Z {",
+            '        entry "ui/cache-demo.js"',
+            "    }",
+            "",
+            "    ui_slot slot-main 2026-12-31T00:00:00Z {",
+            "        id cache-panel",
+            "        region window",
+            '        title "Cache demo"',
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+    fs.writeFileSync(
+        path.join(tempDir, "ui", "cache-demo.js"),
+        [
+            "// SPDX-License-Identifier: GPL-3.0-or-later",
+            "// Copyright (C) 2026 Stefan Stark",
+            "",
+            "export function activate(context) {",
+            '    const disposeSlot = context.shell.mountWindowSlot("cache-panel", ({ container }) => {',
+            '        const out = context.documentObject.createElement("div");',
+            '        out.setAttribute("data-cache-status", "pending");',
+            "        container.replaceChildren(out);",
+            "        void (async () => {",
+            '            await context.cache.put("k:demo", "aGVsbG8=", { contentType: "text/plain", scope: "persistent" });',
+            '            const loaded = await context.cache.get("k:demo", { scope: "persistent" });',
+            "            const stats = await context.cache.stats();",
+            '            out.setAttribute("data-cache-status", `${loaded?.dataBase64 ?? ""}:${stats.persistentEntries}`);',
+            "        })();",
+            "        return () => {",
+            "            container.replaceChildren();",
+            "        };",
+            "    });",
+            "    return { dispose: disposeSlot };",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    const host = await createPluginTestHost({
+        pluginDir: tempDir,
+        testContext: t,
+    });
+    const mounted = await host.mountWindow("cache-panel");
+    await host.settle();
+    const statusEl = mounted.container.querySelector("[data-cache-status]");
+    assert.equal(statusEl !== null, true, "cache-demo output node must render");
+    assert.equal(
+        statusEl.getAttribute("data-cache-status"),
+        "aGVsbG8=:1",
+        "sandboxed plugin must round-trip persistent entries through context.cache"
+    );
+
+    await mounted.close();
+    await host.dispose();
+});

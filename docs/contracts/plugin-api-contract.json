@@ -8,7 +8,11 @@
   "bridgeProtocolVersion": "plugin-bridge/1",
   "wasmAbiVersion": 2,
   "wasmContract": {
+    "inputCacheKey": "cache",
+    "inputCacheKeysKey": "cacheKeys",
+    "inputCacheScopeKey": "cacheScope",
     "inputSettingsKey": "settings",
+    "outputCacheMutationsKey": "cacheMutations",
     "outputSettingsMutationsKey": "settingsMutations"
   },
   "manifest": {
@@ -86,6 +90,18 @@
     }
   },
   "permissions": [
+    {
+      "name": "cache:read",
+      "hostPrivileged": false,
+      "coreOnly": false,
+      "description": "Read, list, and inspect isolated cache entries inside this plugin's sandboxed persistent and temp cache partitions."
+    },
+    {
+      "name": "cache:write",
+      "hostPrivileged": false,
+      "coreOnly": false,
+      "description": "Write, delete, and clear isolated cache entries inside this plugin's sandboxed persistent and temp cache partitions."
+    },
     {
       "name": "file:read",
       "hostPrivileged": false,
@@ -218,6 +234,7 @@
   "sandboxContext": {
     "topLevelKeys": [
       "bridge",
+      "cache",
       "documentObject",
       "files",
       "globalObject",
@@ -240,6 +257,14 @@
         "on",
         "protocol",
         "request"
+      ],
+      "cache": [
+        "clear",
+        "delete",
+        "get",
+        "list",
+        "put",
+        "stats"
       ],
       "files": [
         "batchUpdateVaultFileTags",
@@ -547,6 +572,12 @@
     }
   },
   "bridgeRpcMethods": [
+    "cache.clear",
+    "cache.delete",
+    "cache.get",
+    "cache.list",
+    "cache.put",
+    "cache.stats",
     "file.openExternally",
     "files.batchUpdateVaultFileTags",
     "files.copyFolder",

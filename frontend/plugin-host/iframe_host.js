@@ -42,6 +42,7 @@ import {
     sanitizeHostPluginErrorMessage,
 } from "./iframe_slots.js";
 import {
+    createScopedPluginCacheApi,
     createScopedPluginFilesApi,
     createScopedPluginSecretsApi,
     createScopedPluginSettingsApi,
@@ -186,6 +187,16 @@ export function mountSandboxedPluginIframe(container, options) {
             ? options.scopedFiles
             : createScopedPluginFilesApi(scopedTransport, plugin);
     const scopedLog = options.scopedLog ?? createPluginLogApi(scopedTransport, pluginId);
+    const scopedCache =
+        options.scopedCache !== undefined
+            ? options.scopedCache
+            : createScopedPluginCacheApi(options.transport, plugin, {
+                  getLiveDescriptor: getPluginDescriptor,
+                  getVaultEpoch: () =>
+                      typeof options.shellApi?.getVaultEpoch === "function"
+                          ? options.shellApi.getVaultEpoch()
+                          : null,
+              });
     const scopedSecrets =
         options.scopedSecrets !== undefined
             ? options.scopedSecrets
@@ -549,6 +560,7 @@ export function mountSandboxedPluginIframe(container, options) {
                     ? requestClipboardAction(actionId, payload, surfaceContext)
                     : Promise.resolve({ accepted: false, consumeCut: false, effect: "none", message: null }),
             rpcTimeoutMs: options.rpcTimeoutMs,
+            scopedCache,
             scopedFiles,
             scopedLog,
             scopedPreviews,

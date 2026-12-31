@@ -107,6 +107,12 @@ export function createShellSettingsController(options) {
         searchQuery: "",
         /** @type {ServerStatus | null} */
         serverStatus: null,
+        /** @type {"persistent" | "temp" | null} */
+        cacheClearingScope: null,
+        /** @type {string | null} */
+        cacheError: null,
+        /** @type {CacheStats | null} */
+        cacheStats: null,
         thumbnailCacheClearing: false,
         /** @type {string | null} */
         thumbnailLimitsError: null,

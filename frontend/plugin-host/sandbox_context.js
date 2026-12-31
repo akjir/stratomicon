@@ -1703,6 +1703,85 @@ export function createSandboxPluginContext(runtimeDeps) {
         };
     };
 
+    const MAX_SANDBOX_CACHE_ENTRY_BYTES = 16 * 1024 * 1024;
+    const MAX_SANDBOX_CACHE_BASE64_CHARS = Math.ceil(MAX_SANDBOX_CACHE_ENTRY_BYTES / 3) * 4;
+
+    const encodeCachePayloadBase64 = (rawData) => {
+        if (typeof rawData === "string") {
+            if (rawData.length > MAX_SANDBOX_CACHE_BASE64_CHARS) {
+                const error = new Error(
+                    `Cache payload exceeds the ${MAX_SANDBOX_CACHE_ENTRY_BYTES}-byte per-entry limit.`
+                );
+                /** @type {any} */ (error).code = "cache_entry_too_large";
+                throw error;
+            }
+            return rawData;
+        }
+        if (rawData instanceof Uint8Array) {
+            if (rawData.byteLength > MAX_SANDBOX_CACHE_ENTRY_BYTES) {
+                const error = new Error(
+                    `Cache payload exceeds the ${MAX_SANDBOX_CACHE_ENTRY_BYTES}-byte per-entry limit.`
+                );
+                /** @type {any} */ (error).code = "cache_entry_too_large";
+                throw error;
+            }
+            let binary = "";
+            for (let offset = 0; offset < rawData.length; offset += 16384) {
+                const chunk = rawData.subarray(offset, offset + 16384);
+                binary += String.fromCharCode(...chunk);
+            }
+            return windowObject.btoa(binary);
+        }
+        return rawData;
+    };
+
+    const normalizeCacheScopeOption = (options, fallback = "persistent") => {
+        if (options === null || options === undefined) {
+            return fallback;
+        }
+        if (typeof options === "object" && !Array.isArray(options)) {
+            return options.scope ?? fallback;
+        }
+        return options;
+    };
+
+    /** @param {any} options */
+    const cacheOptionField = (options, fieldName) =>
+        typeof options === "object" && options !== null ? (options[fieldName] ?? null) : null;
+
+    const cache = Object.freeze({
+        clear: (/** @type {any} */ options = null) =>
+            sendRpcRequest("cache.clear", {
+                expectedVaultEpoch: cacheOptionField(options, "expectedVaultEpoch"),
+                scope: normalizeCacheScopeOption(options, "persistent"),
+            }),
+        delete: (key, /** @type {any} */ options = null) =>
+            sendRpcRequest("cache.delete", {
+                expectedVaultEpoch: cacheOptionField(options, "expectedVaultEpoch"),
+                key,
+                scope: normalizeCacheScopeOption(options, "persistent"),
+            }),
+        get: (key, /** @type {any} */ options = null) =>
+            sendRpcRequest("cache.get", {
+                key,
+                scope: normalizeCacheScopeOption(options, "persistent"),
+            }),
+        list: (/** @type {any} */ options = null) =>
+            sendRpcRequest("cache.list", {
+                prefix: cacheOptionField(options, "prefix"),
+                scope: normalizeCacheScopeOption(options, "persistent"),
+            }),
+        put: async (key, data, /** @type {any} */ options = null) =>
+            sendRpcRequest("cache.put", {
+                contentType: cacheOptionField(options, "contentType"),
+                dataBase64: encodeCachePayloadBase64(data),
+                expectedVaultEpoch: cacheOptionField(options, "expectedVaultEpoch"),
+                key,
+                scope: normalizeCacheScopeOption(options, "persistent"),
+            }),
+        stats: () => sendRpcRequest("cache.stats", {}),
+    });
+
     const previews = Object.freeze({
         inspect: (request) =>
             sendRpcRequest("previews.inspect", { target: request?.target ?? request ?? null }),
@@ -1746,6 +1825,7 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     const sandboxContext = Object.freeze({
         bridge,
+        cache,
         documentObject,
         files,
         globalObject: windowObject,

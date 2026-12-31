@@ -2731,11 +2731,14 @@ fn inspect_hygiene_entry(
         });
         return;
     }
-    if file_name.eq_ignore_ascii_case("config.nom") && !relative_path.starts_with("rulesets/") {
+    if (file_name.eq_ignore_ascii_case("config.nom")
+        || file_name.eq_ignore_ascii_case("settings.nom"))
+        && !relative_path.starts_with("rulesets/")
+    {
         errors.push(LintDiagnostic {
             code: "hygiene_stray_config_nom",
             line: None,
-            message: "Local `config.nom` outside `rulesets/` must not be committed.".to_owned(),
+            message: format!("Local `{file_name}` outside `rulesets/` must not be committed."),
             path: relative_path,
         });
         return;

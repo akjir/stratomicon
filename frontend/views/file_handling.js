@@ -15,6 +15,7 @@ import {
     createSelect,
 } from "../stratomicon-ui/components.js";
 import { preserveScrollPosition } from "../stratomicon-ui/dom_helpers.js";
+import { createCacheSettingsSection } from "./cache_settings.js";
 import {
     createImageTagStorageSettingsSection,
     normalizeImageTagStorageMode,
@@ -66,11 +67,20 @@ export function createSettingsFileHandlingController(context) {
             return;
         }
         renderFileHandlingOverview(elements.fileHandlingListContainer, state.fileHandlers, {
+            cacheClearingScope: state.cacheClearingScope ?? null,
+            cacheError: state.cacheError ?? null,
+            cacheStats: state.cacheStats ?? null,
             hasActiveVault: Boolean(state.hasActiveVault),
             imageTagStorageError: state.imageTagStorageError ?? null,
             imageTagStorageMode: normalizeImageTagStorageMode(state.imageTagStorageMode),
             imageTagStorageSaving: Boolean(state.imageTagStorageSaving),
             linkHandlers: state.linkHandlers,
+            onClearPersistentCache: () => {
+                void handleClearApplicationCache("persistent");
+            },
+            onClearTempCache: () => {
+                void handleClearApplicationCache("temp");
+            },
             onClearThumbnailCache: () => {
                 void handleClearThumbnailCache();
             },
@@ -148,17 +158,22 @@ export function createSettingsFileHandlingController(context) {
         const canListFiles = typeof state.transport.listFileHandlers === "function";
         const canListLinks = typeof state.transport.listLinkHandlers === "function";
         const canReadThumbStats = typeof state.transport.getThumbnailCacheStats === "function";
-        if (!canListFiles && !canListLinks && !canReadThumbStats) {
+        const canReadCacheStats = typeof state.transport.getCacheStats === "function";
+        if (!canListFiles && !canListLinks && !canReadThumbStats && !canReadCacheStats) {
             return state.fileHandlers;
         }
         try {
-            const [nextHandlers, nextLinkHandlers, nextThumbStats] = await Promise.all([
-                canListFiles ? state.transport.listFileHandlers() : Promise.resolve(null),
-                canListLinks ? state.transport.listLinkHandlers() : Promise.resolve(null),
-                canReadThumbStats
-                    ? state.transport.getThumbnailCacheStats().catch(() => null)
-                    : Promise.resolve(null),
-            ]);
+            const [nextHandlers, nextLinkHandlers, nextThumbStats, nextCacheStats] =
+                await Promise.all([
+                    canListFiles ? state.transport.listFileHandlers() : Promise.resolve(null),
+                    canListLinks ? state.transport.listLinkHandlers() : Promise.resolve(null),
+                    canReadThumbStats
+                        ? state.transport.getThumbnailCacheStats().catch(() => null)
+                        : Promise.resolve(null),
+                    canReadCacheStats
+                        ? state.transport.getCacheStats().catch(() => null)
+                        : Promise.resolve(null),
+                ]);
             if (state.disposed) {
                 return state.fileHandlers;
             }
@@ -172,6 +187,9 @@ export function createSettingsFileHandlingController(context) {
             if (nextThumbStats !== null) {
                 state.thumbnailStats = nextThumbStats;
             }
+            if (nextCacheStats !== null) {
+                state.cacheStats = nextCacheStats;
+            }
             renderFileHandlers();
         } catch (error) {
             if (!state.disposed) {
@@ -179,6 +197,71 @@ export function createSettingsFileHandlingController(context) {
             }
         }
         return state.fileHandlers;
+    };
+
+    /** @param {"persistent" | "temp"} scope */
+    const handleClearApplicationCache = async (scope) => {
+        if (
+            state.disposed ||
+            state.cacheClearingScope !== null ||
+            !state.transport ||
+            typeof state.transport.clearCache !== "function"
+        ) {
+            return;
+        }
+        const savedVaultKey = state.vaultContextKey ?? null;
+        const savedVaultRevision = state.vaultContextRevision ?? 0;
+        state.cacheClearingScope = scope;
+        state.cacheError = null;
+        renderFileHandlers();
+        try {
+            const report = await state.transport.clearCache(scope, false);
+            if (
+                state.disposed ||
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
+            ) {
+                state.cacheClearingScope = null;
+                return;
+            }
+            if (typeof state.transport.getCacheStats === "function") {
+                const refreshedStats = await state.transport
+                    .getCacheStats()
+                    .catch(() => state.cacheStats);
+                if (
+                    state.disposed ||
+                    (state.vaultContextKey ?? null) !== savedVaultKey ||
+                    (state.vaultContextRevision ?? 0) !== savedVaultRevision
+                ) {
+                    state.cacheClearingScope = null;
+                    return;
+                }
+                state.cacheStats = refreshedStats;
+            }
+            state.cacheClearingScope = null;
+            renderFileHandlers();
+            const count = report?.removedEntries ?? 0;
+            const scopeLabel = scope === "temp" ? "Session temp cache" : "Persistent cache";
+            onNotify(
+                count === 0
+                    ? `${scopeLabel} is already empty.`
+                    : `Cleared ${count} cached ${count === 1 ? "entry" : "entries"} from ${scopeLabel.toLowerCase()}.`,
+                "info"
+            );
+        } catch (error) {
+            if (
+                state.disposed ||
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
+            ) {
+                state.cacheClearingScope = null;
+                return;
+            }
+            state.cacheClearingScope = null;
+            state.cacheError = formatError(error);
+            renderFileHandlers();
+            onNotify(state.cacheError, "error");
+        }
     };
 
     const handleClearThumbnailCache = async () => {
@@ -564,11 +647,16 @@ export function createSettingsFileHandlingController(context) {
  * @param {HTMLElement} container Target pane container.
  * @param {Array<FileHandlerPreference>} entries File handler preference DTOs returned by `listFileHandlers`.
  * @param {{
+ *   cacheClearingScope?: "persistent" | "temp" | null,
+ *   cacheError?: string | null,
+ *   cacheStats?: CacheStats | null,
  *   hasActiveVault?: boolean,
  *   imageTagStorageError?: string | null,
  *   imageTagStorageMode?: "sidecar" | "embedded",
  *   imageTagStorageSaving?: boolean,
  *   linkHandlers?: Array<LinkHandlerPreference>,
+ *   onClearPersistentCache?: () => void,
+ *   onClearTempCache?: () => void,
  *   onClearThumbnailCache?: () => void,
  *   onSaveThumbnailLimits?: (limits: { maxCacheMb: number, maxSourceFileMb: number }) => void,
  *   onSaveVaultExcludedPaths?: (patterns: Array<string>) => void,
@@ -642,6 +730,15 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         typeof options.onClearThumbnailCache === "function" ||
         typeof options.onSaveThumbnailLimits === "function" ||
         options.thumbnailStats !== undefined;
+    const cacheSnapshot = {
+        clearingScope: options.cacheClearingScope ?? null,
+        errorMessage: options.cacheError ?? null,
+        stats: options.cacheStats ?? null,
+    };
+    const showCacheSection =
+        typeof options.onClearPersistentCache === "function" ||
+        typeof options.onClearTempCache === "function" ||
+        options.cacheStats !== undefined;
     const existing = MOUNT_STATE_BY_CONTAINER.get(container) ?? null;
 
     if (existing !== null && existing.fileSection.parentNode === container) {
@@ -681,6 +778,10 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
             existing.thumbnailsSection.element.hidden = !showThumbnailsSection;
             if (showThumbnailsSection) {
                 existing.thumbnailsSection.sync(thumbnailSnapshot);
+            }
+            existing.cacheSection.element.hidden = !showCacheSection;
+            if (showCacheSection) {
+                existing.cacheSection.sync(cacheSnapshot);
             }
             renderFileHandlingRows(
                 existing.rowList,
@@ -770,6 +871,17 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     thumbnailsSection.element.hidden = !showThumbnailsSection;
     fragment.appendChild(thumbnailsSection.element);
 
+    const cacheSection = createCacheSettingsSection(documentObject, {
+        onClearPersistentCache: () => {
+            mountState.currentOptions?.onClearPersistentCache?.();
+        },
+        onClearTempCache: () => {
+            mountState.currentOptions?.onClearTempCache?.();
+        },
+    });
+    cacheSection.element.hidden = !showCacheSection;
+    fragment.appendChild(cacheSection.element);
+
     const fileSection = documentObject.createElement("section");
     fileSection.className = "file-handling-section";
     fileSection.setAttribute("data-section", "file-handling");
@@ -828,6 +940,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     fragment.appendChild(fileSection);
 
     const mountState = {
+        cacheSection,
         currentEntries: sortedEntries,
         currentLinkEntries: sortedLinkEntries,
         currentOptions: options,
@@ -894,6 +1007,9 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     }
     if (showThumbnailsSection) {
         thumbnailsSection.sync(thumbnailSnapshot);
+    }
+    if (showCacheSection) {
+        cacheSection.sync(cacheSnapshot);
     }
     renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
     preserveScrollPosition(container, () => {

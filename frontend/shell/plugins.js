@@ -20,6 +20,7 @@ import {
     trimLazyPluginRuntimes,
 } from "../plugin-host/lazy_runtime.js";
 import {
+    createScopedPluginCacheApi,
     createScopedPluginFilesApi,
     createScopedPluginSecretsApi,
     createScopedPluginSettingsApi,
@@ -851,6 +852,10 @@ async function loadSingleUiPlugin(
                         signal: abortController.signal,
                     }),
                     globalObject,
+                    cache: createScopedPluginCacheApi(state.transport, plugin, {
+                        getLiveDescriptor: getLivePluginDescriptor,
+                        getVaultEpoch: () => state.activeVaultEpoch,
+                    }),
                     importPluginModule,
                     log: createPluginLogApi(scopedTransport, plugin.id),
                     plugin: cloneFrozenPluginSnapshot(plugin),

@@ -1279,6 +1279,113 @@ type ResolvedSystemThumbnailToken =
           width: number;
       }
 
+/** Cache storage lifetime partition (`persistent` or session-ephemeral `temp`). */
+type CacheScope = "persistent" | "temp";
+
+/** Target scope accepted when clearing cache partitions (`persistent`, `temp`, or `all`). */
+type CacheClearScope = "all" | "persistent" | "temp";
+
+/** Summary returned by `clearCache` and `pluginCacheClear`. */
+interface CacheClearReport {
+    removedBytes: number;
+    removedEntries: number;
+    scope: CacheClearScope;
+}
+
+/** Outcome returned by `pluginCacheDelete`. */
+interface CacheDeleteReport {
+    deleted: boolean;
+    key: string;
+}
+
+/** Full cached entry returned inside `CacheGetResponse`. */
+interface CacheEntry {
+    contentType: string;
+    dataBase64: string;
+    key: string;
+    sizeBytes: number;
+    updatedAtMs: number;
+}
+
+/** Lightweight header metadata returned by `pluginCachePut` and `pluginCacheList`. */
+interface CacheEntryMeta {
+    contentType: string;
+    key: string;
+    sizeBytes: number;
+    updatedAtMs: number;
+}
+
+/** Envelope returned by `pluginCacheGet` (`entry: null` on miss). */
+interface CacheGetResponse {
+    entry: CacheEntry | null;
+}
+
+/** Metadata listing returned by `pluginCacheList`. */
+interface CacheListResult {
+    entries: CacheEntryMeta[];
+    totalBytes: number;
+}
+
+/** Isolated per-plugin cache disk usage telemetry returned by `pluginCacheStats`. */
+interface PluginCacheStats {
+    persistentBytes: number;
+    persistentEntries: number;
+    persistentQuotaBytes: number;
+    pluginId: string;
+    tempBytes: number;
+    tempEntries: number;
+    tempQuotaBytes: number;
+}
+
+/** Scope option accepted by `context.cache.get` and `context.cache.delete`. */
+interface PluginCacheOptions {
+    expectedVaultEpoch?: number | null;
+    scope?: CacheScope;
+}
+
+/** Options accepted by `context.cache.put`. */
+interface PluginCachePutOptions {
+    contentType?: string | null;
+    expectedVaultEpoch?: number | null;
+    scope?: CacheScope;
+}
+
+/** Options accepted by `context.cache.list`. */
+interface PluginCacheListOptions {
+    prefix?: string | null;
+    scope?: CacheScope;
+}
+
+/** Options accepted by `context.cache.clear`. */
+interface PluginCacheClearOptions {
+    expectedVaultEpoch?: number | null;
+    scope?: CacheClearScope;
+}
+
+/** Capability-scoped, per-plugin isolated Cache API exposed at `context.cache`. */
+interface PluginCacheApi {
+    clear: (
+        options?: PluginCacheClearOptions | CacheClearScope | null
+    ) => Promise<CacheClearReport>;
+    delete: (
+        key: string,
+        options?: PluginCacheOptions | CacheScope | null
+    ) => Promise<CacheDeleteReport>;
+    get: (
+        key: string,
+        options?: PluginCacheOptions | CacheScope | null
+    ) => Promise<CacheEntry | null>;
+    list: (
+        options?: PluginCacheListOptions | CacheScope | null
+    ) => Promise<CacheListResult>;
+    put: (
+        key: string,
+        data: string | Uint8Array,
+        options?: PluginCachePutOptions | CacheScope | null
+    ) => Promise<CacheEntryMeta>;
+    stats: () => Promise<PluginCacheStats>;
+}
+
 /** Semantic category of a Tier B structured `FilePreview`. */
 type FilePreviewKind =
     | "archive"
@@ -4813,6 +4920,7 @@ interface ShellPluginContext {
     plugin: Readonly<PluginDescriptor>;
     pluginId?: string;
     previews?: Readonly<PluginPreviewsApi>;
+    cache?: Readonly<PluginCacheApi>;
     secrets?: Readonly<PluginSecretsApi>;
     settings: Readonly<PluginSettingsApi>;
     shell: Readonly<ShellPluginApi>;

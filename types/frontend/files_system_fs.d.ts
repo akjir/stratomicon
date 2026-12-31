@@ -648,6 +648,55 @@ interface PluginCacheStats {
     tempQuotaBytes: number;
 }
 
+/** Scope option accepted by `context.cache.get` and `context.cache.delete`. */
+interface PluginCacheOptions {
+    expectedVaultEpoch?: number | null;
+    scope?: CacheScope;
+}
+
+/** Options accepted by `context.cache.put`. */
+interface PluginCachePutOptions {
+    contentType?: string | null;
+    expectedVaultEpoch?: number | null;
+    scope?: CacheScope;
+}
+
+/** Options accepted by `context.cache.list`. */
+interface PluginCacheListOptions {
+    prefix?: string | null;
+    scope?: CacheScope;
+}
+
+/** Options accepted by `context.cache.clear`. */
+interface PluginCacheClearOptions {
+    expectedVaultEpoch?: number | null;
+    scope?: CacheClearScope;
+}
+
+/** Capability-scoped, per-plugin isolated Cache API exposed at `context.cache`. */
+interface PluginCacheApi {
+    clear: (
+        options?: PluginCacheClearOptions | CacheClearScope | null
+    ) => Promise<CacheClearReport>;
+    delete: (
+        key: string,
+        options?: PluginCacheOptions | CacheScope | null
+    ) => Promise<CacheDeleteReport>;
+    get: (
+        key: string,
+        options?: PluginCacheOptions | CacheScope | null
+    ) => Promise<CacheEntry | null>;
+    list: (
+        options?: PluginCacheListOptions | CacheScope | null
+    ) => Promise<CacheListResult>;
+    put: (
+        key: string,
+        data: string | Uint8Array,
+        options?: PluginCachePutOptions | CacheScope | null
+    ) => Promise<CacheEntryMeta>;
+    stats: () => Promise<PluginCacheStats>;
+}
+
 /** Observable disk usage statistics across both segregated thumbnail cache partitions. */
 interface ThumbnailCacheStats {
     maxCacheBytes: number;

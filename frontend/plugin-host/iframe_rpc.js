@@ -111,6 +111,7 @@ const SECURITY_WARN_ERROR_CODES = new Set([
  *   plugin: PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> },
  *   requestClipboardAction?: ((actionId: string, payload: unknown, surfaceContext: Record<string, any>) => Promise<unknown>) | null,
  *   rpcTimeoutMs?: number,
+ *   scopedCache?: Readonly<PluginCacheApi> | null,
  *   scopedSettings?: Readonly<PluginSettingsApi> | null,
  *   scopedFiles?: Readonly<PluginFilesApi> | null,
  *   scopedLog: Readonly<PluginLogApi>,

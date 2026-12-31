@@ -2016,6 +2016,7 @@ interface MountSandboxedPluginIframeOptions {
     scopedFiles?: Readonly<PluginFilesApi> | null;
     scopedLog?: Readonly<PluginLogApi>;
     scopedPreviews?: Readonly<PluginPreviewsApi> | null;
+    scopedCache?: Readonly<PluginCacheApi> | null;
     scopedSecrets?: Readonly<PluginSecretsApi> | null;
     scopedSettings?: Readonly<PluginSettingsApi>;
     scopedState?: Readonly<PluginStateApi> | null;
@@ -2829,6 +2830,7 @@ interface ShellPluginContext {
     plugin: Readonly<PluginDescriptor>;
     pluginId?: string;
     previews?: Readonly<PluginPreviewsApi>;
+    cache?: Readonly<PluginCacheApi>;
     secrets?: Readonly<PluginSecretsApi>;
     settings: Readonly<PluginSettingsApi>;
     shell: Readonly<ShellPluginApi>;

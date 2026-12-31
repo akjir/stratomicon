@@ -92,8 +92,10 @@ def check_plugin_directory(plugin_root: pathlib.Path) -> list[str]:
         if candidate.suffix == ".nomp":
             errors.append(f"{rel}: packaged .nomp artifact must not be committed in plugin source")
             continue
-        if candidate.name == "config.nom" and not rel.startswith("rulesets/"):
-            errors.append(f"{rel}: local config.nom outside rulesets/ must not be committed")
+        if candidate.name in ("config.nom", "settings.nom") and not rel.startswith("rulesets/"):
+            errors.append(
+                f"{rel}: local {candidate.name} outside rulesets/ must not be committed"
+            )
             continue
 
         is_text = candidate.suffix in TEXT_SUFFIXES or rel.endswith(".d.ts")

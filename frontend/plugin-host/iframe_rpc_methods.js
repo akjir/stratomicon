@@ -122,6 +122,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         onCustomShellEvent = null,
         plugin,
         requestClipboardAction = null,
+        scopedCache = null,
         scopedFiles = null,
         scopedLog,
         scopedPreviews = null,
@@ -366,6 +367,45 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
             scope: params.scope ?? { kind: "plugin", name: pluginId },
         })
     );
+    // Cache RPC strictly uses the host-bound `scopedCache` (never accepts `params.pluginId`).
+    const requireScopedCache = (methodName) => {
+        if (!scopedCache || typeof scopedCache[methodName] !== "function") {
+            throw bridgeError(
+                "transport_unavailable",
+                `Plugin cache storage (cache.${methodName}) is unavailable in this environment.`
+            );
+        }
+        return scopedCache;
+    };
+    table.set("cache.clear", (params) =>
+        requireScopedCache("clear").clear({
+            expectedVaultEpoch: parseExpectedVaultEpoch(params.expectedVaultEpoch),
+            scope: params.scope ?? "persistent",
+        })
+    );
+    table.set("cache.delete", (params) =>
+        requireScopedCache("delete").delete(params.key, {
+            expectedVaultEpoch: parseExpectedVaultEpoch(params.expectedVaultEpoch),
+            scope: params.scope ?? "persistent",
+        })
+    );
+    table.set("cache.get", (params) =>
+        requireScopedCache("get").get(params.key, { scope: params.scope ?? "persistent" })
+    );
+    table.set("cache.list", (params) =>
+        requireScopedCache("list").list({
+            prefix: params.prefix ?? null,
+            scope: params.scope ?? "persistent",
+        })
+    );
+    table.set("cache.put", (params) =>
+        requireScopedCache("put").put(params.key, params.dataBase64, {
+            contentType: params.contentType ?? null,
+            expectedVaultEpoch: parseExpectedVaultEpoch(params.expectedVaultEpoch),
+            scope: params.scope ?? "persistent",
+        })
+    );
+    table.set("cache.stats", () => requireScopedCache("stats").stats());
     // Secrets RPC strictly uses the host-bound `scopedSecrets` (never accepts `params.pluginId`).
     const requireScopedSecrets = (methodName) => {
         if (!scopedSecrets || typeof scopedSecrets[methodName] !== "function") {

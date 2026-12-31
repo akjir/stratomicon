@@ -1158,9 +1158,20 @@ async function main() {
                 tabWidthSelect.value = "2";
                 tabWidthSelect.dispatchEvent(new Event("change", { bubbles: true }));
             }
+            const fileHandlingTab = document.getElementById("settings-tab-file-handling");
+            fileHandlingTab?.click();
+            const cacheSection = document.querySelector('[data-section="application-cache"]');
+            const hasCacheSection = Boolean(cacheSection);
+            const cacheButtonCount = cacheSection ? cacheSection.querySelectorAll("button").length : 0;
             document.getElementById("settings-tab-appearance")?.click();
             const closedAfterEditor = window.__stratomiconHandleBack?.() === true;
-            return { closedAfterEditor, hasEditorTab, hasTabWidthSelect };
+            return {
+                cacheButtonCount,
+                closedAfterEditor,
+                hasCacheSection,
+                hasEditorTab,
+                hasTabWidthSelect,
+            };
         })()`);
         assert.equal(editorSettingsChange.hasEditorTab, true, "Settings modal must expose Core Editor tab");
         assert.equal(
@@ -1169,15 +1180,25 @@ async function main() {
             "Editor tab must render #settings-editor-tab-width"
         );
         assert.equal(
+            editorSettingsChange.hasCacheSection,
+            true,
+            "File handling tab must render Application cache section"
+        );
+        assert.equal(
+            editorSettingsChange.cacheButtonCount,
+            2,
+            "Application cache section must render Clear persistent cache and Clear session temp buttons"
+        );
+        assert.equal(
             editorSettingsChange.closedAfterEditor,
             true,
             "Android Back must dismiss Settings after editing Editor options"
         );
 
-        const sharedConfigPath = path.join(vaultDir, ".stratomicon", "config.nom");
-        const [sharedConfigContent, deviceSettingsRaw] = await Promise.all([
+        const sharedSettingsPath = path.join(vaultDir, ".stratomicon", "settings.nom");
+        const [sharedSettingsContent, deviceSettingsRaw] = await Promise.all([
             pollFileUntil(
-                sharedConfigPath,
+                sharedSettingsPath,
                 (content) => content.includes("tab_width 2"),
                 DEFAULT_COMMAND_TIMEOUT_MS,
                 runAbortController.signal
@@ -1190,29 +1211,29 @@ async function main() {
             ),
         ]);
         assert.equal(
-            existsSync(sharedConfigPath),
+            existsSync(sharedSettingsPath),
             true,
-            `vault_shared config.nom must exist on disk at ${sharedConfigPath}`
+            `vault_shared settings.nom must exist on disk at ${sharedSettingsPath}`
         );
         assert.equal(
-            sharedConfigContent.includes("VaultCfg01"),
+            sharedSettingsContent.includes("settings VaultCfg01"),
             true,
-            "vault_shared config.nom must contain deterministic root entity ID VaultCfg01"
+            "vault_shared settings.nom must contain deterministic root entity header settings VaultCfg01"
         );
         assert.equal(
-            sharedConfigContent.includes("config_spec 1.0.0"),
+            sharedSettingsContent.includes("settings_spec 1.0.0"),
             true,
-            "vault_shared config.nom must declare config_spec 1.0.0"
+            "vault_shared settings.nom must declare settings_spec 1.0.0"
         );
         assert.equal(
-            sharedConfigContent.includes("tier vault_shared"),
+            sharedSettingsContent.includes("tier vault_shared"),
             true,
-            "vault_shared config.nom must declare tier vault_shared"
+            "vault_shared settings.nom must declare tier vault_shared"
         );
         assert.equal(
-            sharedConfigContent.includes("tab_width 2"),
+            sharedSettingsContent.includes("tab_width 2"),
             true,
-            "vault_shared config.nom must persist edited tab_width 2"
+            "vault_shared settings.nom must persist edited tab_width 2"
         );
 
         assert.equal(
