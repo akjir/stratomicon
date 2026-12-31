@@ -8,22 +8,32 @@
  */
 
 import {
+    MAX_CLIPBOARD_IMAGE_BASE64_BYTES,
+    MAX_CLIPBOARD_IMAGE_BYTES,
     MAX_CLIPBOARD_PATHS,
+    MAX_CLIPBOARD_PATH_BYTES,
     MAX_CLIPBOARD_TEXT_BYTES,
     validateClipboardFilePaths,
+    validateClipboardImageBase64,
     validateClipboardText,
 } from "../transport/clipboard.js";
 import { restoreFocusSafely } from "./dom.js";
 
 const NON_FALLBACK_CLIPBOARD_ERRORS = new Set([
+    "clipboard_image_too_large",
     "clipboard_text_too_large",
+    "invalid_clipboard_image",
     "invalid_clipboard_text",
 ]);
 
 export {
+    MAX_CLIPBOARD_IMAGE_BASE64_BYTES,
+    MAX_CLIPBOARD_IMAGE_BYTES,
     MAX_CLIPBOARD_PATHS,
+    MAX_CLIPBOARD_PATH_BYTES,
     MAX_CLIPBOARD_TEXT_BYTES,
     validateClipboardFilePaths,
+    validateClipboardImageBase64,
     validateClipboardText,
 };
 
@@ -175,6 +185,107 @@ export async function writeClipboardFilesWithFallback(paths, options = {}) {
         return !isDisposed() && wroteNative === true;
     } catch {
         return false;
+    }
+}
+
+/**
+ * Copies a validated PNG Base64 image to the native OS clipboard via Tauri IPC when available,
+ * falling back to `navigator.clipboard.write([new ClipboardItem({ "image/png": blob })])` in
+ * browser/Android contexts. Returns `true` when any backend confirms the write.
+ * @param {string} pngBase64 Canonical RFC 4648 Base64-encoded PNG bytes.
+ * @param {{ globalObject?: StratomiconGlobalObject | null, isDisposed?: (() => boolean) | null, transport?: StratomiconTransport | null } | null} [options] Host environment handles.
+ * @returns {Promise<boolean>}
+ */
+export async function writeClipboardImageWithFallback(pngBase64, options = {}) {
+    const isDisposed = () =>
+        typeof options?.isDisposed === "function" && Boolean(options.isDisposed());
+    if (isDisposed() || !validateClipboardImageBase64(pngBase64).ok) {
+        return false;
+    }
+
+    const transport = options?.transport ?? null;
+    if (
+        transport !== null &&
+        transport.kind !== "http" &&
+        typeof transport.writeClipboardImage === "function"
+    ) {
+        try {
+            const wroteNative = await transport.writeClipboardImage(pngBase64);
+            if (isDisposed()) {
+                return false;
+            }
+            if (wroteNative === true) {
+                return true;
+            }
+        } catch (error) {
+            if (
+                isDisposed() ||
+                NON_FALLBACK_CLIPBOARD_ERRORS.has(
+                    /** @type {{ code?: string } | null} */ (error)?.code ?? ""
+                )
+            ) {
+                return false;
+            }
+            // Fall through to Web ClipboardItem APIs when native OS image clipboard fails.
+        }
+    }
+
+    const globalObject = options?.globalObject ?? null;
+    const webClipboard = globalObject?.navigator?.clipboard;
+    const ClipboardItemCtor = /** @type {any} */ (
+        globalObject?.ClipboardItem ?? globalThis.ClipboardItem
+    );
+    const BlobCtor = /** @type {typeof Blob | undefined} */ (
+        globalObject?.Blob ?? globalThis.Blob
+    );
+    if (
+        webClipboard &&
+        typeof webClipboard.write === "function" &&
+        typeof ClipboardItemCtor === "function" &&
+        typeof BlobCtor === "function"
+    ) {
+        try {
+            const decodedBytes = decodePngBase64ToUint8Array(pngBase64, globalObject);
+            if (decodedBytes === null || isDisposed()) {
+                return false;
+            }
+            const blob = new BlobCtor([/** @type {BlobPart} */ (decodedBytes)], {
+                type: "image/png",
+            });
+            await webClipboard.write([new ClipboardItemCtor({ "image/png": blob })]);
+            return !isDisposed();
+        } catch {
+            return false;
+        }
+    }
+    return false;
+}
+
+/**
+ * Decodes a validated RFC 4648 Base64 string into bytes for browser `Blob` fallback.
+ * @param {string} base64Content Validated Base64 string.
+ * @param {StratomiconGlobalObject | null} globalObject Optional host global providing `atob`.
+ * @returns {Uint8Array | null}
+ */
+function decodePngBase64ToUint8Array(base64Content, globalObject) {
+    const atobFn =
+        typeof globalObject?.atob === "function"
+            ? globalObject.atob.bind(globalObject)
+            : typeof globalThis.atob === "function"
+              ? globalThis.atob.bind(globalThis)
+              : null;
+    if (atobFn === null) {
+        return null;
+    }
+    try {
+        const binaryString = atobFn(base64Content);
+        const bytes = new Uint8Array(binaryString.length);
+        for (let index = 0; index < binaryString.length; index += 1) {
+            bytes[index] = binaryString.charCodeAt(index);
+        }
+        return bytes;
+    } catch {
+        return null;
     }
 }
 

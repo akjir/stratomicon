@@ -511,6 +511,22 @@ export function createShellApiForPlugin(
                 sourceWindowId: focusedWindowId,
             });
         },
+        writeImage(pngBase64) {
+            if (
+                !isAlive() ||
+                !scopedClipboardController ||
+                typeof scopedClipboardController.writeImage !== "function" ||
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:write"),
+                    "shell.clipboard.writeImage"
+                ) ||
+                !requireInteractive("shell.clipboard.writeImage") ||
+                !requireExternalActivation("shell.clipboard.writeImage")
+            ) {
+                return Promise.resolve(false);
+            }
+            return scopedClipboardController.writeImage(pngBase64);
+        },
     });
 
     return Object.freeze({

@@ -21,12 +21,14 @@ import {
     normalizeOsClipboardFingerprint,
     normalizeOsClipboardSnapshot,
     normalizePlatformCapabilities,
+    normalizeWindowScreenshot,
     normalizeWindowState,
 } from "./norm_platform.js";
 import { normalizeCredentialStorageStatus } from "./norm_sync.js";
 import { normalizeVaultFileEntry } from "./norm_vault_files.js";
 import {
     assertValidClipboardFilePaths,
+    assertValidClipboardImageBase64,
     assertValidClipboardText,
     bindSharedRpcMethods,
     normalizeMediaStreamOrigin,
@@ -107,6 +109,10 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         ...systemFsMethods,
         call(command, argumentsObject = {}) {
             return dispatchTransportCall(adapter, command, argumentsObject, "tauri");
+        },
+        async captureWindowScreenshot() {
+            const payload = await invoke("capture_window_screenshot");
+            return normalizeWindowScreenshot(payload, "tauri");
         },
         async closeWindow() {
             await invoke("window_close");
@@ -291,6 +297,11 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async writeClipboardFiles(paths) {
             assertValidClipboardFilePaths(paths, "tauri");
             await invoke("write_clipboard_files", { paths });
+            return true;
+        },
+        async writeClipboardImage(pngBase64) {
+            assertValidClipboardImageBase64(pngBase64, "tauri");
+            await invoke("write_clipboard_image", { pngBase64 });
             return true;
         },
         async writeClipboardText(text) {

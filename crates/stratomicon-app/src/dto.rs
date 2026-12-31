@@ -192,6 +192,20 @@ impl Serialize for PlatformCapabilitiesDto {
     }
 }
 
+/// Captured native Stratomicon main window screenshot returned by `capture_window_screenshot`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowScreenshotDto {
+    /// Pixel height of the captured PNG image.
+    pub height: u32,
+    /// RFC 4648 Base64-encoded lossless PNG bytes.
+    pub png_base64: String,
+    /// Display scale factor (`devicePixelRatio`) at capture time.
+    pub scale_factor: f64,
+    /// Pixel width of the captured PNG image.
+    pub width: u32,
+}
+
 /// Serializable desktop and mobile window frame state returned by window IPC commands.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

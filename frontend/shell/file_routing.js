@@ -70,6 +70,7 @@ export function createShellFileRouter(context) {
         }
 
         const siblings = normalizeSiblingPaths(openOptions?.siblings);
+        const mode = normalizeOpenFileMode(openOptions?.mode);
         const openInNewWindow = Boolean(openOptions?.newWindow);
         const targetRecord = resolveOrSpawnFileHandlerWindow(
             workspaceStore,
@@ -77,6 +78,7 @@ export function createShellFileRouter(context) {
             relativePath,
             {
                 launchParams: {
+                    mode,
                     opened,
                     relativePath,
                     siblings,
@@ -92,6 +94,7 @@ export function createShellFileRouter(context) {
         }
 
         const payload = {
+            mode,
             newWindow: openInNewWindow,
             opened,
             relativePath,
@@ -677,6 +680,15 @@ function buildExternalFallbackFile(opened) {
             },
         },
     };
+}
+
+/**
+ * Normalizes an optional file-open interaction mode (`"edit"` or default `"view"`).
+ * @param {unknown} rawMode Candidate mode option.
+ * @returns {"edit" | "view"}
+ */
+function normalizeOpenFileMode(rawMode) {
+    return rawMode === "edit" ? "edit" : "view";
 }
 
 /**

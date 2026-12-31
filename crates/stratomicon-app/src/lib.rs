@@ -21,6 +21,9 @@ mod ipc;
 mod linux_media_stream;
 mod platform_os;
 mod protocol;
+mod screenshot;
+#[cfg(target_os = "android")]
+mod screenshot_android;
 mod server_manager;
 mod system_fs;
 #[cfg(target_os = "android")]
@@ -114,6 +117,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
     let builder = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(credentials::android::init_android_credential_plugin())
+        .plugin(screenshot_android::init_android_screenshot_plugin())
         .plugin(thumbnails_android::init_android_thumbnail_plugin());
     #[cfg(not(target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_opener::init());

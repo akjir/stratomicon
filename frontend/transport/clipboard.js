@@ -6,11 +6,51 @@
  * and `validate_clipboard_file_paths` wire contracts without allocating temporary encoded buffers.
  */
 
+export const MAX_CLIPBOARD_IMAGE_BYTES = 32 * 1024 * 1024;
+export const MAX_CLIPBOARD_IMAGE_BASE64_BYTES = Math.ceil(MAX_CLIPBOARD_IMAGE_BYTES / 3) * 4;
 export const MAX_CLIPBOARD_PATHS = 256;
 export const MAX_CLIPBOARD_PATH_BYTES = 4096;
 export const MAX_CLIPBOARD_TEXT_BYTES = 1_048_576;
 
+const BASE64_CHUNK_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const PNG_BASE64_PREFIX = "iVBORw0KGgo";
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:[/\\]/;
+
+/**
+ * Validates an RFC 4648 Base64-encoded PNG image payload for native OS clipboard writes matching
+ * `stratomicon-app`'s `validate_and_decode_png_base64` contract (`<= 32 MiB` raw PNG bytes, valid
+ * canonical Base64 length/alphabet, and canonical 8-byte PNG header prefix).
+ * @param {unknown} pngBase64 Candidate PNG Base64 payload.
+ * @returns {{ code: null, message: null, ok: true } | { code: "clipboard_image_too_large" | "invalid_clipboard_image", message: string, ok: false }}
+ */
+export function validateClipboardImageBase64(pngBase64) {
+    if (typeof pngBase64 !== "string" || pngBase64.length === 0) {
+        return {
+            code: "invalid_clipboard_image",
+            message: "Clipboard image payload is not a valid PNG image.",
+            ok: false,
+        };
+    }
+    if (pngBase64.length > MAX_CLIPBOARD_IMAGE_BASE64_BYTES) {
+        return {
+            code: "clipboard_image_too_large",
+            message: "Clipboard image exceeds the maximum allowed size.",
+            ok: false,
+        };
+    }
+    if (
+        pngBase64.length % 4 !== 0 ||
+        !pngBase64.startsWith(PNG_BASE64_PREFIX) ||
+        !BASE64_CHUNK_PATTERN.test(pngBase64)
+    ) {
+        return {
+            code: "invalid_clipboard_image",
+            message: "Clipboard image payload is not a valid PNG image.",
+            ok: false,
+        };
+    }
+    return { code: null, message: null, ok: true };
+}
 
 /**
  * Validates a local file-path list for native OS file-list clipboard writes matching

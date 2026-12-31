@@ -180,6 +180,14 @@ interface ServerStatus {
     state: string;
 }
 
+/** Captured native Stratomicon main-window screenshot returned by `captureWindowScreenshot`. */
+interface WindowScreenshotCapture {
+    height: number;
+    pngBase64: string;
+    scaleFactor: number;
+    width: number;
+}
+
 /** Desktop or mobile window frame state DTO. */
 interface WindowState {
     available: boolean;
@@ -298,6 +306,7 @@ interface StratomiconTransport {
         removeTags?: string[]
     ) => Promise<BatchUpdateVaultFileTagsResult>;
     beginChangeGroup?: (request: BeginChangeGroupRequest) => Promise<ChangeGroupSummary>;
+    captureWindowScreenshot?: () => Promise<WindowScreenshotCapture>;
     cancelChangeGroup?: (
         changeGroupId: string,
         reason?: string | null
@@ -806,6 +815,7 @@ interface StratomiconTransport {
         relativePath?: string | null
     ) => Promise<RawNomValidation>;
     writeClipboardFiles?: (paths: string[]) => Promise<boolean>;
+    writeClipboardImage?: (pngBase64: string) => Promise<boolean>;
     writeClipboardText?: (text: string) => Promise<boolean>;
 }
 
@@ -813,6 +823,7 @@ interface StratomiconTransport {
 interface ScopedPluginTransport {
     appendBlock?: (request: AppendBlockRequest) => Promise<EntityMutationResult>;
     beginChangeGroup?: (request: BeginChangeGroupRequest) => Promise<ChangeGroupSummary>;
+    captureWindowScreenshot?: () => Promise<WindowScreenshotCapture>;
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
     cancelChangeGroup?: (
         changeGroupId: string,

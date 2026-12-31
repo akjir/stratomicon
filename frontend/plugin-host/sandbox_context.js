@@ -1041,6 +1041,8 @@ export function createSandboxPluginContext(runtimeDeps) {
                 }
                 return null;
             }),
+        writeImage: (pngBase64) =>
+            sendRpcRequest("shell.clipboard.writeImage", { pngBase64 }).then((ok) => Boolean(ok)),
     });
 
     let nextContextMenuTokenSeq = 0;

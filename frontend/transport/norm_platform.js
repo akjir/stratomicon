@@ -589,6 +589,37 @@ export function normalizeServerStatus(payload, transportKind) {
 }
 
 /**
+ * Validates a captured native Stratomicon main-window screenshot PNG payload returned by
+ * `capture_window_screenshot`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WindowScreenshotCapture}
+ */
+export function normalizeWindowScreenshot(payload, transportKind) {
+    const message = "Backend returned an invalid window screenshot payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.pngBase64 === "string" &&
+        record.pngBase64.length > 0 &&
+        Number.isInteger(record.width) &&
+        /** @type {number} */ (record.width) > 0 &&
+        Number.isInteger(record.height) &&
+        /** @type {number} */ (record.height) > 0 &&
+        typeof record.scaleFactor === "number" &&
+        Number.isFinite(record.scaleFactor) &&
+        record.scaleFactor > 0;
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        height: /** @type {number} */ (record.height),
+        pngBase64: /** @type {string} */ (record.pngBase64),
+        scaleFactor: /** @type {number} */ (record.scaleFactor),
+        width: /** @type {number} */ (record.width),
+    };
+}
+
+/**
  * Validates desktop/mobile window frame state returned by `window_get_state` or `window_toggle_maximize`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.

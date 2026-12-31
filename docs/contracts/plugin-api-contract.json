@@ -330,7 +330,8 @@
         "registerAction",
         "resolvePasteMenu",
         "syncFromOs",
-        "write"
+        "write",
+        "writeImage"
       ],
       "state": [
         "clear",
@@ -598,6 +599,7 @@
     "shell.clipboard.syncFromOs",
     "shell.clipboard.unregisterAction",
     "shell.clipboard.write",
+    "shell.clipboard.writeImage",
     "shell.closeSettings",
     "shell.closeWindow",
     "shell.copyText",

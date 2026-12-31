@@ -13,8 +13,10 @@
 import {
     readClipboardFingerprintWithFallback,
     readClipboardSnapshotWithFallback,
+    validateClipboardImageBase64,
     validateClipboardText,
     writeClipboardFilesWithFallback,
+    writeClipboardImageWithFallback,
     writeClipboardTextWithFallback,
 } from "../shared/clipboard.js";
 import {
@@ -466,6 +468,41 @@ export function createShellClipboardController(deps) {
             }
         });
         return item.toInfo();
+    };
+
+    /**
+     * Writes a validated PNG Base64 image to the native OS clipboard (with Web ClipboardItem
+     * fallback) without clobbering any structured internal Stratomicon clipboard entry.
+     * @param {string} pngBase64 Canonical RFC 4648 Base64-encoded PNG image.
+     * @returns {Promise<boolean>}
+     */
+    const writeImage = async (pngBase64) => {
+        if (isDisposed() || !validateClipboardImageBase64(pngBase64).ok) {
+            return false;
+        }
+        const writeSeq = mutationSeq;
+        const transport = getTransport();
+        return enqueueOsWrite(async () => {
+            if (isDisposed() || mutationSeq !== writeSeq) {
+                return false;
+            }
+            const wrote = await writeClipboardImageWithFallback(pngBase64, {
+                globalObject,
+                isDisposed,
+                transport,
+            });
+            if (!wrote || isDisposed() || mutationSeq !== writeSeq) {
+                return false;
+            }
+            const fp = await readClipboardFingerprintWithFallback({
+                isDisposed,
+                transport,
+            });
+            if (!isDisposed() && mutationSeq === writeSeq && fp !== null) {
+                lastSyncedOsFingerprint = fp.fingerprint;
+            }
+            return !isDisposed() && mutationSeq === writeSeq;
+        });
     };
 
     /**
@@ -1146,6 +1183,7 @@ export function createShellClipboardController(deps) {
         unregisterPlugin,
         unregisterWindow,
         write,
+        writeImage,
         writeText,
     });
 }

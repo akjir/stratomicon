@@ -1181,6 +1181,7 @@ interface ShellClipboardApi {
     ) => ReadonlyArray<Readonly<ClipboardPasteMenuItem>>;
     syncFromOs: () => Promise<Readonly<ClipboardInfo>>;
     write: (spec: ClipboardWriteSpec) => Promise<Readonly<ClipboardInfo> | null>;
+    writeImage?: (pngBase64: string) => Promise<boolean>;
 }
 
 /** Internal Shell clipboard broker controller owned by `createShellHost`. */
@@ -1227,6 +1228,7 @@ interface ShellClipboardController {
         rawSpec: unknown,
         writerContext: { sourcePluginId: string | null; sourceWindowId?: string | null }
     ) => Promise<Readonly<ClipboardInfo> | null>;
+    writeImage?: (pngBase64: string) => Promise<boolean>;
     writeText: (
         text: string,
         writerContext?: { sourcePluginId: string | null; sourceWindowId?: string | null }
@@ -1359,6 +1361,7 @@ interface ShellOpenWindowInfo {
 /** Routing options accepted by `shell.openVaultFile` and `shell.openFileHandlerWindow`. */
 interface ShellOpenVaultFileOptions {
     mimeType?: string | null;
+    mode?: "edit" | "view";
     newWindow?: boolean;
     placement?: string;
     siblings?: string[] | null;

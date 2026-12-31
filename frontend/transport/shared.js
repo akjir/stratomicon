@@ -6,7 +6,11 @@
  * and plugin/vault URL builders shared between the Tauri IPC and HTTP transport adapters.
  */
 
-import { validateClipboardFilePaths, validateClipboardText } from "./clipboard.js";
+import {
+    validateClipboardFilePaths,
+    validateClipboardImageBase64,
+    validateClipboardText,
+} from "./clipboard.js";
 import {
     TransportError,
     encodeRelativePathSegments,
@@ -749,6 +753,18 @@ export function assertValidClipboardFilePaths(paths, transportKind) {
  * @param {unknown} text Candidate clipboard string.
  * @param {string} transportKind Origin transport identifier.
  */
+/**
+ * Validates a Base64-encoded PNG image payload before sending it to native clipboard IPC.
+ * @param {unknown} pngBase64 Candidate PNG Base64 payload.
+ * @param {string} transportKind Origin transport identifier.
+ */
+export function assertValidClipboardImageBase64(pngBase64, transportKind) {
+    const validation = validateClipboardImageBase64(pngBase64);
+    if (!validation.ok) {
+        throw new TransportError(validation.code, validation.message, transportKind);
+    }
+}
+
 export function assertValidClipboardText(text, transportKind) {
     const validation = validateClipboardText(text);
     if (!validation.ok) {

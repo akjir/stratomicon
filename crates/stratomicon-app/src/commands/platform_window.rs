@@ -16,9 +16,10 @@ use tauri::Manager;
 use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::commands;
-use crate::dto::WindowStateDto;
+use crate::dto::{WindowScreenshotDto, WindowStateDto};
 use crate::ipc::{AppState, IpcError};
 use crate::platform_os::{self, FilePickerOptionsDto, PlatformCapabilitiesDto};
+use crate::screenshot;
 #[cfg(not(target_os = "android"))]
 use crate::window_state::{LiveWindowSample, WindowStartupState, WindowStateTracker};
 
@@ -92,6 +93,27 @@ pub(crate) async fn get_media_stream_origin(
 pub(crate) fn get_media_stream_origin() -> Option<String> {
     commands::log_debug("transport", "Handled get_media_stream_origin IPC request.");
     None
+}
+
+/// Handles the `capture_window_screenshot` IPC command capturing the visible main `WebView` frame
+/// off the async executor before any client-side selection overlay mounts.
+#[tauri::command]
+pub(crate) async fn capture_window_screenshot(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let core = state.inner().core().clone();
+    commands::run_blocking_ipc_with_error(
+        IpcError::ScreenshotCaptureFailed,
+        "transport",
+        "Handled capture_window_screenshot IPC request.",
+        move || {
+            let outcome = screenshot::capture_main_window_screenshot(&window);
+            record_window_screenshot_log(&core, &outcome);
+            outcome
+        },
+    )
+    .await
 }
 
 /// Handles the `get_platform_capabilities` IPC command reporting native OS integration support.
@@ -489,6 +511,47 @@ pub(crate) async fn write_clipboard_files(
     .await
 }
 
+/// Handles the `write_clipboard_image` IPC command decoding a bounded PNG Base64 payload and
+/// writing it to the native OS clipboard off the main UI thread.
+#[tauri::command]
+pub(crate) async fn write_clipboard_image(
+    png_base64: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let base64_bytes = png_base64.len();
+    let core = state.inner().core().clone();
+    commands::run_blocking_ipc_with_error(
+        IpcError::ClipboardWriteFailed,
+        "transport",
+        "Handled write_clipboard_image IPC request.",
+        move || match screenshot::validate_and_decode_png_base64(&png_base64) {
+            Ok(decoded) => {
+                let write_result = platform_os::write_validated_clipboard_image(
+                    &app_handle,
+                    decoded.width,
+                    decoded.height,
+                    &decoded.rgba,
+                );
+                record_clipboard_image_write_log(
+                    &core,
+                    base64_bytes,
+                    decoded.width,
+                    decoded.height,
+                    &write_result,
+                );
+                write_result
+            }
+            Err(error) => {
+                let failed = Err(error);
+                record_clipboard_image_write_log(&core, base64_bytes, 0, 0, &failed);
+                failed
+            }
+        },
+    )
+    .await
+}
+
 /// Handles the `write_clipboard_text` IPC command writing bounded UTF-8 text to the native OS clipboard.
 #[tauri::command]
 pub(crate) async fn write_clipboard_text(
@@ -623,6 +686,83 @@ fn record_clipboard_files_write_log(
         |fields| {
             fields.insert("bytes".to_owned(), byte_length.to_string());
             fields.insert("item_count".to_owned(), item_count.to_string());
+            fields.insert(
+                "platform".to_owned(),
+                platform_os::current_platform_capabilities()
+                    .platform()
+                    .to_owned(),
+            );
+            fields.insert("outcome".to_owned(), outcome_code.to_owned());
+        },
+    );
+}
+
+/// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard image writes without
+/// logging raw image bytes or contents.
+fn record_clipboard_image_write_log(
+    core: &CoreBridge,
+    base64_bytes: usize,
+    width: usize,
+    height: usize,
+    outcome: &Result<(), IpcError>,
+) {
+    let (level, outcome_code, message) = match outcome {
+        Ok(()) => (LogLevel::Debug, "ok", None),
+        Err(error) => (LogLevel::Warn, error.code(), Some(error.public_message())),
+    };
+    let _ = core.log_event_lazy(
+        level,
+        LogSubsystem::Transport,
+        "transport.write_clipboard_image",
+        message,
+        |fields| {
+            fields.insert("bytes".to_owned(), base64_bytes.to_string());
+            fields.insert("height".to_owned(), height.to_string());
+            fields.insert("width".to_owned(), width.to_string());
+            fields.insert(
+                "platform".to_owned(),
+                platform_os::current_platform_capabilities()
+                    .platform()
+                    .to_owned(),
+            );
+            fields.insert("outcome".to_owned(), outcome_code.to_owned());
+        },
+    );
+}
+
+/// Emits a structured `TRANSPORT` diagnostic log entry for native main-window screenshot captures
+/// without logging raw pixel or Base64 contents.
+fn record_window_screenshot_log(
+    core: &CoreBridge,
+    outcome: &Result<WindowScreenshotDto, IpcError>,
+) {
+    let (level, width, height, bytes, outcome_code, message) = match outcome {
+        Ok(dto) => (
+            LogLevel::Debug,
+            dto.width,
+            dto.height,
+            dto.png_base64.len(),
+            "ok",
+            None,
+        ),
+        Err(error) => (
+            LogLevel::Warn,
+            0,
+            0,
+            0,
+            error.code(),
+            Some(error.public_message()),
+        ),
+    };
+    let _ = core.log_event_lazy(
+        level,
+        LogSubsystem::Transport,
+        "transport.capture_window_screenshot",
+        message,
+        |fields| {
+            fields.insert("bytes".to_owned(), bytes.to_string());
+            fields.insert("height".to_owned(), height.to_string());
+            fields.insert("width".to_owned(), width.to_string());
             fields.insert(
                 "platform".to_owned(),
                 platform_os::current_platform_capabilities()
@@ -1015,5 +1155,67 @@ mod tests {
             !reconcile_toggle_maximize_tracker(&tracker, false, false, false),
             "failed OS maximize toggle must not persist unapplied startup mode"
         );
+    }
+
+    #[test]
+    fn record_clipboard_image_and_screenshot_logs_honor_levels_and_omit_pixel_data() {
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let core = state.core();
+
+        record_clipboard_image_write_log(core, 128, 32, 32, &Ok(()));
+        record_window_screenshot_log(core, &Err(IpcError::ScreenshotCaptureFailed));
+        let disabled = core.get_logs().expect("get disabled logs");
+        assert!(disabled.lines.iter().all(|line| {
+            !line.text.contains("transport.write_clipboard_image")
+                && !line.text.contains("transport.capture_window_screenshot")
+        }));
+
+        set_device_global(core, "logging", "enabled", SettingsValue::Bool(true));
+        set_device_global(
+            core,
+            "logging",
+            "level",
+            SettingsValue::String("debug".into()),
+        );
+
+        record_clipboard_image_write_log(core, 256, 64, 48, &Ok(()));
+        record_clipboard_image_write_log(core, 999, 0, 0, &Err(IpcError::InvalidClipboardImage));
+        record_window_screenshot_log(
+            core,
+            &Ok(WindowScreenshotDto {
+                height: 720,
+                png_base64: "iVBORw0KGgoSECRETBYTES".to_owned(),
+                scale_factor: 2.0,
+                width: 1280,
+            }),
+        );
+        record_window_screenshot_log(core, &Err(IpcError::ScreenshotUnavailable));
+
+        let logs = core.get_logs().expect("get debug logs");
+        assert!(logs.lines.iter().any(|line| {
+            line.level == Some("debug")
+                && line.text.contains("transport.write_clipboard_image")
+                && line.text.contains("width=64")
+                && line.text.contains("height=48")
+                && line.text.contains("outcome=ok")
+        }));
+        assert!(logs.lines.iter().any(|line| {
+            line.level == Some("warn")
+                && line.text.contains("transport.write_clipboard_image")
+                && line.text.contains("outcome=invalid_clipboard_image")
+        }));
+        assert!(logs.lines.iter().any(|line| {
+            line.level == Some("debug")
+                && line.text.contains("transport.capture_window_screenshot")
+                && line.text.contains("width=1280")
+                && line.text.contains("height=720")
+                && line.text.contains("outcome=ok")
+                && !line.text.contains("SECRETBYTES")
+        }));
+        assert!(logs.lines.iter().any(|line| {
+            line.level == Some("warn")
+                && line.text.contains("transport.capture_window_screenshot")
+                && line.text.contains("outcome=screenshot_unavailable")
+        }));
     }
 }

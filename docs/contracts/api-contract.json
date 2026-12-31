@@ -240,6 +240,43 @@
       }
     },
     {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "screenshot_capture_failed",
+        "screenshot_unavailable"
+      ],
+      "frontend": {
+        "method": "captureWindowScreenshot",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "capture_window_screenshot",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "WindowScreenshotDto",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "capture_window_screenshot",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "logging",
       "coreBridge": {
         "exposed": true,
@@ -9133,6 +9170,44 @@
         "method": null
       },
       "errorCodes": [
+        "clipboard_image_too_large",
+        "clipboard_write_failed",
+        "invalid_clipboard_image"
+      ],
+      "frontend": {
+        "method": "writeClipboardImage",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "write_clipboard_image",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pngBase64: string }",
+      "responseType": "boolean",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "write_clipboard_image",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
         "clipboard_text_too_large",
         "clipboard_write_failed",
         "invalid_clipboard_text"
@@ -9208,6 +9283,12 @@
       "description": "Requested change group identifier was not found.",
       "httpStatus": 404,
       "source": "core"
+    },
+    {
+      "code": "clipboard_image_too_large",
+      "description": "Clipboard PNG image payload exceeded the maximum permitted byte size.",
+      "httpStatus": null,
+      "source": "app"
     },
     {
       "code": "clipboard_read_failed",
@@ -9500,6 +9581,12 @@
     {
       "code": "invalid_clipboard_files",
       "description": "Clipboard file-list paths failed local-path validation, exceeded bounds, or were missing.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "invalid_clipboard_image",
+      "description": "Clipboard image payload is empty, malformed, or not a valid PNG image.",
       "httpStatus": null,
       "source": "app"
     },
@@ -10030,6 +10117,18 @@
       "description": "Structured entity write violated an active STRAT-RULESET Error diagnostic.",
       "httpStatus": 400,
       "source": "core"
+    },
+    {
+      "code": "screenshot_capture_failed",
+      "description": "Native capture of the Stratomicon main WebView window failed.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "screenshot_unavailable",
+      "description": "Native window screenshot capture is unavailable on this platform.",
+      "httpStatus": null,
+      "source": "app"
     },
     {
       "code": "server_control_unavailable",

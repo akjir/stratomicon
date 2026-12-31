@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `210` |
-| Tauri IPC commands (`tauri.enabled`) | `210` |
+| Total public RPC commands | `212` |
+| Tauri IPC commands (`tauri.enabled`) | `212` |
 | HTTP RPC commands (`http.enabled`) | `144` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `211` |
+| Registered wire error codes | `215` |
 
 ## 2. Auxiliary Endpoints
 
@@ -39,6 +39,7 @@
 | `batch_update_vault_file_tags` | `files` | `write` | `none` | `batch_update_vault_file_tags` | `POST /api/files/tags/batch-update` | off | `batchUpdateVaultFileTags` | `BatchUpdateVaultFileTagsResultDto` | `core_write` |
 | `begin_change_group` | `change_groups` | `write` | `none` | `begin_change_group` | `POST /api/change-groups/begin` | `begin_change_group` | `beginChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `cancel_change_group` | `change_groups` | `write` | `none` | `cancel_change_group` | `POST /api/change-groups/cancel` | `cancel_change_group` | `cancelChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
+| `capture_window_screenshot` | `platform` | `read` | `none` | `capture_window_screenshot` | off | off | `captureWindowScreenshot` | `WindowScreenshotDto` | `native_platform_ui` |
 | `clear_logs` | `logging` | `write` | `none` | `clear_logs` | `POST /api/logs/clear` | off | `clearLogs` | `LogSnapshotDto` | `diagnostics_only` |
 | `clear_thumbnail_cache` | `files` | `write` | `none` | `clear_thumbnail_cache` | `POST /api/thumbnails/clear` | off | `clearThumbnailCache` | `ThumbnailClearReportDto` | `runtime_maintenance` |
 | `clear_workspace_state` | `workspace` | `write` | `none` | `clear_workspace_state` | `POST /api/workspace-state/clear` | off | `clearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
@@ -244,4 +245,5 @@
 | `window_start_dragging` | `window` | `write` | `none` | `window_start_dragging` | off | off | `startWindowDragging` | `null` | `native_platform_ui` |
 | `window_toggle_maximize` | `window` | `write` | `none` | `window_toggle_maximize` | off | off | `toggleMaximizeWindow` | `WindowStateDto` | `native_platform_ui` |
 | `write_clipboard_files` | `platform` | `write` | `none` | `write_clipboard_files` | off | off | `writeClipboardFiles` | `boolean` | `native_platform_ui` |
+| `write_clipboard_image` | `platform` | `write` | `none` | `write_clipboard_image` | off | off | `writeClipboardImage` | `boolean` | `native_platform_ui` |
 | `write_clipboard_text` | `platform` | `write` | `none` | `write_clipboard_text` | off | off | `writeClipboardText` | `boolean` | `native_platform_ui` |

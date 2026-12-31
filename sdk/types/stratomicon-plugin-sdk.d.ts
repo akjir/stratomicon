@@ -3046,6 +3046,14 @@ interface LockTelemetrySnapshot {
     writes: LockStats;
 }
 
+/** Captured native Stratomicon main-window screenshot returned by `captureWindowScreenshot`. */
+interface WindowScreenshotCapture {
+    height: number;
+    pngBase64: string;
+    scaleFactor: number;
+    width: number;
+}
+
 /** Native OS dialog, external opener, and desktop watcher capabilities DTO. */
 interface PlatformCapabilities {
     externalOpenSupported: boolean;
@@ -3085,6 +3093,7 @@ interface FilePickerOptions {
 interface ScopedPluginTransport {
     appendBlock?: (request: AppendBlockRequest) => Promise<EntityMutationResult>;
     beginChangeGroup?: (request: BeginChangeGroupRequest) => Promise<ChangeGroupSummary>;
+    captureWindowScreenshot?: () => Promise<WindowScreenshotCapture>;
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
     cancelChangeGroup?: (
         changeGroupId: string,
@@ -4129,6 +4138,7 @@ interface ShellClipboardApi {
     ) => ReadonlyArray<Readonly<ClipboardPasteMenuItem>>;
     syncFromOs: () => Promise<Readonly<ClipboardInfo>>;
     write: (spec: ClipboardWriteSpec) => Promise<Readonly<ClipboardInfo> | null>;
+    writeImage?: (pngBase64: string) => Promise<boolean>;
 }
 
 /** Per-window state provider registered via `windowShell.registerStateProvider(...)`. */
@@ -4191,6 +4201,7 @@ interface ShellOpenWindowInfo {
 /** Routing options accepted by `shell.openVaultFile` and `shell.openFileHandlerWindow`. */
 interface ShellOpenVaultFileOptions {
     mimeType?: string | null;
+    mode?: "edit" | "view";
     newWindow?: boolean;
     placement?: string;
     siblings?: string[] | null;

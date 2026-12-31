@@ -14,11 +14,13 @@ use stratomicon_protocol::{CoreBridgeError, ErrorEnvelopeDto};
 /// Typed boundary error returned by Tauri IPC commands with sanitized JSON serialization.
 #[derive(Debug)]
 pub enum IpcError {
+    /// Clipboard image payload exceeded the maximum allowed PNG size limit.
+    ClipboardImageTooLarge,
     /// Reading content from the native operating system clipboard failed.
     ClipboardReadFailed,
     /// Clipboard text payload exceeded the maximum allowed UTF-8 byte length.
     ClipboardTextTooLarge,
-    /// Writing text to the native operating system clipboard failed.
+    /// Writing content to the native operating system clipboard failed.
     ClipboardWriteFailed,
     /// Core domain validation, parsing, or storage failure.
     Core(CoreError),
@@ -32,12 +34,18 @@ pub enum IpcError {
     FolderPickerUnavailable,
     /// Clipboard file-list paths failed local-path validation, exceeded bounds, or were missing.
     InvalidClipboardFiles,
+    /// Clipboard image payload is empty, malformed, or not a supported PNG image.
+    InvalidClipboardImage,
     /// Clipboard text payload contains unsupported embedded NUL characters.
     InvalidClipboardText,
     /// Configured `server.bind_address` is not a valid IP:port or `localhost:port` socket address.
     InvalidServerBindAddress,
     /// Launching a desktop application or terminal emulator failed.
     OsLaunchFailed,
+    /// Capturing the native Stratomicon main window screenshot failed.
+    ScreenshotCaptureFailed,
+    /// Native window screenshot capture is unavailable on this platform.
+    ScreenshotUnavailable,
     /// Starting the embedded desktop server failed (for example port already in use).
     ServerStartFailed,
     /// Embedded HTTP/MCP server is disabled on mobile devices (Android).
@@ -67,6 +75,7 @@ impl IpcError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::ClipboardImageTooLarge => "clipboard_image_too_large",
             Self::ClipboardReadFailed => "clipboard_read_failed",
             Self::ClipboardTextTooLarge => "clipboard_text_too_large",
             Self::ClipboardWriteFailed => "clipboard_write_failed",
@@ -76,9 +85,12 @@ impl IpcError {
             Self::FilePickerUnavailable => "file_picker_unavailable",
             Self::FolderPickerUnavailable => "folder_picker_unavailable",
             Self::InvalidClipboardFiles => "invalid_clipboard_files",
+            Self::InvalidClipboardImage => "invalid_clipboard_image",
             Self::InvalidClipboardText => "invalid_clipboard_text",
             Self::InvalidServerBindAddress => "invalid_server_bind_address",
             Self::OsLaunchFailed => "os_launch_failed",
+            Self::ScreenshotCaptureFailed => "screenshot_capture_failed",
+            Self::ScreenshotUnavailable => "screenshot_unavailable",
             Self::ServerStartFailed => "server_start_failed",
             Self::ServerUnavailableOnMobile => "server_unavailable_on_mobile",
             Self::StateUnavailable => "state_unavailable",
@@ -131,6 +143,7 @@ impl IpcError {
     #[must_use]
     pub const fn public_message(&self) -> &'static str {
         match self {
+            Self::ClipboardImageTooLarge => "Clipboard image exceeds the maximum allowed size.",
             Self::ClipboardReadFailed => "Could not read the system clipboard.",
             Self::ClipboardTextTooLarge => "Clipboard text exceeds the maximum allowed size.",
             Self::ClipboardWriteFailed => "Could not write to the system clipboard.",
@@ -148,11 +161,16 @@ impl IpcError {
             Self::InvalidClipboardFiles => {
                 "Clipboard file paths are invalid, missing, or exceed allowed limits."
             }
+            Self::InvalidClipboardImage => "Clipboard image payload is not a valid PNG image.",
             Self::InvalidClipboardText => "Clipboard text contains unsupported NUL characters.",
             Self::InvalidServerBindAddress => {
                 "Server bind address must be a valid IP:port or localhost:port socket address."
             }
             Self::OsLaunchFailed => "Could not launch the requested desktop application or terminal.",
+            Self::ScreenshotCaptureFailed => "Could not capture the Stratomicon window screenshot.",
+            Self::ScreenshotUnavailable => {
+                "Window screenshot capture is not supported in this environment."
+            }
             Self::ServerStartFailed => {
                 "Could not start the embedded HTTP and MCP server on the configured address."
             }
@@ -183,7 +201,8 @@ impl IpcError {
     #[must_use]
     pub fn sanitized_message(&self) -> String {
         match self {
-            Self::ClipboardReadFailed
+            Self::ClipboardImageTooLarge
+            | Self::ClipboardReadFailed
             | Self::ClipboardTextTooLarge
             | Self::ClipboardWriteFailed
             | Self::ExternalOpenFailed
@@ -191,9 +210,12 @@ impl IpcError {
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
             | Self::InvalidClipboardFiles
+            | Self::InvalidClipboardImage
             | Self::InvalidClipboardText
             | Self::InvalidServerBindAddress
             | Self::OsLaunchFailed
+            | Self::ScreenshotCaptureFailed
+            | Self::ScreenshotUnavailable
             | Self::ServerStartFailed
             | Self::ServerUnavailableOnMobile
             | Self::StateUnavailable
@@ -219,7 +241,8 @@ impl Display for IpcError {
 impl Error for IpcError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::ClipboardReadFailed
+            Self::ClipboardImageTooLarge
+            | Self::ClipboardReadFailed
             | Self::ClipboardTextTooLarge
             | Self::ClipboardWriteFailed
             | Self::ExternalOpenFailed
@@ -227,9 +250,12 @@ impl Error for IpcError {
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
             | Self::InvalidClipboardFiles
+            | Self::InvalidClipboardImage
             | Self::InvalidClipboardText
             | Self::InvalidServerBindAddress
             | Self::OsLaunchFailed
+            | Self::ScreenshotCaptureFailed
+            | Self::ScreenshotUnavailable
             | Self::ServerStartFailed
             | Self::ServerUnavailableOnMobile
             | Self::StateUnavailable
@@ -292,6 +318,7 @@ mod tests {
             .collect();
 
         let variants = [
+            IpcError::ClipboardImageTooLarge,
             IpcError::ClipboardReadFailed,
             IpcError::ClipboardTextTooLarge,
             IpcError::ClipboardWriteFailed,
@@ -300,9 +327,12 @@ mod tests {
             IpcError::FilePickerUnavailable,
             IpcError::FolderPickerUnavailable,
             IpcError::InvalidClipboardFiles,
+            IpcError::InvalidClipboardImage,
             IpcError::InvalidClipboardText,
             IpcError::InvalidServerBindAddress,
             IpcError::OsLaunchFailed,
+            IpcError::ScreenshotCaptureFailed,
+            IpcError::ScreenshotUnavailable,
             IpcError::ServerStartFailed,
             IpcError::ServerUnavailableOnMobile,
             IpcError::StateUnavailable,

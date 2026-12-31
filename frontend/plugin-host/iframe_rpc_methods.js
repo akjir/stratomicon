@@ -1027,6 +1027,18 @@ function attachShellRpcMethods(
             ? shellRecord.clipboard.write(params.spec)
             : null;
     });
+    table.set("shell.clipboard.writeImage", (params) => {
+        requireClipboardPermission("clipboard:write", "shell.clipboard.writeImage");
+        if (typeof params.pngBase64 !== "string" || params.pngBase64.length === 0) {
+            throw bridgeError(
+                "invalid_params",
+                "shell.clipboard.writeImage requires a non-empty PNG base64 string."
+            );
+        }
+        return typeof shellRecord.clipboard?.writeImage === "function"
+            ? shellRecord.clipboard.writeImage(params.pngBase64)
+            : false;
+    });
     table.set("shell.focusWindow", (params) => shellApi.focusWindow(String(params.windowId ?? "")));
     table.set("shell.emit", (params) => {
         const eventName = params.eventName;

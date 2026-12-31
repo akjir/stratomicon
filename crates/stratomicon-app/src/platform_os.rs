@@ -209,6 +209,63 @@ impl DesktopClipboardState {
         Ok(())
     }
 
+    /// Writes a validated straight RGBA8888 image to the desktop OS clipboard (`image/png` on Linux
+    /// Wayland/X11, `CF_DIB` on Windows), recreating a stale handle once on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::InvalidClipboardImage`] when dimensions or buffer length are invalid, or
+    /// [`IpcError::ClipboardWriteFailed`] when the OS clipboard cannot be opened or written.
+    pub(crate) fn write_image(
+        &self,
+        width: usize,
+        height: usize,
+        rgba: &[u8],
+    ) -> Result<(), IpcError> {
+        let expected_bytes = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(IpcError::InvalidClipboardImage)?;
+        if width == 0 || height == 0 || rgba.len() != expected_bytes {
+            return Err(IpcError::InvalidClipboardImage);
+        }
+        let mut guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| IpcError::ClipboardWriteFailed)?;
+        let reused_existing = guard.is_some();
+        if !reused_existing {
+            let instance = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardWriteFailed)?;
+            *guard = Some(instance);
+        }
+        if let Some(clipboard) = guard.as_mut() {
+            let image_data = arboard::ImageData {
+                bytes: Cow::Borrowed(rgba),
+                height,
+                width,
+            };
+            if clipboard.set_image(image_data).is_ok() {
+                return Ok(());
+            }
+        }
+        // Drop broken or disconnected clipboard handle so subsequent writes do not get stuck.
+        *guard = None;
+        if !reused_existing {
+            return Err(IpcError::ClipboardWriteFailed);
+        }
+        let mut fresh = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardWriteFailed)?;
+        let retry_data = arboard::ImageData {
+            bytes: Cow::Borrowed(rgba),
+            height,
+            width,
+        };
+        if fresh.set_image(retry_data).is_err() {
+            return Err(IpcError::ClipboardWriteFailed);
+        }
+        *guard = Some(fresh);
+        Ok(())
+    }
+
     /// Writes validated UTF-8 text to the desktop OS clipboard, recreating a stale handle once on error.
     ///
     /// # Errors
@@ -865,6 +922,35 @@ pub(crate) fn write_validated_clipboard_files(
         app_handle
             .state::<DesktopClipboardState>()
             .write_files(paths)
+    }
+}
+
+/// Writes a pre-validated straight RGBA8888 image to the native OS clipboard (`arboard` on desktop;
+/// returns [`IpcError::ClipboardWriteFailed`] on Android so the frontend falls back to Web APIs).
+///
+/// Callers MUST validate and decode the PNG payload beforehand and invoke this helper off the main
+/// UI thread (for example inside `tauri::async_runtime::spawn_blocking`).
+///
+/// # Errors
+///
+/// Returns [`IpcError::InvalidClipboardImage`] on invalid dimensions/buffer length or
+/// [`IpcError::ClipboardWriteFailed`] when the OS clipboard rejects or does not support images.
+pub(crate) fn write_validated_clipboard_image(
+    app_handle: &AppHandle,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) -> Result<(), IpcError> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app_handle, width, height, rgba);
+        Err(IpcError::ClipboardWriteFailed)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        app_handle
+            .state::<DesktopClipboardState>()
+            .write_image(width, height, rgba)
     }
 }
 
