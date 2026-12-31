@@ -19,6 +19,15 @@ import {
     resolveRequestedTransferEffect,
 } from "../shared/data_transfer.js";
 import { createShellIcon } from "../shared/icons.js";
+import {
+    attachCapturePointerDragListeners,
+    collectWorkspacePillTargets,
+    createClickSuppressor,
+    findWorkspacePillAtPoint,
+    readValidElementRect,
+    releaseCapturedPointer,
+    tryCapturePointer,
+} from "../shared/pointer_drag_utils.js";
 
 const CLICK_SUPPRESSION_MS = 250;
 const DEFAULT_DROP_COMMIT_TIMEOUT_MS = 15_000;
@@ -80,9 +89,7 @@ export function createShellDataTransferController(options) {
     let disposed = false;
     let isSwitchingWorkspace = false;
     let nextSessionId = 1;
-    let suppressClickUntil = 0;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let suppressClickTimer = null;
+    const clickSuppressor = createClickSuppressor(documentObject, CLICK_SUPPRESSION_MS);
 
     const ghostElement = documentObject.createElement("div");
     ghostElement.className = "tile-drag-ghost tile-transfer-ghost";
@@ -108,36 +115,10 @@ export function createShellDataTransferController(options) {
     ghostElement.append(ghostTitleElement, ghostCountElement, ghostBadgeElement);
     documentObject.body?.appendChild(ghostElement);
 
-    const clearSuppressedClick = () => {
-        if (suppressClickTimer !== null) {
-            clearTimeout(suppressClickTimer);
-            suppressClickTimer = null;
-        }
-        suppressClickUntil = 0;
-        documentObject.removeEventListener("click", handleSuppressedClick, true);
-    };
-
-    const handleSuppressedClick = (event) => {
-        const shouldSuppress = Date.now() <= suppressClickUntil;
-        clearSuppressedClick();
-        if (shouldSuppress) {
-            event.preventDefault();
-            event.stopPropagation();
-        }
-    };
-
     const armClickSuppression = () => {
-        if (disposed) {
-            return;
+        if (!disposed) {
+            clickSuppressor.arm();
         }
-        clearSuppressedClick();
-        suppressClickUntil = Date.now() + CLICK_SUPPRESSION_MS;
-        documentObject.addEventListener("click", handleSuppressedClick, true);
-        suppressClickTimer = setTimeout(() => {
-            suppressClickTimer = null;
-            clearSuppressedClick();
-        }, CLICK_SUPPRESSION_MS);
-        /** @type {any} */ (suppressClickTimer)?.unref?.();
     };
 
     const prepareGhost = (preview) => {
@@ -257,6 +238,7 @@ export function createShellDataTransferController(options) {
             globalObject.cancelAnimationFrame(session.rafId);
             session.rafId = null;
         }
+        session.pendingMove = null;
         ghostElement.hidden = true;
         documentObject.body?.classList?.remove("tile-is-transfer-dragging");
         if (session.sourceIframeElement) {
@@ -268,20 +250,10 @@ export function createShellDataTransferController(options) {
         releaseCapturedPointer(session.captureElement, session.pointerId);
         session.captureElement = null;
 
-        if (session.coreListenersAttached) {
-            session.coreListenersAttached = false;
-            documentObject.removeEventListener("pointermove", handleHostPointerMove);
-            documentObject.removeEventListener("pointerup", handleHostPointerUp);
-            documentObject.removeEventListener("pointercancel", handleHostPointerCancel);
-            documentObject.removeEventListener("keydown", handleHostKeyDown, true);
-            documentObject.removeEventListener("keyup", handleHostKeyUp, true);
-            globalObject.removeEventListener?.("blur", handleHostWindowBlur);
-        }
-        if (session.externalSafetyListenersAttached) {
-            session.externalSafetyListenersAttached = false;
-            documentObject.removeEventListener("keydown", handleHostKeyDown, true);
-            documentObject.removeEventListener("keyup", handleHostKeyUp, true);
-            globalObject.removeEventListener?.("blur", handleHostWindowBlur);
+        if (typeof session.detachListeners === "function") {
+            const detach = session.detachListeners;
+            session.detachListeners = null;
+            detach();
         }
     };
 
@@ -332,6 +304,38 @@ export function createShellDataTransferController(options) {
         return targetShell?.getAcceptedDropTypes?.() ?? Object.freeze([]);
     };
 
+    const readCachedTargetWindowRect = (session, targetWindowId, targetShell, externalBridge) => {
+        if (session.cachedWindowRects.has(targetWindowId)) {
+            return session.cachedWindowRects.get(targetWindowId) ?? null;
+        }
+        const rawRect =
+            externalBridge !== null
+                ? readValidElementRect(externalBridge.getIframeElement())
+                : (targetShell?.getBodyClientRect?.() ?? null);
+        const validRect =
+            rawRect !== null && Number.isFinite(rawRect.left) && Number.isFinite(rawRect.top)
+                ? rawRect
+                : null;
+        session.cachedWindowRects.set(targetWindowId, validRect);
+        return validRect;
+    };
+
+    const ensureFreshSourceIframeOffset = (session) => {
+        if (
+            !session.sourceIframeOffsetDirty ||
+            session.sourceKind !== "external" ||
+            !session.sourceIframeElement
+        ) {
+            return;
+        }
+        session.sourceIframeOffsetDirty = false;
+        const iframeRect = readValidElementRect(session.sourceIframeElement);
+        if (iframeRect !== null) {
+            session.sourceIframeOffsetLeft = iframeRect.left;
+            session.sourceIframeOffsetTop = iframeRect.top;
+        }
+    };
+
     const buildHoverOffer = (session, targetWindowId, targetShell, hostX, hostY, requestedEffect) => {
         const targetRecord = workspaceStore.getWindow(targetWindowId);
         const targetPluginId = targetRecord?.pluginId ?? "";
@@ -343,20 +347,22 @@ export function createShellDataTransferController(options) {
         let clientY = hostY;
         let localX = hostX;
         let localY = hostY;
+        const targetRect = readCachedTargetWindowRect(
+            session,
+            targetWindowId,
+            targetShell,
+            externalBridge
+        );
         if (externalBridge !== null) {
-            const iframeRect = readElementRect(externalBridge.getIframeElement());
-            if (iframeRect !== null) {
-                localX = hostX - iframeRect.left;
-                localY = hostY - iframeRect.top;
+            if (targetRect !== null) {
+                localX = hostX - targetRect.left;
+                localY = hostY - targetRect.top;
             }
             clientX = localX;
             clientY = localY;
-        } else {
-            const bodyRect = targetShell?.getBodyClientRect?.() ?? null;
-            if (bodyRect !== null && Number.isFinite(bodyRect.left) && Number.isFinite(bodyRect.top)) {
-                localX = hostX - bodyRect.left;
-                localY = hostY - bodyRect.top;
-            }
+        } else if (targetRect !== null) {
+            localX = hostX - targetRect.left;
+            localY = hostY - targetRect.top;
         }
 
         const offerRecord = {
@@ -610,7 +616,11 @@ export function createShellDataTransferController(options) {
                             isSwitchingWorkspace = false;
                         }
                         session.cachedStageRect = null;
-                        session.workspacePillTargets = collectWorkspacePillTargets(documentObject);
+                        session.cachedWindowRects.clear();
+                        session.sourceIframeOffsetDirty = true;
+                        session.workspacePillTargets = collectWorkspacePillTargets(documentObject, {
+                            requirePositiveRect: true,
+                        });
                         evaluatePointerPosition(
                             session,
                             session.lastHostX,
@@ -840,7 +850,7 @@ export function createShellDataTransferController(options) {
         }
     };
 
-    const scheduleCoreMove = (session, hostX, hostY, ctrlKey) => {
+    const schedulePointerMove = (session, hostX, hostY, ctrlKey) => {
         session.pendingMove = { ctrlKey, hostX, hostY };
         if (typeof globalObject.requestAnimationFrame === "function") {
             if (session.rafId === null) {
@@ -880,7 +890,10 @@ export function createShellDataTransferController(options) {
         sourceShell?.setDragSourceKeepAlive?.(true);
         documentObject.body?.classList?.add("tile-is-transfer-dragging");
         session.cachedStageRect = null;
-        session.workspacePillTargets = collectWorkspacePillTargets(documentObject);
+        session.cachedWindowRects.clear();
+        session.workspacePillTargets = collectWorkspacePillTargets(documentObject, {
+            requirePositiveRect: true,
+        });
         prepareGhost(session.spec.preview);
         evaluatePointerPosition(session, hostX, hostY, ctrlKey);
     };
@@ -910,7 +923,7 @@ export function createShellDataTransferController(options) {
             activateCoreSession(session, hostX, hostY, ctrlKey);
             return;
         }
-        scheduleCoreMove(session, hostX, hostY, ctrlKey);
+        schedulePointerMove(session, hostX, hostY, ctrlKey);
     };
 
     const handleHostPointerUp = (event) => {
@@ -985,13 +998,13 @@ export function createShellDataTransferController(options) {
     const createSessionRecord = (sourceKind, sourceWindowId, sourcePluginId, spec, extras) => ({
         activated: sourceKind === "external",
         cachedStageRect: null,
+        cachedWindowRects: /** @type {Map<string, DOMRect | null>} */ (new Map()),
         captureCandidate: extras.captureCandidate ?? null,
         captureElement: null,
         chromeReleased: false,
         committing: false,
-        coreListenersAttached: false,
+        detachListeners: /** @type {(() => void) | null} */ (null),
         externalOverInFlight: false,
-        externalSafetyListenersAttached: false,
         hoveredCoreTargets: new Set(),
         hoveredWindowId: null,
         hoveredWorkspacePill: null,
@@ -1010,6 +1023,7 @@ export function createShellDataTransferController(options) {
         sessionId: nextSessionId++,
         settled: false,
         sourceIframeElement: extras.sourceIframeElement ?? null,
+        sourceIframeOffsetDirty: false,
         sourceIframeOffsetLeft: extras.sourceIframeOffsetLeft ?? 0,
         sourceIframeOffsetTop: extras.sourceIframeOffsetTop ?? 0,
         sourceKind,
@@ -1049,7 +1063,7 @@ export function createShellDataTransferController(options) {
                 };
             }
             const iframeElement = sourceBridge.getIframeElement();
-            const iframeRect = readElementRect(iframeElement);
+            const iframeRect = readValidElementRect(iframeElement);
             const offsetLeft = iframeRect ? iframeRect.left : 0;
             const offsetTop = iframeRect ? iframeRect.top : 0;
             const hostX = offsetLeft + payload.clientX;
@@ -1075,12 +1089,22 @@ export function createShellDataTransferController(options) {
             iframeElement?.setAttribute?.("data-transfer-drag-source", "true");
             sourceShell.setDragSourceKeepAlive?.(true);
             documentObject.body?.classList?.add("tile-is-transfer-dragging");
-            session.workspacePillTargets = collectWorkspacePillTargets(documentObject);
+            session.workspacePillTargets = collectWorkspacePillTargets(documentObject, {
+                requirePositiveRect: true,
+            });
             prepareGhost(session.spec.preview);
-            session.externalSafetyListenersAttached = true;
-            documentObject.addEventListener("keydown", handleHostKeyDown, true);
-            documentObject.addEventListener("keyup", handleHostKeyUp, true);
-            globalObject.addEventListener?.("blur", handleHostWindowBlur);
+            session.detachListeners = attachCapturePointerDragListeners(
+                {
+                    blurTarget: globalObject,
+                    keyTarget: documentObject,
+                    pointerTarget: null,
+                },
+                {
+                    onBlur: handleHostWindowBlur,
+                    onKeyDown: handleHostKeyDown,
+                    onKeyUp: handleHostKeyUp,
+                }
+            );
             evaluatePointerPosition(session, hostX, hostY, Boolean(payload.ctrlKey));
             return { sessionId: session.sessionId };
         },
@@ -1104,7 +1128,7 @@ export function createShellDataTransferController(options) {
             }
             disposed = true;
             cancelActiveSession();
-            clearSuppressedClick();
+            clickSuppressor.clear();
             externalBridgesByWindowId.clear();
             externalAcceptedTypesByWindowId.clear();
             ghostElement.remove();
@@ -1120,12 +1144,15 @@ export function createShellDataTransferController(options) {
             ) {
                 return;
             }
+            ensureFreshSourceIframeOffset(session);
+            const fallbackX = session.pendingMove?.hostX ?? session.lastHostX;
+            const fallbackY = session.pendingMove?.hostY ?? session.lastHostY;
             const hostX = Number.isFinite(payload?.clientX)
                 ? session.sourceIframeOffsetLeft + payload.clientX
-                : session.lastHostX;
+                : fallbackX;
             const hostY = Number.isFinite(payload?.clientY)
                 ? session.sourceIframeOffsetTop + payload.clientY
-                : session.lastHostY;
+                : fallbackY;
             void commitDrop(session, hostX, hostY, Boolean(payload?.ctrlKey));
         },
 
@@ -1163,6 +1190,7 @@ export function createShellDataTransferController(options) {
             if (activeSession === null) {
                 return;
             }
+            activeSession.cachedWindowRects.delete(windowId);
             if (activeSession.sourceWindowId === windowId) {
                 cancelActiveSession();
             } else if (activeSession.hoveredWindowId === windowId) {
@@ -1176,6 +1204,8 @@ export function createShellDataTransferController(options) {
             }
             if (isSwitchingWorkspace) {
                 activeSession.cachedStageRect = null;
+                activeSession.cachedWindowRects.clear();
+                activeSession.sourceIframeOffsetDirty = true;
                 return;
             }
             if (HARD_CANCEL_STORE_REASONS.has(reason)) {
@@ -1194,12 +1224,18 @@ export function createShellDataTransferController(options) {
                     leaveCurrentTarget(activeSession);
                 }
                 activeSession.cachedStageRect = null;
+                activeSession.cachedWindowRects.clear();
+                activeSession.sourceIframeOffsetDirty = true;
                 return;
             }
             if (reason === "workspace" || reason === "layout" || reason === "window-opened") {
                 leaveCurrentTarget(activeSession);
                 activeSession.cachedStageRect = null;
-                activeSession.workspacePillTargets = collectWorkspacePillTargets(documentObject);
+                activeSession.cachedWindowRects.clear();
+                activeSession.sourceIframeOffsetDirty = true;
+                activeSession.workspacePillTargets = collectWorkspacePillTargets(documentObject, {
+                    requirePositiveRect: true,
+                });
             }
         },
 
@@ -1215,6 +1251,7 @@ export function createShellDataTransferController(options) {
                 }
                 externalAcceptedTypesByWindowId.delete(windowId);
                 if (activeSession !== null) {
+                    activeSession.cachedWindowRects.delete(windowId);
                     if (activeSession.sourceWindowId === windowId) {
                         cancelActiveSession();
                     } else if (activeSession.hoveredWindowId === windowId) {
@@ -1258,7 +1295,7 @@ export function createShellDataTransferController(options) {
             if (!normalized.ok || !normalized.value) {
                 return Promise.resolve(createRejectedTransferResult({ cancelled: true }));
             }
-            clearSuppressedClick();
+            clickSuppressor.clear();
             const pointerId = Number.isFinite(pointerEvent.pointerId)
                 ? pointerEvent.pointerId
                 : null;
@@ -1280,15 +1317,22 @@ export function createShellDataTransferController(options) {
                     }
                 );
                 activeSession = session;
-                session.coreListenersAttached = true;
-                documentObject.addEventListener("pointermove", handleHostPointerMove, {
-                    passive: true,
-                });
-                documentObject.addEventListener("pointerup", handleHostPointerUp);
-                documentObject.addEventListener("pointercancel", handleHostPointerCancel);
-                documentObject.addEventListener("keydown", handleHostKeyDown, true);
-                documentObject.addEventListener("keyup", handleHostKeyUp, true);
-                globalObject.addEventListener?.("blur", handleHostWindowBlur);
+                session.detachListeners = attachCapturePointerDragListeners(
+                    {
+                        blurTarget: globalObject,
+                        keyTarget: documentObject,
+                        pointerTarget: documentObject,
+                        secondaryPointerEndTarget: globalObject,
+                    },
+                    {
+                        onBlur: handleHostWindowBlur,
+                        onKeyDown: handleHostKeyDown,
+                        onKeyUp: handleHostKeyUp,
+                        onPointerCancel: handleHostPointerCancel,
+                        onPointerMove: handleHostPointerMove,
+                        onPointerUp: handleHostPointerUp,
+                    }
+                );
                 if (session.spec.thresholdPx === 0) {
                     activateCoreSession(
                         session,
@@ -1317,43 +1361,12 @@ export function createShellDataTransferController(options) {
             if (!Number.isFinite(localX) || !Number.isFinite(localY)) {
                 return;
             }
+            ensureFreshSourceIframeOffset(session);
             const hostX = session.sourceIframeOffsetLeft + localX;
             const hostY = session.sourceIframeOffsetTop + localY;
-            evaluatePointerPosition(session, hostX, hostY, Boolean(payload.ctrlKey));
+            schedulePointerMove(session, hostX, hostY, Boolean(payload.ctrlKey));
         },
     };
-}
-
-function collectWorkspacePillTargets(documentObject) {
-    const pills = documentObject.querySelectorAll?.("[data-workspace-drop-target]");
-    if (!pills) {
-        return [];
-    }
-    /** @type {Array<{ element: HTMLElement, rect: DOMRect, workspaceId: number }>} */
-    const targets = [];
-    for (const pill of pills) {
-        const workspaceId = Number.parseInt(pill.dataset?.workspaceDropTarget ?? "", 10);
-        const rect = readElementRect(pill);
-        if (Number.isSafeInteger(workspaceId) && rect !== null) {
-            targets.push({ element: pill, rect, workspaceId });
-        }
-    }
-    return targets;
-}
-
-function findWorkspacePillAtPoint(targets, clientX, clientY) {
-    for (const target of targets) {
-        const { rect } = target;
-        if (
-            clientX >= rect.left &&
-            clientX <= rect.right &&
-            clientY >= rect.top &&
-            clientY <= rect.bottom
-        ) {
-            return target;
-        }
-    }
-    return null;
 }
 
 function isThenable(value) {
@@ -1394,58 +1407,8 @@ function raceWithTimeout(thenable, timeoutMs, timeoutFallback) {
     });
 }
 
-function readElementRect(element) {
-    if (!element || typeof element.getBoundingClientRect !== "function") {
-        return null;
-    }
-    const rect = element.getBoundingClientRect();
-    if (
-        !rect ||
-        !Number.isFinite(rect.left) ||
-        !Number.isFinite(rect.top) ||
-        !Number.isFinite(rect.right) ||
-        !Number.isFinite(rect.bottom) ||
-        rect.right <= rect.left ||
-        rect.bottom <= rect.top
-    ) {
-        return null;
-    }
-    return rect;
-}
-
-function releaseCapturedPointer(element, pointerId) {
-    if (
-        !element ||
-        typeof element.releasePointerCapture !== "function" ||
-        !Number.isFinite(pointerId)
-    ) {
-        return;
-    }
-    try {
-        element.releasePointerCapture(pointerId);
-    } catch {
-        // Ignore release errors when pointer capture already ended.
-    }
-}
-
 function resolvePositiveNumber(rawValue, fallback) {
     return typeof rawValue === "number" && Number.isFinite(rawValue) && rawValue > 0
         ? rawValue
         : fallback;
-}
-
-function tryCapturePointer(element, pointerId) {
-    if (
-        !element ||
-        typeof element.setPointerCapture !== "function" ||
-        !Number.isFinite(pointerId)
-    ) {
-        return null;
-    }
-    try {
-        element.setPointerCapture(pointerId);
-        return element;
-    } catch {
-        return null;
-    }
 }

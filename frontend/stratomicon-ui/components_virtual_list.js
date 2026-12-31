@@ -71,6 +71,8 @@ export function createVirtualList(documentObject, options) {
     /** @type {Array<T>} */
     let items = Array.isArray(safeOptions.items) ? [...safeOptions.items] : [];
     let disposed = false;
+    let lastSpacerHeight = "";
+    let lastViewportTransform = "";
     /** @type {number | null} */
     let pendingScrollFrameId = null;
     let renderVersion = 1;
@@ -113,6 +115,20 @@ export function createVirtualList(documentObject, options) {
         return itemHeight * DEFAULT_FALLBACK_VISIBLE_ROWS;
     };
 
+    const applySpacerHeight = (nextHeight) => {
+        if (lastSpacerHeight !== nextHeight) {
+            lastSpacerHeight = nextHeight;
+            spacer.style.height = nextHeight;
+        }
+    };
+
+    const applyViewportTransform = (nextTransform) => {
+        if (lastViewportTransform !== nextTransform) {
+            lastViewportTransform = nextTransform;
+            viewport.style.transform = nextTransform;
+        }
+    };
+
     const renderWindow = (force) => {
         if (disposed) {
             return;
@@ -123,24 +139,30 @@ export function createVirtualList(documentObject, options) {
                 return;
             }
             renderedRowNodes.clear();
-            visibleStartIndex = 0;
-            visibleEndIndex = -1;
-            renderedVersion = renderVersion;
             spacer.hidden = emptyNode !== null;
-            spacer.style.height = "0px";
-            viewport.style.transform = "translateY(0px)";
+            applySpacerHeight("0px");
+            applyViewportTransform("translateY(0px)");
             viewport.replaceChildren();
             if (emptyNode !== null) {
                 emptyNode.hidden = false;
             }
+            visibleStartIndex = 0;
+            visibleEndIndex = -1;
+            renderedVersion = renderVersion;
             return;
         }
 
-        const scrollTop = Number.isFinite(root.scrollTop) && root.scrollTop > 0 ? root.scrollTop : 0;
         const viewportHeight = readViewportHeight();
+        const totalHeight = totalItems * itemHeight;
+        const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
+        const rawScrollTop = Number.isFinite(root.scrollTop) ? root.scrollTop : 0;
+        const clampedScrollTop = clampNumber(rawScrollTop, 0, maxScrollTop);
+        if (rawScrollTop > maxScrollTop) {
+            root.scrollTop = clampedScrollTop;
+        }
 
-        const firstVisible = Math.floor(scrollTop / itemHeight);
-        const lastVisible = Math.floor((scrollTop + viewportHeight - 1) / itemHeight);
+        const firstVisible = Math.floor(clampedScrollTop / itemHeight);
+        const lastVisible = Math.floor((clampedScrollTop + viewportHeight - 1) / itemHeight);
         const startIndex = Math.max(0, Math.min(totalItems - 1, firstVisible - overscan));
         const endIndex = Math.min(totalItems - 1, Math.max(firstVisible, lastVisible) + overscan);
 
@@ -154,47 +176,62 @@ export function createVirtualList(documentObject, options) {
         }
 
         const fullRebuild = force || renderedVersion !== renderVersion;
-        if (fullRebuild) {
-            renderedRowNodes.clear();
-        } else {
-            for (const [cachedIndex, cachedNode] of [...renderedRowNodes.entries()]) {
-                if (cachedIndex < startIndex || cachedIndex > endIndex) {
-                    renderedRowNodes.delete(cachedIndex);
-                    if (cachedNode.parentNode === viewport) {
-                        viewport.removeChild(cachedNode);
+        /** @type {Array<Node>} */
+        const desiredNodes = [];
+        /** @type {Map<number, Node>} */
+        const nextRowNodes = new Map();
+        try {
+            if (renderItem !== null) {
+                for (let index = startIndex; index <= endIndex; index += 1) {
+                    const cachedNode = !fullRebuild ? renderedRowNodes.get(index) : undefined;
+                    if (cachedNode !== undefined) {
+                        nextRowNodes.set(index, cachedNode);
+                        desiredNodes.push(cachedNode);
+                        continue;
+                    }
+                    const rowNode = renderItem(items[index], index);
+                    if (rowNode && typeof rowNode === "object" && "nodeType" in rowNode) {
+                        nextRowNodes.set(index, rowNode);
+                        desiredNodes.push(rowNode);
                     }
                 }
             }
+            if (disposed) {
+                return;
+            }
+
+            if (fullRebuild) {
+                renderedRowNodes.clear();
+            } else {
+                for (const [cachedIndex, cachedNode] of [...renderedRowNodes.entries()]) {
+                    if (cachedIndex < startIndex || cachedIndex > endIndex) {
+                        renderedRowNodes.delete(cachedIndex);
+                        if (cachedNode.parentNode === viewport) {
+                            viewport.removeChild(cachedNode);
+                        }
+                    }
+                }
+            }
+            for (const [index, node] of nextRowNodes.entries()) {
+                renderedRowNodes.set(index, node);
+            }
+
+            spacer.hidden = false;
+            if (emptyNode !== null) {
+                emptyNode.hidden = true;
+            }
+            applySpacerHeight(`${totalHeight}px`);
+            applyViewportTransform(`translateY(${startIndex * itemHeight}px)`);
+            reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebuild);
+        } catch (error) {
+            visibleStartIndex = 0;
+            visibleEndIndex = -1;
+            throw error;
         }
 
         visibleStartIndex = startIndex;
         visibleEndIndex = endIndex;
         renderedVersion = renderVersion;
-
-        spacer.hidden = false;
-        if (emptyNode !== null) {
-            emptyNode.hidden = true;
-        }
-        spacer.style.height = `${totalItems * itemHeight}px`;
-        viewport.style.transform = `translateY(${startIndex * itemHeight}px)`;
-
-        /** @type {Array<Node>} */
-        const desiredNodes = [];
-        if (renderItem !== null) {
-            for (let index = startIndex; index <= endIndex; index += 1) {
-                const cachedNode = renderedRowNodes.get(index);
-                if (cachedNode !== undefined) {
-                    desiredNodes.push(cachedNode);
-                    continue;
-                }
-                const rowNode = renderItem(items[index], index);
-                if (rowNode && typeof rowNode === "object" && "nodeType" in rowNode) {
-                    renderedRowNodes.set(index, rowNode);
-                    desiredNodes.push(rowNode);
-                }
-            }
-        }
-        reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebuild);
     };
 
     const scheduleRender = () => {
@@ -417,13 +454,31 @@ function reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebui
             viewport.removeChild(existing);
         }
     }
-    for (let index = 0; index < desiredNodes.length; index += 1) {
-        const desiredNode = desiredNodes[index];
+    let index = 0;
+    while (index < desiredNodes.length) {
         const currentAtIndex = viewport.childNodes[index] ?? null;
-        if (currentAtIndex === desiredNode) {
+        if (currentAtIndex === desiredNodes[index]) {
+            index += 1;
             continue;
         }
-        viewport.insertBefore(desiredNode, currentAtIndex);
+        let runEnd = index + 1;
+        while (runEnd < desiredNodes.length && desiredNodes[runEnd] !== currentAtIndex) {
+            runEnd += 1;
+        }
+        if (runEnd - index === 1) {
+            viewport.insertBefore(desiredNodes[index], currentAtIndex);
+        } else {
+            const fragment = documentObject.createDocumentFragment();
+            for (let runIndex = index; runIndex < runEnd; runIndex += 1) {
+                fragment.appendChild(desiredNodes[runIndex]);
+            }
+            if (currentAtIndex === null) {
+                viewport.appendChild(fragment);
+            } else {
+                viewport.insertBefore(fragment, currentAtIndex);
+            }
+        }
+        index = runEnd;
     }
 }
 

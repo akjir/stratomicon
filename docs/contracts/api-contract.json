@@ -7890,6 +7890,7 @@
       },
       "errorCodes": [
         "io_error",
+        "plugin_policy_locked_by_app",
         "state_unavailable"
       ],
       "frontend": {
@@ -8024,6 +8025,7 @@
       },
       "errorCodes": [
         "io_error",
+        "plugin_policy_locked_by_app",
         "state_unavailable"
       ],
       "frontend": {
@@ -8142,6 +8144,7 @@
         "plugin_not_found",
         "plugin_origin_mismatch",
         "plugin_permission_denied",
+        "plugin_policy_locked_by_app",
         "state_unavailable"
       ],
       "frontend": {
@@ -8181,6 +8184,7 @@
         "io_error",
         "plugin_not_found",
         "plugin_origin_mismatch",
+        "plugin_policy_locked_by_app",
         "state_unavailable",
         "wasm_not_declared"
       ],
@@ -9870,6 +9874,12 @@
       "description": "Plugin lacks a required declared capability permission.",
       "httpStatus": 403,
       "source": "plugin"
+    },
+    {
+      "code": "plugin_policy_locked_by_app",
+      "description": "Modifying plugin trust or host-permission policy over HTTP is blocked while embedded in desktop app.",
+      "httpStatus": 409,
+      "source": "server"
     },
     {
       "code": "plugin_registry_limit_exceeded",

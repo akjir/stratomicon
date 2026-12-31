@@ -414,8 +414,7 @@ export async function restoreAllPendingSessionPlugins(runtime, deps) {
         runtime.activatingVaultToken = 0;
         runtime.activatingVaultEpoch = -1;
     }
-    const pluginIds = [...runtime.providers.keys()];
-    for (const pluginId of pluginIds) {
+    for (const pluginId of [...runtime.providers.keys()]) {
         if (
             runtime.disposed ||
             state.vaultSnapshot === null ||
@@ -426,8 +425,7 @@ export async function restoreAllPendingSessionPlugins(runtime, deps) {
         }
         await restoreSessionPlugin(runtime, deps, pluginId, targetEpoch);
     }
-    const windowPluginEntries = [...runtime.windowProviders.entries()];
-    for (const [pluginId, providerMap] of windowPluginEntries) {
+    for (const [pluginId, providerMap] of [...runtime.windowProviders.entries()]) {
         for (const windowId of [...providerMap.keys()]) {
             if (
                 runtime.disposed ||

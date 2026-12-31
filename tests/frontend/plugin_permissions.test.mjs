@@ -1449,11 +1449,15 @@ test("Pass 2 audit regressions (interactive modal authorization): iframe_slots a
             "focused external plugin must be blocked from interactive launch while a host modal is open"
         );
 
-        // Plugin's own settings tab is active (even while Settings modal is open) -> ALLOWED.
+        // Even when this plugin's own Settings tab is active, a window frame behind the open
+        // Settings modal must remain DENIED (per-frame authorization + modal-before-Settings).
         settingsTabActive = true;
         focusedPluginId = "other-plugin";
-        await capturedContext.transport.openFileExternally("docs/allowed-in-settings.pdf");
-        assert.equal(launchedPaths.at(-1), "docs/allowed-in-settings.pdf");
+        await assert.rejects(
+            () => capturedContext.transport.openFileExternally("docs/denied-window-behind-settings.pdf"),
+            (error) => error.code === "permission_denied",
+            "window frame behind an open Settings modal must stay denied even when its settings tab is active"
+        );
 
         // Settings tab closed and no modal open: focused plugin -> ALLOWED, unfocused -> DENIED.
         settingsTabActive = false;

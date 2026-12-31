@@ -86,7 +86,7 @@
   <text x="812" y="204" class="mono-amber">• vaults/&lt;vault_id&gt;/settings.json (vault_local)</text>
   <text x="812" y="219" class="label-muted">  WebDAV config, history, vault watch, workspace restore</text>
   <text x="812" y="238" class="mono">• vaults/&lt;vault_id&gt;/index.sqlite3 + history/ + sync/</text>
-  <text x="812" y="253" class="label-muted">  Disposable SQLite v8 cache, HistoryStore, ETag baselines</text>
+  <text x="812" y="253" class="label-muted">  Disposable SQLite v9 cache, HistoryStore, ETag baselines</text>
   <text x="812" y="272" class="mono-purple">• vaults/&lt;vault_id&gt;/workspace_state.json + thumbs/</text>
   <text x="812" y="287" class="label-muted">  Ephemeral BSP layout, session state &amp; LRU cache</text>
   <text x="812" y="306" class="mono-red">• OS keyring credentials (+ RAM fallback, off-disk)</text>

@@ -7,6 +7,7 @@
  */
 
 import { cloneHeaderAttributes, headerAttributesEqual } from "./fixed_blocks_model.js";
+import { nomAstEqual } from "./nom_ast_helpers.js";
 
 const BLOCK_PATCH_METHODS = Object.freeze([
     "appendBlock",
@@ -17,10 +18,36 @@ const BLOCK_PATCH_METHODS = Object.freeze([
     "setEntityField",
     "updateBlock",
 ]);
+const EMPTY_ARRAY = Object.freeze([]);
+
+/**
+ * Compares two Top-Level Block AST nodes for structural equality (`id`, `directive`, header
+ * `attributes`, and recursive `children`), short-circuiting immediately on reference equality.
+ * @param {NomBlock | null | undefined} left First block AST node.
+ * @param {NomBlock | null | undefined} right Second block AST node.
+ * @returns {boolean}
+ */
+export function blocksEqualShallowContent(left, right) {
+    if (left === right) {
+        return true;
+    }
+    if (!left || !right) {
+        return false;
+    }
+    if (
+        left.id !== right.id ||
+        left.directive !== right.directive ||
+        !headerAttributesEqual(left.attributes, right.attributes)
+    ) {
+        return false;
+    }
+    return blockMembersEqual(left.children, right.children);
+}
 
 /**
  * Classifies the minimal granular patch between `beforeFile` and `afterFile`, or returns `null`
  * when the change spans multiple blocks/fields or mutates entity metadata outside patch scope.
+ * Fuses equality checking and block diff classification into a single linear traversal.
  * @param {NomFile | null | undefined} beforeFile Previous committed `NomFile`.
  * @param {NomFile | null | undefined} afterFile Next validated `NomFile`.
  * @returns {
@@ -35,7 +62,7 @@ const BLOCK_PATCH_METHODS = Object.freeze([
  * }
  */
 export function classifySingleEntityPatch(beforeFile, afterFile) {
-    if (!beforeFile?.entity || !afterFile?.entity) {
+    if (beforeFile === afterFile || !beforeFile?.entity || !afterFile?.entity) {
         return null;
     }
     if (
@@ -51,18 +78,26 @@ export function classifySingleEntityPatch(beforeFile, afterFile) {
     const beforeBlocks = Array.isArray(beforeFile.entity.blocks) ? beforeFile.entity.blocks : [];
     const afterBlocks = Array.isArray(afterFile.entity.blocks) ? afterFile.entity.blocks : [];
 
-    const fieldsEqual = fieldsListsEqual(beforeFields, afterFields);
-    const blocksEqual = blocksListsEqual(beforeBlocks, afterBlocks);
-    if (fieldsEqual && blocksEqual) {
-        return null;
-    }
-    if (!fieldsEqual && !blocksEqual) {
-        return null;
-    }
-    if (!fieldsEqual) {
-        return classifySingleFieldPatch(beforeFields, afterFields);
+    if (!fieldsListsEqual(beforeFields, afterFields)) {
+        const fieldPatch = classifySingleFieldPatch(beforeFields, afterFields);
+        if (fieldPatch === null) {
+            return null;
+        }
+        return blocksListsEqual(beforeBlocks, afterBlocks) ? fieldPatch : null;
     }
     return classifySingleBlockPatch(beforeBlocks, afterBlocks);
+}
+
+/**
+ * Returns true when `transport` exposes at least one Core entity-patch RPC method.
+ * @param {Readonly<ScopedPluginTransport> | null | undefined} transport Candidate transport.
+ * @returns {boolean}
+ */
+export function hasEntityPatchSupport(transport) {
+    if (!transport) {
+        return false;
+    }
+    return BLOCK_PATCH_METHODS.some((methodName) => typeof transport[methodName] === "function");
 }
 
 /**
@@ -108,91 +143,95 @@ export async function tryExecuteStructuredPatch(
     return transport.getEntity(entityId);
 }
 
-/**
- * Returns true when `transport` exposes at least one Core entity-patch RPC method.
- * @param {Readonly<ScopedPluginTransport> | null | undefined} transport Candidate transport.
- * @returns {boolean}
- */
-export function hasEntityPatchSupport(transport) {
-    if (!transport) {
+function argTokensEqual(leftArgs, rightArgs) {
+    if (leftArgs === rightArgs) {
+        return true;
+    }
+    const leftList = Array.isArray(leftArgs) ? leftArgs : EMPTY_ARRAY;
+    const rightList = Array.isArray(rightArgs) ? rightArgs : EMPTY_ARRAY;
+    if (leftList.length !== rightList.length) {
         return false;
     }
-    return BLOCK_PATCH_METHODS.some((methodName) => typeof transport[methodName] === "function");
-}
-
-function classifySingleBlockPatch(beforeBlocks, afterBlocks) {
-    if (afterBlocks.length === beforeBlocks.length + 1) {
-        return classifyInsertedBlock(beforeBlocks, afterBlocks);
-    }
-    if (afterBlocks.length === beforeBlocks.length - 1) {
-        return classifyDeletedBlock(beforeBlocks, afterBlocks);
-    }
-    if (afterBlocks.length !== beforeBlocks.length) {
-        return null;
-    }
-    const sameIdOrder = beforeBlocks.every(
-        (beforeBlock, index) => beforeBlock.id === afterBlocks[index].id
-    );
-    if (sameIdOrder) {
-        let changedIndex = -1;
-        for (let index = 0; index < beforeBlocks.length; index += 1) {
-            if (!blocksEqualShallowContent(beforeBlocks[index], afterBlocks[index])) {
-                if (changedIndex !== -1) {
-                    return null;
-                }
-                changedIndex = index;
-            }
-        }
-        if (changedIndex === -1) {
-            return null;
-        }
-        const beforeBlock = beforeBlocks[changedIndex];
-        const afterBlock = afterBlocks[changedIndex];
-        const attributesChanged = !headerAttributesEqual(
-            beforeBlock.attributes,
-            afterBlock.attributes
-        );
-        /** @type {BlockUpdatePatch} */
-        const changes = {
-            children: afterBlock.children,
-            directive:
-                afterBlock.directive !== beforeBlock.directive ? afterBlock.directive : null,
-        };
-        if (attributesChanged) {
-            changes.attributes = cloneHeaderAttributes(afterBlock.attributes) ?? {};
-        }
-        return {
-            blockId: afterBlock.id,
-            changes,
-            kind: "update_block",
-        };
-    }
-    return classifyMovedBlock(beforeBlocks, afterBlocks);
-}
-
-function classifyDeletedBlock(beforeBlocks, afterBlocks) {
-    let beforeIndex = 0;
-    let afterIndex = 0;
-    let deletedBlock = null;
-    while (beforeIndex < beforeBlocks.length && afterIndex < afterBlocks.length) {
-        if (
-            beforeBlocks[beforeIndex].id === afterBlocks[afterIndex].id &&
-            blocksEqualShallowContent(beforeBlocks[beforeIndex], afterBlocks[afterIndex])
-        ) {
-            beforeIndex += 1;
-            afterIndex += 1;
+    for (let index = 0; index < leftList.length; index += 1) {
+        const leftToken = leftList[index];
+        const rightToken = rightList[index];
+        if (leftToken === rightToken) {
             continue;
         }
-        if (deletedBlock !== null) {
+        if (
+            !leftToken ||
+            !rightToken ||
+            leftToken.kind !== rightToken.kind ||
+            leftToken.value !== rightToken.value
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function blockMemberEqual(left, right) {
+    if (left === right) {
+        return true;
+    }
+    if (!left || !right || left.kind !== right.kind) {
+        return false;
+    }
+    if (left.kind === "field") {
+        return left.name === right.name && argTokensEqual(left.arguments, right.arguments);
+    }
+    if (left.kind === "sub_block") {
+        return (
+            left.id === right.id &&
+            left.directive === right.directive &&
+            left.modified === right.modified &&
+            headerAttributesEqual(left.attributes, right.attributes) &&
+            blockMembersEqual(left.children, right.children)
+        );
+    }
+    return nomAstEqual(left, right);
+}
+
+function blockMembersEqual(leftMembers, rightMembers) {
+    if (leftMembers === rightMembers) {
+        return true;
+    }
+    const leftList = Array.isArray(leftMembers) ? leftMembers : EMPTY_ARRAY;
+    const rightList = Array.isArray(rightMembers) ? rightMembers : EMPTY_ARRAY;
+    if (leftList.length !== rightList.length) {
+        return false;
+    }
+    for (let index = 0; index < leftList.length; index += 1) {
+        if (!blockMemberEqual(leftList[index], rightList[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function blocksListsEqual(leftBlocks, rightBlocks) {
+    if (leftBlocks === rightBlocks) {
+        return true;
+    }
+    if (leftBlocks.length !== rightBlocks.length) {
+        return false;
+    }
+    for (let index = 0; index < leftBlocks.length; index += 1) {
+        if (!blocksEqualShallowContent(leftBlocks[index], rightBlocks[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function classifyDeletedBlockFromPrefix(beforeBlocks, afterBlocks, prefixLen) {
+    for (let index = prefixLen; index < afterBlocks.length; index += 1) {
+        if (!blocksEqualShallowContent(beforeBlocks[index + 1], afterBlocks[index])) {
             return null;
         }
-        deletedBlock = beforeBlocks[beforeIndex];
-        beforeIndex += 1;
     }
-    if (deletedBlock === null && beforeIndex === beforeBlocks.length - 1) {
-        deletedBlock = beforeBlocks[beforeIndex];
-    }
-    if (deletedBlock === null || !deletedBlock.id) {
+    const deletedBlock = beforeBlocks[prefixLen];
+    if (!deletedBlock?.id) {
         return null;
     }
     return {
@@ -201,31 +240,13 @@ function classifyDeletedBlock(beforeBlocks, afterBlocks) {
     };
 }
 
-function classifyInsertedBlock(beforeBlocks, afterBlocks) {
-    let beforeIndex = 0;
-    let afterIndex = 0;
-    let insertedIndex = -1;
-    while (beforeIndex < beforeBlocks.length && afterIndex < afterBlocks.length) {
-        if (
-            beforeBlocks[beforeIndex].id === afterBlocks[afterIndex].id &&
-            blocksEqualShallowContent(beforeBlocks[beforeIndex], afterBlocks[afterIndex])
-        ) {
-            beforeIndex += 1;
-            afterIndex += 1;
-            continue;
-        }
-        if (insertedIndex !== -1) {
+function classifyInsertedBlockFromPrefix(beforeBlocks, afterBlocks, prefixLen) {
+    for (let index = prefixLen; index < beforeBlocks.length; index += 1) {
+        if (!blocksEqualShallowContent(beforeBlocks[index], afterBlocks[index + 1])) {
             return null;
         }
-        insertedIndex = afterIndex;
-        afterIndex += 1;
     }
-    if (insertedIndex === -1 && afterIndex === afterBlocks.length - 1) {
-        insertedIndex = afterIndex;
-    }
-    if (insertedIndex === -1) {
-        return null;
-    }
+    const insertedIndex = prefixLen;
     const addedBlock = afterBlocks[insertedIndex];
     const addedAttributes = cloneHeaderAttributes(addedBlock.attributes);
     /** @type {NewBlockInput} */
@@ -253,34 +274,112 @@ function classifyInsertedBlock(beforeBlocks, afterBlocks) {
     return null;
 }
 
-function classifyMovedBlock(beforeBlocks, afterBlocks) {
-    const beforeMap = new Map(beforeBlocks.map((block) => [block.id, block]));
-    if (beforeMap.size !== beforeBlocks.length) {
+function classifyMovedBlockInWindow(beforeBlocks, afterBlocks, windowStart, windowEnd) {
+    if (!hasDistinctBlockIds(beforeBlocks)) {
         return null;
     }
-    for (const afterBlock of afterBlocks) {
-        const beforeBlock = beforeMap.get(afterBlock.id);
-        if (!beforeBlock || !blocksEqualShallowContent(beforeBlock, afterBlock)) {
-            return null;
+    // Case 1: block at windowStart moved forward to windowEnd.
+    if (blocksEqualShallowContent(beforeBlocks[windowStart], afterBlocks[windowEnd])) {
+        let matchesForward = true;
+        for (let index = windowStart; index < windowEnd; index += 1) {
+            if (!blocksEqualShallowContent(beforeBlocks[index + 1], afterBlocks[index])) {
+                matchesForward = false;
+                break;
+            }
+        }
+        if (matchesForward) {
+            return {
+                blockId: beforeBlocks[windowStart].id,
+                kind: "move_block",
+                targetPosition: windowEnd,
+            };
         }
     }
-    for (let sourceIndex = 0; sourceIndex < beforeBlocks.length; sourceIndex += 1) {
-        const candidateId = beforeBlocks[sourceIndex].id;
-        const targetPosition = afterBlocks.findIndex((block) => block.id === candidateId);
-        if (targetPosition === -1 || targetPosition === sourceIndex) {
-            continue;
+    // Case 2: block at windowEnd moved backward to windowStart.
+    if (blocksEqualShallowContent(beforeBlocks[windowEnd], afterBlocks[windowStart])) {
+        let matchesBackward = true;
+        for (let index = windowStart; index < windowEnd; index += 1) {
+            if (!blocksEqualShallowContent(beforeBlocks[index], afterBlocks[index + 1])) {
+                matchesBackward = false;
+                break;
+            }
         }
-        const reordered = beforeBlocks.filter((block) => block.id !== candidateId);
-        reordered.splice(targetPosition, 0, beforeBlocks[sourceIndex]);
-        if (reordered.every((block, idx) => block.id === afterBlocks[idx].id)) {
+        if (matchesBackward) {
             return {
-                blockId: candidateId,
+                blockId: beforeBlocks[windowEnd].id,
                 kind: "move_block",
-                targetPosition,
+                targetPosition: windowStart,
             };
         }
     }
     return null;
+}
+
+function classifySingleBlockPatch(beforeBlocks, afterBlocks) {
+    if (beforeBlocks === afterBlocks) {
+        return null;
+    }
+    const beforeLength = beforeBlocks.length;
+    const afterLength = afterBlocks.length;
+    const lengthDelta = afterLength - beforeLength;
+    if (lengthDelta < -1 || lengthDelta > 1) {
+        return null;
+    }
+
+    const minLength = Math.min(beforeLength, afterLength);
+    let prefixLen = 0;
+    while (
+        prefixLen < minLength &&
+        blocksEqualShallowContent(beforeBlocks[prefixLen], afterBlocks[prefixLen])
+    ) {
+        prefixLen += 1;
+    }
+
+    if (lengthDelta === 1) {
+        return classifyInsertedBlockFromPrefix(beforeBlocks, afterBlocks, prefixLen);
+    }
+    if (lengthDelta === -1) {
+        return classifyDeletedBlockFromPrefix(beforeBlocks, afterBlocks, prefixLen);
+    }
+    if (prefixLen === beforeLength) {
+        return null;
+    }
+
+    let windowEnd = beforeLength - 1;
+    while (
+        windowEnd > prefixLen &&
+        blocksEqualShallowContent(beforeBlocks[windowEnd], afterBlocks[windowEnd])
+    ) {
+        windowEnd -= 1;
+    }
+
+    if (windowEnd === prefixLen) {
+        const beforeBlock = beforeBlocks[prefixLen];
+        const afterBlock = afterBlocks[prefixLen];
+        if (beforeBlock.id !== afterBlock.id) {
+            return null;
+        }
+        const attributesChanged = !headerAttributesEqual(
+            beforeBlock.attributes,
+            afterBlock.attributes
+        );
+        /** @type {BlockUpdatePatch} */
+        const changes = {
+            children: afterBlock.children,
+            directive:
+                afterBlock.directive !== beforeBlock.directive ? afterBlock.directive : null,
+        };
+        if (attributesChanged) {
+            changes.attributes = cloneHeaderAttributes(afterBlock.attributes) ?? {};
+        }
+        return {
+            blockId: afterBlock.id,
+            changes,
+            kind: "update_block",
+        };
+    }
+
+    return classifyMovedBlockInWindow(beforeBlocks, afterBlocks, prefixLen, windowEnd);
 }
 
 function classifySingleFieldPatch(beforeFields, afterFields) {
@@ -331,6 +430,33 @@ function classifySingleFieldPatch(beforeFields, afterFields) {
         kind: "set_entity_field",
         value: Array.isArray(nextField.arguments) ? nextField.arguments : [],
     };
+}
+
+function fieldsListsEqual(leftFields, rightFields) {
+    if (leftFields === rightFields) {
+        return true;
+    }
+    if (leftFields.length !== rightFields.length) {
+        return false;
+    }
+    for (let index = 0; index < leftFields.length; index += 1) {
+        if (!singleFieldEqual(leftFields[index], rightFields[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function hasDistinctBlockIds(blocks) {
+    const seenIds = new Set();
+    for (let index = 0; index < blocks.length; index += 1) {
+        const id = blocks[index]?.id;
+        if (typeof id !== "string" || id.length === 0 || seenIds.has(id)) {
+            return false;
+        }
+        seenIds.add(id);
+    }
+    return true;
 }
 
 async function invokeClassifiedPatch(transport, entityId, expectedRevision, changeGroupId, patch) {
@@ -403,48 +529,12 @@ async function invokeClassifiedPatch(transport, entityId, expectedRevision, chan
     }
 }
 
-function blocksEqualShallowContent(left, right) {
-    if (!left || !right) {
-        return false;
-    }
-    return (
-        left.id === right.id &&
-        left.directive === right.directive &&
-        headerAttributesEqual(left.attributes, right.attributes) &&
-        JSON.stringify(left.children ?? []) === JSON.stringify(right.children ?? [])
-    );
-}
-
-function blocksListsEqual(leftBlocks, rightBlocks) {
-    if (leftBlocks.length !== rightBlocks.length) {
-        return false;
-    }
-    for (let index = 0; index < leftBlocks.length; index += 1) {
-        if (!blocksEqualShallowContent(leftBlocks[index], rightBlocks[index])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-function fieldsListsEqual(leftFields, rightFields) {
-    if (leftFields.length !== rightFields.length) {
-        return false;
-    }
-    for (let index = 0; index < leftFields.length; index += 1) {
-        if (!singleFieldEqual(leftFields[index], rightFields[index])) {
-            return false;
-        }
-    }
-    return true;
-}
-
 function singleFieldEqual(left, right) {
-    if (left === null || right === null) {
-        return left === right;
+    if (left === right) {
+        return true;
     }
-    return (
-        left.name === right.name &&
-        JSON.stringify(left.arguments ?? []) === JSON.stringify(right.arguments ?? [])
-    );
+    if (left === null || right === null || !left || !right) {
+        return false;
+    }
+    return left.name === right.name && argTokensEqual(left.arguments, right.arguments);
 }

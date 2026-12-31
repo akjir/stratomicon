@@ -198,6 +198,45 @@ pub(crate) fn is_vault_exclusions_scope(scope: &SettingsScope) -> bool {
     matches!(scope, SettingsScope::Global(name) if name == "core")
 }
 
+/// Opens a verified static frontend file strictly contained inside an already-canonicalized
+/// `canonical_root` without reading body bytes, enforcing size bounds against [`MAX_STATIC_ASSET_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`ServerError`] when the path escapes `canonical_root`, traverses a symlink, is not a
+/// regular file, is missing, or exceeds [`MAX_STATIC_ASSET_BYTES`].
+pub(crate) fn open_contained_static_file_from_canonical(
+    canonical_root: &Path,
+    relative_path: &str,
+) -> Result<(File, Metadata, &'static str), ServerError> {
+    let decoded = percent_decode_relative_path(relative_path)?;
+    let (verified_path, verified_metadata) = verify_no_symlink_segments(canonical_root, &decoded)?;
+    let canonical_file =
+        fs::canonicalize(&verified_path).map_err(|_| ServerError::StaticAssetNotFound)?;
+    if !canonical_file.starts_with(canonical_root) {
+        return Err(ServerError::InvalidPathSegment);
+    }
+
+    let (file, open_metadata) = open_regular_file_nofollow(&verified_path, &verified_metadata)?;
+    let max_bytes_u64 = u64::try_from(MAX_STATIC_ASSET_BYTES).unwrap_or(u64::MAX);
+    if open_metadata.len() > max_bytes_u64 {
+        return Err(ServerError::PayloadTooLarge);
+    }
+    Ok((file, open_metadata, mime_type_for_path(&decoded)))
+}
+
+/// Reads an already-opened static frontend file bounded by [`MAX_STATIC_ASSET_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`ServerError::PayloadTooLarge`] or [`ServerError::StaticAssetNotFound`] if reading fails.
+pub(crate) fn read_bounded_static_file(
+    file: File,
+    open_metadata: &Metadata,
+) -> Result<Vec<u8>, ServerError> {
+    read_bounded_regular_file(file, open_metadata, MAX_STATIC_ASSET_BYTES)
+}
+
 /// Reads a bounded static frontend file strictly contained inside an already-canonicalized `canonical_root`.
 ///
 /// # Errors
@@ -208,18 +247,10 @@ pub(crate) fn resolve_contained_static_file_from_canonical(
     canonical_root: &Path,
     relative_path: &str,
 ) -> Result<(Vec<u8>, &'static str), ServerError> {
-    let decoded = percent_decode_relative_path(relative_path)?;
-    let (verified_path, verified_metadata) = verify_no_symlink_segments(canonical_root, &decoded)?;
-    let canonical_file =
-        fs::canonicalize(&verified_path).map_err(|_| ServerError::StaticAssetNotFound)?;
-    if !canonical_file.starts_with(canonical_root) {
-        return Err(ServerError::InvalidPathSegment);
-    }
-
-    let (file, open_metadata) = open_regular_file_nofollow(&verified_path, &verified_metadata)?;
-    let bytes = read_bounded_regular_file(file, &open_metadata, MAX_STATIC_ASSET_BYTES)?;
-
-    Ok((bytes, mime_type_for_path(&decoded)))
+    let (file, open_metadata, content_type) =
+        open_contained_static_file_from_canonical(canonical_root, relative_path)?;
+    let bytes = read_bounded_static_file(file, &open_metadata)?;
+    Ok((bytes, content_type))
 }
 
 /// Applies platform-specific no-follow and non-blocking flags onto `options`.

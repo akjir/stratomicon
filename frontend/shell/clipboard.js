@@ -13,6 +13,7 @@
 import {
     readClipboardFingerprintWithFallback,
     readClipboardSnapshotWithFallback,
+    validateClipboardText,
     writeClipboardFilesWithFallback,
     writeClipboardTextWithFallback,
 } from "../shared/clipboard.js";
@@ -477,43 +478,19 @@ export function createShellClipboardController(deps) {
         if (isDisposed() || typeof text !== "string") {
             return false;
         }
-        mutationSeq += 1;
-        const writeSeq = mutationSeq;
-        const transport = getTransport();
-        return enqueueOsWrite(async () => {
-            if (isDisposed()) {
-                return false;
-            }
-            if (mutationSeq !== writeSeq) {
-                return true;
-            }
-            const wrote = await writeClipboardTextWithFallback(text, {
-                documentObject,
-                globalObject,
-                isDisposed,
-                transport,
-            });
-            if (!wrote || isDisposed()) {
-                return false;
-            }
-            if (mutationSeq !== writeSeq) {
-                return true;
-            }
-            if (text.length === 0) {
-                activeItem = null;
-                pendingOsInfo = null;
-                pendingOsFingerprint = null;
-                const fp = await readClipboardFingerprintWithFallback({
-                    isDisposed,
-                    transport,
-                });
-                if (!isDisposed() && mutationSeq === writeSeq && fp !== null) {
-                    lastSyncedOsFingerprint = fp.fingerprint;
-                }
-                nextRevision();
-                emitChanged();
-                return true;
-            }
+        if (text.length > 0 && !validateClipboardText(text).ok) {
+            return false;
+        }
+        /** @type {ClipboardItem | null} */
+        let expectedItem = null;
+        if (text.length === 0) {
+            mutationSeq += 1;
+            activeItem = null;
+            pendingOsInfo = null;
+            pendingOsFingerprint = null;
+            nextRevision();
+            emitChanged();
+        } else {
             const rev = nextRevision();
             const built = createClipboardItemFromSpec(
                 {
@@ -530,25 +507,44 @@ export function createShellClipboardController(deps) {
                     vaultEpoch: getVaultEpoch(),
                 }
             );
-            if (built.ok && built.value !== null && mutationSeq === writeSeq) {
-                activeItem = built.value;
-                pendingOsInfo = null;
-                pendingOsFingerprint = null;
-                const fp = await readClipboardFingerprintWithFallback({
-                    isDisposed,
-                    transport,
-                });
-                if (
-                    !isDisposed() &&
-                    mutationSeq === writeSeq &&
-                    activeItem === built.value &&
-                    fp !== null
-                ) {
-                    lastSyncedOsFingerprint = fp.fingerprint;
-                }
-                emitChanged();
+            if (!built.ok || built.value === null) {
+                return false;
             }
-            return true;
+            expectedItem = built.value;
+            mutationSeq += 1;
+            activeItem = expectedItem;
+            pendingOsInfo = null;
+            pendingOsFingerprint = null;
+            emitChanged();
+        }
+        const writeSeq = mutationSeq;
+        const transport = getTransport();
+        return enqueueOsWrite(async () => {
+            if (isDisposed() || mutationSeq !== writeSeq || activeItem !== expectedItem) {
+                return false;
+            }
+            const wrote = await writeClipboardTextWithFallback(text, {
+                documentObject,
+                globalObject,
+                isDisposed,
+                transport,
+            });
+            if (!wrote || isDisposed() || mutationSeq !== writeSeq || activeItem !== expectedItem) {
+                return false;
+            }
+            const fp = await readClipboardFingerprintWithFallback({
+                isDisposed,
+                transport,
+            });
+            if (
+                !isDisposed() &&
+                mutationSeq === writeSeq &&
+                activeItem === expectedItem &&
+                fp !== null
+            ) {
+                lastSyncedOsFingerprint = fp.fingerprint;
+            }
+            return !isDisposed() && mutationSeq === writeSeq && activeItem === expectedItem;
         });
     };
 
@@ -591,12 +587,29 @@ export function createShellClipboardController(deps) {
     /**
      * @param {string | null} [consumedByPluginId]
      * @param {string | null} [expectedItemId]
+     * @param {{ requireExpectedItemId?: boolean } | null} [consumeOptions]
      */
-    const consumeCut = (consumedByPluginId = null, expectedItemId = null) => {
+    const consumeCut = (
+        consumedByPluginId = null,
+        expectedItemId = null,
+        consumeOptions = null
+    ) => {
         if (activeItem === null || activeItem.effect !== "cut") {
             return false;
         }
-        if (expectedItemId !== null && expectedItemId !== undefined && activeItem.id !== expectedItemId) {
+        if (consumeOptions?.requireExpectedItemId) {
+            if (
+                typeof expectedItemId !== "string" ||
+                expectedItemId.trim().length === 0 ||
+                activeItem.id !== expectedItemId
+            ) {
+                return false;
+            }
+        } else if (
+            expectedItemId !== null &&
+            expectedItemId !== undefined &&
+            activeItem.id !== expectedItemId
+        ) {
             return false;
         }
         mutationSeq += 1;

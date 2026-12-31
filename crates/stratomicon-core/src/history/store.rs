@@ -14,11 +14,15 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, Metadata};
 use std::io::{Error as IoError, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
-use serde_json::{Map as JsonMap, Value as JsonValue};
+use serde_json::Value as JsonValue;
 use stratomicon_library::{
     generate_base62_id, is_valid_sha256_hex, NomUtcTimestamp, PathExclusionSet, SECONDS_PER_DAY,
 };
@@ -27,8 +31,8 @@ use crate::error::CoreError;
 use crate::fs_util::{
     ensure_dir_not_symlinked, ensure_non_symlink_directory, ensure_vault_state_dir_safe,
     hash_regular_file_bounded_revision, is_symlink_or_reparse_point,
-    read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically,
-    write_utf8_atomically,
+    read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically_no_sync,
+    FileStatSignature,
 };
 use crate::revision::{Revision, CONTENT_REVISION_PREFIX};
 use crate::runtime::HISTORY_SUBDIRECTORY;
@@ -59,6 +63,9 @@ const HISTORY_STORAGE_DIR_ERROR: &str =
 /// Canonical manifest filename inside `<state_dir>/history/`.
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 
+/// Compact JSON prefix preceding serialized `entries` inside `manifest.json`.
+const MANIFEST_JSON_PREFIX: &str = "{\"entries\":[";
+
 /// Input describing one pre-write snapshot captured immediately around a committed mutation.
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryCaptureInput {
@@ -80,9 +87,11 @@ pub(crate) struct HistoryCaptureInput {
     pub(crate) resulting_revision: Option<String>,
 }
 
-/// Encapsulated local version history store bound to `<state_dir>/history/`.
+/// Encapsulated local version history store bound to `<state_dir>/history/` with an in-memory
+/// manifest cache invalidated automatically on external file stat/inode changes or errors.
 pub(crate) struct HistoryStore {
     blobs_dir: PathBuf,
+    cache: Mutex<Option<ManifestCache>>,
     history_dir: PathBuf,
     manifest_path: PathBuf,
     state_dir: PathBuf,
@@ -99,6 +108,7 @@ impl HistoryStore {
         let manifest_path = history_dir.join(MANIFEST_FILE_NAME);
         Self {
             blobs_dir,
+            cache: Mutex::new(None),
             history_dir,
             manifest_path,
             state_dir: state_dir.to_path_buf(),
@@ -338,7 +348,7 @@ impl HistoryStore {
             .ok_or(CoreError::InvalidRevision)?
             .to_owned();
 
-        let (mut entries, mut next_sequence) = self.load_manifest()?;
+        let (mut entries, mut next_sequence) = self.take_or_load_manifest()?;
         let entry_id = format_entry_id(now, next_sequence);
         next_sequence = next_sequence.saturating_add(1);
 
@@ -360,7 +370,7 @@ impl HistoryStore {
             &mut entries,
             next_sequence,
             max_manifest_bytes,
-        )?;
+        );
         evicted_count = evicted_count.saturating_add(manifest_evicted);
         let entry_survived = entries.iter().any(|item| item.entry_id == entry.entry_id);
 
@@ -373,6 +383,7 @@ impl HistoryStore {
         let wrote_new_blob =
             entry_survived && self.write_blob_if_absent(&blob_hex, &input.bytes)?;
         if let Err(error) = self.write_serialized_manifest(&serialized_manifest) {
+            self.invalidate_cache();
             if wrote_new_blob {
                 let _ = remove_file_if_exists(&self.blob_path(&blob_hex));
             }
@@ -381,6 +392,7 @@ impl HistoryStore {
         if evicted_count > 0 {
             let _ = self.prune_orphan_blobs(&entries)?;
         }
+        self.update_cache_from_disk_stat(entries, next_sequence);
         Ok(if entry_survived { Some(entry) } else { None })
     }
 
@@ -408,9 +420,91 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Loads and validates `manifest.json`, returning empty state when absent on disk.
+    /// Clears the in-memory manifest cache so subsequent accesses reload from disk.
+    fn invalidate_cache(&self) {
+        *lock_unpoisoned(&self.cache) = None;
+    }
+
+    /// Loads and validates `manifest.json`, reusing the in-memory cache when ancestors remain
+    /// non-symlinked and the on-disk regular file stat/inode signature matches.
     fn load_manifest(&self) -> Result<(Vec<HistoryEntryMeta>, u64), CoreError> {
         self.ensure_ancestors_not_symlinked(false)?;
+        let Some(current_sig) = self.stat_regular_manifest_signature()? else {
+            self.invalidate_cache();
+            return Ok((Vec::new(), 1));
+        };
+        if current_sig.is_cacheable() {
+            let guard = lock_unpoisoned(&self.cache);
+            if let Some(cached) = guard.as_ref() {
+                if cached.signature == current_sig {
+                    return Ok((cached.entries.clone(), cached.next_sequence));
+                }
+            }
+        }
+        self.reload_manifest_from_disk(current_sig)
+    }
+
+    /// Loads `manifest.json` for a mutating operation, moving cached `entries` directly out of
+    /// memory without cloning on a warm cache hit while leaving the cache empty until commit.
+    fn take_or_load_manifest(&mut self) -> Result<(Vec<HistoryEntryMeta>, u64), CoreError> {
+        self.ensure_ancestors_not_symlinked(false)?;
+        let Some(current_sig) = self.stat_regular_manifest_signature()? else {
+            self.invalidate_cache();
+            return Ok((Vec::new(), 1));
+        };
+        if current_sig.is_cacheable() {
+            let mut guard = lock_unpoisoned(&self.cache);
+            if guard
+                .as_ref()
+                .is_some_and(|cached| cached.signature == current_sig)
+            {
+                if let Some(cached) = guard.take() {
+                    return Ok((cached.entries, cached.next_sequence));
+                }
+            }
+        }
+        self.invalidate_cache();
+        Ok(self
+            .read_and_parse_manifest_from_disk()?
+            .unwrap_or_else(|| (Vec::new(), 1)))
+    }
+
+    /// Reads, validates, and caches `manifest.json` from disk on a cache miss, clearing the cache
+    /// on concurrent deletion (`Ok(None)`) or any read/parse error.
+    fn reload_manifest_from_disk(
+        &self,
+        expected_signature: ManifestFileSignature,
+    ) -> Result<(Vec<HistoryEntryMeta>, u64), CoreError> {
+        match self.read_and_parse_manifest_from_disk() {
+            Ok(Some((entries, next_sequence))) => {
+                if expected_signature.is_cacheable() {
+                    let mut guard = lock_unpoisoned(&self.cache);
+                    *guard = Some(ManifestCache {
+                        entries: entries.clone(),
+                        next_sequence,
+                        signature: expected_signature,
+                    });
+                } else {
+                    self.invalidate_cache();
+                }
+                Ok((entries, next_sequence))
+            }
+            Ok(None) => {
+                self.invalidate_cache();
+                Ok((Vec::new(), 1))
+            }
+            Err(error) => {
+                self.invalidate_cache();
+                Err(error)
+            }
+        }
+    }
+
+    /// Reads and decodes `manifest.json` directly from disk with strict bounded regular-file checks,
+    /// returning `Ok(None)` when the file is absent on disk.
+    fn read_and_parse_manifest_from_disk(
+        &self,
+    ) -> Result<Option<(Vec<HistoryEntryMeta>, u64)>, CoreError> {
         let bytes = match read_regular_file_bounded_bytes(
             &self.manifest_path,
             MAX_HISTORY_MANIFEST_BYTES,
@@ -418,7 +512,7 @@ impl HistoryStore {
         ) {
             Ok(data) => data,
             Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                return Ok((Vec::new(), 1));
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
@@ -451,7 +545,46 @@ impl HistoryStore {
             .and_then(JsonValue::as_u64)
             .unwrap_or(1)
             .max(1);
-        Ok((entries, next_sequence))
+        Ok(Some((entries, next_sequence)))
+    }
+
+    /// Inspects `manifest.json` via `symlink_metadata`, rejecting symlinks/non-regular files and
+    /// returning `Ok(None)` when absent on disk.
+    fn stat_regular_manifest_signature(&self) -> Result<Option<ManifestFileSignature>, CoreError> {
+        match fs::symlink_metadata(&self.manifest_path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                    self.invalidate_cache();
+                    return Err(CoreError::Io(IoError::new(
+                        ErrorKind::InvalidInput,
+                        HISTORY_MANIFEST_FILE_ERROR,
+                    )));
+                }
+                Ok(Some(ManifestFileSignature::from_metadata(&metadata)))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                self.invalidate_cache();
+                Err(CoreError::Io(error))
+            }
+        }
+    }
+
+    /// Populates the in-memory manifest cache after a committed atomic write when the resulting
+    /// regular file carries a cacheable positive stat signature.
+    fn update_cache_from_disk_stat(&self, entries: Vec<HistoryEntryMeta>, next_sequence: u64) {
+        if let Ok(Some(signature)) = self.stat_regular_manifest_signature() {
+            if signature.is_cacheable() {
+                let mut guard = lock_unpoisoned(&self.cache);
+                *guard = Some(ManifestCache {
+                    entries,
+                    next_sequence,
+                    signature,
+                });
+                return;
+            }
+        }
+        self.invalidate_cache();
     }
 
     /// Removes any `.blob` files in `blobs/` not referenced by surviving `entries`.
@@ -512,6 +645,7 @@ impl HistoryStore {
         if manifest_exists {
             remove_file_if_exists(&self.manifest_path)?;
         }
+        self.invalidate_cache();
         let (deleted_blobs, reclaimed_bytes) = self.prune_orphan_blobs(&[])?;
         let _ = fs::remove_dir(&self.blobs_dir);
         let _ = fs::remove_dir(&self.history_dir);
@@ -525,7 +659,12 @@ impl HistoryStore {
         next_sequence: u64,
     ) -> Result<(), CoreError> {
         let serialized = serialize_manifest(entries, next_sequence)?;
-        self.write_serialized_manifest(&serialized)
+        if let Err(error) = self.write_serialized_manifest(&serialized) {
+            self.invalidate_cache();
+            return Err(error);
+        }
+        self.update_cache_from_disk_stat(entries.to_vec(), next_sequence);
+        Ok(())
     }
 
     /// Persists content-addressed `bytes` to `blobs/<sha256_hex>.blob` only when not already
@@ -564,7 +703,7 @@ impl HistoryStore {
                 }
             }
         }
-        write_bytes_atomically(
+        write_bytes_atomically_no_sync(
             &target,
             "history-blob",
             ".tmp",
@@ -591,14 +730,60 @@ impl HistoryStore {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(CoreError::Io(error)),
         }
-        write_utf8_atomically(
+        write_bytes_atomically_no_sync(
             &self.manifest_path,
             MANIFEST_FILE_NAME,
             ".tmp",
-            serialized,
+            serialized.as_bytes(),
             false,
             CoreError::InvalidVaultPathSegment,
         )
+    }
+}
+
+/// Cached parsed `manifest.json` snapshot paired with its verified on-disk file signature.
+struct ManifestCache {
+    entries: Vec<HistoryEntryMeta>,
+    next_sequence: u64,
+    signature: ManifestFileSignature,
+}
+
+/// On-disk change-detection signature combining [`FileStatSignature`] with Unix `(dev, ino)` so
+/// atomic replacements and external overwrites reliably invalidate [`ManifestCache`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ManifestFileSignature {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    stat: FileStatSignature,
+}
+
+impl ManifestFileSignature {
+    /// Extracts a [`ManifestFileSignature`] from verified regular-file [`Metadata`].
+    #[must_use]
+    fn from_metadata(metadata: &Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            stat: FileStatSignature::from_metadata(metadata),
+        }
+    }
+
+    /// Returns true only when both timestamp and byte size are strictly positive (never zero sentinel).
+    #[must_use]
+    const fn is_cacheable(self) -> bool {
+        self.stat.mtime_ns > 0 && self.stat.size_bytes > 0
+    }
+}
+
+/// Locks a cache mutex, recovering deterministically if a previous thread panicked.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -683,53 +868,71 @@ fn entry_meta_from_json(value: &JsonValue) -> Option<HistoryEntryMeta> {
     })
 }
 
-/// Converts one [`HistoryEntryMeta`] into a canonical [`JsonValue`] object for `manifest.json`.
-fn entry_meta_to_json(meta: &HistoryEntryMeta) -> JsonValue {
-    let mut object = JsonMap::new();
-    object.insert("byte_size".to_owned(), JsonValue::from(meta.byte_size));
-    object.insert(
-        "captured_at".to_owned(),
-        JsonValue::String(meta.captured_at.to_string()),
-    );
-    object.insert(
-        "change_group_id".to_owned(),
-        match &meta.change_group_id {
-            Some(group_id) => JsonValue::String(group_id.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "entity_id".to_owned(),
-        match &meta.entity_id {
-            Some(entity_id) => JsonValue::String(entity_id.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "entry_id".to_owned(),
-        JsonValue::String(meta.entry_id.clone()),
-    );
-    object.insert(
-        "operation".to_owned(),
-        JsonValue::String(meta.operation.clone()),
-    );
-    object.insert(
-        "origin".to_owned(),
-        JsonValue::String(meta.origin.as_str().to_owned()),
-    );
-    object.insert("path".to_owned(), JsonValue::String(meta.path.clone()));
-    object.insert(
-        "previous_revision".to_owned(),
-        JsonValue::String(meta.previous_revision.clone()),
-    );
-    object.insert(
-        "resulting_revision".to_owned(),
-        match &meta.resulting_revision {
-            Some(revision) => JsonValue::String(revision.clone()),
-            None => JsonValue::Null,
-        },
-    );
-    JsonValue::Object(object)
+/// Appends one canonical RFC 8259 JSON-escaped string literal (including quotes) onto `output`.
+fn push_json_string(output: &mut String, value: &str) {
+    output.push('"');
+    let bytes = value.as_bytes();
+    let mut segment_start: usize = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if segment_start < index {
+            output.push_str(&value[segment_start..index]);
+        }
+        if let Some(sequence) = escaped {
+            output.push_str(sequence);
+        } else {
+            let _ = write!(output, "\\u{byte:04x}");
+        }
+        segment_start = index + 1;
+    }
+    if segment_start < value.len() {
+        output.push_str(&value[segment_start..]);
+    }
+    output.push('"');
+}
+
+/// Appends either `null` or a JSON-escaped string literal onto `output`.
+fn push_optional_json_string(output: &mut String, value: Option<&str>) {
+    match value {
+        Some(text) => push_json_string(output, text),
+        None => output.push_str("null"),
+    }
+}
+
+/// Writes one [`HistoryEntryMeta`] directly as compact JSON in canonical sorted key order without
+/// allocating intermediate `serde_json::Value` or `Map` DOM nodes.
+fn push_entry_meta_json(output: &mut String, meta: &HistoryEntryMeta) {
+    output.push_str("{\"byte_size\":");
+    let _ = write!(output, "{}", meta.byte_size);
+    output.push_str(",\"captured_at\":\"");
+    let _ = write!(output, "{}", meta.captured_at);
+    output.push_str("\",\"change_group_id\":");
+    push_optional_json_string(output, meta.change_group_id.as_deref());
+    output.push_str(",\"entity_id\":");
+    push_optional_json_string(output, meta.entity_id.as_deref());
+    output.push_str(",\"entry_id\":");
+    push_json_string(output, &meta.entry_id);
+    output.push_str(",\"operation\":");
+    push_json_string(output, &meta.operation);
+    output.push_str(",\"origin\":");
+    push_json_string(output, meta.origin.as_str());
+    output.push_str(",\"path\":");
+    push_json_string(output, &meta.path);
+    output.push_str(",\"previous_revision\":");
+    push_json_string(output, &meta.previous_revision);
+    output.push_str(",\"resulting_revision\":");
+    push_optional_json_string(output, meta.resulting_revision.as_deref());
+    output.push('}');
 }
 
 /// Extracts the validated 64-character lowercase SHA-256 hex digest from `sha256:<hex>`.
@@ -865,59 +1068,68 @@ fn prune_entries_deterministic(
 }
 
 /// Evicts oldest entries from chronologically sorted `entries` (oldest-first) until the compact
-/// serialized manifest fits within `max_manifest_bytes`, returning `(serialized_json, evicted_count)`.
+/// serialized manifest fits within `max_manifest_bytes`, serializing each entry exactly once and
+/// slicing out dropped oldest prefixes in place.
 fn evict_oldest_entries_to_fit_manifest_cap(
     entries: &mut Vec<HistoryEntryMeta>,
     next_sequence: u64,
     max_manifest_bytes: usize,
-) -> Result<(String, usize), CoreError> {
-    let serialized = serialize_manifest_raw(entries, next_sequence)?;
-    if serialized.len() <= max_manifest_bytes {
-        return Ok((serialized, 0));
+) -> (String, usize) {
+    let suffix = format!(
+        "],\"next_sequence\":{next_sequence},\"schema_version\":{HISTORY_MANIFEST_SCHEMA_VERSION}}}"
+    );
+    let estimated_capacity = MANIFEST_JSON_PREFIX
+        .len()
+        .saturating_add(suffix.len())
+        .saturating_add(entries.len().saturating_mul(320))
+        .min(MAX_HISTORY_MANIFEST_BYTES.saturating_add(1024));
+    let mut output = String::with_capacity(estimated_capacity);
+    output.push_str(MANIFEST_JSON_PREFIX);
+
+    let mut entry_starts = Vec::with_capacity(entries.len());
+    for (index, meta) in entries.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        entry_starts.push(output.len());
+        push_entry_meta_json(&mut output, meta);
+    }
+    output.push_str(&suffix);
+
+    if output.len() <= max_manifest_bytes {
+        return (output, 0);
     }
 
-    let empty_overhead = serialize_manifest_raw(&[], next_sequence)?.len();
-    let mut entry_lengths = Vec::with_capacity(entries.len());
-    let mut remaining_entries_bytes: usize = 0;
-    for meta in entries.iter() {
-        let entry_json = serde_json::to_string(&entry_meta_to_json(meta))
-            .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))?;
-        let length = entry_json.len();
-        remaining_entries_bytes = remaining_entries_bytes.saturating_add(length);
-        entry_lengths.push(length);
-    }
-
-    let mut remaining_count = entries.len();
+    let original_count = entries.len();
+    let prefix_len = MANIFEST_JSON_PREFIX.len();
     let mut drop_count: usize = 0;
-    while drop_count < entries.len() {
-        let commas = remaining_count.saturating_sub(1);
-        let projected = empty_overhead
-            .saturating_add(remaining_entries_bytes)
-            .saturating_add(commas);
-        if projected <= max_manifest_bytes {
+    while drop_count < original_count {
+        let candidate_len = if drop_count == 0 {
+            output.len()
+        } else {
+            output
+                .len()
+                .saturating_sub(entry_starts[drop_count].saturating_sub(prefix_len))
+        };
+        if candidate_len <= max_manifest_bytes {
             break;
         }
-        remaining_entries_bytes = remaining_entries_bytes.saturating_sub(entry_lengths[drop_count]);
-        remaining_count = remaining_count.saturating_sub(1);
         drop_count = drop_count.saturating_add(1);
+    }
+
+    if drop_count >= original_count {
+        entries.clear();
+        output.clear();
+        output.push_str(MANIFEST_JSON_PREFIX);
+        output.push_str(&suffix);
+        return (output, original_count);
     }
 
     if drop_count > 0 {
         entries.drain(0..drop_count);
+        output.drain(prefix_len..entry_starts[drop_count]);
     }
-    let mut bounded = serialize_manifest_raw(entries, next_sequence)?;
-    if bounded.len() > max_manifest_bytes && !entries.is_empty() {
-        let mut extra_drop: usize = 0;
-        while extra_drop < entries.len() && bounded.len() > max_manifest_bytes {
-            extra_drop = extra_drop.saturating_add(1);
-            bounded = serialize_manifest_raw(&entries[extra_drop..], next_sequence)?;
-        }
-        if extra_drop > 0 {
-            entries.drain(0..extra_drop);
-            drop_count = drop_count.saturating_add(extra_drop);
-        }
-    }
-    Ok((bounded, drop_count))
+    (output, drop_count)
 }
 
 /// Serializes `entries` and `next_sequence` into compact JSON while enforcing
@@ -926,30 +1138,33 @@ fn serialize_manifest(
     entries: &[HistoryEntryMeta],
     next_sequence: u64,
 ) -> Result<String, CoreError> {
-    let serialized = serialize_manifest_raw(entries, next_sequence)?;
+    let serialized = serialize_manifest_raw(entries, next_sequence);
     if serialized.len() > MAX_HISTORY_MANIFEST_BYTES {
         return Err(CoreError::HistorySnapshotCorrupt);
     }
     Ok(serialized)
 }
 
-/// Serializes `entries` and `next_sequence` into compact single-line JSON without enforcing a cap.
-fn serialize_manifest_raw(
-    entries: &[HistoryEntryMeta],
-    next_sequence: u64,
-) -> Result<String, CoreError> {
-    let mut root = JsonMap::new();
-    root.insert(
-        "entries".to_owned(),
-        JsonValue::Array(entries.iter().map(entry_meta_to_json).collect()),
+/// Serializes `entries` and `next_sequence` directly into compact single-line JSON without
+/// enforcing a cap or allocating intermediate JSON DOM objects.
+fn serialize_manifest_raw(entries: &[HistoryEntryMeta], next_sequence: u64) -> String {
+    let suffix = format!(
+        "],\"next_sequence\":{next_sequence},\"schema_version\":{HISTORY_MANIFEST_SCHEMA_VERSION}}}"
     );
-    root.insert("next_sequence".to_owned(), JsonValue::from(next_sequence));
-    root.insert(
-        "schema_version".to_owned(),
-        JsonValue::from(HISTORY_MANIFEST_SCHEMA_VERSION),
-    );
-    serde_json::to_string(&JsonValue::Object(root))
-        .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))
+    let estimated_capacity = MANIFEST_JSON_PREFIX
+        .len()
+        .saturating_add(suffix.len())
+        .saturating_add(entries.len().saturating_mul(320));
+    let mut output = String::with_capacity(estimated_capacity);
+    output.push_str(MANIFEST_JSON_PREFIX);
+    for (index, meta) in entries.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        push_entry_meta_json(&mut output, meta);
+    }
+    output.push_str(&suffix);
+    output
 }
 
 #[cfg(test)]
@@ -1837,6 +2052,99 @@ mod tests {
             .expect("record under tiny cap");
         assert!(evicted_all.is_none());
         assert!(!store.manifest_path.exists());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn direct_json_serializer_matches_serde_json_and_cache_invalidates_on_external_edit() {
+        let directory = unique_temp_dir("direct-json-and-cache");
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy::default();
+        let timestamp = "2026-12-30T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("timestamp");
+
+        let meta = HistoryEntryMeta {
+            byte_size: 42,
+            captured_at: timestamp,
+            change_group_id: Some("cg-1a2B3c4D5e".to_owned()),
+            entity_id: Some("4eNtItY001".to_owned()),
+            entry_id: "hv-20261230T120000Z-00000000000000000001-Ab12Cd".to_owned(),
+            operation: "save_entity".to_owned(),
+            origin: HistoryOrigin::Mcp,
+            path: "notes/\"quoted\"\\line\n\t\x08\x0c\x01_ü_𐍈.nom".to_owned(),
+            previous_revision: Revision::from_bytes(b"payload").into_string(),
+            resulting_revision: None,
+        };
+        let direct = serialize_manifest_raw(std::slice::from_ref(&meta), 7);
+        let reparsed: JsonValue =
+            serde_json::from_str(&direct).expect("direct serializer must emit valid JSON");
+        let canonical_via_serde =
+            serde_json::to_string(&reparsed).expect("canonical serde_json re-encode");
+        assert_eq!(
+            direct, canonical_via_serde,
+            "direct JSON writer must match canonical serde_json key order and escaping byte-for-byte"
+        );
+        let decoded = entry_meta_from_json(&reparsed["entries"][0]).expect("round-trip decode");
+        assert_eq!(decoded, meta);
+
+        // Verify cache warm hit and external-modification invalidation.
+        let e1 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"snap-alpha"),
+                &policy,
+                timestamp,
+            )
+            .expect("record e1")
+            .expect("captured e1");
+        assert!(
+            lock_unpoisoned(&store.cache).is_some(),
+            "cache must be populated after record_snapshot_at"
+        );
+
+        let (listed_warm, total_warm, _) = store
+            .list_entries(None, None, None, 10)
+            .expect("warm cached list");
+        assert_eq!(total_warm, 1);
+        assert_eq!(listed_warm[0].entry_id, e1.entry_id);
+
+        // External write replacing manifest.json with empty entries and advanced sequence.
+        fs::write(
+            &store.manifest_path,
+            r#"{"entries":[],"next_sequence":55,"schema_version":1}"#,
+        )
+        .expect("external manifest rewrite");
+        let (listed_after_ext, total_after_ext, _) = store
+            .list_entries(None, None, None, 10)
+            .expect("reloaded list after external edit");
+        assert_eq!(total_after_ext, 0);
+        assert_eq!(listed_after_ext, Vec::new());
+
+        let e2 = store
+            .record_snapshot_at(
+                make_input("b.nom", Some("ent0000002"), b"snap-beta"),
+                &policy,
+                timestamp,
+            )
+            .expect("record after external edit")
+            .expect("captured e2");
+        assert_eq!(
+            parse_entry_id_sequence(&e2.entry_id),
+            Some(55),
+            "next_sequence must reflect externally modified manifest.json"
+        );
+
+        // External corruption must fail closed and clear the cache.
+        fs::write(&store.manifest_path, "{corrupt").expect("external corrupt write");
+        assert!(matches!(
+            store.list_entries(None, None, None, 10),
+            Err(CoreError::HistorySnapshotCorrupt)
+        ));
+        assert!(
+            lock_unpoisoned(&store.cache).is_none(),
+            "corrupt manifest reload must invalidate cache"
+        );
 
         let _ = fs::remove_dir_all(&directory);
     }

@@ -356,7 +356,7 @@ export function createManagedThumbnailPool(deps) {
         if (cache.size <= maxEntries) {
             return;
         }
-        for (const [key, entry] of [...cache.entries()]) {
+        for (const [key, entry] of cache) {
             if (cache.size <= maxEntries) {
                 break;
             }
@@ -984,7 +984,7 @@ export function createManagedThumbnailPool(deps) {
                 settleWaiterAborted(waiter);
             }
         }
-        for (const [key, entry] of [...cache.entries()]) {
+        for (const [key, entry] of cache) {
             if (entry.refCount === 0) {
                 cache.delete(key);
                 releaseCacheEntry(entry);
@@ -1047,7 +1047,7 @@ export function createManagedThumbnailPool(deps) {
                 settleWaiterAborted(waiter);
             }
         }
-        for (const [key, entry] of [...cache.entries()]) {
+        for (const [key, entry] of cache) {
             cache.delete(key);
             releaseCacheEntry(entry);
         }

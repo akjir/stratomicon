@@ -208,7 +208,7 @@ pub(super) struct DirectoryIdentity {
     inode: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, not(target_os = "android")))]
 impl DirectoryIdentity {
     /// Returns true when `metadata` matches this captured directory identity.
     #[must_use]
@@ -237,7 +237,7 @@ impl<T> MapSystemFsIo<T> for IoResult<T> {
 
 /// Open handle to a verified non-symlink directory pinning its identity during child traversal.
 #[cfg(not(target_os = "android"))]
-pub(super) struct VerifiedDirectory {
+pub(crate) struct VerifiedDirectory {
     #[cfg(any(unix, windows))]
     handle: File,
     identity: DirectoryIdentity,
@@ -280,6 +280,12 @@ impl VerifiedDirectory {
         self.handle.metadata().map_sysfs_io()
     }
 
+    /// Returns the logical filesystem path of this verified directory.
+    #[must_use]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Enumerates immediate entries of this verified directory via its pinned handle when supported.
     ///
     /// # Errors
@@ -308,7 +314,7 @@ impl VerifiedDirectory {
     /// # Errors
     ///
     /// Returns [`IpcError::SystemFsInvalidPath`] if the path was swapped to a symlink or another entry.
-    pub(super) fn verify_path_unchanged(&self) -> Result<(), IpcError> {
+    pub(crate) fn verify_path_unchanged(&self) -> Result<(), IpcError> {
         #[cfg(any(unix, windows))]
         {
             let handle_metadata = self.handle.metadata().map_sysfs_io()?;
@@ -830,6 +836,56 @@ pub(super) fn prescan_tree_entry(
     Ok(Some((entry_items, entry_bytes)))
 }
 
+/// Publishes `source_path` to `destination_path` without overwriting an existing destination.
+///
+/// On Unix regular non-symlink files, uses atomic `fs::hard_link` plus `fs::remove_file` so a
+/// concurrently created destination fails with [`IpcError::SystemFsConflict`] instead of being
+/// silently clobbered, falling back to verified non-overwrite `fs::rename` on `EXDEV`/`Unsupported`
+/// or for directories, symlinks, and non-Unix targets.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsConflict`] when `destination_path` already exists, or another
+/// mapped [`IpcError`] on I/O failure.
+#[cfg(not(target_os = "android"))]
+pub(super) fn publish_file_no_overwrite(
+    source_path: &Path,
+    destination_path: &Path,
+) -> Result<(), IpcError> {
+    #[cfg(unix)]
+    {
+        let source_metadata = fs::symlink_metadata(source_path).map_sysfs_io()?;
+        if !is_symlink_or_reparse_point(&source_metadata) && source_metadata.is_file() {
+            match fs::hard_link(source_path, destination_path) {
+                Ok(()) => {
+                    if let Err(remove_error) = fs::remove_file(source_path) {
+                        if remove_error.kind() != ErrorKind::NotFound {
+                            let _ = fs::remove_file(destination_path);
+                            return Err(map_io_error(&remove_error));
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(io_error) if io_error.kind() == ErrorKind::AlreadyExists => {
+                    return Err(IpcError::SystemFsConflict);
+                }
+                Err(io_error)
+                    if matches!(
+                        io_error.kind(),
+                        ErrorKind::CrossesDevices
+                            | ErrorKind::Unsupported
+                            | ErrorKind::PermissionDenied
+                    ) || io_error.raw_os_error() == Some(18) => {}
+                Err(io_error) => return Err(map_io_error(&io_error)),
+            }
+        }
+    }
+    if path_exists_no_follow(destination_path) {
+        return Err(IpcError::SystemFsConflict);
+    }
+    fs::rename(source_path, destination_path).map_sysfs_io()
+}
+
 /// Reads a regular file into memory strictly bounded by `max_bytes`, following symlinks so
 /// symlinked Linux XDG metadata files (`.desktop`, `mimeapps.list`, `user-dirs.dirs`,
 /// `recently-used.xbel`) work on NixOS, Flatpak, and dotfile setups.
@@ -1156,5 +1212,125 @@ fn resolve_verified_proc_directory_path(
         Some(candidate)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(all(unix, not(target_os = "android")))]
+    use std::sync::atomic::AtomicU64;
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    use super::*;
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    static SHARED_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn unique_shared_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = SHARED_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-sysfs-shared-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp dir");
+        root
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn publish_file_no_overwrite_prevents_clobbering_under_concurrent_unix_race() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let root = unique_shared_temp_dir("no-clobber-race");
+        let target = root.join("target.txt");
+        let existing_source = root.join("existing-source.txt");
+        fs::write(&target, "existing-sentinel").expect("write target");
+        fs::write(&existing_source, "new-data").expect("write source");
+
+        // Direct collision must fail with SystemFsConflict leaving both files intact.
+        assert!(matches!(
+            publish_file_no_overwrite(&existing_source, &target),
+            Err(IpcError::SystemFsConflict)
+        ));
+        assert_eq!(
+            fs::read_to_string(&target).expect("read target"),
+            "existing-sentinel"
+        );
+        assert_eq!(
+            fs::read_to_string(&existing_source).expect("read source"),
+            "new-data"
+        );
+
+        let _ = fs::remove_file(&target);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_target = target.clone();
+        let creator = thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&worker_target)
+                    .and_then(|mut file| std::io::Write::write_all(&mut file, b"racer-sentinel"));
+                thread::yield_now();
+            }
+        });
+
+        let mut clobbered_racer = false;
+        for iteration in 0..400_u32 {
+            let staged = root.join(format!("staged-{iteration}.tmp"));
+            fs::write(&staged, "staged-payload").expect("write staged file");
+            let _ = fs::remove_file(&target);
+            match publish_file_no_overwrite(&staged, &target) {
+                Ok(()) => {
+                    assert!(
+                        !path_exists_no_follow(&staged),
+                        "successful publish must unlink source"
+                    );
+                    if let Ok(content) = fs::read_to_string(&target) {
+                        if content != "staged-payload" && content != "racer-sentinel" {
+                            clobbered_racer = true;
+                            break;
+                        }
+                    }
+                }
+                Err(IpcError::SystemFsConflict) => {
+                    assert!(
+                        path_exists_no_follow(&staged),
+                        "conflict must preserve staged source file"
+                    );
+                    let content = fs::read_to_string(&target).unwrap_or_default();
+                    if content == "staged-payload" {
+                        clobbered_racer = true;
+                        break;
+                    }
+                    let _ = fs::remove_file(&staged);
+                }
+                Err(other) => {
+                    stop.store(true, Ordering::Release);
+                    let _ = creator.join();
+                    let _ = fs::remove_dir_all(&root);
+                    assert!(
+                        matches!(other, IpcError::SystemFsConflict),
+                        "unexpected publish_file_no_overwrite error: {other:?}"
+                    );
+                    return;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        creator.join().expect("join creator thread");
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !clobbered_racer,
+            "publish_file_no_overwrite must never silently overwrite a concurrently created target"
+        );
     }
 }

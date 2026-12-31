@@ -24,13 +24,24 @@ const MAX_MOUNT_ERROR_LENGTH = 280;
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
  * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
     const { callbacks, documentObject, record } = options;
     const windowId = record.windowId;
     const abortController = new AbortController();
+
+    const reportError = (topic, error) => {
+        if (typeof callbacks?.onError !== "function") {
+            return;
+        }
+        try {
+            callbacks.onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from window shell stability.
+        }
+    };
 
     /** @type {Set<() => Promise<boolean> | boolean>} */
     const beforeCloseGuards = new Set();
@@ -156,6 +167,7 @@ export function createWindowShell(options) {
         callbacks: {
             onDrawerStateChange: (patch, changeOptions) =>
                 callbacks.onDrawerStateChange(windowId, patch, changeOptions),
+            onError: callbacks?.onError,
             onStartDrawerResize: (event, side) =>
                 callbacks.onStartDrawerResize(event, windowId, side),
         },
@@ -449,6 +461,7 @@ export function createWindowShell(options) {
             pluginCleanup = normalizeCleanup(cleanup);
         } catch (error) {
             pluginCleanup = null;
+            reportError(`window.mount:${record.pluginId}:${windowId}`, error);
             renderMountErrorFallback(documentObject, surface, "Window failed to load", error);
         } finally {
             isMountingPlugin = false;
@@ -563,7 +576,8 @@ export function createWindowShell(options) {
             }
             try {
                 return captureCloseStateHandler() ?? null;
-            } catch {
+            } catch (error) {
+                reportError(`window.capture_close_state:${record.pluginId}:${windowId}`, error);
                 return null;
             }
         },
@@ -574,8 +588,11 @@ export function createWindowShell(options) {
                 try {
                     handler(payload);
                     handled = true;
-                } catch {
-                    // Isolate plugin external file drop errors.
+                } catch (error) {
+                    reportError(
+                        `window.external_file_drop:${record.pluginId}:${windowId}`,
+                        error
+                    );
                 }
             }
             return handled;
@@ -592,16 +609,22 @@ export function createWindowShell(options) {
             for (const disposeTarget of [...clipboardTargetDisposers]) {
                 try {
                     disposeTarget();
-                } catch {
-                    // Ignore target disposal errors.
+                } catch (error) {
+                    reportError(
+                        `window.dispose_clipboard_target:${record.pluginId}:${windowId}`,
+                        error
+                    );
                 }
             }
             clipboardTargetDisposers.clear();
             for (const disposeProvider of [...stateProviderDisposers]) {
                 try {
                     disposeProvider();
-                } catch {
-                    // Ignore window state provider disposal errors.
+                } catch (error) {
+                    reportError(
+                        `window.dispose_state_provider:${record.pluginId}:${windowId}`,
+                        error
+                    );
                 }
             }
             stateProviderDisposers.clear();
@@ -625,8 +648,8 @@ export function createWindowShell(options) {
                 pluginCleanup = null;
                 try {
                     cleanupResult = cleanupFunction();
-                } catch {
-                    // Isolate plugin cleanup failures.
+                } catch (error) {
+                    reportError(`window.cleanup:${record.pluginId}:${windowId}`, error);
                 }
             }
             if (
@@ -641,7 +664,9 @@ export function createWindowShell(options) {
                     root.inert = true;
                 }
                 void Promise.resolve(cleanupResult)
-                    .catch(() => {})
+                    .catch((error) => {
+                        reportError(`window.cleanup_async:${record.pluginId}:${windowId}`, error);
+                    })
                     .finally(() => {
                         root.remove();
                     });

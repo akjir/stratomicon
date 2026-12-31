@@ -12,10 +12,9 @@
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use std::borrow::Cow;
-use std::fs::Metadata;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use stratomicon_core::{
     if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreError, LogLevel,
@@ -32,7 +31,8 @@ use tauri::http::{HeaderMap, Method as HttpMethod, Response as HttpResponse};
 
 use crate::error::IpcError;
 use crate::http_conditional::{
-    format_http_imf_fixdate, matches_http_date_if_range, RawIfRangeHeader,
+    format_http_imf_fixdate, format_weak_etag_from_metadata, matches_http_date_if_range,
+    RawIfRangeHeader,
 };
 use crate::ipc::AppState;
 use crate::system_fs::is_valid_grant_token;
@@ -645,7 +645,7 @@ fn build_conditional_http_response(
             if let Some(date) = last_modified {
                 builder = builder.header("Last-Modified", date);
             }
-            if is_active_document_mime(effective_mime) {
+            if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -678,7 +678,7 @@ fn build_conditional_http_response(
             if let Some(date) = last_modified {
                 builder = builder.header("Last-Modified", date);
             }
-            if is_active_document_mime(effective_mime) {
+            if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -711,7 +711,7 @@ fn build_conditional_http_response(
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
-            if is_active_document_mime(effective_mime) {
+            if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -744,7 +744,7 @@ fn build_conditional_http_response(
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
-            if is_active_document_mime(effective_mime) {
+            if http::is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -945,17 +945,6 @@ fn extract_raw_if_range_header(headers: &HeaderMap) -> RawIfRangeHeader<'_> {
     }
 }
 
-/// Formats a lightweight weak `ETag` validator matching `stratomicon-core` (`W/"<mtime_hex>-<len_hex>"`).
-fn format_weak_vault_etag(metadata: &Metadata) -> (String, u64) {
-    let size_bytes = metadata.len();
-    let mtime_ns = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0_u128, |duration| duration.as_nanos());
-    (format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes)
-}
-
 /// Maps non-`2xx`/`304` `stratomicon-plugin://` HTTP status codes to their diagnostic [`LogLevel`].
 const fn log_level_for_protocol_status(status: u16) -> Option<LogLevel> {
     match status {
@@ -1027,7 +1016,7 @@ fn read_or_head_vault_file_protocol(
         .map_err(IpcError::from)?;
     let content_type = handle.content_type();
     let (mut file, open_metadata) = handle.open_verified_file().map_err(IpcError::from)?;
-    let (etag, total_size) = format_weak_vault_etag(&open_metadata);
+    let (etag, total_size) = format_weak_etag_from_metadata(&open_metadata);
     let modified = open_metadata.modified().ok();
     let last_modified = modified.and_then(format_http_imf_fixdate);
 
@@ -1197,14 +1186,6 @@ fn extract_single_range_header(headers: &HeaderMap) -> Option<&str> {
         return None;
     }
     first.to_str().ok()
-}
-
-/// Returns true when `content_type` carries an active document MIME type prefix before `;`.
-fn is_active_document_mime(content_type: &str) -> bool {
-    let essence = content_type.split(';').next().map_or("", str::trim);
-    essence.eq_ignore_ascii_case("text/html")
-        || essence.eq_ignore_ascii_case("image/svg+xml")
-        || essence.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
 /// Percent-decodes a URI path segment string while rejecting malformed escapes and null bytes.
@@ -1474,7 +1455,7 @@ fn build_thumbnail_ok_http_response(
             source_height.to_string(),
         );
     }
-    if is_active_document_mime(headers.content_type) {
+    if http::is_active_document_mime(headers.content_type) {
         builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
     }
     if let Some(origin) = allowed_origin {

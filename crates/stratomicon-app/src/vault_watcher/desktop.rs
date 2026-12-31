@@ -13,11 +13,9 @@
 //!   non-hidden, non-excluded, non-symlink directories (skipping `.git/`, `.stratomicon/`, and
 //!   `core.excluded_paths` at the kernel level) up to `MAX_VAULT_WATCH_DIRS`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, Metadata};
-use std::path::Path;
-#[cfg(not(windows))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,8 +26,8 @@ use notify::{Event, EventKind, RecommendedWatcher};
 #[cfg(not(windows))]
 use notify::{RecursiveMode, Watcher};
 use stratomicon_core::{
-    CoreError, CoreEvent, CoreEventEnvelope, ExternalVaultChangeBatch, LogLevel, LogSubsystem,
-    MutationSource, SettingsBucket, VaultFileChangeKind, VaultWatchTarget,
+    CoreError, CoreEvent, CoreEventEnvelope, EventSubscriptionId, ExternalVaultChangeBatch,
+    LogLevel, LogSubsystem, MutationSource, SettingsBucket, VaultFileChangeKind, VaultWatchTarget,
 };
 use stratomicon_protocol::{CoreBridge, CoreBridgeError};
 
@@ -45,8 +43,8 @@ use super::platform::{
     resolve_contained_directory_no_symlinks, scan_new_directory_subtree, VaultSharedFileDigest,
 };
 use super::state::{
-    is_same_or_descendant_folder, settings_change_affects_watcher, InboxWaitOutcome, RawFsEvent,
-    SelfEchoRecord, WorkerInbox, WorkerState, MAX_ECHO_RECORDS,
+    is_same_or_descendant_folder, settings_change_affects_watcher, InboxWaitOutcome,
+    PendingFileFlags, RawFsEvent, SelfEchoRecord, WorkerInbox, WorkerState, MAX_ECHO_RECORDS,
 };
 use super::{classify_vault_shared_path, normalize_vault_relative_path, VaultSharedPathMatch};
 
@@ -67,6 +65,51 @@ enum AttachDriverOutcome {
     Superseded,
 }
 
+/// Merged OS event kinds for one deduplicated vault-relative path in a raw event burst.
+struct CoalescedPathEvent {
+    absolute_path: PathBuf,
+    dir_create_or_rename: bool,
+    file_flags: PendingFileFlags,
+    folder_remove: bool,
+}
+
+impl CoalescedPathEvent {
+    /// Creates a coalesced entry seeded with `absolute_path` and an initial OS [`EventKind`].
+    fn new(absolute_path: PathBuf, kind: EventKind) -> Self {
+        let mut entry = Self {
+            absolute_path,
+            dir_create_or_rename: false,
+            file_flags: PendingFileFlags::default(),
+            folder_remove: false,
+        };
+        entry.merge_kind(kind);
+        entry
+    }
+
+    /// Merges an additional OS [`EventKind`] for the same normalized vault-relative path.
+    fn merge_kind(&mut self, kind: EventKind) {
+        if matches!(
+            kind,
+            EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+                | EventKind::Modify(ModifyKind::Name(_))
+        ) {
+            self.dir_create_or_rename = true;
+        }
+        if matches!(kind, EventKind::Remove(RemoveKind::Folder)) {
+            self.folder_remove = true;
+        }
+        match kind {
+            EventKind::Create(_) => self.file_flags.saw_create = true,
+            EventKind::Remove(_) => self.file_flags.saw_remove = true,
+            EventKind::Modify(ModifyKind::Name(_)) => {
+                // Renames can touch either source or destination; never elide as ephemeral temp.
+                self.file_flags.saw_modify = true;
+            }
+            _ => self.file_flags.saw_modify = true,
+        }
+    }
+}
+
 /// Synchronized OS watcher driver slot paired with a monotonic closing/shutdown detach generation.
 struct DriverSlot {
     detach_generation: u64,
@@ -77,6 +120,7 @@ struct DriverSlot {
 /// the single background worker thread.
 pub(super) struct DesktopVaultWatcher {
     bridge: CoreBridge,
+    core_subscription_id: Mutex<Option<EventSubscriptionId>>,
     debounce: Duration,
     driver_slot: Mutex<DriverSlot>,
     inbox: Mutex<WorkerInbox>,
@@ -97,6 +141,7 @@ impl DesktopVaultWatcher {
     pub(super) fn new_with_debounce(bridge: &CoreBridge, debounce: Duration) -> Arc<Self> {
         let watcher = Arc::new(Self {
             bridge: bridge.clone(),
+            core_subscription_id: Mutex::new(None),
             debounce,
             driver_slot: Mutex::new(DriverSlot {
                 detach_generation: 0,
@@ -116,7 +161,11 @@ impl DesktopVaultWatcher {
                 active.handle_core_event(envelope);
             }
         });
-        let _ = bridge.subscribe_events(callback);
+        if let Ok(subscription_id) = bridge.subscribe_events(callback) {
+            if let Ok(mut slot) = watcher.core_subscription_id.lock() {
+                *slot = Some(subscription_id);
+            }
+        }
 
         // If a vault is already open when the watcher is constructed (for example in tests),
         // synchronize immediately so watching starts without waiting for a new VaultOpened event.
@@ -172,8 +221,29 @@ impl DesktopVaultWatcher {
         self.inbox_wakeup.notify_one();
     }
 
-    /// Stops all OS watcher handles immediately and joins the background worker thread.
+    /// Unsubscribes from `CoreApi`, stops all OS watcher handles immediately, and joins the worker.
     pub(super) fn shutdown(&self) {
+        self.shutdown_internal(false);
+    }
+
+    /// Shared teardown supporting both deterministic blocking unsubscribe on explicit `shutdown`
+    /// and non-deadlocking `try_lock` unsubscribe if `Drop` runs inside an event callback.
+    fn shutdown_internal(&self, nonblocking_unsubscribe: bool) {
+        let subscription_id = self
+            .core_subscription_id
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(id) = subscription_id {
+            if nonblocking_unsubscribe {
+                let shared_core = self.bridge.shared_core();
+                if let Ok(mut core) = shared_core.try_lock() {
+                    let _ = core.unsubscribe_events(id);
+                };
+            } else if let Ok(mut core) = self.bridge.lock_core() {
+                let _ = core.unsubscribe_events(id);
+            }
+        }
         self.detach_driver_and_bump_generation();
         if let Ok(mut guard) = self.inbox.lock() {
             guard.shutdown = true;
@@ -851,18 +921,35 @@ impl DesktopVaultWatcher {
         }
     }
 
-    /// Processes drained raw OS `notify` events, updating directory watches and pending batch state.
+    /// Processes drained raw OS `notify` events, deduplicating normalized paths before statting
+    /// and short-circuiting file/dir stats once `worker.pending.rescan_vault` is already set.
     fn ingest_raw_fs_events(
         &self,
         worker: &mut WorkerState,
         events: VecDeque<RawFsEvent>,
         now: Instant,
     ) {
+        self.ingest_raw_fs_events_with_stat(worker, events, now, |path| {
+            fs::symlink_metadata(path).ok()
+        });
+    }
+
+    /// Processes drained raw OS `notify` events using `stat_path` for deterministic coalescing tests.
+    fn ingest_raw_fs_events_with_stat<F>(
+        &self,
+        worker: &mut WorkerState,
+        events: VecDeque<RawFsEvent>,
+        now: Instant,
+        mut stat_path: F,
+    ) where
+        F: FnMut(&Path) -> Option<Metadata>,
+    {
         let Some(target) = worker.active_target.clone() else {
             return;
         };
         let case_insensitive = cfg!(windows);
         let mut any_accepted = false;
+        let mut coalesced: BTreeMap<String, CoalescedPathEvent> = BTreeMap::new();
 
         for raw in events {
             if raw.vault_epoch != target.vault_epoch {
@@ -872,6 +959,7 @@ impl DesktopVaultWatcher {
                 worker.pending.rescan_vault = true;
                 worker.pending.vault_shared_changed = true;
                 worker.needs_focus_catchup = true;
+                coalesced.clear();
                 any_accepted = true;
                 continue;
             }
@@ -888,18 +976,38 @@ impl DesktopVaultWatcher {
                     any_accepted = true;
                     continue;
                 }
+                if worker.pending.rescan_vault {
+                    any_accepted = true;
+                    continue;
+                }
                 let Some(relative_path) =
                     normalize_vault_relative_path(path, &target.canonical_root, case_insensitive)
                 else {
                     continue;
                 };
+                if let Some(existing) = coalesced.get_mut(&relative_path) {
+                    existing.merge_kind(raw.event.kind);
+                } else {
+                    coalesced.insert(
+                        relative_path,
+                        CoalescedPathEvent::new(path.clone(), raw.event.kind),
+                    );
+                }
+            }
+        }
+
+        if !worker.pending.rescan_vault {
+            for (relative_path, coalesced_event) in coalesced {
+                if worker.pending.rescan_vault {
+                    break;
+                }
                 if self.ingest_single_event_path(
                     worker,
                     &target,
-                    raw.event.kind,
-                    path,
+                    &coalesced_event,
                     relative_path,
                     now,
+                    &mut stat_path,
                 ) {
                     any_accepted = true;
                 }
@@ -911,20 +1019,23 @@ impl DesktopVaultWatcher {
         }
     }
 
-    /// Classifies one filtered relative path from an OS `notify` event into folder or file work.
-    fn ingest_single_event_path(
+    /// Classifies one deduplicated relative path from an OS `notify` burst into folder or file work.
+    fn ingest_single_event_path<F>(
         &self,
         worker: &mut WorkerState,
         target: &VaultWatchTarget,
-        kind: EventKind,
-        absolute_path: &Path,
+        coalesced_event: &CoalescedPathEvent,
         relative_path: String,
         now: Instant,
-    ) -> bool {
+        stat_path: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&Path) -> Option<Metadata>,
+    {
         if !self.is_watching_flag.load(Ordering::Acquire) {
             return false;
         }
-        let metadata = fs::symlink_metadata(absolute_path).ok();
+        let metadata = stat_path(&coalesced_event.absolute_path);
         if metadata.as_ref().is_some_and(is_symlink_or_reparse_point) {
             return false;
         }
@@ -945,11 +1056,6 @@ impl DesktopVaultWatcher {
             let was_known = worker.known_folders.contains(&relative_path);
             let is_suppressed =
                 worker.is_folder_echo_suppressed(target.vault_epoch, &relative_path, false, now);
-            let is_create_or_rename = matches!(
-                kind,
-                EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
-                    | EventKind::Modify(ModifyKind::Name(_))
-            );
             if !was_known {
                 worker.known_folders.insert(relative_path.clone());
                 let queued_children = self.attach_directory_subtree_for_platform(
@@ -965,7 +1071,7 @@ impl DesktopVaultWatcher {
                 }
                 return queued_children;
             }
-            if is_create_or_rename {
+            if coalesced_event.dir_create_or_rename {
                 // Known directory moved/replaced in place; ensure subdirs remain watched on Linux.
                 return self.attach_directory_subtree_for_platform(
                     worker,
@@ -982,9 +1088,8 @@ impl DesktopVaultWatcher {
             let was_known_folder = worker.known_folders.contains(&relative_path);
             let is_suppressed_folder_delete =
                 worker.is_folder_echo_suppressed(target.vault_epoch, &relative_path, true, now);
-            let is_folder_remove = matches!(kind, EventKind::Remove(RemoveKind::Folder))
-                || was_known_folder
-                || is_suppressed_folder_delete;
+            let is_folder_remove =
+                coalesced_event.folder_remove || was_known_folder || is_suppressed_folder_delete;
             if is_folder_remove {
                 if is_dir_excluded {
                     return false;
@@ -1003,7 +1108,9 @@ impl DesktopVaultWatcher {
             if is_file_excluded {
                 return false;
             }
-            worker.pending.record_file_event(relative_path, kind);
+            worker
+                .pending
+                .record_file_flags(relative_path, coalesced_event.file_flags);
             return true;
         }
 
@@ -1011,7 +1118,9 @@ impl DesktopVaultWatcher {
             if is_file_excluded {
                 return false;
             }
-            worker.pending.record_file_event(relative_path, kind);
+            worker
+                .pending
+                .record_file_flags(relative_path, coalesced_event.file_flags);
             return true;
         }
 
@@ -1382,6 +1491,185 @@ impl DesktopVaultWatcher {
 
 impl Drop for DesktopVaultWatcher {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown_internal(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use notify::event::{DataChange, Flag};
+    use stratomicon_core::{RuntimeMode, VAULT_SHARED_SETTINGS_FILE_NAME};
+    use stratomicon_library::PathExclusionSet;
+
+    use super::*;
+
+    static DESKTOP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_desktop_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = DESKTOP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-watcher-desktop-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp dir");
+        root
+    }
+
+    #[test]
+    fn ingest_raw_fs_events_deduplicates_duplicate_bursts_and_short_circuits_rescan() {
+        let workspace = unique_desktop_temp_dir("coalesce-rescan");
+        let vault_root = workspace.join("vault");
+        let notes_directory = vault_root.join("Notes");
+        fs::create_dir_all(&notes_directory).expect("create Notes dir");
+        let alpha_path = notes_directory.join("Alpha.nom");
+        let beta_path = notes_directory.join("Beta.nom");
+        fs::write(&alpha_path, "NOM 1.0.0\n").expect("write Alpha");
+        fs::write(&beta_path, "NOM 1.0.0\n").expect("write Beta");
+
+        let canonical_root = fs::canonicalize(&vault_root).expect("canonical vault root");
+        let canonical_alpha = canonical_root.join("Notes").join("Alpha.nom");
+        let canonical_beta = canonical_root.join("Notes").join("Beta.nom");
+        let canonical_temp = canonical_root.join("Notes").join("ephemeral.tmp");
+        let canonical_config = canonical_root
+            .join(".stratomicon")
+            .join(VAULT_SHARED_SETTINGS_FILE_NAME);
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let watcher = DesktopVaultWatcher::new_with_debounce(&bridge, Duration::from_millis(25));
+        watcher.is_watching_flag.store(true, Ordering::Release);
+
+        let mut worker = WorkerState::new();
+        worker.active_target = Some(VaultWatchTarget {
+            canonical_root,
+            exclusions: Arc::new(PathExclusionSet::empty()),
+            sync_in_progress: false,
+            vault_epoch: 1,
+            watch_enabled: true,
+        });
+
+        // 1. Burst of 50 events for Alpha + 20 for Beta + Create/Remove pair for ephemeral.tmp
+        //    must coalesce to exactly 3 symlink_metadata calls while preserving all event flags.
+        let mut burst = VecDeque::new();
+        burst.push_back(RawFsEvent {
+            event: Event::new(EventKind::Create(CreateKind::File))
+                .add_path(canonical_alpha.clone()),
+            vault_epoch: 1,
+        });
+        for _ in 0..49_usize {
+            burst.push_back(RawFsEvent {
+                event: Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                    .add_path(canonical_alpha.clone()),
+                vault_epoch: 1,
+            });
+        }
+        for _ in 0..20_usize {
+            burst.push_back(RawFsEvent {
+                event: Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(canonical_beta.clone()),
+                vault_epoch: 1,
+            });
+        }
+        burst.push_back(RawFsEvent {
+            event: Event::new(EventKind::Create(CreateKind::File)).add_path(canonical_temp.clone()),
+            vault_epoch: 1,
+        });
+        burst.push_back(RawFsEvent {
+            event: Event::new(EventKind::Remove(RemoveKind::File)).add_path(canonical_temp),
+            vault_epoch: 1,
+        });
+
+        let mut stat_calls = 0_usize;
+        let now = Instant::now();
+        watcher.ingest_raw_fs_events_with_stat(&mut worker, burst, now, |path| {
+            stat_calls = stat_calls.saturating_add(1);
+            fs::symlink_metadata(path).ok()
+        });
+        assert_eq!(
+            stat_calls, 3,
+            "duplicate raw burst across 72 events must stat each unique normalized path once"
+        );
+        let alpha_flags = worker
+            .pending
+            .files
+            .get("Notes/Alpha.nom")
+            .copied()
+            .expect("Alpha pending");
+        assert!(alpha_flags.saw_create && alpha_flags.saw_modify && !alpha_flags.saw_remove);
+        let temp_flags = worker
+            .pending
+            .files
+            .get("Notes/ephemeral.tmp")
+            .copied()
+            .expect("ephemeral temp pending");
+        assert!(temp_flags.saw_create && temp_flags.saw_remove && !temp_flags.saw_modify);
+        assert!(worker.pending.files.contains_key("Notes/Beta.nom"));
+        assert!(!worker.pending.rescan_vault);
+
+        // 2. When pending.rescan_vault is already true, file/dir statting is completely skipped
+        //    while .stratomicon/config.nom live reload detection remains active.
+        worker.pending.clear();
+        worker.pending.rescan_vault = true;
+        worker.flush_deadline = None;
+        let mut rescan_burst = VecDeque::new();
+        for _ in 0..50_usize {
+            rescan_burst.push_back(RawFsEvent {
+                event: Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(canonical_alpha.clone()),
+                vault_epoch: 1,
+            });
+        }
+        rescan_burst.push_back(RawFsEvent {
+            event: Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canonical_config),
+            vault_epoch: 1,
+        });
+
+        let mut rescan_stat_calls = 0_usize;
+        watcher.ingest_raw_fs_events_with_stat(&mut worker, rescan_burst, now, |path| {
+            rescan_stat_calls = rescan_stat_calls.saturating_add(1);
+            fs::symlink_metadata(path).ok()
+        });
+        assert_eq!(
+            rescan_stat_calls, 0,
+            "rescan_vault=true must short-circuit all file/dir symlink_metadata calls"
+        );
+        assert!(
+            worker.pending.vault_shared_changed,
+            ".stratomicon/config.nom detection must survive rescan_vault short-circuit"
+        );
+        assert!(worker.flush_deadline.is_some());
+
+        // 3. A mid-burst Flag::Rescan event skips statting earlier normal entries in the same batch.
+        worker.pending.clear();
+        let mut flagged_burst = VecDeque::new();
+        flagged_burst.push_back(RawFsEvent {
+            event: Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canonical_alpha),
+            vault_epoch: 1,
+        });
+        flagged_burst.push_back(RawFsEvent {
+            event: Event::new(EventKind::Any).set_flag(Flag::Rescan),
+            vault_epoch: 1,
+        });
+        flagged_burst.push_back(RawFsEvent {
+            event: Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canonical_beta),
+            vault_epoch: 1,
+        });
+        let mut flagged_stat_calls = 0_usize;
+        watcher.ingest_raw_fs_events_with_stat(&mut worker, flagged_burst, now, |path| {
+            flagged_stat_calls = flagged_stat_calls.saturating_add(1);
+            fs::symlink_metadata(path).ok()
+        });
+        assert_eq!(flagged_stat_calls, 0);
+        assert!(worker.pending.rescan_vault);
+        assert!(worker.pending.vault_shared_changed);
+
+        watcher.shutdown();
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

@@ -18,6 +18,7 @@ mod thumbnails;
 mod vaults;
 mod workspace_state;
 
+use std::borrow::Cow;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -37,7 +38,6 @@ use tokio::task::JoinHandle;
 
 use crate::error::ServerError;
 use crate::events::SseEventStream;
-use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 pub use self::middleware::MAX_HTTP_BODY_BYTES;
@@ -274,15 +274,19 @@ async fn handle_fallback_route(
     if raw_path.starts_with("api/") || raw_path == "api" || raw_path == "mcp" {
         return strip_body_if_head(&method, ServerError::StaticAssetNotFound.into_response());
     }
+    let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
     let is_head = method == Method::HEAD;
     match run_blocking(move || {
-        security::resolve_contained_static_file_from_canonical(&canonical_root, &raw_path)
+        binary::prepare_static_frontend_response(
+            &canonical_root,
+            &raw_path,
+            if_none_match.as_deref(),
+            is_head,
+        )
     })
     .await
     {
-        Ok((bytes, content_type)) => {
-            binary::build_binary_response(&headers, bytes, content_type, is_head)
-        }
+        Ok(outcome) => binary::build_static_frontend_binary_response(outcome),
         Err(error) => strip_body_if_head(&method, error.into_response()),
     }
 }
@@ -319,15 +323,19 @@ async fn handle_root_route(
             .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
         return response;
     }
+    let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
     let is_head = method == Method::HEAD;
     match run_blocking(move || {
-        security::resolve_contained_static_file_from_canonical(&canonical_root, "index.html")
+        binary::prepare_static_frontend_response(
+            &canonical_root,
+            "index.html",
+            if_none_match.as_deref(),
+            is_head,
+        )
     })
     .await
     {
-        Ok((bytes, content_type)) => {
-            binary::build_binary_response(&headers, bytes, content_type, is_head)
-        }
+        Ok(outcome) => binary::build_static_frontend_binary_response(outcome),
         Err(error) => strip_body_if_head(&method, error.into_response()),
     }
 }

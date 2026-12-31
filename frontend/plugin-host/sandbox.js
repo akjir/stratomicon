@@ -158,6 +158,21 @@ const OPTIONAL_CORE_SYNC_MANAGE_METHODS = Object.freeze([
     ["triggerSync", (rawTransport) => rawTransport.triggerSync()],
 ]);
 
+const CORE_ONLY_LOGGING_EVENT_TOPIC = "logging:changed";
+const RESERVED_SHELL_EVENT_PREFIXES = Object.freeze([
+    "clipboard:",
+    "core:",
+    "logging:",
+    "memory:",
+    "nom:",
+    "session-state:",
+    "shell:",
+    "slot:",
+    "system-fs:",
+    "vault:",
+    "window:",
+]);
+
 export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "clipboard:changed",
     "clipboard:consumed",
@@ -470,22 +485,30 @@ export function createScopedPluginTransport(rawTransport, plugin, getLivePluginD
 
 /**
  * Returns true when `eventName` is a Shell-owned or Core-mirror event topic that plugins must not forge.
+ * Pass `{ external: true }` at external-plugin RPC boundaries to block all `logging:*` topics
+ * including the Core-only `logging:changed` broadcast.
  * @param {unknown} eventName Candidate event topic string.
+ * @param {{ external?: boolean }} [options] Optional provenance flags.
  * @returns {boolean}
  */
-export function isReservedShellEventTopic(eventName) {
+export function isReservedShellEventTopic(eventName, options = {}) {
     if (typeof eventName !== "string") {
         return true;
     }
     const trimmed = eventName.trim();
-    return (
-        trimmed.length === 0 ||
-        trimmed.startsWith("core:") ||
-        trimmed.startsWith("clipboard:") ||
-        trimmed.startsWith("shell:clipboard-") ||
-        trimmed.startsWith("system-fs:") ||
-        RESERVED_SHELL_EVENT_TOPICS.has(trimmed)
-    );
+    if (trimmed.length === 0 || RESERVED_SHELL_EVENT_TOPICS.has(trimmed)) {
+        return true;
+    }
+    const isExternal = Boolean(options?.external);
+    if (!isExternal && trimmed === CORE_ONLY_LOGGING_EVENT_TOPIC) {
+        return false;
+    }
+    for (const prefix of RESERVED_SHELL_EVENT_PREFIXES) {
+        if (trimmed.startsWith(prefix)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -496,6 +519,7 @@ export function isReservedShellEventTopic(eventName) {
  */
 function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     const {
+        hasLivePermission,
         isCore,
         permissions,
         pluginId,
@@ -576,7 +600,7 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     const resolveVaultFileUrl = rawTransport?.resolveVaultFileUrl;
     if (typeof resolveVaultFileUrl === "function") {
         scoped.resolveVaultFileUrl = (relativePath) =>
-            permissions.has("file:read")
+            hasLivePermission("file:read")
                 ? resolveVaultFileUrl.call(rawTransport, relativePath)
                 : null;
     }
@@ -584,7 +608,7 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     const resolveVaultThumbnailUrl = rawTransport?.resolveVaultThumbnailUrl;
     if (typeof resolveVaultThumbnailUrl === "function") {
         scoped.resolveVaultThumbnailUrl = (bucket, relativePath) =>
-            permissions.has("file:read")
+            hasLivePermission("file:read")
                 ? resolveVaultThumbnailUrl.call(rawTransport, bucket, relativePath)
                 : null;
     }
@@ -1160,6 +1184,18 @@ function createPluginPermissionGuards(rawTransport, plugin, getLivePluginDescrip
     const resolveLivePlugin = () =>
         typeof getLivePluginDescriptor === "function" ? (getLivePluginDescriptor() ?? null) : plugin;
 
+    const hasLivePermission = (permission) => {
+        const live = resolveLivePlugin();
+        if (!live || !isPluginActive(/** @type {PluginDescriptor} */ (live))) {
+            return false;
+        }
+        if (typeof getLivePluginDescriptor === "function") {
+            const livePermissions = Array.isArray(live.permissions) ? live.permissions : [];
+            return livePermissions.includes(permission);
+        }
+        return permissions.has(permission);
+    };
+
     const requireLiveActive = () => {
         if (typeof getLivePluginDescriptor !== "function") {
             return plugin;
@@ -1243,7 +1279,11 @@ function createPluginPermissionGuards(rawTransport, plugin, getLivePluginDescrip
     const makeError = (code, message) => new TransportError(code, message, transportKind);
 
     const requireReadableSettingsScope = (scope) => {
-        if (!isPluginReadableSettingsScope(plugin, scope)) {
+        const live = resolveLivePlugin();
+        if (!live || !isPluginActive(/** @type {PluginDescriptor} */ (live))) {
+            throw makeError("plugin_disabled", `Plugin ${pluginId} is not active.`);
+        }
+        if (!isPluginReadableSettingsScope(live, scope)) {
             throw makeError(
                 "config_scope_forbidden",
                 "Plugins may read only their own settings scope or permitted global domains."
@@ -1252,7 +1292,11 @@ function createPluginPermissionGuards(rawTransport, plugin, getLivePluginDescrip
     };
 
     const requireWritableSettingsScope = (scope) => {
-        if (!isPluginWritableSettingsScope(plugin, scope)) {
+        const live = resolveLivePlugin();
+        if (!live || !isPluginActive(/** @type {PluginDescriptor} */ (live))) {
+            throw makeError("plugin_disabled", `Plugin ${pluginId} is not active.`);
+        }
+        if (!isPluginWritableSettingsScope(live, scope)) {
             throw makeError(
                 "config_scope_forbidden",
                 "Plugins may modify only their own settings scope or declared Core global write domains."
@@ -1304,6 +1348,7 @@ function createPluginPermissionGuards(rawTransport, plugin, getLivePluginDescrip
     };
 
     return {
+        hasLivePermission,
         invokeOptionalRaw,
         isCore,
         makeError,

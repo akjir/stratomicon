@@ -107,9 +107,22 @@ const WINDOWS_ERROR_NOT_SUPPORTED: i32 = 50;
 #[cfg(windows)]
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
+/// Windows `FILE_FLAG_BACKUP_SEMANTICS` flag required to open a directory handle.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
 /// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
 #[cfg(windows)]
 const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Windows `FILE_LIST_DIRECTORY` access mask participating in share-mode enforcement on directories.
+#[cfg(windows)]
+const WINDOWS_FILE_LIST_DIRECTORY: u32 = 0x0001;
+
+/// Windows `FILE_SHARE_READ | FILE_SHARE_WRITE` share mode omitting `FILE_SHARE_DELETE` so pinned
+/// ancestor directories cannot be renamed or replaced with junctions during a contained file open.
+#[cfg(windows)]
+const WINDOWS_FILE_SHARE_READ_WRITE: u32 = 0x0001 | 0x0002;
 
 /// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
 #[cfg(any(test, windows))]
@@ -126,6 +139,43 @@ const WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS: usize = 24;
 /// Sleep duration in milliseconds after early yields on transient Windows sharing errors.
 #[cfg(windows)]
 const WINDOWS_TRANSIENT_IO_SLEEP_MS: u64 = 1;
+
+/// Platform directory identity pinning `(dev, ino)` on Unix and `creation_time` on Windows so
+/// directory swaps are detected even while concurrent atomic file renames update directory mtime.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DirectoryIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+impl DirectoryIdentity {
+    /// Captures the directory identity from verified filesystem [`Metadata`].
+    #[must_use]
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                creation_time: metadata.creation_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Self {}
+        }
+    }
+}
 
 /// Compact filesystem change-detection signature `(mtime_ns, size_bytes)` shared across storage layers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -392,7 +442,10 @@ pub(crate) fn format_weak_etag_from_metadata(metadata: &Metadata) -> (String, u6
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map_or(0_u128, |duration| duration.as_nanos());
-    (format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes)
+    (
+        stratomicon_library::http::format_weak_mtime_etag(mtime_ns, size_bytes),
+        size_bytes,
+    )
 }
 
 /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of an already-opened regular
@@ -535,6 +588,32 @@ pub(crate) fn is_windows_ntfs_deleted_path(path: &Path) -> bool {
     extend_segment.eq_ignore_ascii_case("$Extend")
         && deleted_segment.eq_ignore_ascii_case("$Deleted")
         && parts.next().is_some()
+}
+
+/// Opens a Windows directory handle without dereferencing reparse points and without sharing
+/// `FILE_SHARE_DELETE` so the directory cannot be renamed or replaced with a junction while held.
+///
+/// # Errors
+///
+/// Returns [`CoreError::FileNotFound`] when missing, [`CoreError::InvalidRelativeVaultPath`] when
+/// `path` is a reparse point or non-directory, or [`CoreError::Io`] on underlying I/O failure.
+#[cfg(windows)]
+pub(crate) fn open_pinned_non_reparse_directory(path: &Path) -> Result<File, CoreError> {
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(WINDOWS_FILE_LIST_DIRECTORY)
+        .share_mode(WINDOWS_FILE_SHARE_READ_WRITE)
+        .custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS | WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    let directory = match retry_windows_transient_io(|| options.open(path)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(CoreError::FileNotFound),
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    let metadata = retry_windows_transient_io(|| directory.metadata())?;
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+    Ok(directory)
 }
 
 /// Opens `path` for appending (atomically creating a brand-new file if absent) with platform
@@ -810,6 +889,26 @@ where
     }
 }
 
+/// Executes `work` on a 4-thread capped `rayon` pool on Android to bound mobile RSS and CPU spikes.
+#[cfg(target_os = "android")]
+pub(crate) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    use std::sync::OnceLock;
+
+    static ANDROID_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool =
+        ANDROID_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok());
+    match pool {
+        Some(bounded) => bounded.install(work),
+        None => work(),
+    }
+}
+
+/// Executes `work` on `rayon`'s global work-stealing thread pool on desktop platforms.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    work()
+}
+
 /// Compares two path segments case-insensitively without heap allocation, handling full Unicode
 /// case folds (including BMP multi-form letters such as `ς`/`σ`/`Σ`, `ſ`/`S`, `µ`/`Μ`, and
 /// length-changing folds such as `ß`/`SS`).
@@ -1025,6 +1124,43 @@ pub(crate) fn write_bytes_atomically_new(
     commit_staged_new_file_with_linker(&temp_path, target_path, cfg!(windows), |source, target| {
         fs::hard_link(source, target)
     })
+}
+
+/// Writes raw `bytes` atomically to `target_path` via an exclusively created (`create_new`)
+/// sibling temporary file and atomic rename without calling `sync_all`.
+///
+/// Reserved strictly for disposable local caches and local version history where atomic
+/// same-directory replacement (zero partial/torn reads) is required without per-save `fsync`
+/// latency. Durable Single-Source-of-Truth `.nom` documents, settings, and sync stores must use
+/// [`write_bytes_atomically`] or [`write_bytes_atomically_checked`].
+///
+/// # Errors
+///
+/// Returns `missing_parent_error` when `target_path` has no parent directory, or [`CoreError::Io`]
+/// when creating, writing, or renaming the temporary file fails.
+pub(crate) fn write_bytes_atomically_no_sync(
+    target_path: &Path,
+    temp_prefix: &str,
+    temp_suffix: &str,
+    bytes: &[u8],
+    create_parent_dirs: bool,
+    missing_parent_error: CoreError,
+) -> Result<(), CoreError> {
+    let temp_path = stage_sibling_temp_file_with_sync(
+        target_path,
+        temp_prefix,
+        temp_suffix,
+        bytes,
+        create_parent_dirs,
+        missing_parent_error,
+        false,
+    )?;
+
+    if let Err(rename_error) = rename_with_retry(&temp_path, target_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CoreError::Io(rename_error));
+    }
+    Ok(())
 }
 
 /// Writes UTF-8 `content` atomically to `target_path` via [`write_bytes_atomically`].
@@ -1480,6 +1616,28 @@ fn stage_sibling_temp_file(
     create_parent_dirs: bool,
     missing_parent_error: CoreError,
 ) -> Result<PathBuf, CoreError> {
+    stage_sibling_temp_file_with_sync(
+        target_path,
+        temp_prefix,
+        temp_suffix,
+        bytes,
+        create_parent_dirs,
+        missing_parent_error,
+        true,
+    )
+}
+
+/// Stages `bytes` into an exclusively created (`create_new`) sibling temporary file, calling
+/// `sync_all` only when `sync_file` is true.
+fn stage_sibling_temp_file_with_sync(
+    target_path: &Path,
+    temp_prefix: &str,
+    temp_suffix: &str,
+    bytes: &[u8],
+    create_parent_dirs: bool,
+    missing_parent_error: CoreError,
+    sync_file: bool,
+) -> Result<PathBuf, CoreError> {
     let Some(parent_directory) = target_path.parent() else {
         return Err(missing_parent_error);
     };
@@ -1505,10 +1663,14 @@ fn stage_sibling_temp_file(
         .write(true)
         .create_new(true)
         .open(&temp_path)?;
-    if let Err(write_error) = temp_file
-        .write_all(bytes)
-        .and_then(|()| temp_file.sync_all())
-    {
+    let write_result = if sync_file {
+        temp_file
+            .write_all(bytes)
+            .and_then(|()| temp_file.sync_all())
+    } else {
+        temp_file.write_all(bytes)
+    };
+    if let Err(write_error) = write_result {
         drop(temp_file);
         let _ = fs::remove_file(&temp_path);
         return Err(CoreError::Io(write_error));
@@ -2874,6 +3036,81 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_bytes_atomically_no_sync_replaces_atomically_creates_parents_and_cleans_temp_files() {
+        let directory = unique_temp_dir("atomic-no-sync");
+        let nested_file = directory.join("nested").join("manifest.json");
+
+        // Missing parent fails when create_parent_dirs is false.
+        let missing_parent_io = write_bytes_atomically_no_sync(
+            &nested_file,
+            "history-manifest",
+            ".tmp",
+            b"initial",
+            false,
+            CoreError::InvalidVaultPathSegment,
+        );
+        assert!(
+            matches!(missing_parent_io, Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::NotFound),
+            "create_parent_dirs=false must fail with NotFound when parent is absent"
+        );
+
+        // Path without parent component returns caller missing_parent_error.
+        let empty_path_err = write_bytes_atomically_no_sync(
+            Path::new(""),
+            "history-manifest",
+            ".tmp",
+            b"initial",
+            true,
+            CoreError::InvalidVaultPathSegment,
+        );
+        assert!(matches!(
+            empty_path_err,
+            Err(CoreError::InvalidVaultPathSegment)
+        ));
+
+        // Initial write with create_parent_dirs=true creates parent and writes exact bytes.
+        write_bytes_atomically_no_sync(
+            &nested_file,
+            "history-manifest",
+            ".tmp",
+            b"{\"version\":1}",
+            true,
+            CoreError::InvalidVaultPathSegment,
+        )
+        .expect("initial no-sync atomic write must succeed");
+        assert_eq!(
+            fs::read(&nested_file).expect("read initial payload"),
+            b"{\"version\":1}"
+        );
+
+        // Atomic replacement overwrites target cleanly with zero leftover sibling temp files.
+        write_bytes_atomically_no_sync(
+            &nested_file,
+            "history-manifest",
+            ".tmp",
+            b"{\"version\":2,\"updated\":true}",
+            false,
+            CoreError::InvalidVaultPathSegment,
+        )
+        .expect("atomic replacement must succeed");
+        assert_eq!(
+            fs::read(&nested_file).expect("read replaced payload"),
+            b"{\"version\":2,\"updated\":true}"
+        );
+        let remaining_entries: Vec<_> = fs::read_dir(nested_file.parent().expect("parent"))
+            .expect("list target parent")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            remaining_entries.len(),
+            1,
+            "atomic no-sync write must leave zero sibling temporary files behind"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[cfg(windows)]

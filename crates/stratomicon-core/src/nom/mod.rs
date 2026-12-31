@@ -25,7 +25,7 @@ pub use self::sync::{DEFAULT_TOMBSTONE_RETENTION_DAYS, MAX_TOMBSTONE_RETENTION_D
 pub(crate) use self::diagnostic::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span,
 };
-pub(crate) use self::inline::extract_plain_text_and_links;
+pub(crate) use self::inline::{extract_plain_text_and_links_into, InlineLink};
 pub(crate) use self::model::format_blocking_validation_detail;
 pub(crate) use self::patch::{apply_entity_patch, validate_patch_input, EntityPatchKind};
 pub(crate) use self::sync::{format_nom_base_source, reconcile_local_save};

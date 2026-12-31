@@ -147,7 +147,7 @@
   <text x="747" y="220" text-anchor="middle" class="badge-num">4</text>
   <text x="765" y="220" class="title-sm">Best-Effort Index</text>
   <line x1="739" y1="234" x2="927" y2="234" stroke="#4c386e" />
-  <text x="739" y="254" class="label-md">IndexService (SQLite v8):</text>
+  <text x="739" y="254" class="label-md">IndexService (SQLite v9):</text>
   <text x="739" y="274" class="label-muted">• Syncs entities, blocks,</text>
   <text x="739" y="289" class="label-muted">  fields, links, FTS5 tables</text>
   <text x="739" y="307" class="label-muted">• Success clears path from</text>

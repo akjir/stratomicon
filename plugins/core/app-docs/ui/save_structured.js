@@ -34,6 +34,7 @@ import {
     isStructuredDirty,
     isTitleDirty,
     recordEntityRevision,
+    resolveCommittedEntityFile,
     resolveEntityExpectedRevision,
     runSerializedSave,
     setNotice,
@@ -80,7 +81,7 @@ export async function commitTitleRename(runtime, controllers, paneId) {
         pane.draftTitle = null;
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
-        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
         return true;
     }
     const targetEntityId = pane.activeDetail.file.entity.id;
@@ -153,8 +154,7 @@ export async function ensureActiveChangesSaved(runtime, controllers, paneId) {
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
             pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
-        await controllers.inline.commitInlineTags(rawTags, true, pane.paneId);
-        return true;
+        return controllers.inline.commitInlineTags(rawTags, true, pane.paneId);
     }
     if (!isStructuredDirty(runtime, pane.paneId)) {
         return true;
@@ -220,10 +220,6 @@ export async function saveStructuredEntity(
         return false;
     }
     const payloadSnapshot = cloneNomFile(filePayload);
-    const beforeSnapshot =
-        pane.activeDetail?.file.entity.id === targetEntityId
-            ? cloneNomFile(pane.activeDetail.file)
-            : null;
     const capturedGeneration = runtime.state.vaultGeneration;
     const capturedRevision = resolveEntityExpectedRevision(runtime, pane, targetEntityId);
     return runSerializedSave(runtime, () =>
@@ -232,7 +228,6 @@ export async function saveStructuredEntity(
             controllers,
             pane,
             payloadSnapshot,
-            beforeSnapshot,
             successMessage,
             undoFile,
             capturedGeneration,
@@ -586,7 +581,9 @@ async function persistInlineAutoSave(
         return false;
     }
     const activeSaveSeq = attempt.saveSeq;
-    const beforeAutoSaveFile = cloneNomFile(pane.activeDetail.file);
+    const liveCommittedAutoSaveFile =
+        resolveCommittedEntityFile(runtime, pane, targetEntityId, doc) ?? pane.activeDetail.file;
+    const beforeAutoSaveFile = cloneNomFile(liveCommittedAutoSaveFile);
     try {
         const patched = await tryExecuteStructuredPatch(
             transport,
@@ -704,7 +701,6 @@ async function persistStructuredSnapshot(
     controllers,
     pane,
     payloadSnapshot,
-    beforeSnapshot,
     successMessage,
     undoFile,
     capturedGeneration,
@@ -720,6 +716,8 @@ async function persistStructuredSnapshot(
         pane.document?.state.entityId === targetEntityId
             ? pane.document
             : (runtime.documentStore?.findByEntityId(targetEntityId) ?? null);
+    const liveCommittedFile = resolveCommittedEntityFile(runtime, pane, targetEntityId, doc);
+    const beforeSnapshot = liveCommittedFile !== null ? cloneNomFile(liveCommittedFile) : null;
     const expectedRevision = resolveEntityExpectedRevision(
         runtime,
         pane,

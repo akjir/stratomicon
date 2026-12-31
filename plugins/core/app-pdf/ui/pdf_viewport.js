@@ -20,7 +20,11 @@ import {
     normalizeInspectionResult,
     resolveSiblingNavigation,
 } from "./pdf_model.js";
-import { createManagedPdfLoader } from "./pdf_source_loader.js";
+import {
+    createManagedPdfLoader,
+    extractSafePdfUrlScheme,
+    isSafePdfSourceUrl,
+} from "./pdf_source_loader.js";
 import { createPdfToolkitController } from "./pdf_toolkit_panel.js";
 
 /**
@@ -343,6 +347,7 @@ export function createPdfViewportController(options) {
         documentObject,
         files: options.files ?? null,
         globalObject,
+        log: options.log ?? null,
         onError: (message) => {
             reportedSourceErrorForCurrentLoad = true;
             emitPdfViewportLog(
@@ -384,6 +389,22 @@ export function createPdfViewportController(options) {
                         ? "Embedded PDF preview is unavailable for this system file."
                         : "Embedded PDF preview is unavailable in this environment. Use Open externally to view this file."
                 );
+                return;
+            }
+            if (!isSafePdfSourceUrl(sourceUrl, globalObject)) {
+                reportedSourceErrorForCurrentLoad = true;
+                emitPdfViewportLog(
+                    options.log,
+                    "warn",
+                    "pdf.unsafe_source_blocked",
+                    {
+                        scheme: extractSafePdfUrlScheme(sourceUrl),
+                        sourceKind: currentFile.sourceKind,
+                    },
+                    "Blocked unsafe PDF preview source URL."
+                );
+                setStatusError("Blocked unsafe PDF source URL.");
+                renderFallbackCard("Blocked unsafe PDF source URL.");
                 return;
             }
             blankActiveFrame();

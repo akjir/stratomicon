@@ -6,42 +6,32 @@ description: Project-independent Rust standards: heap/memory efficiency, clear c
 # Rust Engineering Standards
 
 Load on demand:
-- [references/performance-and-memory.md](references/performance-and-memory.md): parsers, hot loops, hashing, CLI/path parsing, `O(1)` dispatch, bitmasks, attributes, Pragmatic Boundary.
-- [references/security-and-testing.md](references/security-and-testing.md): FS/process/net I/O, TOCTOU, control/BiDi sanitization, error boundaries, atomic state, `M-*` test catalog.
+- [references/performance-and-memory.md](references/performance-and-memory.md): borrowing, bounds, parsers, hot loops, hashing, dispatch, attributes, monomorphization, Pragmatic Boundary.
+- [references/security-and-testing.md](references/security-and-testing.md): I/O/TOCTOU, sanitization, errors, Rust `1.101` / `--all-targets` Clippy SSOT, `M-*` tests.
 
 ## 1. Core & Hygiene
-- `P-TDD-FIRST`: Red-Green-Refactor (failing test -> minimal code -> refactor, gates green).
-- `P-LANG-RULES`: Factual English (ASD-STE100 80%), no emojis/filler/greetings; LF, EOF newline, no trailing space; `//!`/`///`/`//` (quirks only), forbid `/* */`.
-- `P-VERTICAL-CLARITY`, `P-FILE-SIZE`, `P-CLASS-COHESION`: Prioritize domain cohesion and readability; prefer flat flow and early returns (`<= 3` indent guideline; a 4th level is acceptable when micro-extraction fragments flow); split `.rs` strictly by responsibility (never for line count; no test caps); minimal `lib.rs`/`mod.rs`, no pass-through shims; range-read large files.
-- `P-NO-ABBREV-VARS`, `P-FN-DOCS`: Never abbreviate vars (`i`, `j`, `x`, `y` ok); target `///` docs by criticality: document public API contracts, crate boundaries, format/sync invariants, and complex non-trivial logic thoroughly (omit redundant docs on trivial internal boilerplate and routine tests).
-- `P-NO-DEAD-CODE`, `P-NO-IGNORE`, `P-ACYCLIC-DAG`: Delete orphans in same edit (active `Ok(())`/`Default` stubs ok), no `_unused`/commented code; no prod `#[allow(...)]`/`#![allow(...)]` (config in `Cargo.toml`/`clippy.toml`); `0` circular import SCCs (bottom-up).
+- **TDD & language (`P-TDD-FIRST`, `P-LANG-RULES`):** Red-Green-Refactor; concise factual English, zero emojis/filler; LF, single EOF newline, zero trailing space; use `//!`/`///`/`//` (quirks only), forbid `/* */`.
+- **Cohesion (`P-VERTICAL-CLARITY`, `P-FILE-SIZE`):** Prefer flat flow (`<= 3` indent guideline, 4th ok for cohesion); split `.rs` strictly by responsibility (no test caps); keep `lib.rs`/`mod.rs` thin; range-read large files.
+- **Naming, docs & DAG (`P-NO-ABBREV-VARS`, `P-FN-DOCS`, `P-NO-DEAD-CODE`, `P-NO-IGNORE`, `P-ACYCLIC-DAG`):** No abbreviated vars (`i`,`j`,`x`,`y` ok); write `///` docs on public APIs/invariants; delete orphans immediately; zero prod `#[allow]`/`#![allow]`; `0` import cycles.
 
 ## 2. `.rs` Layout (`P-DIRECTIVES-ORDER`)
-`cargo fmt` (4-space, `max_width = 100`, LF). Leaf 7-part order:
+Format via `cargo fmt` (4-space, `max_width = 100`, LF). Leaf 7-part order:
 1. `//!` module docs (below license header + blank line).
 2. `#![...]` (`#![forbid(unsafe_code)]` in `lib.rs`/`main.rs`).
-3. Up to 3 ASCII-sorted import groups (blank line between, omit empty): `std::`, external, `crate::`/`self::`/`super::` (also in `mod tests`; never `super::` before `crate::`). `imports_granularity = Module`, no nested `::`, no prod `use ...::*;` (`use super::*;` in tests only). Direct type imports; module-qualified non-local free fns (`parser::parse_document`).
-4. Sorted module `const`/`static`.
+3. Up to 3 ASCII-sorted import groups (blank line between): `std::`, external, `crate::`/`self::`/`super::` (never `super::` before `crate::`; `imports_granularity = Module`; no nested `::`; no prod globs; module-qualified non-local free fns).
+4. Sorted `const`/`static`.
 5. Sorted types (`pub` first) -> inherent `impl` (`new`/`with_capacity` first, rest sorted) -> trait `impl`s (sorted by trait).
-6. Sorted free fns (`pub` first).
+6. Sorted free functions (`pub` first).
 7. `#[cfg(test)] mod tests`.
 
-Sort `#[derive]`, fields, and variants per visibility (`pub` first); explicit named `pub use`.
+Sort `#[derive]`, fields, and variants per visibility (`pub` first); use explicit named `pub use`.
 
-## 3. Memory & Performance
-Load [references/performance-and-memory.md](references/performance-and-memory.md) for deep tuning and Pragmatic Boundary.
-- `P-ZERO-ALLOC`, `P-BOUND-ALLOC`, `P-ZERO-COST-LOOKUP`, `P-STREAM-HASH`, `P-CRYPTO-KEY-SEP`, `P-ZERO-COPY`, `P-IDIOM-REPEAT`, `P-UTF8-LOOKAROUND`, `P-ZERO-ALLOC-CASE`, `P-CLI-PURE`, `P-UNIFIED-PARSER`, `P-NO-QUADRATIC`, `P-EFFICIENT-IO-LOOPS`, `P-O1-DISPATCH`, `P-MASK-SAFE`: borrow read-only params, reuse scratch buffers, check `MAX_*` before `(N+1)`, bound reads with `Read::take`, use single-pass `O(N)` parsers and `O(1)` dispatch, avoid `O(N^2)` scans and hot-path allocs.
+## 3. Memory, Safety & Errors
+- **Memory (`P-ZERO-ALLOC`, `P-BOUND-ALLOC`, `P-NO-QUADRATIC`):** Borrow read-only inputs, reuse scratch buffers, check `MAX_*` before `(N+1)`, bound reads via `Read::take`, use `O(N)` parsers and `O(1)` dispatch ([performance-and-memory.md](references/performance-and-memory.md)).
+- **Control flow & safety (`P-STRICT-TYPES`, `P-NULL-SAFE`):** Check `O(n * m)` loops on large inputs; `#![forbid(unsafe_code)]`; forbid `static mut`, globals, `panic!`, `todo!`, `unreachable!`, and prod `.unwrap()`/`.expect()`; use checked math and `TryFrom`.
+- **Models & errors (`P-IMMUTABLE-MODELS`, `P-ATOMIC-STATE`, `P-ERR-PRESERVE`):** Prefer immutable structs/enums, `Default`/`Display`/`FromStr`, `#[must_use]`, `BTreeMap`/`BTreeSet`, atomic rollback, exhaustive `match`, and typed error enums preserving `Error::source`/`io::ErrorKind`.
 
-## 4. Loops, Safety, Types & Errors
-- **Control Flow (`P-LOOP-COMPLEXITY`, `P-LOOP-MODULARITY`, `P-FLAT-CONTROL-FLOW`, `P-FLATTEN-DISPATCH`, `P-FUNCTIONAL-COMBINATORS`):** See [references/performance-and-memory.md](references/performance-and-memory.md) Sec 4; evaluate `O(n * m)` loops on large vaults, prefer early exits and flat `for` loops.
-- **Safety (`P-STRICT-TYPES`, `P-NULL-SAFE`):** `#![forbid(unsafe_code)]`; no `static mut`, globals, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, or prod `.unwrap()`/`.expect()` (proven invariants/tests only); checked/saturating math, `TryFrom`, safe slicing/matching.
-- **Models & Errors (`P-IMMUTABLE-MODELS`, `P-ATOMIC-STATE`, `P-EXHAUSTIVE-MATCH`, `P-ATTR-USAGE`, `P-ERR-PRESERVE`, `P-GLOBAL-ERROR-BOUNDARY`):** Immutable named structs/enums, `Default`/`Display`/`FromStr`, `#[must_use]`, `BTreeMap`/`BTreeSet` for deterministic output, atomic rollback, exhaustive `match`, `#[inline]` on hot/trivial fns only, typed error enums preserving `Error::source`/`io::ErrorKind`, sanitized boundaries.
-
-## 5. Systems & I/O Security
-Load [references/security-and-testing.md](references/security-and-testing.md) for TOCTOU steps and exact control/BiDi ranges.
-- `P-IO-ISOLATION`, `P-TRANSPORT-SECURITY`, `P-SECRET-HYGIENE`: Isolate `fs`/`Command`/DB/net; no core `println!`/`eprintln!`/`dbg!`; direct `Command` arg lists (no shell, guard leading `-`); reject traversal/symlinks/special files (`symlink_metadata` + post-open `is_file()` + `Read::take`); sanitize `\n`/`\r`/`\0`/ANSI/C0-C1/BiDi; never expose secrets/`Authorization`.
-
-## 6. Testing & Gates
-Load [references/security-and-testing.md](references/security-and-testing.md) for the full `M-*` edge-case catalog.
-- `P-TEST-MIRROR`, `M-GLOBAL-TEST-LOCK`, `M-EXHAUSTIVE-STATE-TESTS`, `M-FALLBACK-TESTS`, `M-EXTREME-BOUND-TESTS`, `M-DELIM-INJECT-TESTS`, `M-PATH-EDGE-TESTS`, `M-IO-TESTS`: Deterministic parallel-safe mirrored tests; semantic assertions with context strings.
+## 4. Security & Testing
+- **I/O security (`P-IO-ISOLATION`, `P-TRANSPORT-SECURITY`, `P-SECRET-HYGIENE`):** Isolate `fs`/`Command`/DB/net; forbid `println!`/`eprintln!`/`dbg!` in core libs; direct `Command` args (no shell); reject symlinks/traversal; sanitize control/BiDi chars; never log secrets.
+- **Testing (`P-TEST-MIRROR`, `M-*`):** Deterministic parallel-safe mirrored tests with semantic assertions and context strings; follow Rust `1.101` / `--all-targets` Clippy rules ([references/security-and-testing.md](references/security-and-testing.md)).
 - **Gates:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (release: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`).

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import subprocess
 import sys
@@ -494,6 +495,46 @@ class BumpVersionsScriptTests(unittest.TestCase):
         bad_spec = self.run_bump("--specs", "strat-missing-spec", check=False)
         self.assertEqual(bad_spec.returncode, 2)
         self.assertIn("strat-missing-spec", bad_spec.stderr)
+
+    def test_app_capabilities_and_icons_bump_app_and_json_mode_works(self) -> None:
+        """Changes under capabilities/ and icons/ bump stratomicon-app; --json emits structured plan."""
+        cap_file = self.root / "crates/stratomicon-app/capabilities/default.json"
+        cap_file.parent.mkdir(parents=True, exist_ok=True)
+        cap_file.write_text('{"identifier": "default"}\n', encoding="utf-8", newline="\n")
+        icon_file = self.root / "crates/stratomicon-app/icons/icon.png"
+        icon_file.parent.mkdir(parents=True, exist_ok=True)
+        icon_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        run_cmd(["git", "add", "-A"], cwd=self.root)
+        run_cmd(["git", "commit", "-m", "Add capabilities and icons"], cwd=self.root)
+
+        # No-op --json emits valid empty JSON payload.
+        empty_json = self.run_bump("--staged", "--json")
+        empty_data = json.loads(empty_json.stdout)
+        self.assertEqual(empty_data["bumpedCrates"], {})
+        self.assertEqual(empty_data["bumpedPlugins"], {})
+        self.assertEqual(empty_data["bumpedSpecs"], {})
+        self.assertEqual(empty_data["modifiedFiles"], [])
+        self.assertEqual(empty_data["versionsTrailer"], "")
+
+        # Editing capabilities/ triggers stratomicon-app bump and atomic write leaves no temp files.
+        cap_file.write_text('{"identifier": "default", "windows": ["main"]}\n', encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=self.root)
+        cap_json = self.run_bump("--staged", "--json", "--apply")
+        cap_data = json.loads(cap_json.stdout)
+        self.assertTrue(cap_data["applied"])
+        self.assertEqual(cap_data["bumpedCrates"], {"stratomicon-app": {"from": "0.12.0", "to": "0.13.0"}})
+        self.assertEqual(cap_data["bumpedPlugins"], {})
+        self.assertEqual(cap_data["bumpedSpecs"], {})
+        self.assertIn("crates/stratomicon-app/Cargo.toml", cap_data["modifiedFiles"])
+        self.assertEqual(cap_data["versionsTrailer"], "Versions: stratomicon-app 0.13.0")
+        leftover_tmps = list((self.root / "crates/stratomicon-app").glob("*.tmp"))
+        self.assertEqual(leftover_tmps, [])
+        self.assert_matrix_valid()
+
+        # Editing icons/ also triggers stratomicon-app bump.
+        icon_preview = self.run_bump("--paths", "crates/stratomicon-app/icons/icon.png", "--json")
+        icon_data = json.loads(icon_preview.stdout)
+        self.assertEqual(icon_data["bumpedCrates"], {"stratomicon-app": {"from": "0.13.0", "to": "0.14.0"}})
 
 
 if __name__ == "__main__":

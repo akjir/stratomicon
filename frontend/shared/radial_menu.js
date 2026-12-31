@@ -12,7 +12,6 @@ import { createShellIcon } from "./icons.js";
 import { createRadialGestureState } from "./radial_gesture.js";
 import { DEFAULT_RADIAL_DEADZONE_PX, buildWedgeArcPath } from "./radial_layout.js";
 
-const DWELL_POLL_MS = 60;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
@@ -21,6 +20,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
  *   documentObject: Document,
  *   globalObject?: StratomiconGlobalObject,
  *   isMarkingModeEnabled?: () => boolean,
+ *   onError?: ((topic: string, error: unknown) => void) | null,
  *   onOpenStateChange?: (isOpen: boolean) => void,
  * }} options Controller dependencies.
  * @returns {ContextMenuController}
@@ -32,6 +32,7 @@ export function createRadialContextMenu(options) {
         typeof options.isMarkingModeEnabled === "function"
             ? options.isMarkingModeEnabled
             : () => true;
+    const onError = typeof options.onError === "function" ? options.onError : null;
     const onOpenStateChange =
         typeof options.onOpenStateChange === "function" ? options.onOpenStateChange : null;
 
@@ -59,8 +60,12 @@ export function createRadialContextMenu(options) {
     let ownerPluginId = null;
     /** @type {HTMLElement | null} */
     let previousFocusElement = null;
-    /** @type {ReturnType<typeof setInterval> | null} */
-    let dwellIntervalId = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let dwellTimeoutId = null;
+    /** @type {number | null} */
+    let moveRafId = null;
+    /** @type {{ clientX: number, clientY: number } | null} */
+    let pendingPointerMove = null;
     let disposed = false;
     let listenersAttached = false;
 
@@ -74,10 +79,17 @@ export function createRadialContextMenu(options) {
     /** @type {HTMLButtonElement | null} */
     let renderedCenterButton = null;
     /** @type {SVGElement | null} */
+    let renderedCenterIcon = null;
+    /** @type {HTMLSpanElement | null} */
+    let renderedCenterLabel = null;
+    /** @type {SVGElement | null} */
     let renderedWedgePath = null;
     /** @type {SVGElement | null} */
     let renderedTrailPolyline = null;
     let lastActiveHitKey = "";
+    let lastCenterAriaLabel = "";
+    let lastCenterShowingLabel = false;
+    let lastCenterLabelText = "";
     let lastTrailPointsAttr = "";
 
     const resetRenderCache = () => {
@@ -87,16 +99,40 @@ export function createRadialContextMenu(options) {
         renderedViewportHeight = 0;
         renderedNodeButtons = [];
         renderedCenterButton = null;
+        renderedCenterIcon = null;
+        renderedCenterLabel = null;
         renderedWedgePath = null;
         renderedTrailPolyline = null;
         lastActiveHitKey = "";
+        lastCenterAriaLabel = "";
+        lastCenterShowingLabel = false;
+        lastCenterLabelText = "";
         lastTrailPointsAttr = "";
     };
 
     const stopDwellTimer = () => {
-        if (dwellIntervalId !== null) {
-            globalObject.clearInterval?.(dwellIntervalId);
-            dwellIntervalId = null;
+        if (dwellTimeoutId !== null) {
+            globalObject.clearTimeout?.(dwellTimeoutId);
+            dwellTimeoutId = null;
+        }
+    };
+
+    const cancelPendingMoveFrame = () => {
+        pendingPointerMove = null;
+        if (moveRafId !== null && typeof globalObject.cancelAnimationFrame === "function") {
+            globalObject.cancelAnimationFrame(moveRafId);
+        }
+        moveRafId = null;
+    };
+
+    const reportError = (topic, error) => {
+        if (onError === null) {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic callback failures from radial menu execution.
         }
     };
 
@@ -121,14 +157,15 @@ export function createRadialContextMenu(options) {
         }
         try {
             item.onSelect();
-        } catch {
-            // Isolate context menu item selection failures from the App Shell.
+        } catch (error) {
+            reportError(`radial_menu.select:${item.actionId ?? item.label ?? ""}`, error);
         }
     };
 
     const close = () => {
         const wasOpen = !overlay.hidden;
         stopDwellTimer();
+        cancelPendingMoveFrame();
         detachOpenListeners();
         ownerPluginId = null;
         resetRenderCache();
@@ -158,33 +195,43 @@ export function createRadialContextMenu(options) {
     };
 
     const syncCenterButtonVisual = (snapshot) => {
-        if (renderedCenterButton === null) {
+        if (
+            renderedCenterButton === null ||
+            renderedCenterIcon === null ||
+            renderedCenterLabel === null
+        ) {
             return;
         }
         const isNested = snapshot.rings.length > 1;
         const hoveredSlot =
             snapshot.activeHit?.kind === "item" ? snapshot.activeHit.slot : null;
-        renderedCenterButton.setAttribute(
-            "aria-label",
-            hoveredSlot
-                ? hoveredSlot.item.label
-                : isNested
-                  ? "Back to parent menu"
-                  : "Close radial menu"
-        );
-        if (hoveredSlot !== null) {
-            const previewLabel = documentObject.createElement("span");
-            previewLabel.className = "radial-menu-center-label";
-            previewLabel.textContent = hoveredSlot.item.shortLabel || hoveredSlot.item.label;
-            renderedCenterButton.replaceChildren(previewLabel);
-        } else {
-            renderedCenterButton.replaceChildren(
-                createShellIcon(
-                    documentObject,
-                    isNested ? "arrow-left" : "close",
-                    "ui-icon-xs radial-menu-center-icon"
-                )
-            );
+        const nextAriaLabel = hoveredSlot
+            ? hoveredSlot.item.label
+            : isNested
+              ? "Back to parent menu"
+              : "Close radial menu";
+        if (nextAriaLabel !== lastCenterAriaLabel) {
+            lastCenterAriaLabel = nextAriaLabel;
+            renderedCenterButton.setAttribute("aria-label", nextAriaLabel);
+        }
+        const showLabel = hoveredSlot !== null;
+        if (showLabel) {
+            const nextLabelText = hoveredSlot.item.shortLabel || hoveredSlot.item.label;
+            if (nextLabelText !== lastCenterLabelText) {
+                lastCenterLabelText = nextLabelText;
+                renderedCenterLabel.textContent = nextLabelText;
+            }
+        }
+        if (showLabel !== lastCenterShowingLabel) {
+            lastCenterShowingLabel = showLabel;
+            if (showLabel) {
+                renderedCenterIcon.setAttribute("hidden", "");
+            } else {
+                renderedCenterIcon.removeAttribute("hidden");
+            }
+            renderedCenterIcon.style.display = showLabel ? "none" : "";
+            renderedCenterLabel.hidden = !showLabel;
+            renderedCenterLabel.style.display = showLabel ? "" : "none";
         }
     };
 
@@ -302,18 +349,29 @@ export function createRadialContextMenu(options) {
         trailPolyline.setAttribute("points", "");
         svgFragment.appendChild(trailPolyline);
 
-        // 3. Render center hub button (keeps stable DOM node across hover changes).
+        // 3. Render center hub button with persistent icon & label nodes (no replaceChildren on hover).
+        const isNested = snapshot.rings.length > 1;
         const centerButton = documentObject.createElement("button");
         centerButton.type = "button";
         centerButton.className = "radial-menu-center";
         centerButton.style.left = `${activeLayout.centerX}px`;
         centerButton.style.top = `${activeLayout.centerY}px`;
+        const centerIcon = createShellIcon(
+            documentObject,
+            isNested ? "arrow-left" : "close",
+            "ui-icon-xs radial-menu-center-icon"
+        );
+        const centerLabel = documentObject.createElement("span");
+        centerLabel.className = "radial-menu-center-label";
+        centerLabel.hidden = true;
+        centerLabel.style.display = "none";
+        centerButton.append(centerIcon, centerLabel);
         centerButton.addEventListener("click", (event) => {
             event.stopPropagation();
             const outcome = gesture.handleClickCenter();
             if (outcome.action === "close") {
                 close();
-            } else {
+            } else if (outcome.snapshot !== null) {
                 renderSnapshot(outcome.snapshot);
             }
         });
@@ -374,7 +432,10 @@ export function createRadialContextMenu(options) {
                 if (outcome.action === "execute") {
                     close();
                     executeSelectedItem(outcome.item);
-                } else if (outcome.action === "enter_submenu" || outcome.action === "update") {
+                } else if (
+                    (outcome.action === "enter_submenu" || outcome.action === "update") &&
+                    outcome.snapshot !== null
+                ) {
                     renderSnapshot(outcome.snapshot);
                 }
             });
@@ -391,14 +452,19 @@ export function createRadialContextMenu(options) {
         renderedViewportHeight = viewportHeight;
         renderedNodeButtons = nextButtons;
         renderedCenterButton = centerButton;
+        renderedCenterIcon = centerIcon;
+        renderedCenterLabel = centerLabel;
         renderedWedgePath = wedgePath;
         renderedTrailPolyline = trailPolyline;
         lastActiveHitKey = "__initial__";
+        lastCenterAriaLabel = "";
+        lastCenterShowingLabel = false;
+        lastCenterLabelText = "";
         lastTrailPointsAttr = "";
     };
 
     const renderSnapshot = (snapshot) => {
-        if (!snapshot.isOpen || snapshot.rings.length === 0) {
+        if (!snapshot || !snapshot.isOpen || snapshot.rings.length === 0) {
             close();
             return;
         }
@@ -418,14 +484,30 @@ export function createRadialContextMenu(options) {
         syncActiveVisuals(snapshot, activeLayout);
     };
 
-    const startDwellTimer = () => {
-        stopDwellTimer();
-        if (typeof globalObject.setInterval !== "function") {
+    const focusActiveMenuItem = (snapshot) => {
+        if (
+            snapshot?.activeHit?.kind === "item" &&
+            renderedNodeButtons[snapshot.activeHit.index]
+        ) {
+            renderedNodeButtons[snapshot.activeHit.index]?.focus?.();
             return;
         }
-        dwellIntervalId = globalObject.setInterval(() => {
+        const firstEnabled = renderedNodeButtons.find((button) => !button.disabled);
+        (firstEnabled ?? renderedNodeButtons[0] ?? renderedCenterButton)?.focus?.();
+    };
+
+    const syncDwellTimer = (nowMs = Date.now()) => {
+        stopDwellTimer();
+        if (disposed || overlay.hidden || typeof globalObject.setTimeout !== "function") {
+            return;
+        }
+        const delayMs = gesture.getPendingDwellDelayMs?.(nowMs) ?? null;
+        if (delayMs === null) {
+            return;
+        }
+        dwellTimeoutId = globalObject.setTimeout(() => {
+            dwellTimeoutId = null;
             if (disposed || overlay.hidden) {
-                stopDwellTimer();
                 return;
             }
             const viewport = readViewport();
@@ -434,11 +516,12 @@ export function createRadialContextMenu(options) {
                 viewportHeight: viewport.viewportHeight,
                 viewportWidth: viewport.viewportWidth,
             });
-            if (result.action === "enter_submenu") {
+            if (result.action === "enter_submenu" && result.snapshot !== null) {
                 renderSnapshot(result.snapshot);
+                syncDwellTimer();
             }
-        }, DWELL_POLL_MS);
-        /** @type {{ unref?: () => void } | null} */ (dwellIntervalId)?.unref?.();
+        }, delayMs);
+        /** @type {{ unref?: () => void } | null} */ (dwellTimeoutId)?.unref?.();
     };
 
     /**
@@ -494,38 +577,72 @@ export function createRadialContextMenu(options) {
         if (wasHidden && !overlay.hidden) {
             onOpenStateChange?.(true);
         }
-        if (snapshot.mode === "marking") {
-            startDwellTimer();
-        } else {
-            stopDwellTimer();
+        if (!overlay.hidden && trigger?.source === "keyboard") {
+            let activeSnapshot = snapshot;
+            if (activeSnapshot.activeHit?.kind !== "item" && renderedNodeButtons.length > 0) {
+                const keyResult = gesture.handleKeyDown("ArrowRight", {
+                    viewportHeight: viewport.viewportHeight,
+                    viewportWidth: viewport.viewportWidth,
+                });
+                if (keyResult.action !== "none" && keyResult.snapshot !== null) {
+                    activeSnapshot = keyResult.snapshot;
+                    renderSnapshot(activeSnapshot);
+                }
+            }
+            focusActiveMenuItem(activeSnapshot);
         }
+        syncDwellTimer();
     };
 
     const containsNode = (node) => Boolean(node && overlay.contains(node));
 
-    const handlePointerMove = (event) => {
-        if (overlay.hidden) {
+    const flushPendingPointerMove = () => {
+        const nextMove = pendingPointerMove;
+        pendingPointerMove = null;
+        if (disposed || overlay.hidden || nextMove === null) {
             return;
         }
+        const nowMs = Date.now();
         const viewport = readViewport();
         const result = gesture.handlePointerMove({
-            clientX: event.clientX,
-            clientY: event.clientY,
-            nowMs: Date.now(),
+            clientX: nextMove.clientX,
+            clientY: nextMove.clientY,
+            nowMs,
             viewportHeight: viewport.viewportHeight,
             viewportWidth: viewport.viewportWidth,
         });
         if (result.action === "close") {
             close();
-        } else if (result.action !== "none") {
+            return;
+        }
+        if (result.action !== "none" && result.snapshot !== null) {
             renderSnapshot(result.snapshot);
         }
+        syncDwellTimer(nowMs);
+    };
+
+    const handlePointerMove = (event) => {
+        if (overlay.hidden) {
+            return;
+        }
+        pendingPointerMove = { clientX: event.clientX, clientY: event.clientY };
+        if (typeof globalObject.requestAnimationFrame === "function") {
+            if (moveRafId === null) {
+                moveRafId = globalObject.requestAnimationFrame(() => {
+                    moveRafId = null;
+                    flushPendingPointerMove();
+                });
+            }
+            return;
+        }
+        flushPendingPointerMove();
     };
 
     const handlePointerUp = (event) => {
         if (overlay.hidden) {
             return;
         }
+        cancelPendingMoveFrame();
         const snapshotBefore = gesture.getSnapshot();
         if (snapshotBefore.mode !== "marking") {
             return;
@@ -547,10 +664,12 @@ export function createRadialContextMenu(options) {
             close();
             return;
         }
-        if (result.snapshot.mode !== "marking") {
-            stopDwellTimer();
+        if (result.snapshot !== null) {
+            if (result.snapshot.mode !== "marking") {
+                stopDwellTimer();
+            }
+            renderSnapshot(result.snapshot);
         }
-        renderSnapshot(result.snapshot);
     };
 
     const handleOutsideMouseDown = (event) => {
@@ -583,12 +702,10 @@ export function createRadialContextMenu(options) {
                 viewportHeight: viewport.viewportHeight,
                 viewportWidth: viewport.viewportWidth,
             });
-            if (result.action !== "none") {
+            if (result.action !== "none" && result.snapshot !== null) {
                 stopDwellTimer();
                 renderSnapshot(result.snapshot);
-                if (result.snapshot.activeHit?.kind === "item") {
-                    renderedNodeButtons[result.snapshot.activeHit.index]?.focus?.();
-                }
+                focusActiveMenuItem(result.snapshot);
             }
             return;
         }
@@ -608,9 +725,10 @@ export function createRadialContextMenu(options) {
             executeSelectedItem(result.item);
         } else if (result.action === "close") {
             close();
-        } else {
+        } else if (result.snapshot !== null) {
             stopDwellTimer();
             renderSnapshot(result.snapshot);
+            focusActiveMenuItem(result.snapshot);
         }
     };
 

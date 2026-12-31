@@ -6,12 +6,14 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::ffi::OsStr;
-use std::fs::{self, DirEntry, Metadata};
+use std::fs::{self, Metadata};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use stratomicon_library::{
     extract_relative_file_name, extract_relative_parent_folder, is_valid_relative_path_segment,
     is_xmp_sidecar_path, mime_type_for_path, resolve_paired_media_for_xmp, system_time_to_unix_ms,
@@ -23,11 +25,34 @@ use crate::error::CoreError;
 use crate::fs_util::{
     canonicalize_contained_regular_file_retrying, is_symlink_file_type,
     is_symlink_or_reparse_point, open_regular_file_nofollow, read_regular_file_bounded_bytes,
-    retry_windows_transient_io, segments_eq_case_insensitive, strip_path_prefix_with_case,
+    retry_windows_transient_io, run_bounded_parallel, segments_eq_case_insensitive,
+    strip_path_prefix_with_case,
 };
-use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
+use crate::runtime::{RelativeFolderPath, RelativeVaultPath, MAX_RELATIVE_PATH_BYTES};
 
 use super::types::{VaultFileEntry, MAX_VAULT_LISTED_FILES};
+
+/// Mutable buffers updated while scanning one verified contained directory.
+struct DirectoryScanBuffers<'a> {
+    discovered_files: &'a mut Vec<VaultFileEntry>,
+    discovered_folders: &'a mut Vec<String>,
+    local_visited_folders: &'a mut usize,
+    pending: &'a mut Vec<(PathBuf, String)>,
+}
+
+/// Traversal mode controlling folder collection and recursion bounds during vault discovery.
+#[derive(Clone, Copy)]
+enum DirectoryScanMode {
+    CollectFilesAndFolders { max_folders: usize },
+    RecursiveFilesOnly { max_folders: usize },
+    ShallowFilesOnly,
+}
+
+/// Shared atomic counters enforcing file and folder limits across parallel subtree workers.
+struct DiscoveryLimits {
+    files: AtomicUsize,
+    folders: AtomicUsize,
+}
 
 /// Shared read-only traversal context passed through vault entry discovery helpers.
 struct EntryScanContext<'a> {
@@ -38,16 +63,19 @@ struct EntryScanContext<'a> {
 }
 
 /// Controls how discovered subdirectories are tracked and bounded during vault entry scans.
+#[cfg(test)]
 enum FolderTracking<'a> {
     Collect {
         folders: &'a mut Vec<String>,
         max_folders: usize,
     },
-    CountOnly {
-        max_folders: usize,
-        visited: &'a mut usize,
-    },
     Ignore,
+}
+
+/// Output collected by one parallel subtree worker during multi-folder vault discovery.
+struct SubtreeDiscoveryOutput {
+    files: Vec<VaultFileEntry>,
+    folders: Vec<String>,
 }
 
 /// Builds a populated [`VaultFileEntry`] from on-disk metadata and optional indexed `.nom` details.
@@ -120,7 +148,8 @@ pub(crate) fn discover_vault_files(
     )
 }
 
-/// Discovers all non-hidden regular files and directories in `vault_root` in one single directory walk.
+/// Discovers all non-hidden regular files and directories in `vault_root` in one single
+/// parallelized directory walk.
 ///
 /// # Errors
 ///
@@ -132,33 +161,17 @@ pub(crate) fn discover_vault_files_and_folders(
     max_folders: usize,
     exclusions: &PathExclusionSet,
 ) -> Result<(Vec<VaultFileEntry>, Vec<String>), CoreError> {
-    let mut pending = vec![vault_root.to_path_buf()];
-    let mut discovered_files = Vec::new();
-    let mut discovered_folders = Vec::new();
     let context = EntryScanContext {
         canonical_root,
         entity_meta_by_path,
         exclusions,
         vault_root,
     };
-    let mut folder_tracking = FolderTracking::Collect {
-        folders: &mut discovered_folders,
-        max_folders,
-    };
-    while let Some(directory) = pending.pop() {
-        scan_dir_for_entries(
-            &context,
-            &directory,
-            &mut folder_tracking,
-            &mut pending,
-            &mut discovered_files,
-        )?;
-    }
-
-    discovered_files.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    mark_paired_xmp_sidecars(&mut discovered_files);
-    discovered_folders.sort_unstable();
-    Ok((discovered_files, discovered_folders))
+    discover_vault_entries_with_mode(
+        &context,
+        vault_root,
+        DirectoryScanMode::CollectFilesAndFolders { max_folders },
+    )
 }
 
 /// Discovers non-hidden regular files starting at `start_directory` inside `vault_root`,
@@ -176,35 +189,18 @@ pub(crate) fn discover_vault_files_scoped(
     entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     exclusions: &PathExclusionSet,
 ) -> Result<Vec<VaultFileEntry>, CoreError> {
-    let mut pending = vec![start_directory.to_path_buf()];
-    let mut discovered = Vec::new();
-    let mut visited_folders: usize = 0;
     let context = EntryScanContext {
         canonical_root,
         entity_meta_by_path,
         exclusions,
         vault_root,
     };
-    let mut folder_tracking = if recursive {
-        FolderTracking::CountOnly {
-            max_folders,
-            visited: &mut visited_folders,
-        }
+    let mode = if recursive {
+        DirectoryScanMode::RecursiveFilesOnly { max_folders }
     } else {
-        FolderTracking::Ignore
+        DirectoryScanMode::ShallowFilesOnly
     };
-    while let Some(directory) = pending.pop() {
-        scan_dir_for_entries(
-            &context,
-            &directory,
-            &mut folder_tracking,
-            &mut pending,
-            &mut discovered,
-        )?;
-    }
-
-    discovered.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    mark_paired_xmp_sidecars(&mut discovered);
+    let (discovered, _) = discover_vault_entries_with_mode(&context, start_directory, mode)?;
     Ok(discovered)
 }
 
@@ -684,6 +680,31 @@ pub(crate) fn verify_move_target_without_mkdir_simulating_case_insensitive_mount
     )
 }
 
+/// Builds a [`VaultFileEntry`] directly from an already-validated relative path, file name, and
+/// regular-file [`Metadata`] without redundant path splitting or `String` cloning.
+fn build_discovered_vault_file_entry(
+    metadata: &Metadata,
+    relative_path: String,
+    file_name: String,
+    is_nom: bool,
+    entity_id: Option<String>,
+    entity_directive: Option<String>,
+) -> VaultFileEntry {
+    VaultFileEntry {
+        created_at_ms: metadata.created().ok().and_then(system_time_to_unix_ms),
+        entity_directive,
+        entity_id,
+        file_name,
+        is_hidden: false,
+        is_nom,
+        is_sidecar: false,
+        mime_type: mime_type_for_path(&relative_path).to_owned(),
+        modified_at_ms: metadata.modified().ok().and_then(system_time_to_unix_ms),
+        relative_path,
+        size_bytes: metadata.len(),
+    }
+}
+
 /// Builds a [`VaultFileEntry`] directly from an already-read [`Metadata`] without an extra syscall.
 fn build_vault_file_entry_from_metadata(
     metadata: &Metadata,
@@ -708,6 +729,315 @@ fn build_vault_file_entry_from_metadata(
         relative_path: normalized_relative_path.to_owned(),
         size_bytes: metadata.len(),
     }
+}
+
+/// Unified single-pass vault file/folder discovery engine parallelizing across top-level
+/// subdirectories with bounded `rayon` workers whenever `>= 2` subdirectories exist.
+fn discover_vault_entries_with_mode(
+    context: &EntryScanContext<'_>,
+    start_directory: &Path,
+    mode: DirectoryScanMode,
+) -> Result<(Vec<VaultFileEntry>, Vec<String>), CoreError> {
+    let start_rel = derive_relative_folder_prefix(context.vault_root, start_directory);
+    let mut discovered_files = Vec::new();
+    let mut discovered_folders = Vec::new();
+    let mut visited_folders: usize = 0;
+    let mut top_subdirs: Vec<(PathBuf, String)> = Vec::new();
+
+    let mut buffers = DirectoryScanBuffers {
+        discovered_files: &mut discovered_files,
+        discovered_folders: &mut discovered_folders,
+        local_visited_folders: &mut visited_folders,
+        pending: &mut top_subdirs,
+    };
+    scan_directory_with_rel(
+        context,
+        start_directory,
+        &start_rel,
+        mode,
+        None,
+        &mut buffers,
+    )?;
+
+    if !matches!(mode, DirectoryScanMode::ShallowFilesOnly) {
+        if top_subdirs.len() == 1 {
+            let mut sequential_buffers = DirectoryScanBuffers {
+                discovered_files: &mut discovered_files,
+                discovered_folders: &mut discovered_folders,
+                local_visited_folders: &mut visited_folders,
+                pending: &mut top_subdirs,
+            };
+            while let Some((subdir_path, subdir_rel)) = sequential_buffers.pending.pop() {
+                scan_directory_with_rel(
+                    context,
+                    &subdir_path,
+                    &subdir_rel,
+                    mode,
+                    None,
+                    &mut sequential_buffers,
+                )?;
+            }
+        } else if top_subdirs.len() >= 2 {
+            top_subdirs.sort_unstable_by(|left, right| left.1.cmp(&right.1));
+            let limits = DiscoveryLimits {
+                files: AtomicUsize::new(discovered_files.len()),
+                folders: AtomicUsize::new(visited_folders),
+            };
+            let results: Vec<Result<SubtreeDiscoveryOutput, CoreError>> =
+                run_bounded_parallel(|| {
+                    top_subdirs
+                        .par_iter()
+                        .map(|(subdir_path, subdir_rel)| {
+                            scan_subtree_entries(context, subdir_path, subdir_rel, mode, &limits)
+                        })
+                        .collect()
+                });
+            let mut outputs = Vec::with_capacity(results.len());
+            let mut extra_files: usize = 0;
+            let mut extra_folders: usize = 0;
+            for result in results {
+                let output = result?;
+                extra_files = extra_files.saturating_add(output.files.len());
+                extra_folders = extra_folders.saturating_add(output.folders.len());
+                outputs.push(output);
+            }
+            discovered_files.reserve(extra_files);
+            discovered_folders.reserve(extra_folders);
+            for output in outputs {
+                discovered_files.extend(output.files);
+                discovered_folders.extend(output.folders);
+            }
+        }
+    }
+
+    discovered_files.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    mark_paired_xmp_sidecars(&mut discovered_files);
+    if matches!(mode, DirectoryScanMode::CollectFilesAndFolders { .. }) {
+        discovered_folders.sort_unstable();
+    }
+    Ok((discovered_files, discovered_folders))
+}
+
+/// Derives the normalized forward-slash relative prefix for `directory` beneath `vault_root`.
+fn derive_relative_folder_prefix(vault_root: &Path, directory: &Path) -> String {
+    if directory == vault_root {
+        return String::new();
+    }
+    directory
+        .strip_prefix(vault_root)
+        .ok()
+        .and_then(Path::to_str)
+        .and_then(|raw| RelativeFolderPath::parse(raw).ok())
+        .map_or_else(String::new, |parsed| parsed.as_str().to_owned())
+}
+
+/// Joins a validated non-hidden `parent_rel` (empty at vault root) and validated segment
+/// `name_str`, enforcing [`MAX_RELATIVE_PATH_BYTES`] before allocating.
+fn join_child_relative_path(parent_rel: &str, name_str: &str) -> Option<String> {
+    let total_len = parent_rel
+        .len()
+        .saturating_add(usize::from(!parent_rel.is_empty()))
+        .saturating_add(name_str.len());
+    if total_len > MAX_RELATIVE_PATH_BYTES {
+        return None;
+    }
+    if parent_rel.is_empty() {
+        return Some(name_str.to_owned());
+    }
+    let mut joined = String::with_capacity(total_len);
+    joined.push_str(parent_rel);
+    joined.push('/');
+    joined.push_str(name_str);
+    Some(joined)
+}
+
+/// Checks a non-mutating upper-bound limit before issuing per-file metadata syscalls.
+fn check_limit_before_stat(
+    atomic: Option<&AtomicUsize>,
+    local_count: usize,
+    max_items: usize,
+) -> Result<(), CoreError> {
+    let reached = match atomic {
+        Some(counter) => counter.load(Ordering::Relaxed) >= max_items,
+        None => local_count >= max_items,
+    };
+    if reached {
+        return Err(CoreError::VaultFileLimitExceeded {
+            max_files: max_items,
+        });
+    }
+    Ok(())
+}
+
+/// Atomically reserves one file or folder slot below `max_items` across parallel workers.
+fn reserve_discovery_slot(
+    atomic: Option<&AtomicUsize>,
+    local_count: &mut usize,
+    max_items: usize,
+) -> Result<(), CoreError> {
+    if let Some(counter) = atomic {
+        if counter.fetch_add(1, Ordering::Relaxed) >= max_items {
+            return Err(CoreError::VaultFileLimitExceeded {
+                max_files: max_items,
+            });
+        }
+    } else {
+        if *local_count >= max_items {
+            return Err(CoreError::VaultFileLimitExceeded {
+                max_files: max_items,
+            });
+        }
+        *local_count += 1;
+    }
+    Ok(())
+}
+
+/// Scans one top-level subdirectory subtree completely inside a parallel `rayon` worker.
+fn scan_subtree_entries(
+    context: &EntryScanContext<'_>,
+    root_subdir: &Path,
+    root_rel: &str,
+    mode: DirectoryScanMode,
+    limits: &DiscoveryLimits,
+) -> Result<SubtreeDiscoveryOutput, CoreError> {
+    let mut pending = vec![(root_subdir.to_path_buf(), root_rel.to_owned())];
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    let mut local_visited_folders: usize = 0;
+
+    let mut buffers = DirectoryScanBuffers {
+        discovered_files: &mut files,
+        discovered_folders: &mut folders,
+        local_visited_folders: &mut local_visited_folders,
+        pending: &mut pending,
+    };
+    while let Some((directory, rel_prefix)) = buffers.pending.pop() {
+        scan_directory_with_rel(
+            context,
+            &directory,
+            &rel_prefix,
+            mode,
+            Some(limits),
+            &mut buffers,
+        )?;
+    }
+    Ok(SubtreeDiscoveryOutput { files, folders })
+}
+
+/// Scans direct children of `directory` (with pre-validated `parent_rel`), re-verifying non-root
+/// containment before reading and avoiding redundant per-file `PathBuf` or path-parse allocations.
+fn scan_directory_with_rel(
+    context: &EntryScanContext<'_>,
+    directory: &Path,
+    parent_rel: &str,
+    mode: DirectoryScanMode,
+    limits: Option<&DiscoveryLimits>,
+    buffers: &mut DirectoryScanBuffers<'_>,
+) -> Result<(), CoreError> {
+    if !is_safe_contained_subdirectory(context.canonical_root, context.vault_root, directory)? {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if directory != context.vault_root && error.kind() == ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    for entry_result in entries {
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_file_type(file_type) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !is_valid_relative_path_segment(name_str) {
+            continue;
+        }
+        if file_type.is_dir() {
+            let max_folders = match mode {
+                DirectoryScanMode::CollectFilesAndFolders { max_folders }
+                | DirectoryScanMode::RecursiveFilesOnly { max_folders } => max_folders,
+                DirectoryScanMode::ShallowFilesOnly => continue,
+            };
+            let Some(child_rel) = join_child_relative_path(parent_rel, name_str) else {
+                continue;
+            };
+            if !context.exclusions.is_empty() && context.exclusions.is_dir_excluded(&child_rel) {
+                continue;
+            }
+            reserve_discovery_slot(
+                limits.map(|shared| &shared.folders),
+                buffers.local_visited_folders,
+                max_folders,
+            )?;
+            if matches!(mode, DirectoryScanMode::CollectFilesAndFolders { .. }) {
+                buffers.discovered_folders.push(child_rel.clone());
+            }
+            buffers.pending.push((entry.path(), child_rel));
+        } else if file_type.is_file() {
+            let Some(relative_path) = join_child_relative_path(parent_rel, name_str) else {
+                continue;
+            };
+            if !context.exclusions.is_empty() && context.exclusions.is_file_excluded(&relative_path)
+            {
+                continue;
+            }
+            check_limit_before_stat(
+                limits.map(|shared| &shared.files),
+                buffers.discovered_files.len(),
+                MAX_VAULT_LISTED_FILES,
+            )?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                continue;
+            }
+            let mut local_files_len = buffers.discovered_files.len();
+            reserve_discovery_slot(
+                limits.map(|shared| &shared.files),
+                &mut local_files_len,
+                MAX_VAULT_LISTED_FILES,
+            )?;
+            let is_nom = has_nom_extension(name_str);
+            let (entity_id, entity_directive) = if is_nom && !context.entity_meta_by_path.is_empty()
+            {
+                match context.entity_meta_by_path.get(relative_path.as_str()) {
+                    Some((id, directive)) => {
+                        (Some((*id).to_owned()), Some((*directive).to_owned()))
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            buffers
+                .discovered_files
+                .push(build_discovered_vault_file_entry(
+                    &metadata,
+                    relative_path,
+                    name_str.to_owned(),
+                    is_nom,
+                    entity_id,
+                    entity_directive,
+                ));
+        }
+    }
+    Ok(())
 }
 
 /// Marks `.xmp` entries that pair unambiguously with a discovered sibling vault image as `is_sidecar = true`.
@@ -764,40 +1094,43 @@ fn directory_contains_both_entries(
     false
 }
 
-/// Dispatches one directory child entry during unified vault file and folder discovery.
-fn handle_discovered_entry(
+/// Scans direct children of `directory`, re-verifying non-root containment before reading and
+/// skipping vanished entries from concurrent writers.
+#[cfg(test)]
+fn scan_dir_for_entries(
     context: &EntryScanContext<'_>,
-    entry: &DirEntry,
+    directory: &Path,
     folder_tracking: &mut FolderTracking<'_>,
     pending: &mut Vec<PathBuf>,
     discovered_files: &mut Vec<VaultFileEntry>,
 ) -> Result<(), CoreError> {
-    let file_type = match entry.file_type() {
-        Ok(file_type) => file_type,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(CoreError::Io(error)),
+    let parent_rel = derive_relative_folder_prefix(context.vault_root, directory);
+    let (mode, mut local_folders_count) = match folder_tracking {
+        FolderTracking::Collect {
+            folders,
+            max_folders,
+        } => (
+            DirectoryScanMode::CollectFilesAndFolders {
+                max_folders: *max_folders,
+            },
+            folders.len(),
+        ),
+        FolderTracking::Ignore => (DirectoryScanMode::ShallowFilesOnly, 0),
     };
-    if is_symlink_file_type(file_type) {
-        return Ok(());
-    }
-    let file_name = entry.file_name();
-    let Some(name_str) = file_name.to_str() else {
-        return Ok(());
+    let mut paired_pending = Vec::new();
+    let mut collected_folders = Vec::new();
+    let mut buffers = DirectoryScanBuffers {
+        discovered_files,
+        discovered_folders: &mut collected_folders,
+        local_visited_folders: &mut local_folders_count,
+        pending: &mut paired_pending,
     };
-    if !is_valid_relative_path_segment(name_str) {
-        return Ok(());
+    scan_directory_with_rel(context, directory, &parent_rel, mode, None, &mut buffers)?;
+    for (path, _) in paired_pending {
+        pending.push(path);
     }
-    let entry_path = entry.path();
-    if file_type.is_dir() {
-        record_discovered_folder_entry(
-            context.vault_root,
-            context.exclusions,
-            entry_path,
-            folder_tracking,
-            pending,
-        )?;
-    } else if file_type.is_file() {
-        record_discovered_file(context, entry, &entry_path, discovered_files)?;
+    if let FolderTracking::Collect { folders, .. } = folder_tracking {
+        folders.extend(collected_folders);
     }
     Ok(())
 }
@@ -924,107 +1257,6 @@ fn is_same_unix_case_alias(left_canonical: &Path, right_canonical: &Path, left_n
     true
 }
 
-/// Records one discovered regular vault file while enforcing [`MAX_VAULT_LISTED_FILES`], skipping
-/// vanished or symlink-swapped entries.
-fn record_discovered_file(
-    context: &EntryScanContext<'_>,
-    entry: &DirEntry,
-    entry_path: &Path,
-    discovered: &mut Vec<VaultFileEntry>,
-) -> Result<(), CoreError> {
-    let relative = entry_path
-        .strip_prefix(context.vault_root)
-        .map_err(|_| CoreError::InvalidRelativeVaultPath)?;
-    let Some(relative_str) = relative.to_str() else {
-        return Ok(());
-    };
-    let Ok(validated) = RelativeVaultPath::parse(relative_str) else {
-        return Ok(());
-    };
-    if context.exclusions.is_file_excluded(validated.as_str()) {
-        return Ok(());
-    }
-    let metadata = match entry.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(CoreError::Io(error)),
-    };
-    if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
-        return Ok(());
-    }
-    if discovered.len() >= MAX_VAULT_LISTED_FILES {
-        return Err(CoreError::VaultFileLimitExceeded {
-            max_files: MAX_VAULT_LISTED_FILES,
-        });
-    }
-    let normalized = validated.as_str();
-    let (entity_id, entity_directive) = match context.entity_meta_by_path.get(normalized) {
-        Some((id, directive)) => (Some((*id).to_owned()), Some((*directive).to_owned())),
-        None => (None, None),
-    };
-    discovered.push(build_vault_file_entry_from_metadata(
-        &metadata,
-        normalized,
-        entity_id,
-        entity_directive,
-    ));
-    Ok(())
-}
-
-/// Validates and records (or counts) one discovered subdirectory while enforcing folder-count and
-/// relative-path length bounds before queueing it for traversal.
-fn record_discovered_folder_entry(
-    vault_root: &Path,
-    exclusions: &PathExclusionSet,
-    entry_path: PathBuf,
-    folder_tracking: &mut FolderTracking<'_>,
-    pending: &mut Vec<PathBuf>,
-) -> Result<(), CoreError> {
-    if matches!(folder_tracking, FolderTracking::Ignore) {
-        return Ok(());
-    }
-    let Ok(relative) = entry_path.strip_prefix(vault_root) else {
-        return Ok(());
-    };
-    let Some(relative_str) = relative.to_str() else {
-        return Ok(());
-    };
-    let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
-        return Ok(());
-    };
-    if exclusions.is_dir_excluded(validated.as_str()) {
-        return Ok(());
-    }
-    match folder_tracking {
-        FolderTracking::Collect {
-            folders,
-            max_folders,
-        } => {
-            if folders.len() >= *max_folders {
-                return Err(CoreError::VaultFileLimitExceeded {
-                    max_files: *max_folders,
-                });
-            }
-            folders.push(validated.as_str().to_owned());
-            pending.push(entry_path);
-        }
-        FolderTracking::CountOnly {
-            max_folders,
-            visited,
-        } => {
-            if **visited >= *max_folders {
-                return Err(CoreError::VaultFileLimitExceeded {
-                    max_files: *max_folders,
-                });
-            }
-            **visited += 1;
-            pending.push(entry_path);
-        }
-        FolderTracking::Ignore => {}
-    }
-    Ok(())
-}
-
 /// Returns true when `left` and `right` are both non-symlink Unix directories sharing `(dev, ino)`.
 #[cfg(unix)]
 fn same_unix_non_symlink_directory(left: &Path, right: &Path) -> bool {
@@ -1038,36 +1270,6 @@ fn same_unix_non_symlink_directory(left: &Path, right: &Path) -> bool {
         && right_meta.file_type().is_dir()
         && left_meta.dev() == right_meta.dev()
         && left_meta.ino() == right_meta.ino()
-}
-
-/// Scans direct children of `directory`, re-verifying non-root containment before reading and
-/// skipping vanished entries from concurrent writers.
-fn scan_dir_for_entries(
-    context: &EntryScanContext<'_>,
-    directory: &Path,
-    folder_tracking: &mut FolderTracking<'_>,
-    pending: &mut Vec<PathBuf>,
-    discovered_files: &mut Vec<VaultFileEntry>,
-) -> Result<(), CoreError> {
-    if !is_safe_contained_subdirectory(context.canonical_root, context.vault_root, directory)? {
-        return Ok(());
-    }
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if directory != context.vault_root && error.kind() == ErrorKind::NotFound => {
-            return Ok(());
-        }
-        Err(error) => return Err(CoreError::Io(error)),
-    };
-    for entry_result in entries {
-        let entry = match entry_result {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(CoreError::Io(error)),
-        };
-        handle_discovered_entry(context, &entry, folder_tracking, pending, discovered_files)?;
-    }
-    Ok(())
 }
 
 /// Validates a contained move destination path inside `vault_root` without creating missing parent
@@ -1384,11 +1586,12 @@ mod tests {
         };
         let mut pending = Vec::new();
         let mut files = Vec::new();
-        let mut tracking = FolderTracking::Ignore;
+        let mut folders = Vec::new();
+        let mut ignore_tracking = FolderTracking::Ignore;
         let result = scan_dir_for_entries(
             &context,
             &vanished_subdir,
-            &mut tracking,
+            &mut ignore_tracking,
             &mut pending,
             &mut files,
         );
@@ -1396,6 +1599,19 @@ mod tests {
             result.is_ok(),
             "vanished non-root subdirectory must be skipped cleanly, got {result:?}"
         );
+        let mut collect_tracking = FolderTracking::Collect {
+            folders: &mut folders,
+            max_folders: 10,
+        };
+        let collect_result = scan_dir_for_entries(
+            &context,
+            &vanished_subdir,
+            &mut collect_tracking,
+            &mut pending,
+            &mut files,
+        );
+        assert!(collect_result.is_ok());
+        assert_eq!(folders, Vec::<String>::new());
 
         let _ = fs::remove_dir_all(&vault_root);
     }

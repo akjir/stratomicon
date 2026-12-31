@@ -27,7 +27,9 @@ use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 use super::binary;
-use super::middleware::{self, BoundedJson, RelativePathBody};
+use super::middleware::{
+    self, BoundedJson, BoundedOptionalJson, EmptyJsonObject, RelativePathBody,
+};
 
 /// Response headers exposed on `/api/thumbnails/vault/*` responses (metadata and strict error codes).
 const CORS_THUMBNAIL_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length, X-Stratomicon-Error-Code, X-Stratomicon-Thumbnail-Animated, X-Stratomicon-Thumbnail-Width, X-Stratomicon-Thumbnail-Height, X-Stratomicon-Thumbnail-Source-Width, X-Stratomicon-Thumbnail-Source-Height, X-Stratomicon-Thumbnail-Provider, X-Stratomicon-Thumbnail-Cache-Hit";
@@ -133,6 +135,7 @@ pub(super) fn router() -> Router<ServerState> {
 /// Handles `POST /api/thumbnails/clear`.
 async fn handle_clear_thumbnail_cache(
     State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let report = run_blocking(move || Ok(state.core().clear_thumbnail_cache()?)).await?;
     middleware::log_debug("transport", "Handled POST /api/thumbnails/clear.");
@@ -218,17 +221,27 @@ async fn handle_raw_vault_thumbnail(
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ServerError> {
-    let remainder = uri
-        .path()
-        .strip_prefix("/api/thumbnails/vault/")
-        .ok_or(ServerError::InvalidPathSegment)?;
-    let (bucket_segment, raw_relative) = remainder
-        .split_once('/')
-        .ok_or(ServerError::InvalidPathSegment)?;
-    let bucket_name = bucket_segment.to_owned();
-    let relative_path = security::percent_decode_relative_path(raw_relative)?;
-    let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
     let is_head = method == Method::HEAD;
+    let Some(remainder) = uri.path().strip_prefix("/api/thumbnails/vault/") else {
+        return Ok(build_thumbnail_error_response(
+            ServerError::InvalidPathSegment,
+            None,
+            is_head,
+        ));
+    };
+    let Some((bucket_segment, raw_relative)) = remainder.split_once('/') else {
+        return Ok(build_thumbnail_error_response(
+            ServerError::InvalidPathSegment,
+            None,
+            is_head,
+        ));
+    };
+    let bucket_name = bucket_segment.to_owned();
+    let relative_path = match security::percent_decode_relative_path(raw_relative) {
+        Ok(decoded) => decoded,
+        Err(error) => return Ok(build_thumbnail_error_response(error, None, is_head)),
+    };
+    let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
 
     let outcome = match run_blocking(move || {
         if is_head {
@@ -248,7 +261,7 @@ async fn handle_raw_vault_thumbnail(
     .await
     {
         Ok(value) => value,
-        Err(error) => return Ok(build_thumbnail_error_response(error, None)),
+        Err(error) => return Ok(build_thumbnail_error_response(error, None, is_head)),
     };
     middleware::log_debug("transport", "Handled GET /api/thumbnails/vault.");
 
@@ -299,6 +312,7 @@ async fn handle_raw_vault_thumbnail(
             Ok(build_thumbnail_error_response(
                 ServerError::Core(CoreError::ThumbnailUnsupportedType),
                 Some(animated),
+                is_head,
             ))
         }
     }
@@ -306,7 +320,11 @@ async fn handle_raw_vault_thumbnail(
 
 /// Attaches `X-Stratomicon-Error-Code` (and optional animated hint) to a thumbnail HTTP error so
 /// bodyless `HEAD` probes preserve exact backend failure codes across HTTP and Tauri parity.
-fn build_thumbnail_error_response(error: ServerError, animated: Option<bool>) -> Response {
+fn build_thumbnail_error_response(
+    error: ServerError,
+    animated: Option<bool>,
+    is_head: bool,
+) -> Response {
     let error_code = error.code();
     let mut response = error.into_response();
     let headers = response.headers_mut();
@@ -323,6 +341,10 @@ fn build_thumbnail_error_response(error: ServerError, animated: Option<bool>) ->
             THUMB_ANIMATED_HEADER,
             HeaderValue::from_static(if is_animated { "true" } else { "false" }),
         );
+    }
+    if is_head {
+        let (parts, _body) = response.into_parts();
+        return Response::from_parts(parts, Body::empty());
     }
     response
 }

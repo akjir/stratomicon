@@ -705,26 +705,29 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         old_relative_path: source_folder.as_str().to_owned(),
                     });
                 }
+                let used_reconcile = !index.is_degraded()
+                    && index.has_dirty_overlap_for_folder_relocation(
+                        source_folder.as_str(),
+                        target_folder.as_str(),
+                    );
                 let index_update_result = if index.is_degraded() {
                     Err(CoreError::IndexDegraded)
-                } else if index.has_dirty_overlap_for_folder_relocation(
-                    source_folder.as_str(),
-                    target_folder.as_str(),
-                ) {
+                } else if used_reconcile {
                     index.reconcile_folder_relocation(&source_folder, &target_folder, rulesets)
                 } else {
                     index
                         .apply_folder_prefix_rename(&planned_updates)
                         .map(|()| planned_updates.len())
                 };
-                let tag_rename_result = if index_update_result.is_ok() && !index.is_degraded() {
-                    index.rename_vault_file_tags_folder(
-                        source_folder.as_str(),
-                        target_folder.as_str(),
-                    )
-                } else {
-                    Ok(())
-                };
+                let tag_rename_result =
+                    if index_update_result.is_ok() && !index.is_degraded() && !used_reconcile {
+                        index.rename_vault_file_tags_folder(
+                            source_folder.as_str(),
+                            target_folder.as_str(),
+                        )
+                    } else {
+                        Ok(())
+                    };
                 let folders = files.discover_folders().unwrap_or_else(|_| {
                     derive_relocated_folders(
                         &previous_folders,

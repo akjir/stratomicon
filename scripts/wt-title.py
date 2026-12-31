@@ -355,7 +355,7 @@ def run_ready_queue_mode(
     current_conversation_id: str,
 ) -> int:
     """Classifies TSV worktree rows from stdin into deterministic ready/skip merge queue output."""
-    raw_rows: list[tuple[str, str, str, int, int, str, str, int, list[str]]] = []
+    raw_rows: list[tuple[str, str, str, int, int, str, str, int, list[str], bool]] = []
     all_conversation_ids: list[str] = []
 
     for raw_line in sys.stdin:
@@ -368,14 +368,24 @@ def run_ready_queue_mode(
         slug = parts[0]
         branch = parts[1]
         wt_path = parts[2]
-        ahead = int(parts[3])
-        behind = int(parts[4])
         wt_state = parts[5]
         has_upstream = parts[6]
-        tip_epoch = int(parts[7])
         conv_ids = [item.strip() for item in parts[8].split(",") if item.strip()]
-        raw_rows.append((slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids))
-        all_conversation_ids.extend(conv_ids)
+        try:
+            ahead = int(parts[3].strip())
+            behind = int(parts[4].strip())
+            tip_epoch = int(parts[7].strip())
+            malformed = False
+        except ValueError:
+            ahead = 0
+            behind = 0
+            tip_epoch = 0
+            malformed = True
+        raw_rows.append(
+            (slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids, malformed)
+        )
+        if not malformed:
+            all_conversation_ids.extend(conv_ids)
 
     if not raw_rows:
         if not args.porcelain:
@@ -394,7 +404,12 @@ def run_ready_queue_mode(
         )
 
     classified: list[tuple[str, str, str, str, str, int, int, str, int, str, str]] = []
-    for slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids in raw_rows:
+    for slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids, malformed in raw_rows:
+        if malformed:
+            classified.append(
+                ("skip", "malformed_row", slug, branch, wt_path, 0, 0, wt_state or "malformed", 0, "unavailable", "")
+            )
+            continue
         status, reason, conv_state, conv_title = classify_queue_entry(
             wt_state=wt_state,
             has_upstream=has_upstream,
@@ -488,10 +503,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str]) -> int:
-    if hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
 
     disabled = os.environ.get("STRATOMICON_WT_DISABLE_TITLE", "").strip().lower()

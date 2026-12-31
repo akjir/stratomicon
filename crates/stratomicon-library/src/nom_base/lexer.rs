@@ -21,26 +21,42 @@ pub(super) enum ParsedLine {
     Empty,
     /// Field statement `<directive> <arg1> [<arg2> ...]`.
     Field {
-        arguments: Vec<SpannedArgument>,
+        arguments: ScannedArguments,
         directive: String,
         directive_column: usize,
         line: usize,
     },
     /// Opening block header `<directive> [<arg>...] {`.
     OpenBlock {
-        arguments: Vec<SpannedArgument>,
+        arguments: ScannedArguments,
         directive: String,
         directive_column: usize,
         line: usize,
     },
 }
 
-/// Argument token paired with its 1-based UTF-8 byte column.
-pub(super) struct SpannedArgument {
-    /// One-based UTF-8 byte column where the token started.
-    pub(super) column: usize,
-    /// Lexical argument value.
-    pub(super) token: ArgumentToken,
+/// Parallel argument tokens and 1-based source spans scanned directly for one statement line.
+pub(super) struct ScannedArguments {
+    /// One-based UTF-8 byte coordinates parallel to `tokens`.
+    pub(super) spans: Vec<SourceSpan>,
+    /// Lexical argument tokens in statement order.
+    pub(super) tokens: Vec<ArgumentToken>,
+}
+
+impl ScannedArguments {
+    /// Creates an empty token/span pair without allocating.
+    const fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            tokens: Vec::new(),
+        }
+    }
+
+    /// Appends one scanned argument token alongside its 1-based source coordinate.
+    fn push(&mut self, token: ArgumentToken, line: usize, column: usize) {
+        self.tokens.push(token);
+        self.spans.push(SourceSpan { column, line });
+    }
 }
 
 /// Single-byte classification step inside [`scan_bare_word`].
@@ -219,18 +235,19 @@ pub(super) fn lex_physical_line(
 
 /// Parses an unquoted strict 20-byte `NOM-TYPE-001` UTC timestamp argument.
 pub(super) fn parse_timestamp_argument(
-    argument: &SpannedArgument,
-    line: usize,
+    token: &ArgumentToken,
+    span: SourceSpan,
 ) -> Result<NomUtcTimestamp, NomBaseError> {
-    let ArgumentToken::BareWord(raw) = &argument.token else {
+    let ArgumentToken::BareWord(raw) = token else {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidTimestamp,
-            line,
-            argument.column,
+            span.line,
+            span.column,
         ));
     };
-    NomUtcTimestamp::parse_strict(raw)
-        .ok_or_else(|| NomBaseError::new(NomBaseErrorCode::InvalidTimestamp, line, argument.column))
+    NomUtcTimestamp::parse_strict(raw).ok_or_else(|| {
+        NomBaseError::new(NomBaseErrorCode::InvalidTimestamp, span.line, span.column)
+    })
 }
 
 /// Extracts raw bytes for the current physical line ending at `\n`, `\r\n`, or `EOF`, leaving
@@ -259,47 +276,30 @@ pub(super) fn slice_physical_line_bytes(bytes: &[u8], start: usize) -> (&[u8], u
     )
 }
 
-/// Splits parsed [`SpannedArgument`] items into parallel argument tokens and 1-based source spans.
-pub(super) fn split_spanned_arguments(
-    arguments: Vec<SpannedArgument>,
-    line: usize,
-) -> (Vec<ArgumentToken>, Vec<SourceSpan>) {
-    let mut tokens = Vec::with_capacity(arguments.len());
-    let mut spans = Vec::with_capacity(arguments.len());
-    for item in arguments {
-        tokens.push(item.token);
-        spans.push(SourceSpan {
-            column: item.column,
-            line,
-        });
-    }
-    (tokens, spans)
-}
-
 /// Consumes an unquoted safe-ASCII `<block_id>` argument without cloning its backing `String`.
 pub(super) fn take_block_id_argument(
-    argument: SpannedArgument,
-    line: usize,
+    token: ArgumentToken,
+    span: SourceSpan,
 ) -> Result<String, NomBaseError> {
-    let ArgumentToken::BareWord(raw) = argument.token else {
+    let ArgumentToken::BareWord(raw) = token else {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidIdentifier,
-            line,
-            argument.column,
+            span.line,
+            span.column,
         ));
     };
     if raw.len() > MAX_IDENTIFIER_LENGTH {
         return Err(NomBaseError::new(
             NomBaseErrorCode::LimitExceeded,
-            line,
-            argument.column,
+            span.line,
+            span.column,
         ));
     }
     if !nom_id::is_valid_block_id(&raw) {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidIdentifier,
-            line,
-            argument.column,
+            span.line,
+            span.column,
         ));
     }
     Ok(raw)
@@ -307,21 +307,21 @@ pub(super) fn take_block_id_argument(
 
 /// Consumes an unquoted 10-character Base62 `<entity_id>` argument without cloning its backing `String`.
 pub(super) fn take_entity_id_argument(
-    argument: SpannedArgument,
-    line: usize,
+    token: ArgumentToken,
+    span: SourceSpan,
 ) -> Result<String, NomBaseError> {
-    let ArgumentToken::BareWord(raw) = argument.token else {
+    let ArgumentToken::BareWord(raw) = token else {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidIdentifier,
-            line,
-            argument.column,
+            span.line,
+            span.column,
         ));
     };
     if !nom_id::is_valid_entity_id(&raw) {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidIdentifier,
-            line,
-            argument.column,
+            span.line,
+            span.column,
         ));
     }
     Ok(raw)
@@ -463,14 +463,14 @@ fn decode_utf8_scalar(
     Ok((scalar, width))
 }
 
-/// Scans one `BareWord` argument, enforcing `MAX_ARGS_PER_STMT`, and pushes it onto `arguments`.
+/// Scans one `BareWord` argument, enforcing `MAX_ARGS_PER_STMT`, and appends it directly.
 fn push_bare_argument(
     line: &[u8],
     index: usize,
     line_number: usize,
-    arguments: &mut Vec<SpannedArgument>,
+    arguments: &mut ScannedArguments,
 ) -> Result<TailStep, NomBaseError> {
-    if arguments.len() >= MAX_ARGS_PER_STMT {
+    if arguments.tokens.len() >= MAX_ARGS_PER_STMT {
         return Err(NomBaseError::new(
             NomBaseErrorCode::LimitExceeded,
             line_number,
@@ -478,10 +478,7 @@ fn push_bare_argument(
         ));
     }
     let (word, next_index) = scan_bare_word(line, index, line_number)?;
-    arguments.push(SpannedArgument {
-        column: index + 1,
-        token: ArgumentToken::BareWord(word),
-    });
+    arguments.push(ArgumentToken::BareWord(word), line_number, index + 1);
     Ok(TailStep::Continue(next_index))
 }
 
@@ -491,7 +488,7 @@ fn push_quoted_argument(
     index: usize,
     before_whitespace: usize,
     line_number: usize,
-    arguments: &mut Vec<SpannedArgument>,
+    arguments: &mut ScannedArguments,
 ) -> Result<TailStep, NomBaseError> {
     if index == before_whitespace {
         return Err(NomBaseError::new(
@@ -500,7 +497,7 @@ fn push_quoted_argument(
             index + 1,
         ));
     }
-    if arguments.len() >= MAX_ARGS_PER_STMT {
+    if arguments.tokens.len() >= MAX_ARGS_PER_STMT {
         return Err(NomBaseError::new(
             NomBaseErrorCode::LimitExceeded,
             line_number,
@@ -508,10 +505,7 @@ fn push_quoted_argument(
         ));
     }
     let (decoded, next_index) = scan_quoted_string(line, index, line_number)?;
-    arguments.push(SpannedArgument {
-        column: index + 1,
-        token: ArgumentToken::QuotedString(decoded),
-    });
+    arguments.push(ArgumentToken::QuotedString(decoded), line_number, index + 1);
     Ok(TailStep::Continue(next_index))
 }
 
@@ -642,9 +636,9 @@ fn scan_statement_tail(
     line: &[u8],
     start: usize,
     line_number: usize,
-) -> Result<(Vec<SpannedArgument>, bool), NomBaseError> {
+) -> Result<(ScannedArguments, bool), NomBaseError> {
     let mut index = start;
-    let mut arguments = Vec::new();
+    let mut arguments = ScannedArguments::new();
 
     while index < line.len() {
         let before_whitespace = index;
@@ -676,7 +670,7 @@ fn scan_tail_token(
     index: usize,
     before_whitespace: usize,
     line_number: usize,
-    arguments: &mut Vec<SpannedArgument>,
+    arguments: &mut ScannedArguments,
 ) -> Result<TailStep, NomBaseError> {
     match byte {
         b'#' => {

@@ -1457,5 +1457,149 @@ class AuditDiffTests(unittest.TestCase):
             self.assertIn(":4 | P-ATOMIC-STATE", findings[0])
 
 
+class ModularDiagnosticsAndFastScanTests(unittest.TestCase):
+    """Verifies assert_ne! cross-OS coverage, --json, --explain, fast JS specifiers, and FE-LAYER-001 hints."""
+
+    def test_detects_cross_os_path_bugs_in_assert_ne(self) -> None:
+        source = """\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bad_assert_ne_paths() {
+        let vault_str = vault_dir.to_str().expect("utf8");
+        assert_ne!(
+            state.core().resolve_vault_file_path("a.txt").unwrap(),
+            vault_dir.join("a.txt")
+        );
+        assert_ne!(status.vault_path.as_deref(), Some(vault_str));
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="stratomicon-assert-ne-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            target = root / "crates" / "demo" / "src" / "ne_tests.rs"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source, encoding="utf-8", newline="\n")
+            errors: list[str] = []
+            CHECK_RULES.check_rust_cross_os_portability([target], errors, root=root)
+        joined = "\n".join(errors)
+        self.assertEqual(len(errors), 2, f"expected 2 errors, got: {errors}")
+        self.assertIn("CROSS-OS-CANONICAL", joined)
+        self.assertIn("CROSS-OS-VAULT-SLASH", joined)
+
+    def test_frontend_layer_error_includes_rule_code_and_allowed_targets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-fe-hint-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            files = {
+                "frontend/shell/host.js": 'import { createTransport } from "../transport/index.js";\nexport { createTransport };\n',
+                "frontend/transport/index.js": "export const createTransport = () => ({});\n",
+                "frontend/transport/bad.js": 'import { dom } from "../shared/dom.js";\nexport { dom };\n',
+                "frontend/shared/dom.js": "export const dom = 1;\n",
+            }
+            paths: list[pathlib.Path] = []
+            for rel, content in files.items():
+                full = root / rel
+                full.parent.mkdir(parents=True, exist_ok=True)
+                full.write_text(content, encoding="utf-8", newline="\n")
+                paths.append(full)
+            errors: list[str] = []
+            CHECK_RULES.check_frontend_layer_boundaries(paths, errors, root=root)
+
+        self.assertEqual(len(errors), 2, errors)
+        shell_err = next(err for err in errors if "frontend/shell/host.js" in err)
+        self.assertIn("[FE-LAYER-001]", shell_err)
+        self.assertIn("Fix:", shell_err)
+        self.assertIn("declarative, plugin-host, shared, stratomicon-ui, tiling, views", shell_err)
+        transport_err = next(err for err in errors if "frontend/transport/bad.js" in err)
+        self.assertIn("[FE-LAYER-001]", transport_err)
+        self.assertIn("none (leaf layer)", transport_err)
+
+    def test_fast_js_import_specifier_extraction_matches_static_reexport_and_dynamic_cases(self) -> None:
+        sample = (
+            'import "./side_effect.js";\n'
+            'import { a, b } from "./alpha.js";\n'
+            'export { c } from "../shared/gamma.js";\n'
+            'export * from "./barrel.js";\n'
+            'export const val = 42;\n'
+            'const fakeimport = fooimport("./ignored_prefix.js");\n'
+            'const methodCall = loader.import("./ignored_method.js");\n'
+            'export async function load() { return import("../tiling/stage.js"); }\n'
+        )
+        specs = CHECK_RULES.extract_js_import_specifiers(sample)
+        self.assertEqual(
+            specs,
+            [
+                "./side_effect.js",
+                "./alpha.js",
+                "../tiling/stage.js",
+                "../shared/gamma.js",
+                "./barrel.js",
+            ],
+        )
+
+    def test_cli_explain_and_json_output_modes(self) -> None:
+        explain_proc = subprocess.run(
+            [sys.executable, "-B", str(CHECK_RULES_PATH), "--explain", "FE-LAYER-001"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(explain_proc.returncode, 0, explain_proc.stderr)
+        self.assertIn("FE-LAYER-001", explain_proc.stdout)
+        self.assertIn("Rationale:", explain_proc.stdout)
+        self.assertIn("Fix:", explain_proc.stdout)
+
+        bad_explain = subprocess.run(
+            [sys.executable, "-B", str(CHECK_RULES_PATH), "--explain", "UNKNOWN-999"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(bad_explain.returncode, 2)
+        self.assertIn("FE-LAYER-001", bad_explain.stderr)
+
+        json_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(CHECK_RULES_PATH),
+                "--scope",
+                "scripts",
+                "--paths",
+                "scripts/_lib.py",
+                "--json",
+            ],
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(json_proc.returncode, 0, json_proc.stderr)
+        import json as json_mod
+
+        payload = json_mod.loads(json_proc.stdout)
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["scannedFiles"], 1)
+        self.assertEqual(payload["errors"], [])
+        self.assertIsInstance(payload["advisories"], list)
+
+        parsed = CHECK_RULES.parse_error_record(
+            "frontend/shell/host.js:12: [FE-LAYER-001] forbidden cross-layer import '../transport/index.js' (shell -> transport). Fix: 'shell' may only import from: shared"
+        )
+        self.assertEqual(parsed["code"], "FE-LAYER-001")
+        self.assertEqual(parsed["path"], "frontend/shell/host.js")
+        self.assertEqual(parsed["line"], 12)
+        self.assertIn("shell -> transport", str(parsed["message"]))
+        self.assertIn("only import from", str(parsed["fix"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,7 @@ let activeShellHandle = null;
  *   playCoordinationCleanup: (() => void) | null,
  *   pluginContext: NomPluginContext | null,
  *   posterLoader: { dispose: () => void, restoreIfTrimmed?: () => void, trimMemory?: () => void } | null,
+ *   shouldAutoPlayOnLoad: boolean,
  *   visibilityCleanup: (() => void) | null,
  * }} VideoBlockHostState
  */
@@ -522,7 +523,7 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             });
             playButton.addEventListener("click", (event) => {
                 event.stopPropagation();
-                mountActiveVideoPlayer();
+                mountActiveVideoPlayer(true);
             });
 
             facade.addEventListener("dblclick", (event) => {
@@ -585,7 +586,7 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             }
         };
 
-        const mountActiveVideoPlayer = () => {
+        const mountActiveVideoPlayer = (autoPlayOnLoad = false) => {
             if (state.disposed || state.generation !== renderGeneration) {
                 return;
             }
@@ -594,6 +595,7 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                 state.posterLoader = null;
             }
             disposeActiveVideoPlayer(state);
+            state.shouldAutoPlayOnLoad = Boolean(autoPlayOnLoad);
 
             const video = documentObject.createElement("video");
             video.className = "video-block-video";
@@ -614,6 +616,7 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                 fields.end !== null && fields.end > startOffset ? fields.end : null;
 
             video.addEventListener("play", () => {
+                state.shouldAutoPlayOnLoad = false;
                 notifyDocumentVideoPlay(documentObject, host);
             });
             if (endOffset !== null) {
@@ -660,6 +663,10 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                 globalObject: nom.globalObject ?? globalThis,
                 log: pluginContext.log ?? null,
                 onError: (message) => {
+                    if (state.disposed || state.generation !== renderGeneration) {
+                        return;
+                    }
+                    disposeActiveVideoPlayer(state);
                     const notice = documentObject.createElement("div");
                     notice.className = "media-block-missing";
                     notice.setAttribute("role", "alert");
@@ -667,6 +674,14 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                     stage.replaceChildren(notice);
                 },
                 onLoaded: () => {
+                    if (
+                        state.disposed ||
+                        state.generation !== renderGeneration ||
+                        !state.shouldAutoPlayOnLoad
+                    ) {
+                        return;
+                    }
+                    state.shouldAutoPlayOnLoad = false;
                     if (typeof video.play === "function") {
                         try {
                             const playPromise = video.play();
@@ -688,12 +703,28 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                 { kind: "vault", relativePath: sourcePath },
                 { initialSeekSeconds: startOffset }
             );
+            if (
+                state.activeVideoElement !== video ||
+                state.disposed ||
+                state.generation !== renderGeneration
+            ) {
+                return;
+            }
             notifyDocumentVideoPlay(documentObject, host);
-            if (typeof video.play === "function") {
+            if (state.shouldAutoPlayOnLoad && typeof video.play === "function") {
                 try {
                     const playPromise = video.play();
-                    if (playPromise && typeof playPromise.catch === "function") {
-                        void playPromise.catch(() => {});
+                    if (playPromise && typeof playPromise.then === "function") {
+                        void playPromise.then(
+                            () => {
+                                if (state.activeVideoElement === video) {
+                                    state.shouldAutoPlayOnLoad = false;
+                                }
+                            },
+                            () => {}
+                        );
+                    } else {
+                        state.shouldAutoPlayOnLoad = false;
                     }
                 } catch {
                     // Ignore play rejection before metadata arrives.
@@ -703,6 +734,7 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
 
         state.visibilityCleanup = attachBlockTileVisibility(host, ui, {
             onHide: () => {
+                state.shouldAutoPlayOnLoad = false;
                 try {
                     state.activeVideoElement?.pause?.();
                 } catch {
@@ -773,6 +805,7 @@ function createBadgeElement(documentObject, label) {
  * @param {VideoBlockHostState} state Per-host state.
  */
 function disposeActiveVideoPlayer(state) {
+    state.shouldAutoPlayOnLoad = false;
     if (typeof state.playCoordinationCleanup === "function") {
         state.playCoordinationCleanup();
         state.playCoordinationCleanup = null;
@@ -861,6 +894,7 @@ function getOrCreateBlockState(host) {
             playCoordinationCleanup: null,
             pluginContext: null,
             posterLoader: null,
+            shouldAutoPlayOnLoad: false,
             visibilityCleanup: null,
         };
         BLOCK_STATES.set(host, state);
@@ -972,6 +1006,7 @@ function trimBlockHostMemory(host) {
     if (!state || state.disposed) {
         return;
     }
+    state.shouldAutoPlayOnLoad = false;
     try {
         state.activeVideoElement?.pause?.();
     } catch {

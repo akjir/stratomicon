@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_os = "android"))]
 use std::thread;
 #[cfg(not(target_os = "android"))]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{
@@ -39,15 +39,19 @@ use stratomicon_protocol::ConditionalBinaryResponse;
 use crate::dto::PluginDescriptorDto;
 use crate::error::IpcError;
 #[cfg(not(target_os = "android"))]
+use crate::fs_open_flags::is_symlink_or_reparse_point;
+#[cfg(not(target_os = "android"))]
 use crate::http_conditional::{
-    format_http_imf_fixdate, matches_http_date_if_range, RawIfRangeHeader,
+    format_http_imf_fixdate, format_weak_etag_from_metadata, matches_http_date_if_range,
+    RawIfRangeHeader,
 };
 
 use super::dto::SystemFileBinaryDto;
 #[cfg(not(target_os = "android"))]
 use super::shared::{
     is_hidden_entry_name, open_verified_directory, open_verified_regular_file,
-    paths_refer_to_same_entry, validate_system_path, MapSystemFsIo, MAX_DIR_ENTRIES,
+    paths_refer_to_same_entry, validate_system_path, MapSystemFsIo, VerifiedDirectory,
+    MAX_DIR_ENTRIES,
 };
 
 /// Leading sniff sample size matching `stratomicon-core` file classification (`8 KiB`).
@@ -716,20 +720,28 @@ pub(crate) fn open_verified_pinned_regular_file(
     Ok((file, metadata))
 }
 
-/// Verifies `path` is a real non-symlink directory and returns its canonical path.
+/// Verifies `path` is a real non-symlink directory, checks Unix `(dev, ino)` canonical parity,
+/// and returns both the pinned [`VerifiedDirectory`] guard and canonical path.
 ///
 /// # Errors
 ///
-/// Returns [`IpcError`] when `path` is a symlink, not a directory, missing, or unreadable.
+/// Returns [`IpcError`] when `path` is a symlink/reparse point, swapped, not a directory, missing,
+/// or unreadable.
 #[cfg(not(target_os = "android"))]
-pub(crate) fn verify_non_symlink_directory(path: &Path) -> Result<PathBuf, IpcError> {
-    let _verified = super::shared::open_verified_directory(path)?;
+pub(crate) fn verify_non_symlink_directory(
+    path: &Path,
+) -> Result<(VerifiedDirectory, PathBuf), IpcError> {
+    let verified = open_verified_directory(path)?;
     let canonical = fs::canonicalize(path).map_sysfs_io()?;
     let canonical_meta = fs::symlink_metadata(&canonical).map_sysfs_io()?;
-    if !canonical_meta.is_dir() || canonical_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&canonical_meta) || !canonical_meta.is_dir() {
         return Err(IpcError::SystemFsInvalidPath);
     }
-    Ok(canonical)
+    #[cfg(unix)]
+    if !verified.identity().matches_metadata(&canonical_meta) {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Ok((verified, canonical))
 }
 
 /// Evaluates conditional `HEAD` headers (`304`, `206`, `416`, `200`) for one verified grant
@@ -746,8 +758,7 @@ pub(crate) fn head_grant_conditional(
     range_header: Option<&str>,
 ) -> Result<ConditionalGrantResponse, IpcError> {
     let (_file, metadata) = open_verified_grant_file(grant)?;
-    let total_size = metadata.len();
-    let etag = format_weak_etag(&metadata);
+    let (etag, total_size) = format_weak_etag_from_metadata(&metadata);
     let modified = metadata.modified().ok();
     let last_modified = modified.and_then(format_http_imf_fixdate);
     if if_none_match_matches(if_none_match, &etag) {
@@ -825,8 +836,7 @@ pub(crate) fn read_grant_conditional(
     range_header: Option<&str>,
 ) -> Result<ConditionalGrantResponse, IpcError> {
     let (mut file, metadata) = open_verified_grant_file(grant)?;
-    let total_size = metadata.len();
-    let etag = format_weak_etag(&metadata);
+    let (etag, total_size) = format_weak_etag_from_metadata(&metadata);
     let modified = metadata.modified().ok();
     let last_modified = modified.and_then(format_http_imf_fixdate);
     if if_none_match_matches(if_none_match, &etag) {
@@ -1027,17 +1037,6 @@ fn scan_same_folder_siblings(
     entries
 }
 
-/// Formats a weak RFC 9110 `ETag` validator (`W/"<len>-<mtime_ns>"`) from opened file metadata.
-#[cfg(not(target_os = "android"))]
-fn format_weak_etag(metadata: &Metadata) -> String {
-    let mtime_ns = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0_u128, |duration| duration.as_nanos());
-    format!("W/\"{}-{mtime_ns}\"", metadata.len())
-}
-
 /// Re-opens a grant's canonical path without following symlinks and verifies its pinned file identity.
 #[cfg(not(target_os = "android"))]
 fn open_verified_grant_file(grant: &SystemFileGrant) -> Result<(File, Metadata), IpcError> {
@@ -1225,7 +1224,7 @@ mod tests {
         use std::fs::OpenOptions;
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::Duration;
+        use std::time::{Duration, UNIX_EPOCH};
 
         static GRANT_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
@@ -1327,6 +1326,21 @@ mod tests {
 
         let head = head_grant_conditional(&grant, None, &RawIfRangeHeader::Absent, None)
             .expect("HEAD large grant");
+        let expected_mtime_ns = fs::symlink_metadata(&video_path)
+            .expect("video metadata")
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map_or(0_u128, |duration| duration.as_nanos());
+        let expected_etag =
+            stratomicon_library::http::format_weak_mtime_etag(expected_mtime_ns, large_size);
+        assert!(
+            matches!(
+                head.response,
+                ConditionalBinaryResponse::Head { ref etag, .. } if etag == &expected_etag
+            ),
+            "HEAD grant must emit canonical hex weak ETag `{expected_etag}`"
+        );
         let last_modified = head
             .last_modified
             .expect("HEAD must emit Last-Modified IMF-fixdate");
@@ -1361,5 +1375,62 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn verify_non_symlink_directory_pins_identity_and_rejects_symlinks_and_files() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::UNIX_EPOCH;
+
+        static VERIFY_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let sequence = VERIFY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_root = std::env::temp_dir().join(format!(
+            "stratomicon-verify-dir-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let real_directory = temp_root.join("real");
+        let regular_file = temp_root.join("plain.txt");
+        fs::create_dir_all(&real_directory).expect("create real dir");
+        fs::write(&regular_file, "file").expect("write file");
+
+        let (verified, canonical) =
+            verify_non_symlink_directory(&real_directory).expect("real dir verifies");
+        assert_eq!(
+            canonical,
+            fs::canonicalize(&real_directory).expect("canonical real dir")
+        );
+        assert!(verified.verify_path_unchanged().is_ok());
+
+        assert!(matches!(
+            verify_non_symlink_directory(&regular_file),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_directory = temp_root.join("link-dir");
+            std::os::unix::fs::symlink(&real_directory, &link_directory).expect("symlink dir");
+            assert!(matches!(
+                verify_non_symlink_directory(&link_directory),
+                Err(IpcError::SystemFsInvalidPath)
+            ));
+
+            // Swapping the directory out from under the pinned VerifiedDirectory is detected.
+            let moved_directory = temp_root.join("moved-real");
+            fs::rename(&real_directory, &moved_directory).expect("move real dir");
+            std::os::unix::fs::symlink(&moved_directory, &real_directory)
+                .expect("replace with symlink");
+            assert!(matches!(
+                verified.verify_path_unchanged(),
+                Err(IpcError::SystemFsInvalidPath)
+            ));
+        }
+        drop(verified);
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

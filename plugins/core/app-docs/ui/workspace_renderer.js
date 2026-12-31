@@ -5,6 +5,11 @@
  * Per-window viewport rendering for `.nom` Display/Raw views, document header chrome, and vault file panes.
  */
 
+import {
+    DEFAULT_WORD_COUNT_DEBOUNCE_MS,
+    cancelRuntimeTimer,
+    scheduleRuntimeTimer,
+} from "./app_docs_runtime.js";
 import { copyOrCutBlock, syncCutDimmingForContainer } from "./clipboard_actions.js";
 import { renderDisplayWorkspace } from "./display_view.js";
 import { DOCUMENT_EVENTS } from "./document_state_machine.js";
@@ -19,6 +24,7 @@ import {
     countDocumentWords,
     formatWordCountLabel,
     formatWordCountTooltip,
+    invalidateBlockWordStats,
 } from "./wiki_aids_model.js";
 import { syncAddBlockBar } from "./workspace_dom.js";
 import {
@@ -59,10 +65,14 @@ export function createWorkspaceRenderer(runtime, controllers) {
                 syncStubTemplateBar(runtime, controllers, pane);
             }
         },
-        syncWordCount: (paneId) => {
+        syncWordCount: (paneId, syncOptions = {}) => {
             const pane = runtime.getPane(paneId);
             if (pane !== null) {
-                syncPaneWordCount(runtime, pane);
+                if (syncOptions?.debounced) {
+                    schedulePaneWordCountSync(runtime, pane);
+                } else {
+                    syncPaneWordCount(runtime, pane);
+                }
             }
         },
         updateActiveWorkspaceTheme: (paneId, nextTheme) =>
@@ -105,6 +115,14 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             void controllers.explorer.createFromTemplate(templateDetail, paneId);
         },
         onDirtyChange: () => {
+            if (pane.inlineTarget?.kind === "block" && pane.draftFile?.entity?.blocks) {
+                const activeBlock = pane.draftFile.entity.blocks.find(
+                    (candidate) => candidate.id === pane.inlineTarget?.blockId
+                );
+                if (activeBlock) {
+                    invalidateBlockWordStats(activeBlock);
+                }
+            }
             pane.document?.transition({
                 draftFile: pane.draftFile,
                 sourceViewId: pane.viewId,
@@ -113,7 +131,7 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             });
             controllers.save.scheduleAutoSave(paneId);
             controllers.navigation.syncWindowShellMeta(paneId);
-            syncPaneWordCount(runtime, pane);
+            schedulePaneWordCountSync(runtime, pane);
         },
         onDraftTitleChange: (nextValue) => {
             pane.draftTitle = nextValue;
@@ -533,9 +551,31 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         syncInPlaceDisplayModeChrome(runtime, controllers, pane, viewport, detail, rawLocked);
         return;
     }
+
+    if (
+        willRenderDisplay &&
+        pane.renderedDisplayEntityId === detail.file.entity.id &&
+        !optionsObject.restoreActiveViewScroll &&
+        tryApplyInPlaceDisplayTransition(
+            runtime,
+            controllers,
+            pane,
+            viewport,
+            detail,
+            rawLocked,
+            optionsObject
+        )
+    ) {
+        return;
+    }
     const isSameEntityDisplay =
         optionsObject.preserveScroll !== false &&
         willRenderDisplay &&
+        pane.renderedDisplayEntityId === detail.file.entity.id;
+    const isSameEntityToRaw =
+        !willRenderDisplay &&
+        detail !== null &&
+        (pane.rawMode || rawLocked) &&
         pane.renderedDisplayEntityId === detail.file.entity.id;
     const restoreViewScroll = Boolean(optionsObject.restoreActiveViewScroll) && willRenderDisplay;
     const scrollElement = viewport.workspaceScroll ?? null;
@@ -543,8 +583,8 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     let savedScrollTop = null;
     let lockedMinHeight = false;
 
-    if (isSameEntityDisplay) {
-        if (scrollElement !== null && Number.isFinite(scrollElement.scrollTop)) {
+    if (isSameEntityDisplay || isSameEntityToRaw) {
+        if (isSameEntityDisplay && scrollElement !== null && Number.isFinite(scrollElement.scrollTop)) {
             savedScrollTop = Math.max(0, scrollElement.scrollTop);
         }
         const previousBlocksHeight = measureElementHeightPx(viewport.displayBlocks);
@@ -552,7 +592,9 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
             viewport.displayBlocks.style.minHeight = `${previousBlocksHeight}px`;
             lockedMinHeight = true;
         }
-        pane.isPreservingDisplayScroll = true;
+        if (isSameEntityDisplay) {
+            pane.isPreservingDisplayScroll = true;
+        }
     } else if (restoreViewScroll) {
         const activeView = getActiveWindowView(state.workspace, pane.paneId);
         if (activeView !== null && Number.isFinite(activeView.scrollTop) && activeView.scrollTop > 0) {
@@ -891,12 +933,61 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
 }
 
 /**
- * Updates the subtle document word count indicator inside `pane.viewport.docWordCount`.
+ * Schedules a leading-plus-trailing debounced document word-count update on `pane` so the first
+ * keystroke feels immediate while rapid typing bursts coalesce into a single trailing DOM update.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ */
+function schedulePaneWordCountSync(runtime, pane) {
+    const delayMs =
+        Number.isFinite(runtime.wordCountDebounceMs) && runtime.wordCountDebounceMs >= 0
+            ? runtime.wordCountDebounceMs
+            : DEFAULT_WORD_COUNT_DEBOUNCE_MS;
+    if (delayMs === 0) {
+        syncPaneWordCount(runtime, pane);
+        return;
+    }
+    const scheduleWindowEnd = () => {
+        pane.wordCountTimerId = scheduleRuntimeTimer(
+            runtime,
+            () => {
+                pane.wordCountTimerId = null;
+                if (runtime.disposed || (runtime.windows && runtime.windows.get(pane.paneId) !== pane)) {
+                    pane.wordCountPending = false;
+                    return;
+                }
+                if (pane.wordCountPending) {
+                    pane.wordCountPending = false;
+                    syncPaneWordCount(runtime, pane);
+                }
+            },
+            delayMs
+        );
+    };
+    if (pane.wordCountTimerId === null || pane.wordCountTimerId === undefined) {
+        pane.wordCountPending = false;
+        syncPaneWordCount(runtime, pane);
+        scheduleWindowEnd();
+        return;
+    }
+    pane.wordCountPending = true;
+    cancelRuntimeTimer(runtime, pane.wordCountTimerId);
+    scheduleWindowEnd();
+}
+
+/**
+ * Updates the subtle document word count indicator inside `pane.viewport.docWordCount` immediately,
+ * cancelling any pending debounced word-count timer on `pane`.
  * Hides cleanly when no valid `.nom` entity detail is active.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBasePaneRuntime} pane Target window runtime.
  */
 function syncPaneWordCount(runtime, pane) {
+    if (pane.wordCountTimerId !== null && pane.wordCountTimerId !== undefined) {
+        cancelRuntimeTimer(runtime, pane.wordCountTimerId);
+        pane.wordCountTimerId = null;
+    }
+    pane.wordCountPending = false;
     const wordCountNode = pane.viewport?.docWordCount ?? null;
     if (!wordCountNode) {
         return;
@@ -918,6 +1009,146 @@ function syncPaneWordCount(runtime, pane) {
     if (wordCountNode.dataset) {
         wordCountNode.dataset.wordCount = String(stats.wordCount);
     }
+}
+
+/**
+ * Attempts a keyed in-place Display transition (`setInlineTarget` or `patchBlocks`) on an already
+ * mounted `activeDisplayView`, keeping untouched sibling block cards and plugin Web Components
+ * alive and skipping unchanged side-drawer rebuilds.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {Record<string, any>} viewport Viewport DOM references.
+ * @param {EntityDetail} detail Active entity detail.
+ * @param {boolean} rawLocked True when Layer 1 `.nom` syntax errors lock Raw mode.
+ * @param {{ focusInlineTarget?: boolean, inlineTransitionOnly?: boolean, preserveScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }} optionsObject Render options.
+ * @returns {boolean}
+ */
+function tryApplyInPlaceDisplayTransition(
+    runtime,
+    controllers,
+    pane,
+    viewport,
+    detail,
+    rawLocked,
+    optionsObject
+) {
+    const activeView = pane.activeDisplayView;
+    if (!activeView) {
+        return false;
+    }
+    const inlineTransitionOnly = Boolean(optionsObject.inlineTransitionOnly);
+    const nextEditingTarget = pane.editMode ? pane.inlineTarget : null;
+    const transitionResult = inlineTransitionOnly
+        ? typeof activeView.setInlineTarget === "function"
+            ? activeView.setInlineTarget(nextEditingTarget, {
+                  detail,
+                  draftFile: pane.draftFile,
+                  draftTitle: pane.draftTitle,
+                  entityLookup: runtime.state.entityLookup,
+                  highlightedBlockId: pane.highlightedBlockId,
+                  readOnly: !pane.editMode,
+              })
+            : null
+        : typeof activeView.patchBlocks === "function"
+          ? activeView.patchBlocks({
+                detail,
+                draftFile: pane.draftFile,
+                draftTitle: pane.draftTitle,
+                editingTarget: nextEditingTarget,
+                entityLookup: runtime.state.entityLookup,
+                highlightedBlockId: pane.highlightedBlockId,
+                readOnly: !pane.editMode,
+            })
+          : null;
+    if (!transitionResult?.handled) {
+        return false;
+    }
+
+    const scrollElement = viewport.workspaceScroll ?? null;
+    const savedScrollTop =
+        optionsObject.preserveScroll !== false &&
+        scrollElement !== null &&
+        Number.isFinite(scrollElement.scrollTop)
+            ? Math.max(0, scrollElement.scrollTop)
+            : null;
+    const displayRenderSeq = pane.displayRenderSeq;
+    const transitionSeq = (pane.displayTransitionSeq ?? 0) + 1;
+    pane.displayTransitionSeq = transitionSeq;
+    pane.displayRenderPromise = transitionResult.ready;
+    const isTransitionStale = () =>
+        runtime.disposed ||
+        pane.displayRenderSeq !== displayRenderSeq ||
+        pane.displayTransitionSeq !== transitionSeq;
+
+    syncCutDimmingForContainer(runtime, viewport.displayBlocks);
+    if (optionsObject.focusInlineTarget && transitionResult.focusTarget !== null) {
+        focusAndPlaceCaret(transitionResult.focusTarget, { preventScroll: true });
+    }
+    if (transitionResult.ready !== null) {
+        void transitionResult.ready.then(
+            (resolvedTarget) => {
+                if (isTransitionStale()) {
+                    return;
+                }
+                syncCutDimmingForContainer(runtime, viewport.displayBlocks);
+                const canScroll =
+                    scrollElement !== null && pane.viewport?.workspaceScroll === scrollElement;
+                if (savedScrollTop !== null && canScroll) {
+                    scrollElement.scrollTop = savedScrollTop;
+                }
+                const targetToFocus = optionsObject.focusInlineTarget
+                    ? (transitionResult.focusTarget ?? resolvedTarget)
+                    : null;
+                if (targetToFocus !== null && targetToFocus.isConnected !== false) {
+                    focusInlineTargetPreservingScroll(targetToFocus, scrollElement);
+                }
+                if (canScroll && Number.isFinite(scrollElement.scrollTop)) {
+                    const activeViewState = getActiveWindowView(runtime.state.workspace, pane.paneId);
+                    if (activeViewState !== null) {
+                        activeViewState.scrollTop = Math.max(0, Math.round(scrollElement.scrollTop));
+                    }
+                }
+            },
+            () => {}
+        );
+    }
+
+    if (inlineTransitionOnly) {
+        syncPaneWordCount(runtime, pane);
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
+        return true;
+    }
+
+    const syncRawText = Boolean(optionsObject.syncRawText);
+    syncEntityChrome(runtime, controllers, pane.paneId, syncRawText, {
+        skipRawChrome: true,
+        skipShellMetaSync: true,
+    });
+    const activeEntity = pane.draftFile?.entity ?? detail.file.entity;
+    const allowedBlockRules = findBlockRulesForEntityNode(runtime.state.activeSchema, activeEntity);
+    syncBottomBlockBar(
+        runtime.documentObject,
+        viewport,
+        pane,
+        detail,
+        activeEntity,
+        allowedBlockRules,
+        controllers
+    );
+    syncStubTemplateBar(runtime, controllers, pane);
+    syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
+    if (syncRawText) {
+        controllers.save.syncRawEditorVisuals(
+            { scrollToError: Boolean(optionsObject.scrollToError) },
+            pane.paneId
+        );
+    } else {
+        updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
+    }
+    controllers.explorer.syncRightPanelViews(pane.paneId);
+    controllers.navigation.syncWindowShellMeta(pane.paneId);
+    return true;
 }
 
 /**

@@ -37,34 +37,70 @@ const CONCURRENT_RENAME_YIELD_ATTEMPTS: usize = 8;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UNIX_ERRNO_ELOOP: i32 = 40;
 
-/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+/// Apple (`iOS`/`macOS`) `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(target_vendor = "apple")]
+const UNIX_ERRNO_ELOOP: i32 = 62;
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
+compile_error!(
+    "Unsupported Unix target: define verified UNIX_ERRNO_ELOOP and UNIX_OPEN_NOFOLLOW_NONBLOCK constants."
+);
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`, `aarch64`, `powerpc`, and `powerpc64`.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    any(target_arch = "arm", target_arch = "aarch64")
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
 ))]
 const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
 
-/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`, `x86_64`, and `asm-generic` architectures.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86", target_arch = "x86_64")
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
 ))]
 const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
 
-/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+/// Apple (`iOS`/`macOS`) `O_NOFOLLOW | O_NONBLOCK` flags.
+#[cfg(target_vendor = "apple")]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+
 #[cfg(all(
     unix,
+    not(target_vendor = "apple"),
     not(all(
         any(target_os = "linux", target_os = "android"),
         any(
             target_arch = "arm",
             target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
             target_arch = "x86",
-            target_arch = "x86_64"
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
         )
     ))
 ))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+compile_error!(
+    "Unsupported Unix architecture: define verified UNIX_OPEN_NOFOLLOW_NONBLOCK flags instead of falling back to 0."
+);
 
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symlinks and junctions.
 #[cfg(windows)]
@@ -442,9 +478,7 @@ pub(crate) fn open_verified_regular_file_checked(
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
-        options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
-    }
+    options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
     #[cfg(windows)]
     options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
 
@@ -760,11 +794,11 @@ fn is_retryable_windows_io_error(error: &IoError) -> bool {
 
 /// Returns true when `error` indicates `open` rejected a symbolic link via `O_NOFOLLOW`.
 fn is_symlink_open_error(error: &IoError) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         error.raw_os_error() == Some(UNIX_ERRNO_ELOOP)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     {
         let _ = error;
         false
@@ -1056,5 +1090,24 @@ mod tests {
             symlink_swap,
             Err(PluginError::InvalidRelativePath)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_nofollow_nonblock_and_eloop_constants_are_nonzero() {
+        assert_ne!(
+            std::hint::black_box(UNIX_OPEN_NOFOLLOW_NONBLOCK),
+            0,
+            "UNIX_OPEN_NOFOLLOW_NONBLOCK must be non-zero on supported Unix targets"
+        );
+        assert_ne!(
+            std::hint::black_box(UNIX_ERRNO_ELOOP),
+            0,
+            "UNIX_ERRNO_ELOOP must be non-zero on supported Unix targets"
+        );
+        assert!(
+            is_symlink_open_error(&IoError::from_raw_os_error(UNIX_ERRNO_ELOOP)),
+            "ELOOP raw OS error must be recognized as an O_NOFOLLOW symlink rejection"
+        );
     }
 }

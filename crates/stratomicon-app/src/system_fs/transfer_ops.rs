@@ -17,8 +17,8 @@ use super::shared::{
     build_unique_collision_path, check_not_cancelled, generate_temp_entropy_token,
     is_filesystem_root, map_io_error, open_verified_directory, open_verified_regular_file,
     path_exists_no_follow, paths_refer_to_same_entry, prescan_tree_entry,
-    validate_existing_target_dir, validate_system_path, ConflictPolicy, MapSystemFsIo,
-    VerifiedDirectory, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS, STREAM_BUFFER_BYTES,
+    publish_file_no_overwrite, validate_existing_target_dir, validate_system_path, ConflictPolicy,
+    MapSystemFsIo, VerifiedDirectory, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS, STREAM_BUFFER_BYTES,
 };
 use super::write_ops::remove_entry_no_follow;
 
@@ -220,15 +220,11 @@ fn copy_direct_staged(
         Err(IpcError::SystemFsJobCancelled) => return Err(IpcError::SystemFsJobCancelled),
         Err(error) => return Ok(error_outcome(raw_source, &error)),
     };
-    if path_exists_no_follow(destination) {
-        remove_path_best_effort(&staged_path);
-        return Ok(error_outcome(raw_source, &IpcError::SystemFsConflict));
-    }
-    match fs::rename(&staged_path, destination) {
+    match publish_file_no_overwrite(&staged_path, destination) {
         Ok(()) => Ok(ok_outcome(raw_source, destination)),
-        Err(io_error) => {
+        Err(error) => {
             remove_path_best_effort(&staged_path);
-            Ok(error_outcome(raw_source, &map_io_error(&io_error)))
+            Ok(error_outcome(raw_source, &error))
         }
     }
 }
@@ -1461,6 +1457,56 @@ mod tests {
         assert_eq!(last.bytes_total, Some(expected_bytes));
         assert!(!source_dir.exists());
         assert!(moved_destination.join("big.bin").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_direct_staged_rejects_existing_destination_without_clobbering_or_leaking_temp() {
+        let root = unique_transfer_temp_dir("direct-no-clobber");
+        let source_directory = root.join("src");
+        let destination_directory = root.join("dst");
+        fs::create_dir_all(&source_directory).expect("create src");
+        fs::create_dir_all(&destination_directory).expect("create dst");
+
+        let source_file = source_directory.join("report.txt");
+        let destination_file = destination_directory.join("report.txt");
+        fs::write(&source_file, "incoming-copy").expect("write source");
+        fs::write(&destination_file, "existing-sentinel").expect("write destination");
+
+        let cancel = AtomicBool::new(false);
+        let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES];
+        let mut progress = JobProgress::disabled();
+        let mut context = TransferContext {
+            cancel_flag: &cancel,
+            progress: &mut progress,
+            scratch_buffer: &mut scratch_buffer,
+        };
+        let outcome = copy_direct_staged(
+            source_file.to_str().expect("utf8 source"),
+            &source_file,
+            &destination_file,
+            &destination_directory,
+            &mut context,
+        )
+        .expect("copy_direct_staged returns batch outcome");
+        assert_eq!(outcome.status, "error");
+        assert_eq!(outcome.error_code.as_deref(), Some("system_fs_conflict"));
+        assert_eq!(
+            fs::read_to_string(&destination_file).expect("read destination"),
+            "existing-sentinel"
+        );
+        let remaining_entries: Vec<String> = fs::read_dir(&destination_directory)
+            .expect("read dst")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(remaining_entries, vec!["report.txt"]);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -35,6 +35,7 @@ const TABLE_ROW_CLIPBOARD_TYPE = "plugin:app-table/row";
  * @typedef {import("./table_model.js").TableModel} TableModel
  * @typedef {{ col: number, row: number, section: "body" | "caption" | "header" }} GripCellLocation
  * @typedef {{ danger?: boolean, disabled?: boolean, label: string, onSelect: () => void }} GripMenuItemSpec
+ * @typedef {{ colIndex: number, kind: "align-column" } | { kind: "delete-row", rowIndex: number } | { kind: "insert-row", rowIndex: number }} TableCommitPatchHint
  */
 
 /**
@@ -50,7 +51,7 @@ const TABLE_ROW_CLIPBOARD_TYPE = "plugin:app-table/row";
  *   isDisposed: () => boolean,
  *   nom: Readonly<NomHandlerViewContext>,
  *   onCloseMenu: (shouldRestoreFocus?: boolean) => void,
- *   onCommitModel: (nextModel: TableModel, nextCell?: GripCellLocation | null) => void,
+ *   onCommitModel: (nextModel: TableModel, nextCell?: GripCellLocation | null, patchHint?: TableCommitPatchHint | null) => void,
  * }} options Column grip menu bindings.
  * @returns {{ firstFocusableItem: HTMLButtonElement | null, menu: HTMLDivElement }}
  */
@@ -137,15 +138,27 @@ export function buildColumnGripMenu(documentObject, options) {
     const items = [
         {
             label: "Align left",
-            onSelect: () => onCommitModel(setColumnAlignment(getModel(), colIndex, "left")),
+            onSelect: () =>
+                onCommitModel(setColumnAlignment(getModel(), colIndex, "left"), null, {
+                    colIndex,
+                    kind: "align-column",
+                }),
         },
         {
             label: "Align center",
-            onSelect: () => onCommitModel(setColumnAlignment(getModel(), colIndex, "center")),
+            onSelect: () =>
+                onCommitModel(setColumnAlignment(getModel(), colIndex, "center"), null, {
+                    colIndex,
+                    kind: "align-column",
+                }),
         },
         {
             label: "Align right",
-            onSelect: () => onCommitModel(setColumnAlignment(getModel(), colIndex, "right")),
+            onSelect: () =>
+                onCommitModel(setColumnAlignment(getModel(), colIndex, "right"), null, {
+                    colIndex,
+                    kind: "align-column",
+                }),
         },
         {
             disabled: model.rows.length <= 1,
@@ -246,7 +259,7 @@ export function buildColumnGripMenu(documentObject, options) {
  *   getModel: () => TableModel,
  *   isDisposed: () => boolean,
  *   onCloseMenu: (shouldRestoreFocus?: boolean) => void,
- *   onCommitModel: (nextModel: TableModel, nextCell?: GripCellLocation | null) => void,
+ *   onCommitModel: (nextModel: TableModel, nextCell?: GripCellLocation | null, patchHint?: TableCommitPatchHint | null) => void,
  *   rowIndex: number,
  * }} options Row grip menu bindings.
  * @returns {{ firstFocusableItem: HTMLButtonElement | null, menu: HTMLDivElement }}
@@ -298,11 +311,15 @@ export function buildRowGripMenu(documentObject, options) {
             !isDisposed() &&
             (latestModel.hasHeader || latestModel.rows.length > 1)
         ) {
-            onCommitModel(deleteRow(latestModel, rowIndex), {
-                col: activeCell.col,
-                row: Math.max(0, Math.min(rowIndex, latestModel.rows.length - 2)),
-                section: "body",
-            });
+            onCommitModel(
+                deleteRow(latestModel, rowIndex),
+                {
+                    col: activeCell.col,
+                    row: Math.max(0, Math.min(rowIndex, latestModel.rows.length - 2)),
+                    section: "body",
+                },
+                { kind: "delete-row", rowIndex }
+            );
         }
     };
 
@@ -318,11 +335,15 @@ export function buildRowGripMenu(documentObject, options) {
         if (!rowData || typeof rowData !== "object") {
             return;
         }
-        onCommitModel(insertRowWithData(getModel(), rowIndex + 1, rowData), {
-            col: activeCell.col,
-            row: rowIndex + 1,
-            section: "body",
-        });
+        onCommitModel(
+            insertRowWithData(getModel(), rowIndex + 1, rowData),
+            {
+                col: activeCell.col,
+                row: rowIndex + 1,
+                section: "body",
+            },
+            { kind: "insert-row", rowIndex: rowIndex + 1 }
+        );
         if (payload.effect === "cut" && typeof clipboard.consumeCut === "function") {
             clipboard.consumeCut(payload.id);
         }
@@ -334,21 +355,29 @@ export function buildRowGripMenu(documentObject, options) {
             disabled: rowCount >= MAX_TABLE_ROWS,
             label: "Insert row above",
             onSelect: () =>
-                onCommitModel(insertRow(getModel(), rowIndex), {
-                    col: activeCell.col,
-                    row: rowIndex,
-                    section: "body",
-                }),
+                onCommitModel(
+                    insertRow(getModel(), rowIndex),
+                    {
+                        col: activeCell.col,
+                        row: rowIndex,
+                        section: "body",
+                    },
+                    { kind: "insert-row", rowIndex }
+                ),
         },
         {
             disabled: rowCount >= MAX_TABLE_ROWS,
             label: "Insert row below",
             onSelect: () =>
-                onCommitModel(insertRow(getModel(), rowIndex + 1), {
-                    col: activeCell.col,
-                    row: rowIndex + 1,
-                    section: "body",
-                }),
+                onCommitModel(
+                    insertRow(getModel(), rowIndex + 1),
+                    {
+                        col: activeCell.col,
+                        row: rowIndex + 1,
+                        section: "body",
+                    },
+                    { kind: "insert-row", rowIndex: rowIndex + 1 }
+                ),
         },
         {
             disabled: rowIndex === 0,
@@ -399,11 +428,15 @@ export function buildRowGripMenu(documentObject, options) {
             disabled: !model.hasHeader && rowCount <= 1,
             label: "Delete row",
             onSelect: () =>
-                onCommitModel(deleteRow(getModel(), rowIndex), {
-                    col: activeCell.col,
-                    row: Math.max(0, Math.min(rowIndex, rowCount - 2)),
-                    section: "body",
-                }),
+                onCommitModel(
+                    deleteRow(getModel(), rowIndex),
+                    {
+                        col: activeCell.col,
+                        row: Math.max(0, Math.min(rowIndex, rowCount - 2)),
+                        section: "body",
+                    },
+                    { kind: "delete-row", rowIndex }
+                ),
         },
     ];
 

@@ -400,7 +400,26 @@ export function createImageViewportController(options) {
         applyImagePresentation();
     };
 
+    const getCurrentSourceKey = () =>
+        currentFile.sourceKind === "system"
+            ? `system:${currentFile.grantToken ?? currentFile.displayPath}`
+            : `vault:${currentFile.relativePath}`;
+
+    const readVaultEpoch = () =>
+        typeof shell?.getVaultEpoch === "function" ? (shell.getVaultEpoch() ?? null) : null;
+
     const copyCurrentImage = async () => {
+        if (disposed || options.signal?.aborted) {
+            return false;
+        }
+        const capturedSourceKey = getCurrentSourceKey();
+        const capturedVaultEpoch = readVaultEpoch();
+        const isStaleCopy = () =>
+            disposed ||
+            Boolean(options.signal?.aborted) ||
+            getCurrentSourceKey() !== capturedSourceKey ||
+            (typeof shell?.getVaultEpoch === "function" && readVaultEpoch() !== capturedVaultEpoch);
+
         const width = Math.round(Number(dom.image.naturalWidth ?? state.naturalWidth));
         const height = Math.round(Number(dom.image.naturalHeight ?? state.naturalHeight));
         const ClipboardItemCtor = /** @type {any} */ (
@@ -413,26 +432,45 @@ export function createImageViewportController(options) {
             typeof globalObject?.navigator?.clipboard?.write === "function"
         ) {
             try {
+                /** @type {Blob | null} */
+                let blob = null;
                 const canvas = documentObject.createElement("canvas");
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-                if (ctx && typeof ctx.drawImage === "function" && typeof canvas.toBlob === "function") {
-                    ctx.drawImage(dom.image, 0, 0, width, height);
-                    const blob = await new Promise((resolve) => {
-                        canvas.toBlob((result) => resolve(result), "image/png");
-                    });
-                    if (blob) {
-                        await globalObject.navigator.clipboard.write([
-                            new ClipboardItemCtor({ "image/png": blob }),
-                        ]);
-                        if (!disposed) {
-                            shell?.notify?.("Copied image to clipboard.", "info");
-                        }
-                        return true;
+                try {
+                    canvas.width = width;
+                    canvas.height = height;
+                    const canvasContext =
+                        typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+                    if (
+                        canvasContext &&
+                        typeof canvasContext.drawImage === "function" &&
+                        typeof canvas.toBlob === "function"
+                    ) {
+                        canvasContext.drawImage(dom.image, 0, 0, width, height);
+                        blob = await new Promise((resolve) => {
+                            canvas.toBlob((result) => resolve(result), "image/png");
+                        });
                     }
+                } finally {
+                    canvas.width = 0;
+                    canvas.height = 0;
+                }
+                if (isStaleCopy()) {
+                    return false;
+                }
+                if (blob) {
+                    await globalObject.navigator.clipboard.write([
+                        new ClipboardItemCtor({ "image/png": blob }),
+                    ]);
+                    if (isStaleCopy()) {
+                        return false;
+                    }
+                    shell?.notify?.("Copied image to clipboard.", "info");
+                    return true;
                 }
             } catch (error) {
+                if (isStaleCopy()) {
+                    return false;
+                }
                 void log?.warn?.("media.image_copy_fallback", {
                     extension: extractLowercaseExtension(
                         currentFile.fileName || currentFile.displayPath
@@ -441,11 +479,15 @@ export function createImageViewportController(options) {
                 });
             }
         }
+        if (isStaleCopy()) {
+            return false;
+        }
         if (
             currentFile.sourceKind === "vault" &&
             currentFile.relativePath.length > 0 &&
             typeof shell?.clipboard?.write === "function"
         ) {
+            const copiedFileName = currentFile.fileName;
             await shell.clipboard.write({
                 dataByType: {
                     "stratomicon/vault-files": {
@@ -462,9 +504,10 @@ export function createImageViewportController(options) {
                 effect: "copy",
                 types: ["stratomicon/vault-files", "text/plain"],
             });
-            if (!disposed) {
-                shell?.notify?.(`Copied ${currentFile.fileName} to clipboard.`, "info");
+            if (isStaleCopy()) {
+                return false;
             }
+            shell?.notify?.(`Copied ${copiedFileName} to clipboard.`, "info");
             return true;
         }
         return false;
@@ -797,10 +840,7 @@ export function createImageViewportController(options) {
         },
         elements: dom,
         getCurrentRelativePath: () => currentFile.relativePath,
-        getCurrentSourceKey: () =>
-            currentFile.sourceKind === "system"
-                ? `system:${currentFile.grantToken ?? currentFile.displayPath}`
-                : `vault:${currentFile.relativePath}`,
+        getCurrentSourceKey,
         getState: () => ({ ...state }),
         handleSystemSiblingBoundary(offset) {
             if (disposed || currentFile.sourceKind !== "system") {

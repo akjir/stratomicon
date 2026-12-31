@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Disposable `SQLite` v8 image metadata and hierarchical tag indexing, incremental stat-based
+//! Disposable `SQLite` v9 image metadata and hierarchical tag indexing, incremental stat-based
 //! fast-path synchronization, and WAL-safe listing/prefix queries.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Statement, Transaction};
 use stratomicon_library::{
     normalize_tag, normalize_tag_key, rewrite_relative_path_prefix, tag_ancestor_paths,
     PathExclusionSet,
@@ -30,12 +30,26 @@ use super::schema::{
     INDEX_BATCH_SIZE,
 };
 
+/// Maximum matched image paths bound per chunked `IN (?, ...)` `vault_file_tags` lookup.
+const TAG_SQL_CHUNK_SIZE: usize = 200;
+
 /// Stored `SQLite` stat fingerprint for one indexed image row used by incremental sync.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct IndexedImageStatRow {
     file_stat: FileStatSignature,
     sidecar_path: Option<String>,
     sidecar_stat: Option<FileStatSignature>,
+}
+
+/// Complete `vault_file_metadata` row fetched in one batched range scan during folder relocation.
+struct MovedMetaRow {
+    file_mtime_ns: i64,
+    file_size_bytes: i64,
+    relative_path: String,
+    sidecar_mtime_ns: Option<i64>,
+    sidecar_path: Option<String>,
+    sidecar_size_bytes: Option<i64>,
+    tag_source: String,
 }
 
 /// Discovers all non-hidden, non-excluded taggable media files and their companion `.xmp` sidecars
@@ -122,12 +136,14 @@ pub(super) fn upsert_vault_file_tags_on_connection(
     prepared: &PreparedVaultFileTags,
 ) -> Result<(), CoreError> {
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
-    transaction
-        .execute(
-            "DELETE FROM vault_file_metadata WHERE relative_path = ?1",
-            params![prepared.relative_path],
-        )
-        .map_err(wrap_sqlite_error)?;
+    {
+        let mut delete_stmt = transaction
+            .prepare("DELETE FROM vault_file_metadata WHERE relative_path = ?1")
+            .map_err(wrap_sqlite_error)?;
+        delete_stmt
+            .execute(params![prepared.relative_path])
+            .map_err(wrap_sqlite_error)?;
+    }
     {
         let mut meta_stmt = prepare_meta_insert(&transaction)?;
         let mut tag_stmt = prepare_tag_insert(&transaction)?;
@@ -142,11 +158,11 @@ pub(super) fn delete_vault_file_tags_on_connection(
     connection: &mut Connection,
     relative_path: &str,
 ) -> Result<(), CoreError> {
-    connection
-        .execute(
-            "DELETE FROM vault_file_metadata WHERE relative_path = ?1",
-            params![relative_path],
-        )
+    let mut statement = connection
+        .prepare("DELETE FROM vault_file_metadata WHERE relative_path = ?1")
+        .map_err(wrap_sqlite_error)?;
+    statement
+        .execute(params![relative_path])
         .map_err(wrap_sqlite_error)?;
     Ok(())
 }
@@ -156,111 +172,128 @@ pub(super) fn delete_vault_file_tags_under_folder_on_connection(
     connection: &mut Connection,
     folder_prefix: &str,
 ) -> Result<(), CoreError> {
-    let prefix = format!("{folder_prefix}/");
-    let upper = format!("{folder_prefix}0");
-    connection
-        .execute(
-            "DELETE FROM vault_file_metadata WHERE relative_path >= ?1 AND relative_path < ?2",
-            params![prefix, upper],
-        )
+    let (prefix, upper) = folder_prefix_bounds(folder_prefix);
+    let mut statement = connection
+        .prepare("DELETE FROM vault_file_metadata WHERE relative_path >= ?1 AND relative_path < ?2")
+        .map_err(wrap_sqlite_error)?;
+    statement
+        .execute(params![prefix, upper])
         .map_err(wrap_sqlite_error)?;
     Ok(())
 }
 
 /// Rewrites `relative_path`, `relative_path_lower`, and `sidecar_path` for all indexed images under
-/// `old_folder` when renaming or moving a vault folder.
+/// `old_folder` when renaming or moving a vault folder using two batched range scans and one
+/// range delete instead of `2N` per-file queries.
 pub(super) fn rename_vault_file_tags_folder_on_connection(
     connection: &mut Connection,
     old_folder: &str,
     new_folder: &str,
 ) -> Result<(), CoreError> {
-    let prefix = format!("{old_folder}/");
-    let upper = format!("{old_folder}0");
+    let (prefix, upper) = folder_prefix_bounds(old_folder);
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
-    let rows: Vec<(String, Option<String>)> = {
+    let meta_rows: Vec<MovedMetaRow> = {
         let mut stmt = transaction
             .prepare(
-                "SELECT relative_path, sidecar_path
+                "SELECT relative_path, file_mtime_ns, file_size_bytes, sidecar_path,
+                        sidecar_mtime_ns, sidecar_size_bytes, tag_source
                  FROM vault_file_metadata
-                 WHERE relative_path >= ?1 AND relative_path < ?2",
+                 WHERE relative_path >= ?1 AND relative_path < ?2
+                 ORDER BY relative_path ASC",
             )
             .map_err(wrap_sqlite_error)?;
         let iter = stmt
-            .query_map(params![prefix, upper], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map(params![&prefix, &upper], |row| {
+                Ok(MovedMetaRow {
+                    file_mtime_ns: row.get(1)?,
+                    file_size_bytes: row.get(2)?,
+                    relative_path: row.get(0)?,
+                    sidecar_mtime_ns: row.get(4)?,
+                    sidecar_path: row.get(3)?,
+                    sidecar_size_bytes: row.get(5)?,
+                    tag_source: row.get(6)?,
+                })
+            })
             .map_err(wrap_sqlite_error)?;
         iter.collect::<Result<Vec<_>, _>>()
             .map_err(wrap_sqlite_error)?
     };
 
-    if !rows.is_empty() {
-        // Temporarily drop foreign key cascading on PK update by reading tag pairs per moved image.
-        let mut select_tags = transaction
-            .prepare("SELECT tag_key, tag_display FROM vault_file_tags WHERE relative_path = ?1")
-            .map_err(wrap_sqlite_error)?;
-        let mut select_meta = transaction
-            .prepare(
-                "SELECT file_mtime_ns, file_size_bytes, sidecar_mtime_ns, sidecar_size_bytes, tag_source
-                 FROM vault_file_metadata
-                 WHERE relative_path = ?1",
-            )
-            .map_err(wrap_sqlite_error)?;
+    if !meta_rows.is_empty() {
+        let mut tags_by_path: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(meta_rows.len());
+        {
+            let mut tag_stmt = transaction
+                .prepare(
+                    "SELECT relative_path, tag_display
+                     FROM vault_file_tags
+                     WHERE relative_path >= ?1 AND relative_path < ?2
+                     ORDER BY relative_path ASC, tag_key ASC",
+                )
+                .map_err(wrap_sqlite_error)?;
+            let rows = tag_stmt
+                .query_map(params![&prefix, &upper], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(wrap_sqlite_error)?;
+            for row in rows {
+                let (path, display) = row.map_err(wrap_sqlite_error)?;
+                tags_by_path.entry(path).or_default().push(display);
+            }
+        }
 
-        let mut rewritten: Vec<PreparedVaultFileTags> = Vec::with_capacity(rows.len());
-        for (old_rel, old_sidecar) in &rows {
-            let Some(new_rel) = rewrite_relative_path_prefix(old_rel, old_folder, new_folder)
+        let mut rewritten: Vec<PreparedVaultFileTags> = Vec::with_capacity(meta_rows.len());
+        for row in meta_rows {
+            let Some(new_rel) =
+                rewrite_relative_path_prefix(&row.relative_path, old_folder, new_folder)
             else {
                 continue;
             };
-            let new_sidecar = old_sidecar
+            let new_sidecar = row
+                .sidecar_path
                 .as_deref()
-                .and_then(|s| rewrite_relative_path_prefix(s, old_folder, new_folder));
-            let meta_row: (i64, i64, Option<i64>, Option<i64>, String) = select_meta
-                .query_row(params![old_rel], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .map_err(wrap_sqlite_error)?;
-            let tags: Vec<String> = select_tags
-                .query_map(params![old_rel], |r| r.get::<_, String>(1))
-                .map_err(wrap_sqlite_error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(wrap_sqlite_error)?;
-            let sidecar_stat = match (meta_row.2, meta_row.3) {
+                .and_then(|sidecar| rewrite_relative_path_prefix(sidecar, old_folder, new_folder));
+            let sidecar_stat = match (row.sidecar_mtime_ns, row.sidecar_size_bytes) {
                 (Some(mtime_ns), Some(size_bytes)) => Some(FileStatSignature {
                     mtime_ns,
                     size_bytes,
                 }),
                 _ => None,
             };
+            let tags = tags_by_path.remove(&row.relative_path).unwrap_or_default();
             rewritten.push(PreparedVaultFileTags {
                 file_stat: FileStatSignature {
-                    mtime_ns: meta_row.0,
-                    size_bytes: meta_row.1,
+                    mtime_ns: row.file_mtime_ns,
+                    size_bytes: row.file_size_bytes,
                 },
                 relative_path_lower: new_rel.to_lowercase(),
                 relative_path: new_rel,
                 sidecar_path: new_sidecar,
                 sidecar_stat,
-                source: FileTagSource::from_str_name(&meta_row.4).unwrap_or(FileTagSource::None),
+                source: FileTagSource::from_str_name(&row.tag_source)
+                    .unwrap_or(FileTagSource::None),
                 tags,
             });
         }
-        drop(select_tags);
-        drop(select_meta);
 
-        let mut delete_stmt = transaction
-            .prepare("DELETE FROM vault_file_metadata WHERE relative_path = ?1")
-            .map_err(wrap_sqlite_error)?;
-        for (old_rel, _) in &rows {
+        {
+            let mut delete_stmt = transaction
+                .prepare(
+                    "DELETE FROM vault_file_metadata
+                     WHERE relative_path >= ?1 AND relative_path < ?2",
+                )
+                .map_err(wrap_sqlite_error)?;
             delete_stmt
-                .execute(params![old_rel])
+                .execute(params![&prefix, &upper])
                 .map_err(wrap_sqlite_error)?;
         }
-        drop(delete_stmt);
 
-        let mut meta_stmt = prepare_meta_insert(&transaction)?;
-        let mut tag_stmt = prepare_tag_insert(&transaction)?;
-        for prepared in &rewritten {
-            insert_single_prepared(&mut meta_stmt, &mut tag_stmt, prepared)?;
+        {
+            let mut meta_stmt = prepare_meta_insert(&transaction)?;
+            let mut tag_stmt = prepare_tag_insert(&transaction)?;
+            for prepared in &rewritten {
+                insert_single_prepared(&mut meta_stmt, &mut tag_stmt, prepared)?;
+            }
         }
     }
 
@@ -273,14 +306,17 @@ pub(super) fn query_vault_file_tags_by_path(
     connection: &Connection,
     relative_path: &str,
 ) -> Result<Option<VaultFileTagDetail>, CoreError> {
-    let meta: Option<(Option<String>, String)> = connection
-        .query_row(
-            "SELECT sidecar_path, tag_source FROM vault_file_metadata WHERE relative_path = ?1",
-            params![relative_path],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(wrap_sqlite_error)?;
+    let meta: Option<(Option<String>, String)> = {
+        let mut meta_stmt = connection
+            .prepare(
+                "SELECT sidecar_path, tag_source FROM vault_file_metadata WHERE relative_path = ?1",
+            )
+            .map_err(wrap_sqlite_error)?;
+        meta_stmt
+            .query_row(params![relative_path], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(wrap_sqlite_error)?
+    };
 
     let Some((sidecar_path, source_str)) = meta else {
         return Ok(None);
@@ -356,11 +392,37 @@ pub(super) fn query_vault_file_tags_listing(
     }
 
     let mut tags_by_path: HashMap<String, Vec<String>> = HashMap::with_capacity(meta_rows.len());
-    {
-        let (tag_sql, tag_params) = build_vault_file_tags_rows_query(normalized_folder.as_deref());
-        let mut tag_stmt = connection.prepare(&tag_sql).map_err(wrap_sqlite_error)?;
+    if normalized_tag_prefix_key.is_some() || !filter.include_untagged {
+        load_tags_for_matched_paths(connection, &meta_rows, &mut tags_by_path)?;
+    } else if let Some(folder) = normalized_folder.as_deref() {
+        let (lower, upper) = folder_prefix_bounds(folder);
+        let mut tag_stmt = connection
+            .prepare(
+                "SELECT relative_path, tag_display
+                 FROM vault_file_tags
+                 WHERE relative_path >= ?1 AND relative_path < ?2
+                 ORDER BY relative_path ASC, tag_key ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
         let rows = tag_stmt
-            .query_map(params_from_iter(tag_params), |row| {
+            .query_map(params![lower, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(wrap_sqlite_error)?;
+        for row in rows {
+            let (path, display) = row.map_err(wrap_sqlite_error)?;
+            tags_by_path.entry(path).or_default().push(display);
+        }
+    } else {
+        let mut tag_stmt = connection
+            .prepare(
+                "SELECT relative_path, tag_display
+                 FROM vault_file_tags
+                 ORDER BY relative_path ASC, tag_key ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = tag_stmt
+            .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(wrap_sqlite_error)?;
@@ -463,27 +525,41 @@ fn build_vault_file_tags_meta_query(
     (sql, params_out)
 }
 
-/// Builds the folder-scoped `vault_file_tags` fetch query matching `folder_prefix` when provided.
-fn build_vault_file_tags_rows_query(folder_prefix: Option<&str>) -> (String, Vec<SqlValue>) {
-    if let Some(folder) = folder_prefix {
-        let (lower, upper) = folder_prefix_bounds(folder);
-        (
+/// Loads `vault_file_tags` strictly for `matched_meta` paths in bounded `IN (?, ...)` chunks
+/// using the `(relative_path, tag_key)` primary key so filtered listings never scan unmatched rows.
+fn load_tags_for_matched_paths(
+    connection: &Connection,
+    matched_meta: &[(String, Option<String>, FileTagSource)],
+    tags_by_path: &mut HashMap<String, Vec<String>>,
+) -> Result<(), CoreError> {
+    for chunk in matched_meta.chunks(TAG_SQL_CHUNK_SIZE) {
+        let mut sql = String::with_capacity(130 + chunk.len().saturating_mul(2));
+        sql.push_str(
             "SELECT relative_path, tag_display
              FROM vault_file_tags
-             WHERE relative_path >= ?1 AND relative_path < ?2
-             ORDER BY relative_path ASC, tag_key ASC"
-                .to_owned(),
-            vec![SqlValue::Text(lower), SqlValue::Text(upper)],
-        )
-    } else {
-        (
-            "SELECT relative_path, tag_display
-             FROM vault_file_tags
-             ORDER BY relative_path ASC, tag_key ASC"
-                .to_owned(),
-            Vec::new(),
-        )
+             WHERE relative_path IN (",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push_str(") ORDER BY relative_path ASC, tag_key ASC");
+
+        let mut stmt = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+        let rows = stmt
+            .query_map(
+                params_from_iter(chunk.iter().map(|(path, _, _)| path.as_str())),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(wrap_sqlite_error)?;
+        for row in rows {
+            let (path, display) = row.map_err(wrap_sqlite_error)?;
+            tags_by_path.entry(path).or_default().push(display);
+        }
     }
+    Ok(())
 }
 
 /// Returns `true` when `stat` has strictly positive mtime and size (disallowing zero sentinels).
@@ -587,7 +663,7 @@ fn load_indexed_image_stats(
 }
 
 /// Extracts and inserts owned discovered image chunks in bounded `rayon` parallel batches.
-fn insert_extracted_chunks_in_tx(
+pub(super) fn insert_extracted_chunks_in_tx(
     transaction: &Transaction<'_>,
     entries: &[DiscoveredImageEntry],
 ) -> Result<(), CoreError> {
@@ -632,10 +708,8 @@ fn insert_extracted_ref_chunks_in_tx(
 }
 
 /// Prepares the `vault_file_metadata` `INSERT` statement.
-fn prepare_meta_insert<'conn>(
-    transaction: &'conn Transaction<'conn>,
-) -> Result<rusqlite::Statement<'conn>, CoreError> {
-    transaction
+fn prepare_meta_insert(connection: &Connection) -> Result<Statement<'_>, CoreError> {
+    connection
         .prepare(
             "INSERT INTO vault_file_metadata
                 (relative_path, relative_path_lower, file_mtime_ns, file_size_bytes,
@@ -646,10 +720,8 @@ fn prepare_meta_insert<'conn>(
 }
 
 /// Prepares the `vault_file_tags` `INSERT` statement.
-fn prepare_tag_insert<'conn>(
-    transaction: &'conn Transaction<'conn>,
-) -> Result<rusqlite::Statement<'conn>, CoreError> {
-    transaction
+fn prepare_tag_insert(connection: &Connection) -> Result<Statement<'_>, CoreError> {
+    connection
         .prepare(
             "INSERT INTO vault_file_tags (relative_path, tag_key, tag_display)
              VALUES (?1, ?2, ?3)",
@@ -659,8 +731,8 @@ fn prepare_tag_insert<'conn>(
 
 /// Inserts one [`PreparedVaultFileTags`] record and all its normalized tags.
 fn insert_single_prepared(
-    meta_stmt: &mut rusqlite::Statement<'_>,
-    tag_stmt: &mut rusqlite::Statement<'_>,
+    meta_stmt: &mut Statement<'_>,
+    tag_stmt: &mut Statement<'_>,
     prepared: &PreparedVaultFileTags,
 ) -> Result<(), CoreError> {
     meta_stmt

@@ -26,8 +26,12 @@ const ACTIVE_THUMBNAIL_BINDINGS = new Set();
 /** @type {Set<{ dispose: () => void, trimMemory: () => void }>} */
 const ACTIVE_THUMBNAIL_POOLS = new Set();
 
+export const MAX_ANIMATED_PASSTHROUGH_FRAMES = 300;
+export const MAX_ANIMATED_PASSTHROUGH_PIXELS = 4_194_304;
 const MAX_CACHE_BUST_TOKEN_CHARS = 128;
 const MAX_RPC_ANIMATED_PASSTHROUGH_BYTES = 8 * 1024 * 1024;
+const MAX_RPC_ANIMATED_PASSTHROUGH_BASE64_CHARS =
+    Math.ceil(MAX_RPC_ANIMATED_PASSTHROUGH_BYTES / 3) * 4;
 const SAFE_ANIMATED_PASSTHROUGH_MIMES = new Set([
     "image/apng",
     "image/gif",
@@ -445,6 +449,194 @@ function appendCacheBustQuery(url, token) {
 }
 
 /**
+ * Counts frames in a decoded GIF, APNG, or animated WebP buffer up to `maxFrames + 1` in a single
+ * bounded `O(N)` pass so oversized animated decode bombs fall back to static thumbnails cleanly.
+ * @param {Uint8Array} bytes Decoded raster bytes.
+ * @param {string} mime Normalized MIME type.
+ * @param {number} maxFrames Explicit ceiling on permitted animated frames.
+ * @returns {number | null}
+ */
+function countAnimatedRasterFrames(bytes, mime, maxFrames) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 12) {
+        return null;
+    }
+    if (mime === "image/gif") {
+        // GIF87a / GIF89a header + Logical Screen Descriptor (13 bytes).
+        if (bytes.length < 13 || bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46) {
+            return null;
+        }
+        let cursor = 13;
+        const packed = bytes[10];
+        if ((packed & 0x80) !== 0) {
+            cursor += 3 * (1 << ((packed & 0x07) + 1));
+        }
+        let frameCount = 0;
+        while (cursor < bytes.length) {
+            const introducer = bytes[cursor];
+            cursor += 1;
+            if (introducer === 0x3b) {
+                break;
+            }
+            if (introducer === 0x2c) {
+                frameCount += 1;
+                if (frameCount > maxFrames) {
+                    return frameCount;
+                }
+                if (cursor + 9 > bytes.length) {
+                    break;
+                }
+                const localPacked = bytes[cursor + 8];
+                cursor += 9;
+                if ((localPacked & 0x80) !== 0) {
+                    cursor += 3 * (1 << ((localPacked & 0x07) + 1));
+                }
+                if (cursor >= bytes.length) {
+                    break;
+                }
+                // LZW minimum code size byte followed by length-prefixed sub-blocks.
+                cursor += 1;
+                while (cursor < bytes.length) {
+                    const blockLen = bytes[cursor];
+                    cursor += 1;
+                    if (blockLen === 0) {
+                        break;
+                    }
+                    cursor += blockLen;
+                }
+                continue;
+            }
+            if (introducer === 0x21) {
+                if (cursor >= bytes.length) {
+                    break;
+                }
+                cursor += 1;
+                while (cursor < bytes.length) {
+                    const blockLen = bytes[cursor];
+                    cursor += 1;
+                    if (blockLen === 0) {
+                        break;
+                    }
+                    cursor += blockLen;
+                }
+                continue;
+            }
+            break;
+        }
+        return frameCount;
+    }
+    if (mime === "image/apng" || mime === "image/png") {
+        // PNG signature (8 bytes) followed by length(4) + type(4) + data + crc(4) chunks.
+        if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) {
+            return null;
+        }
+        let cursor = 8;
+        while (cursor + 12 <= bytes.length) {
+            const chunkLen =
+                ((bytes[cursor] << 24) |
+                    (bytes[cursor + 1] << 16) |
+                    (bytes[cursor + 2] << 8) |
+                    bytes[cursor + 3]) >>>
+                0;
+            // acTL chunk (`0x61 0x63 0x54 0x4C`) carries big-endian uint32 num_frames at offset 0.
+            if (
+                bytes[cursor + 4] === 0x61 &&
+                bytes[cursor + 5] === 0x63 &&
+                bytes[cursor + 6] === 0x54 &&
+                bytes[cursor + 7] === 0x4c &&
+                chunkLen >= 8 &&
+                cursor + 12 <= bytes.length
+            ) {
+                return (
+                    ((bytes[cursor + 8] << 24) |
+                        (bytes[cursor + 9] << 16) |
+                        (bytes[cursor + 10] << 8) |
+                        bytes[cursor + 11]) >>>
+                    0
+                );
+            }
+            const nextCursor = cursor + 12 + chunkLen;
+            if (nextCursor <= cursor) {
+                break;
+            }
+            cursor = nextCursor;
+        }
+        return null;
+    }
+    if (mime === "image/webp") {
+        // RIFF....WEBP followed by padded chunks; count ANMF frame chunks.
+        if (
+            bytes[0] !== 0x52 ||
+            bytes[1] !== 0x49 ||
+            bytes[2] !== 0x46 ||
+            bytes[3] !== 0x46 ||
+            bytes[8] !== 0x57 ||
+            bytes[9] !== 0x45 ||
+            bytes[10] !== 0x42 ||
+            bytes[11] !== 0x50
+        ) {
+            return null;
+        }
+        let cursor = 12;
+        let frameCount = 0;
+        while (cursor + 8 <= bytes.length) {
+            const chunkLen =
+                (bytes[cursor + 4] |
+                    (bytes[cursor + 5] << 8) |
+                    (bytes[cursor + 6] << 16) |
+                    (bytes[cursor + 7] << 24)) >>>
+                0;
+            if (
+                bytes[cursor] === 0x41 &&
+                bytes[cursor + 1] === 0x4e &&
+                bytes[cursor + 2] === 0x4d &&
+                bytes[cursor + 3] === 0x46
+            ) {
+                frameCount += 1;
+                if (frameCount > maxFrames) {
+                    return frameCount;
+                }
+            }
+            const paddedLen = chunkLen + (chunkLen & 1);
+            const nextCursor = cursor + 8 + paddedLen;
+            if (nextCursor <= cursor) {
+                break;
+            }
+            cursor = nextCursor;
+        }
+        return frameCount;
+    }
+    return null;
+}
+
+/**
+ * Returns true when optional frame-count and source pixel dimensions stay within animated
+ * passthrough ceilings.
+ * @param {{ frameCount?: unknown, sourceHeight?: unknown, sourceWidth?: unknown }} metadata Source bounds.
+ * @returns {boolean}
+ */
+function isWithinAnimatedPassthroughBounds(metadata) {
+    if (
+        typeof metadata.frameCount === "number" &&
+        Number.isFinite(metadata.frameCount) &&
+        metadata.frameCount > MAX_ANIMATED_PASSTHROUGH_FRAMES
+    ) {
+        return false;
+    }
+    if (
+        typeof metadata.sourceWidth === "number" &&
+        typeof metadata.sourceHeight === "number" &&
+        Number.isFinite(metadata.sourceWidth) &&
+        Number.isFinite(metadata.sourceHeight) &&
+        metadata.sourceWidth > 0 &&
+        metadata.sourceHeight > 0 &&
+        metadata.sourceWidth * metadata.sourceHeight > MAX_ANIMATED_PASSTHROUGH_PIXELS
+    ) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Converts a base64 payload into a `blob:` URL (or `data:` URL in minimal test DOMs lacking `URL.createObjectURL`).
  * @param {string} bytesBase64 Standard base64 payload.
  * @param {string} contentType Canonical MIME type.
@@ -565,7 +757,14 @@ async function maybeAttachVaultAnimatedBytes(rawTransport, pluginId, relativePat
             : typeof rawTransport?.readVaultFileBase64 === "function"
               ? () => rawTransport.readVaultFileBase64(relativePath)
               : null;
-    if (readBase64 === null) {
+    if (
+        readBase64 === null ||
+        !isWithinAnimatedPassthroughBounds({
+            frameCount: /** @type {{ frameCount?: unknown }} */ (resolution).frameCount,
+            sourceHeight: resolution.sourceHeight,
+            sourceWidth: resolution.sourceWidth,
+        })
+    ) {
         return resolution;
     }
     try {
@@ -575,11 +774,24 @@ async function maybeAttachVaultAnimatedBytes(rawTransport, pluginId, relativePat
         if (
             typeof binary?.bytesBase64 === "string" &&
             binary.bytesBase64.length > 0 &&
+            binary.bytesBase64.length <= MAX_RPC_ANIMATED_PASSTHROUGH_BASE64_CHARS &&
             SAFE_ANIMATED_PASSTHROUGH_MIMES.has(mime) &&
             Number.isFinite(sizeBytes) &&
             sizeBytes > 0 &&
             sizeBytes <= MAX_RPC_ANIMATED_PASSTHROUGH_BYTES
         ) {
+            const decodedBytes = decodeBase64ToUint8Array(binary.bytesBase64, globalThis);
+            if (decodedBytes.length > MAX_RPC_ANIMATED_PASSTHROUGH_BYTES) {
+                return resolution;
+            }
+            const detectedFrames = countAnimatedRasterFrames(
+                decodedBytes,
+                mime,
+                MAX_ANIMATED_PASSTHROUGH_FRAMES
+            );
+            if (detectedFrames !== null && detectedFrames > MAX_ANIMATED_PASSTHROUGH_FRAMES) {
+                return resolution;
+            }
             return {
                 ...resolution,
                 bytesBase64: binary.bytesBase64,
@@ -943,6 +1155,10 @@ async function resolveVaultThumbnailForHost(rawTransport, params) {
         }
 
         const animated = response.headers.get("x-stratomicon-thumbnail-animated") === "true";
+        const frameCount = parseOptionalHeaderInt(
+            response.headers,
+            "x-stratomicon-thumbnail-frame-count"
+        );
         const width = parseOptionalHeaderInt(response.headers, "x-stratomicon-thumbnail-width") ?? 0;
         const height = parseOptionalHeaderInt(response.headers, "x-stratomicon-thumbnail-height") ?? 0;
         const sourceWidth = parseOptionalHeaderInt(
@@ -963,6 +1179,7 @@ async function resolveVaultThumbnailForHost(rawTransport, params) {
             preserveAnimation &&
             animated &&
             animatedMime !== null &&
+            isWithinAnimatedPassthroughBounds({ frameCount, sourceHeight, sourceWidth }) &&
             typeof rawTransport?.resolveVaultFileUrl === "function"
         ) {
             const directVaultUrl = rawTransport.resolveVaultFileUrl(relativePath);
@@ -1020,6 +1237,11 @@ async function resolveVaultThumbnailForHost(rawTransport, params) {
         preserveAnimation &&
         rpcResult.animated &&
         animatedMime !== null &&
+        isWithinAnimatedPassthroughBounds({
+            frameCount: /** @type {{ frameCount?: unknown }} */ (rpcResult).frameCount,
+            sourceHeight: rpcResult.sourceHeight,
+            sourceWidth: rpcResult.sourceWidth,
+        }) &&
         typeof rawTransport?.resolveVaultFileUrl === "function"
     ) {
         const directVaultUrl = rawTransport.resolveVaultFileUrl(relativePath);

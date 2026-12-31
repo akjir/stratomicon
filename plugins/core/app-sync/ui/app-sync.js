@@ -206,16 +206,21 @@ export async function activate(context) {
         });
     };
 
+    const markSyncInProgress = () => {
+        statusGeneration += 1;
+        currentStatus =
+            currentStatus !== null
+                ? { ...currentStatus, syncInProgress: true }
+                : createPendingSyncingStatus(conflictController.getConflicts().length);
+        syncAllIndicators();
+    };
+
     const triggerManualSync = async () => {
         if (disposed || typeof transport.triggerSync !== "function") {
             return null;
         }
         const capturedEpoch = getVaultEpoch();
-        statusGeneration += 1;
-        if (currentStatus) {
-            currentStatus = { ...currentStatus, syncInProgress: true };
-            syncAllIndicators();
-        }
+        markSyncInProgress();
         try {
             const summary = await transport.triggerSync();
             if (disposed || getVaultEpoch() !== capturedEpoch) {
@@ -335,11 +340,7 @@ export async function activate(context) {
     };
 
     subscribeEvent("core:sync:started", () => {
-        statusGeneration += 1;
-        if (currentStatus) {
-            currentStatus = { ...currentStatus, syncInProgress: true };
-            syncAllIndicators();
-        }
+        markSyncInProgress();
     });
     subscribeEvent("core:sync:completed", () => {
         scheduleRefreshAll();
@@ -458,6 +459,28 @@ export async function activate(context) {
 
     await refreshAll();
     return { dispose };
+}
+
+/**
+ * Builds a minimal syncing `SyncStatus` record when synchronization starts before the initial
+ * status snapshot completes.
+ * @param {number} unresolvedConflictCount Currently cached unresolved conflict count.
+ * @returns {SyncStatus}
+ */
+function createPendingSyncingStatus(unresolvedConflictCount) {
+    return {
+        baselineEntryCount: 0,
+        configured: true,
+        enabled: true,
+        hasCredentials: true,
+        lastError: null,
+        lastSyncGeneration: 0,
+        lastSyncedAt: null,
+        syncInProgress: true,
+        syncIntervalSeconds: 0,
+        syncMode: "manual",
+        unresolvedConflictCount,
+    };
 }
 
 /**

@@ -288,21 +288,6 @@ export function activateSandboxedExternalPluginWithMount(
             (typeof context.isModalOpen === "function" && context.isModalOpen()) ||
                 (typeof shellApi?.isModalOpen === "function" && shellApi.isModalOpen())
         );
-    const isAuthorizedInteractive = () => {
-        if (!isContextAlive() || state.disposed) {
-            return false;
-        }
-        if (
-            typeof context.isPluginSettingsTabActive === "function" &&
-            context.isPluginSettingsTabActive(plugin.id)
-        ) {
-            return true;
-        }
-        if (isModalOpen()) {
-            return false;
-        }
-        return context.getFocusedPluginId?.() === plugin.id;
-    };
 
     const mountSlotFrame = (container, surface, slotId, extraOptions = {}) => {
         let capturedVaultEpoch = state.activeVaultEpoch;
@@ -318,6 +303,79 @@ export function activateSandboxedExternalPluginWithMount(
             extraOptions.windowId.length > 0
                 ? extraOptions.windowId
                 : null;
+        const isAuthorizedInteractiveForFrame = () => {
+            if (!isContextAlive() || state.disposed || handle === null) {
+                return false;
+            }
+            if (typeof handle.isDisposed === "function" && handle.isDisposed()) {
+                return false;
+            }
+            const iframeElement = handle.element ?? null;
+            if (
+                !iframeElement ||
+                iframeElement.hidden ||
+                !iframeElement.parentNode ||
+                hasHiddenOrInertAncestor(iframeElement)
+            ) {
+                return false;
+            }
+            if (surface === "settings") {
+                const overlayModalOpen =
+                    typeof context.overlayController?.isModalOpen === "function" &&
+                    Boolean(context.overlayController.isModalOpen());
+                if (overlayModalOpen) {
+                    return false;
+                }
+                return (
+                    typeof context.isPluginSettingsTabActive === "function" &&
+                    Boolean(context.isPluginSettingsTabActive(plugin.id))
+                );
+            }
+            if (isModalOpen()) {
+                return false;
+            }
+            if (surface === "window") {
+                if (boundWindowId === null) {
+                    return false;
+                }
+                const winEntry = windowHandlesById.get(boundWindowId) ?? null;
+                if (winEntry === null || winEntry.frameId !== frameId) {
+                    return false;
+                }
+                const hostWindow =
+                    typeof iframeElement.closest === "function"
+                        ? /** @type {HTMLElement | null} */ (iframeElement.closest(".tile-window"))
+                        : null;
+                if (
+                    hostWindow !== null &&
+                    (hostWindow.hidden ||
+                        hostWindow.classList?.contains?.("is-hidden-tile") ||
+                        hostWindow.getAttribute?.("aria-hidden") === "true" ||
+                        Boolean(/** @type {{ inert?: boolean }} */ (hostWindow).inert))
+                ) {
+                    return false;
+                }
+                const focusedWindowId =
+                    context.workspaceStore?.getActiveWorkspace?.()?.focusedWindowId ??
+                    (typeof shellApi.getFocusedWindowId === "function"
+                        ? shellApi.getFocusedWindowId()
+                        : null);
+                if (typeof focusedWindowId === "string" && focusedWindowId.length > 0) {
+                    return focusedWindowId === boundWindowId;
+                }
+                if (context.getFocusedPluginId?.() !== plugin.id) {
+                    return false;
+                }
+                if (windowHandlesById.size > 1) {
+                    return (documentObject?.activeElement ?? null) === iframeElement;
+                }
+                return true;
+            }
+            if (surface === "top_bar") {
+                return (documentObject?.activeElement ?? null) === iframeElement;
+            }
+            return false;
+        };
         const sessionStateController = context.sessionStateController ?? null;
         const scopedWindowState =
             boundWindowId !== null && sessionStateController !== null
@@ -391,7 +449,7 @@ export function activateSandboxedExternalPluginWithMount(
             globalObject,
             initialDrawerState: extraOptions.initialDrawerState ?? null,
             isAlive: () => isContextAlive() && !state.disposed,
-            isAuthorizedInteractive,
+            isAuthorizedInteractive: isAuthorizedInteractiveForFrame,
             isCurrentEpoch,
             isModalOpen,
             isPluginActive: () => isPluginActive(state.pluginDescriptors.get(plugin.id)),

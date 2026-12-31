@@ -1431,9 +1431,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 : entryModules !== null && entryModules.length > 0
                   ? String(entryModules[entryModules.length - 1]?.source ?? "")
                   : "";
-        let loadedModule;
-        if (typeof testOptions?.loadModule === "function") {
-            loadedModule = await testOptions.loadModule(entrySource, initPayload);
+        /** @type {Promise<any>} */
+        let moduleImportPromise;
+        const customLoadModule = testOptions?.loadModule;
+        if (typeof customLoadModule === "function") {
+            moduleImportPromise = Promise.resolve().then(() =>
+                customLoadModule(entrySource, initPayload)
+            );
         } else if (entryModules !== null && entryModules.length > 0 && entryPath !== null) {
             materializeModuleGraph(entryModules);
             const entryBlobUrl = moduleBlobUrls.get(entryPath);
@@ -1443,7 +1447,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                     "module_load_error"
                 );
             }
-            loadedModule = await import(entryBlobUrl);
+            moduleImportPromise = import(entryBlobUrl);
         } else {
             const fallbackPath =
                 entryPath ??
@@ -1456,12 +1460,12 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 })
             );
             activeModuleBlobUrls.add(moduleBlobUrl);
-            loadedModule = await import(moduleBlobUrl);
+            moduleImportPromise = import(moduleBlobUrl);
         }
-        if (runtime.disposed) {
-            return;
-        }
-        const sandboxKit = await loadRuntimeSandboxKit(initPayload);
+        const [loadedModule, sandboxKit] = await Promise.all([
+            moduleImportPromise,
+            loadRuntimeSandboxKit(initPayload),
+        ]);
         if (runtime.disposed) {
             return;
         }

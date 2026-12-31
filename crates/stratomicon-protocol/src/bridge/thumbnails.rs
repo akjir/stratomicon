@@ -11,11 +11,14 @@ use std::path::{Component, Path};
 use std::time::{Instant, UNIX_EPOCH};
 
 use stratomicon_core::{
-    if_none_match_matches, CoreError, LogLevel, LogSubsystem, PreparedThumbnailJob, Revision,
-    ThumbnailHeadResolution, ThumbnailResolution, ThumbnailRuntime, CONTENT_REVISION_PREFIX,
+    build_nom_entity_preview, build_regular_file_preview, if_none_match_matches, CoreError,
+    CoreReadSession, FilePreview, LogLevel, LogSubsystem, OpenedVaultFile, PreparedThumbnailJob,
+    Revision, ThumbnailHeadResolution, ThumbnailResolution, ThumbnailRuntime,
+    CONTENT_REVISION_PREFIX,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
+use crate::telemetry::LockAccessKind;
 use crate::thumbnails::{
     parse_thumbnail_bucket, ConditionalThumbnailResponse, FilePreviewDto, SystemThumbnailContext,
     ThumbnailCacheStatsDto, ThumbnailClearReportDto, ThumbnailResolutionDto,
@@ -113,7 +116,9 @@ impl CoreBridge {
         outcome
     }
 
-    /// Builds a pure-data Tier B [`FilePreviewDto`] for a vault file, `.nom` entity, or vault folder.
+    /// Builds a pure-data Tier B [`FilePreviewDto`] for a vault file, `.nom` entity, or vault
+    /// folder, executing regular-file and `.nom` preview disk/index I/O off the single-writer
+    /// mutex via [`stratomicon_core::CoreReadHandle`] whenever possible.
     ///
     /// # Errors
     ///
@@ -122,6 +127,38 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<FilePreviewDto, CoreBridgeError> {
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        let trimmed = relative_path.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            if let Some(handle) = self.read_handle_nonblocking() {
+                let session = handle.begin_read();
+                match try_inspect_vault_file_preview_parallel(&session, trimmed) {
+                    Ok(Some(preview)) => {
+                        let wait_ns = session.sync_wait_ns();
+                        self.telemetry.record(
+                            "inspect_vault_file_preview",
+                            LockAccessKind::ParallelRead,
+                            wait_ns,
+                            0,
+                        );
+                        return Ok(FilePreviewDto::from(preview));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let wait_ns = session.sync_wait_ns();
+                        self.telemetry.record(
+                            "inspect_vault_file_preview",
+                            LockAccessKind::ParallelRead,
+                            wait_ns,
+                            0,
+                        );
+                        return Err(CoreBridgeError::Core(error));
+                    }
+                }
+            }
+        }
         self.read_core("inspect_vault_file_preview", |core| {
             core.inspect_vault_file_preview(relative_path, None)
         })
@@ -345,13 +382,20 @@ impl CoreBridge {
         }
     }
 
-    /// Confirms the active vault epoch did not advance while thumbnail work ran off-lock.
+    /// Confirms the active vault epoch did not advance while thumbnail work ran off-lock via the
+    /// lock-free [`stratomicon_core::CoreReadHandle::current_vault_epoch`] atomic load.
     fn verify_thumbnail_vault_epoch(&self, expected_epoch: u64) -> Result<(), CoreBridgeError> {
-        let current_epoch =
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        let current_epoch = if let Some(handle) = self.read_handle.get() {
+            handle.current_vault_epoch()
+        } else {
             self.read_core(
                 "verify_thumbnail_vault_epoch",
                 |core| Ok(core.vault_epoch()),
-            )?;
+            )?
+        };
         if current_epoch != expected_epoch {
             return Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch));
         }
@@ -437,6 +481,13 @@ fn compute_deterministic_thumbnail_etag(
     format!("\"{cache_key}\"")
 }
 
+/// Returns `true` when `file_name` ends with a `.nom` extension (ASCII case-insensitive).
+fn has_nom_file_extension(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("nom"))
+}
+
 /// Returns true when `metadata` represents a symlink (or Windows reparse point).
 #[cfg(windows)]
 fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
@@ -448,6 +499,57 @@ fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
+}
+
+/// Attempts to build a Tier B [`FilePreview`] for a non-empty vault file path strictly off the
+/// writer mutex using [`CoreReadSession`].
+///
+/// Returns `Ok(None)` when the target may be a vault folder, an excluded directory name, or a
+/// `.nom` entity whose first discovered cover image hits `core.excluded_paths`, signaling the
+/// caller to fall back to [`stratomicon_core::CoreApi::inspect_vault_file_preview`].
+fn try_inspect_vault_file_preview_parallel(
+    session: &CoreReadSession,
+    trimmed_path: &str,
+) -> Result<Option<FilePreview>, CoreError> {
+    let handle = match session.resolve_vault_file_handle(trimmed_path) {
+        Ok(resolved) => resolved,
+        Err(error @ (CoreError::PathExcluded | CoreError::VaultNotOpen)) => return Err(error),
+        Err(_) => return Ok(None),
+    };
+
+    if has_nom_file_extension(handle.file_name()) {
+        match session.open_native_nom_file(handle.relative_path()) {
+            Ok(OpenedVaultFile::NomEntity { detail, .. }) => {
+                let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
+                let preview = build_nom_entity_preview(&detail, size_bytes);
+                if let Some(cover_path) = preview.cover_relative_path.as_deref() {
+                    if matches!(
+                        session.resolve_vault_file_handle(cover_path),
+                        Err(CoreError::PathExcluded)
+                    ) {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(preview));
+            }
+            Err(CoreError::VaultNotOpen) => return Err(CoreError::VaultNotOpen),
+            Ok(_) | Err(_) => {
+                return build_regular_file_preview(
+                    handle.canonical_path(),
+                    handle.file_name(),
+                    "text/plain",
+                )
+                .map(Some);
+            }
+        }
+    }
+
+    build_regular_file_preview(
+        handle.canonical_path(),
+        handle.file_name(),
+        handle.content_type(),
+    )
+    .map(Some)
 }
 
 /// Attempts to match a non-wildcard `If-None-Match` validator against the deterministic cache

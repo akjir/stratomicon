@@ -193,6 +193,7 @@ async fn handle_set_allow_external_plugins(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<SetAllowExternalPluginsBody>,
 ) -> Result<Response, ServerError> {
+    state.ensure_plugin_policy_mutation_allowed("/api/plugins/external-allowed")?;
     let plugins =
         run_blocking(move || Ok(state.core().set_allow_external_plugins(payload.allowed)?)).await?;
     middleware::log_debug("plugin", "Handled POST /api/plugins/external-allowed.");
@@ -204,6 +205,7 @@ async fn handle_set_global_wasm_enabled(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<SetGlobalWasmBody>,
 ) -> Result<Response, ServerError> {
+    state.ensure_plugin_policy_mutation_allowed("/api/plugins/wasm-enabled")?;
     let plugins =
         run_blocking(move || Ok(state.core().set_global_wasm_enabled(payload.enabled)?)).await?;
     middleware::log_debug("plugin", "Handled POST /api/plugins/wasm-enabled.");
@@ -230,6 +232,7 @@ async fn handle_set_plugin_host_permissions(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<SetPluginHostPermissionsBody>,
 ) -> Result<Response, ServerError> {
+    state.ensure_plugin_policy_mutation_allowed("/api/plugins/host-permissions")?;
     let descriptor = run_blocking(move || {
         Ok(state
             .core()
@@ -245,6 +248,7 @@ async fn handle_set_plugin_wasm_approval(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<SetPluginWasmApprovalBody>,
 ) -> Result<Response, ServerError> {
+    state.ensure_plugin_policy_mutation_allowed("/api/plugins/wasm-approval")?;
     let descriptor = run_blocking(move || {
         Ok(state
             .core()

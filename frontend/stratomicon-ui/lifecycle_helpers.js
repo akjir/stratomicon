@@ -321,16 +321,22 @@ export function defineNomElement(tagName, spec, globalObject = globalThis) {
                     : spec.chrome === "default" || spec.chrome === "inline"
                       ? "default"
                       : null;
+            const isEditing =
+                typeof context.nom.isEditing === "boolean"
+                    ? context.nom.isEditing
+                    : Boolean(context.nom.isEditing) || context.nom.mode === "edit";
             if (resolvedChrome !== null && typeof context.nom.onRegisterCardChrome === "function") {
-                context.nom.onRegisterCardChrome(
-                    context.nom.mode === "edit" ? "default" : resolvedChrome
-                );
+                context.nom.onRegisterCardChrome(isEditing ? "default" : resolvedChrome);
             }
+            const rawCommitMode = /** @type {string | undefined} */ (spec.commitMode);
             if (
-                (spec.commitMode === "explicit" || spec.commitMode === "live") &&
+                (rawCommitMode === "enter" ||
+                    rawCommitMode === "ctrl-enter" ||
+                    rawCommitMode === "explicit" ||
+                    rawCommitMode === "live") &&
                 typeof context.nom.onRegisterCommitMode === "function"
             ) {
-                context.nom.onRegisterCommitMode(spec.commitMode);
+                context.nom.onRegisterCommitMode(rawCommitMode);
             }
         }
         if (

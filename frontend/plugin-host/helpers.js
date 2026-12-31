@@ -16,6 +16,8 @@ import {
 
 export { TransportError, isValidExternalHttpUrl, isValidInlineLocalPath };
 
+/** @type {WeakMap<Function, Map<string, unknown>>} */
+const IMPORTED_CORE_MODULES_BY_IMPORTER = new WeakMap();
 const PACKAGE_VERSION_HEX_PATTERN = /^[0-9a-f]{12,64}$/;
 
 /**
@@ -177,6 +179,39 @@ export function detachAndDisconnectElement(activeElement, container, globalObjec
 }
 
 /**
+ * Invokes an optional `registerNomComponents(globalObject, uiKit)` hook when the custom element
+ * tag is not yet defined in the target `globalObject.customElements` registry.
+ * @param {unknown} loadedModule Dynamically imported plugin UI module.
+ * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
+ * @param {string} tagName Target custom HTML element tag name.
+ * @param {unknown} uiKit Canonical `STRATOMICON_UI` kit forwarded to `registerNomComponents`.
+ */
+export function ensureCustomElementsRegistered(loadedModule, globalObject, tagName, uiKit) {
+    const registry = globalObject?.customElements;
+    if (registry && typeof registry.get === "function" && registry.get(tagName)) {
+        return;
+    }
+    const moduleRecord =
+        typeof loadedModule === "object" && loadedModule !== null
+            ? /** @type {Record<string, unknown>} */ (loadedModule)
+            : null;
+    if (typeof moduleRecord?.registerNomComponents === "function") {
+        moduleRecord.registerNomComponents(globalObject, uiKit);
+    }
+}
+
+/**
+ * Returns a previously resolved Core plugin module for `(importModule, entryUrl)` so repeat mounts
+ * across `.nom` and file-handler views attach registered Core Web Components synchronously.
+ * @param {Function} importModule Dynamic module loader function.
+ * @param {string} entryUrl Resolved cache-busted module URL.
+ * @returns {unknown}
+ */
+export function getCachedCorePluginModule(importModule, entryUrl) {
+    return IMPORTED_CORE_MODULES_BY_IMPORTER.get(importModule)?.get(entryUrl);
+}
+
+/**
  * Returns true when `plugin` is effectively active and permitted to run in the current session.
  * @param {PluginDescriptor | null | undefined} plugin Plugin descriptor DTO.
  * @returns {boolean}
@@ -203,4 +238,22 @@ export function isPluginActive(plugin) {
         return false;
     }
     return true;
+}
+
+/**
+ * Stores a resolved Core plugin module in the shared per-importer cache for synchronous repeat mounts.
+ * @param {Function} importModule Dynamic module loader function.
+ * @param {string} entryUrl Resolved cache-busted module URL.
+ * @param {unknown} loadedModule Resolved ES module namespace.
+ */
+export function setCachedCorePluginModule(importModule, entryUrl, loadedModule) {
+    if (typeof importModule !== "function" || loadedModule === undefined) {
+        return;
+    }
+    let urlCache = IMPORTED_CORE_MODULES_BY_IMPORTER.get(importModule);
+    if (!urlCache) {
+        urlCache = new Map();
+        IMPORTED_CORE_MODULES_BY_IMPORTER.set(importModule, urlCache);
+    }
+    urlCache.set(entryUrl, loadedModule);
 }

@@ -1510,4 +1510,96 @@ test("createConfigForm bindSettings.watch preserves debounced and focused diverg
     form.dispose();
 });
 
+test("createVirtualGrid defers range commit on renderItem throw, skips unchanged style writes, and batches contiguous insertions", () => {
+    const doc = createMockDocument();
+    let shouldThrow = false;
+    const grid = createVirtualGrid(doc, {
+        gap: 10,
+        itemHeight: 100,
+        items: Array.from({ length: 60 }, (_, index) => `cell-${index}`),
+        minColumnWidth: 100,
+        overscanRows: 0,
+        renderItem(item, index) {
+            if (shouldThrow && index === 25) {
+                throw new Error("grid-boom");
+            }
+            const cell = doc.createElement("div");
+            cell.textContent = item;
+            return cell;
+        },
+    });
+    grid.root.clientWidth = 320; // 3 columns
+    grid.root.clientHeight = 220; // 2 visible rows (indices 0..5)
+    grid.refresh();
+    assert.deepEqual(grid.getVisibleRange(), { endIndex: 5, startIndex: 0 });
+
+    const spacer = grid.root.querySelector(".skit-virtual-grid-spacer");
+    const viewport = grid.root.querySelector(".skit-virtual-grid-items");
+    let spacerHeightWrites = 0;
+    let gridColumnWrites = 0;
+    let currentSpacerHeight = spacer.style.height;
+    let currentGridCols = viewport.style.gridTemplateColumns;
+    Object.defineProperty(spacer.style, "height", {
+        configurable: true,
+        get: () => currentSpacerHeight,
+        set: (value) => {
+            spacerHeightWrites += 1;
+            currentSpacerHeight = value;
+        },
+    });
+    Object.defineProperty(viewport.style, "gridTemplateColumns", {
+        configurable: true,
+        get: () => currentGridCols,
+        set: (value) => {
+            gridColumnWrites += 1;
+            currentGridCols = value;
+        },
+    });
+
+    let fragmentInsertCalls = 0;
+    viewport.insertBefore = function mockInsertBefore(node, refNode) {
+        if (node.nodeType === 11) {
+            fragmentInsertCalls += 1;
+        }
+        const childrenToInsert = node.nodeType === 11 ? [...node.childNodes] : [node];
+        for (const child of childrenToInsert) {
+            if (child.parentNode) {
+                child.parentNode.removeChild(child);
+            }
+            child.parentNode = this;
+        }
+        const refIndex = refNode === null ? this.childNodes.length : this.childNodes.indexOf(refNode);
+        this.childNodes.splice(refIndex < 0 ? this.childNodes.length : refIndex, 0, ...childrenToInsert);
+        return node;
+    };
+    const origAppendChild = viewport.appendChild.bind(viewport);
+    viewport.appendChild = (node) => {
+        if (node.nodeType === 11) {
+            fragmentInsertCalls += 1;
+        }
+        return origAppendChild(node);
+    };
+
+    // Scrolling 1 row down must NOT rewrite unchanged spacer.style.height or gridTemplateColumns
+    // and must batch the 3 newly appended cells via ONE DocumentFragment.
+    grid.root.scrollTop = 110;
+    grid.root.dispatchEvent({ type: "scroll" });
+    assert.equal(spacerHeightWrites, 0);
+    assert.equal(gridColumnWrites, 0);
+    assert.equal(fragmentInsertCalls, 1);
+    assert.deepEqual(grid.getVisibleRange(), { endIndex: 8, startIndex: 3 });
+
+    // Throwing renderItem must NOT commit the failed range, so retry recovers cleanly.
+    shouldThrow = true;
+    grid.root.scrollTop = 880; // row 8..9 -> indices 24..29 (throws at 25)
+    assert.throws(() => grid.root.dispatchEvent({ type: "scroll" }), /grid-boom/);
+    assert.notDeepEqual(grid.getVisibleRange(), { endIndex: 29, startIndex: 24 });
+
+    shouldThrow = false;
+    grid.root.dispatchEvent({ type: "scroll" });
+    assert.deepEqual(grid.getVisibleRange(), { endIndex: 29, startIndex: 24 });
+    assert.equal(viewport.children.length, 6);
+    grid.dispose();
+});
+
 

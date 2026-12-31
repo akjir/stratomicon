@@ -9,9 +9,10 @@ set -euo pipefail
 
 DEFAULT_BASE_REF="main"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/_shell_common.sh
+source "${SCRIPT_DIR}/_shell_common.sh"
 WT_TITLE_SCRIPT="${SCRIPT_DIR}/wt-title.py"
 CARGO_GC_SCRIPT="${SCRIPT_DIR}/cargo-gc.py"
-PYTHON_CMD=()
 MANAGED_PRE_PUSH_MARKER="# STRATOMICON-MANAGED-PRE-PUSH-HOOK v1"
 
 print_usage() {
@@ -45,35 +46,25 @@ Environment:
 EOF
 }
 
-to_native_path() {
-    local target="$1"
-    if command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "$target" | tr -d '\r'
-    else
-        printf '%s\n' "$target"
-    fi
+count_ahead_behind() {
+    local base_ref="$1"
+    local branch="$2"
+    local raw=""
+    raw="$(git -C "$PRIMARY_ROOT" rev-list --left-right --count "${base_ref}...${branch}" | tr -d '\r')"
+    # Left side is base_ref (behind), right side is branch (ahead).
+    IFS=$'\t ' read -r AHEAD_BEHIND_BEHIND AHEAD_BEHIND_AHEAD <<<"$raw"
+    AHEAD_BEHIND_BEHIND="${AHEAD_BEHIND_BEHIND:-0}"
+    AHEAD_BEHIND_AHEAD="${AHEAD_BEHIND_AHEAD:-0}"
 }
 
-resolve_python_cmd() {
-    if ((${#PYTHON_CMD[@]} > 0)); then
-        return 0
-    fi
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            if command -v python >/dev/null 2>&1; then
-                PYTHON_CMD=(python)
-                return 0
-            fi
-            ;;
-    esac
-    if command -v python3 >/dev/null 2>&1; then
-        PYTHON_CMD=(python3)
-    elif command -v python >/dev/null 2>&1; then
-        PYTHON_CMD=(python)
-    elif command -v py >/dev/null 2>&1; then
-        PYTHON_CMD=(py -3)
-    else
-        return 1
+cleanup_git_squash_msg() {
+    local squash_msg_path=""
+    squash_msg_path="$(git -C "$PRIMARY_ROOT" rev-parse --git-path SQUASH_MSG 2>/dev/null | tr -d '\r' || true)"
+    if [[ -n "$squash_msg_path" ]]; then
+        if [[ "$squash_msg_path" != /* && ! "$squash_msg_path" =~ ^[A-Za-z]:[/\\] ]]; then
+            squash_msg_path="${PRIMARY_ROOT}/${squash_msg_path}"
+        fi
+        rm -f -- "$squash_msg_path"
     fi
 }
 
@@ -455,6 +446,15 @@ cmd_list() {
 
     require_base_commit "$base_ref"
 
+    declare -A head_info_by_branch=()
+    local ref_branch="" ref_sha="" ref_subj=""
+    while IFS=$'\t' read -r ref_branch ref_sha ref_subj; do
+        ref_branch="${ref_branch%$'\r'}"
+        ref_sha="${ref_sha%$'\r'}"
+        ref_subj="${ref_subj%$'\r'}"
+        [[ -n "$ref_branch" ]] && head_info_by_branch["$ref_branch"]="${ref_sha} ${ref_subj}"
+    done < <(git -C "$PRIMARY_ROOT" for-each-ref --format=$'%(refname:short)\t%(objectname:short)\t%(subject)' refs/heads/wt/ 2>/dev/null || true)
+
     local current_path="" current_branch="" line
     local found=0
     local rows=()
@@ -475,8 +475,9 @@ cmd_list() {
                 local branch="${current_branch#refs/heads/}"
                 local slug="${branch#wt/}"
                 local ahead behind dirty_state head_info
-                ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-                behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+                count_ahead_behind "$base_ref" "$branch"
+                ahead="$AHEAD_BEHIND_AHEAD"
+                behind="$AHEAD_BEHIND_BEHIND"
                 if [[ "$is_rebasing" == "true" ]]; then
                     dirty_state="rebasing"
                 elif [[ -d "$current_path" ]] && is_dir_dirty "$current_path"; then
@@ -486,7 +487,10 @@ cmd_list() {
                 else
                     dirty_state="clean"
                 fi
-                head_info="$(git -C "$PRIMARY_ROOT" log -n 1 --format='%h %s' "$branch" | tr -d '\r')"
+                head_info="${head_info_by_branch[$branch]:-}"
+                if [[ -z "$head_info" ]]; then
+                    head_info="$(git -C "$PRIMARY_ROOT" log -n 1 --format='%h %s' "$branch" | tr -d '\r')"
+                fi
                 rows+=("${slug}"$'\t'"${branch}"$'\t'"${current_path}"$'\t'"${ahead}"$'\t'"${behind}"$'\t'"${dirty_state}"$'\t'"${head_info}")
                 found=$((found + 1))
             fi
@@ -566,6 +570,53 @@ cmd_ready_list() {
     [[ -f "$WT_TITLE_SCRIPT" ]] || die "Missing title script: $WT_TITLE_SCRIPT"
     resolve_python_cmd || die "Python 3.11+ is required for ready-list."
 
+    declare -A tip_epoch_by_branch=()
+    declare -A upstream_by_branch=()
+    declare -A conv_ids_by_branch=()
+    local ref_scope="refs/heads/wt/"
+    [[ -n "$filter_slug" ]] && ref_scope="refs/heads/wt/${filter_slug}"
+    local ref_branch="" ref_epoch="" ref_upstream=""
+    while IFS=$'\t' read -r ref_branch ref_epoch ref_upstream; do
+        ref_branch="${ref_branch%$'\r'}"
+        ref_epoch="${ref_epoch%$'\r'}"
+        ref_upstream="${ref_upstream%$'\r'}"
+        [[ -z "$ref_branch" ]] && continue
+        tip_epoch_by_branch["$ref_branch"]="$ref_epoch"
+        if [[ -n "$ref_upstream" ]]; then
+            upstream_by_branch["$ref_branch"]="yes"
+        fi
+    done < <(git -C "$PRIMARY_ROOT" for-each-ref --format=$'%(refname:short)\t%(committerdate:unix)\t%(upstream:short)' "$ref_scope" 2>/dev/null || true)
+
+    local cfg_line="" cfg_key="" cfg_val="" cfg_rest="" cfg_prop="" cfg_branch=""
+    while IFS= read -r cfg_line; do
+        cfg_line="${cfg_line%$'\r'}"
+        [[ -z "$cfg_line" ]] && continue
+        cfg_key="${cfg_line%% *}"
+        if [[ "$cfg_line" == *" "* ]]; then
+            cfg_val="${cfg_line#* }"
+        else
+            cfg_val=""
+        fi
+        [[ "$cfg_key" == branch.wt/*.* ]] || continue
+        cfg_rest="${cfg_key#branch.}"
+        cfg_prop="${cfg_rest##*.}"
+        cfg_branch="${cfg_rest%.*}"
+        case "${cfg_prop,,}" in
+            remote|merge)
+                [[ -n "$cfg_val" ]] && upstream_by_branch["$cfg_branch"]="yes"
+                ;;
+            antigravityconversationid)
+                if [[ -n "$cfg_val" ]]; then
+                    if [[ -n "${conv_ids_by_branch[$cfg_branch]:-}" ]]; then
+                        conv_ids_by_branch["$cfg_branch"]="${conv_ids_by_branch[$cfg_branch]},${cfg_val}"
+                    else
+                        conv_ids_by_branch["$cfg_branch"]="$cfg_val"
+                    fi
+                fi
+                ;;
+        esac
+    done < <(git -C "$PRIMARY_ROOT" config --get-regexp '^branch\.wt/.*\.(remote|merge|[Aa]ntigravity[Cc]onversation[Ii]d)$' 2>/dev/null || true)
+
     local current_path="" current_branch="" line
     local found=0
     local queue_input=""
@@ -586,9 +637,10 @@ cmd_ready_list() {
                 local branch="${current_branch#refs/heads/}"
                 local slug="${branch#wt/}"
                 if [[ -z "$filter_slug" || "$slug" == "$filter_slug" ]]; then
-                    local ahead behind dirty_state upstream_state tip_epoch
-                    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-                    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+                    local ahead behind dirty_state upstream_state tip_epoch conv_csv
+                    count_ahead_behind "$base_ref" "$branch"
+                    ahead="$AHEAD_BEHIND_AHEAD"
+                    behind="$AHEAD_BEHIND_BEHIND"
                     if [[ "$current_path" == "$PRIMARY_ROOT" ]]; then
                         dirty_state="primary_root"
                     elif [[ "$is_rebasing" == "true" ]]; then
@@ -600,20 +652,12 @@ cmd_ready_list() {
                     else
                         dirty_state="clean"
                     fi
-                    if branch_has_upstream "$branch"; then
-                        upstream_state="yes"
-                    else
-                        upstream_state="no"
+                    upstream_state="${upstream_by_branch[$branch]:-no}"
+                    tip_epoch="${tip_epoch_by_branch[$branch]:-}"
+                    if [[ -z "$tip_epoch" ]]; then
+                        tip_epoch="$(git -C "$PRIMARY_ROOT" log -n 1 --format=%ct "$branch" | tr -d '\r')"
                     fi
-                    tip_epoch="$(git -C "$PRIMARY_ROOT" log -n 1 --format=%ct "$branch" | tr -d '\r')"
-                    local conv_csv="" conv_id
-                    while IFS= read -r conv_id; do
-                        if [[ -n "$conv_csv" ]]; then
-                            conv_csv="${conv_csv},${conv_id}"
-                        else
-                            conv_csv="$conv_id"
-                        fi
-                    done < <(read_branch_conversation_ids "$branch")
+                    conv_csv="${conv_ids_by_branch[$branch]:-}"
                     queue_input+="${slug}"$'\t'"${branch}"$'\t'"${current_path}"$'\t'"${ahead}"$'\t'"${behind}"$'\t'"${dirty_state}"$'\t'"${upstream_state}"$'\t'"${tip_epoch}"$'\t'"${conv_csv}"$'\n'
                     found=$((found + 1))
                 fi
@@ -675,8 +719,9 @@ cmd_status() {
     [[ -n "$wt_path" && -d "$wt_path" ]] || die "No active worktree directory registered for '$branch'."
 
     local ahead behind wt_dirty primary_branch primary_dirty upstream_state base_commit
-    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+    count_ahead_behind "$base_ref" "$branch"
+    ahead="$AHEAD_BEHIND_AHEAD"
+    behind="$AHEAD_BEHIND_BEHIND"
     base_commit="$(git -C "$PRIMARY_ROOT" merge-base "$base_ref" "$branch" | cut -c1-12 | tr -d '\r')"
     if is_dir_dirty "$wt_path"; then
         wt_dirty="dirty"
@@ -761,8 +806,9 @@ verify_merge_preflight() {
     fi
 
     local ahead behind
-    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
-    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+    count_ahead_behind "$base_ref" "$branch"
+    ahead="$AHEAD_BEHIND_AHEAD"
+    behind="$AHEAD_BEHIND_BEHIND"
     if ((ahead == 0)); then
         die "Branch '$branch' has 0 commits ahead of '$base_ref'. Nothing to merge."
     fi
@@ -839,6 +885,7 @@ cmd_merge_squash() {
         conflicts="$(git -C "$PRIMARY_ROOT" diff --name-only --diff-filter=U || true)"
         git -C "$PRIMARY_ROOT" reset --merge >/dev/null 2>&1 || git -C "$PRIMARY_ROOT" reset --hard HEAD >/dev/null 2>&1
         git -C "$PRIMARY_ROOT" clean -fd >/dev/null 2>&1
+        cleanup_git_squash_msg
         echo "Squash merge of '$branch' into '$base_ref' conflicted; restored '$base_ref' cleanly." >&2
         if [[ -n "$conflicts" ]]; then
             echo "Conflicting files:" >&2
@@ -883,6 +930,7 @@ cmd_rollback_main() {
 
     git -C "$PRIMARY_ROOT" reset --hard HEAD >/dev/null
     git -C "$PRIMARY_ROOT" clean -fd >/dev/null
+    cleanup_git_squash_msg
     local head_sha
     head_sha="$(git -C "$PRIMARY_ROOT" rev-parse --short HEAD | tr -d '\r')"
     echo "Rolled back '$base_ref' to clean HEAD (${head_sha})."
@@ -985,7 +1033,7 @@ run_auto_cargo_gc_after_cleanup() {
     gc_script_path="$(to_native_path "$CARGO_GC_SCRIPT")"
     local gc_args=("$gc_script_path" --quiet --min-age-hours "$min_age")
     local dir
-    for dir in "${PRIMARY_ROOT}/build/cargo" "${PRIMARY_ROOT}/build/wasm" "${CARGO_CACHE_DIR}"; do
+    for dir in "${PRIMARY_ROOT}/build/cargo" "${PRIMARY_ROOT}/build/wasm" "${CARGO_CACHE_DIR}" "${CARGO_CACHE_DIR}-wasm"; do
         if [[ -d "$dir" ]]; then
             gc_args+=(--target-dir "$(to_native_path "$dir")")
         fi
@@ -1019,8 +1067,11 @@ ensure_managed_pre_push_hook() {
         fi
     fi
 
-    mkdir -p "$(dirname "$hook_path")"
-    cat >"$hook_path" <<'EOF'
+    local hook_dir tmp_hook
+    hook_dir="$(dirname "$hook_path")"
+    mkdir -p "$hook_dir"
+    tmp_hook="$(mktemp "${hook_dir}/.pre-push-XXXXXX")"
+    cat >"$tmp_hook" <<'EOF'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Stefan Stark
@@ -1054,14 +1105,21 @@ if [[ "${STRATOMICON_SKIP_PRE_PUSH_VERIFY:-0}" == "1" ]]; then
     exit 0
 fi
 
-ROOT_DIR="$(git rev-parse --show-toplevel)"
+ROOT_DIR="$(git rev-parse --show-toplevel | tr -d '\r')"
 if [[ -f "${ROOT_DIR}/scripts/verify.sh" ]]; then
     echo "pre-push: running full verification gate (scripts/verify.sh --push)..."
     cd "$ROOT_DIR"
     "${BASH:-bash}" scripts/verify.sh --push
 fi
 EOF
-    chmod +x "$hook_path"
+    if [[ -f "$hook_path" && -x "$hook_path" ]] && cmp -s "$tmp_hook" "$hook_path"; then
+        rm -f -- "$tmp_hook"
+    else
+        if ! chmod +x "$tmp_hook" || ! mv -f -- "$tmp_hook" "$hook_path"; then
+            rm -f -- "$tmp_hook"
+            die "Failed to install managed pre-push hook at '${hook_path}'."
+        fi
+    fi
     if [[ "$quiet" != "true" ]]; then
         echo "Installed Stratomicon pre-push hook at '${hook_path}'."
     fi
@@ -1106,7 +1164,7 @@ cmd_gc() {
     [[ "$dry_run" == "true" ]] && gc_args+=(--dry-run)
     [[ "$quiet" == "true" ]] && gc_args+=(--quiet)
     local dir
-    for dir in "${PRIMARY_ROOT}/build/cargo" "${PRIMARY_ROOT}/build/wasm" "${CARGO_CACHE_DIR}"; do
+    for dir in "${PRIMARY_ROOT}/build/cargo" "${PRIMARY_ROOT}/build/wasm" "${CARGO_CACHE_DIR}" "${CARGO_CACHE_DIR}-wasm"; do
         if [[ -d "$dir" ]]; then
             gc_args+=(--target-dir "$(to_native_path "$dir")")
         fi

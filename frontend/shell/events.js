@@ -79,7 +79,7 @@ const MAX_ENTITY_HYDRATION_PAGES = 1_250;
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
  * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingContextMenuModeWrite?: () => boolean, hasPendingHeaderModeWrite?: () => boolean, hasPendingLanguageWrite?: () => boolean, hasPendingRadialMarkingModeWrite?: () => boolean, hasPendingRadialMenuTriggerWrite?: () => boolean, hasPendingReducedMotionWrite?: () => boolean, hasPendingRibbonOrderWrite?: () => boolean, hasPendingThemeWrite?: () => boolean, hasPendingWindowHoverFocusWrite?: () => boolean, notify: (message: string, tone?: string) => void, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>, reconcileOptions?: { skipDefaultWindow?: boolean }) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, pruneRibbonOrderForDisabledPlugins?: (plugins: Array<PluginDescriptor>) => boolean, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setContextMenuMode?: (mode: "classic" | "radial_default" | "radial_trigger", modeOptions?: { persist?: boolean }) => void, setLanguage?: (languageCode: string, languageOptions?: { persist?: boolean }) => void, setRadialMarkingMode?: (enabled: boolean, markingOptions?: { persist?: boolean }) => void, setRadialMenuTrigger?: (trigger: string, triggerOptions?: { persist?: boolean }) => void, setReducedMotion?: (mode: "no-preference" | "reduce" | "system", motionOptions?: { persist?: boolean }) => void, setRibbonOrder?: (nextOrder: unknown, orderOptions?: { persist?: boolean }) => string[], setTheme: (theme: string) => void, setWindowHeaderMode: (mode: "auto" | "pinned", headerOptions?: { persist?: boolean }) => void, setWindowHoverFocus?: (enabled: boolean, hoverOptions?: { persist?: boolean }) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
- * @returns {{ applyConfigSnapshotToShell: (config: SettingsSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile: () => Promise<void>, getConfigFetchGeneration: () => number, getPluginsFetchGeneration: () => number, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hasReconciledPluginsForEpoch: (epoch: number) => boolean, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null) => Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>, nextConfigFetchGeneration: () => number, nextPluginsFetchGeneration: () => number, reconcileActivatingVaultRuntime: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier: () => void }}
+ * @returns {{ applyConfigSnapshotToShell: (config: SettingsSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile: () => Promise<void>, getConfigFetchGeneration: () => number, getPluginsFetchGeneration: () => number, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hasReconciledPluginsForEpoch: (epoch: number) => boolean, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null, hydrateOptions?: { preloadedConfig?: SettingsSnapshot | null, preloadedSnapshot?: VaultSnapshot | null, skipConfigFetch?: boolean } | null) => Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>, nextConfigFetchGeneration: () => number, nextPluginsFetchGeneration: () => number, reconcileActivatingVaultRuntime: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier: () => void }}
  */
 export function createShellEventController(options) {
     const {
@@ -209,9 +209,14 @@ export function createShellEventController(options) {
      * @param {string} vaultPath
      * @param {IndexStats | null} stats
      * @param {number | null} [existingGeneration]
+     * @param {{ preloadedConfig?: SettingsSnapshot | null, preloadedSnapshot?: VaultSnapshot | null, skipConfigFetch?: boolean } | null} [hydrateOptions]
      */
-    const hydrateOpenVaultSnapshot = (vaultPath, stats, existingGeneration = null) =>
-        hydrateVaultSnapshot(runtimeContext, vaultPath, stats, existingGeneration);
+    const hydrateOpenVaultSnapshot = (
+        vaultPath,
+        stats,
+        existingGeneration = null,
+        hydrateOptions = null
+    ) => hydrateVaultSnapshot(runtimeContext, vaultPath, stats, existingGeneration, hydrateOptions);
 
     /**
      * @param {CoreEventEnvelope} envelope
@@ -849,6 +854,27 @@ async function fetchAllHydrationEntities(transport, isStale) {
 }
 
 /**
+ * Normalizes a raw `getVaultSnapshot()` payload with fallback `vaultPath` and `stats`.
+ * @param {VaultSnapshot | null | undefined} snapshot Backend vault snapshot payload.
+ * @param {string} vaultPath Expected vault root path.
+ * @param {IndexStats | null} fallbackStats Optional fallback index stats.
+ * @returns {Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }}
+ */
+function normalizeHydrationVaultSnapshot(snapshot, vaultPath, fallbackStats) {
+    return {
+        entities: Array.isArray(snapshot?.entities) ? snapshot.entities : [],
+        files: Array.isArray(snapshot?.files) ? snapshot.files : [],
+        folders: Array.isArray(snapshot?.folders) ? snapshot.folders : [],
+        indexHealth: snapshot?.indexHealth ?? null,
+        stats: snapshot?.stats ?? fallbackStats ?? null,
+        vaultPath:
+            typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0
+                ? snapshot.vaultPath
+                : vaultPath,
+    };
+}
+
+/**
  * Fetches an untruncated vault snapshot for external vault hydration, preferring single-RPC
  * `getVaultSnapshot` and falling back to paginated entity listing plus file/folder RPCs.
  * @param {StratomiconTransport} transport Active backend transport adapter.
@@ -863,17 +889,7 @@ async function fetchHydrationVaultSnapshot(transport, vaultPath, fallbackStats, 
         if (isStale()) {
             return null;
         }
-        return {
-            entities: Array.isArray(snapshot?.entities) ? snapshot.entities : [],
-            files: Array.isArray(snapshot?.files) ? snapshot.files : [],
-            folders: Array.isArray(snapshot?.folders) ? snapshot.folders : [],
-            indexHealth: snapshot?.indexHealth ?? null,
-            stats: snapshot?.stats ?? fallbackStats ?? null,
-            vaultPath:
-                typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0
-                    ? snapshot.vaultPath
-                    : vaultPath,
-        };
+        return normalizeHydrationVaultSnapshot(snapshot, vaultPath, fallbackStats);
     }
     const [entities, files, folders] = await Promise.all([
         fetchAllHydrationEntities(transport, isStale),
@@ -903,9 +919,16 @@ async function fetchHydrationVaultSnapshot(transport, vaultPath, fallbackStats, 
  * @param {string} vaultPath Vault root path.
  * @param {IndexStats | null} stats Optional vault index stats.
  * @param {number | null} existingGeneration Optional caller-captured transition generation.
+ * @param {{ preloadedConfig?: SettingsSnapshot | null, preloadedSnapshot?: VaultSnapshot | null, skipConfigFetch?: boolean } | null} [hydrateOptions] Optional bootstrap/resync preloaded data.
  * @returns {Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>}
  */
-async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneration) {
+async function hydrateVaultSnapshot(
+    context,
+    vaultPath,
+    stats,
+    existingGeneration,
+    hydrateOptions = null
+) {
     const {
         applyConfigSnapshotToShell,
         emitAsync,
@@ -932,12 +955,9 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
     runtimeState.activatingVaultPath = vaultPath;
     let hydratedSnapshot;
     try {
-        hydratedSnapshot = await fetchHydrationVaultSnapshot(
-            state.transport,
-            vaultPath,
-            stats,
-            isStale
-        );
+        hydratedSnapshot = hydrateOptions?.preloadedSnapshot
+            ? normalizeHydrationVaultSnapshot(hydrateOptions.preloadedSnapshot, vaultPath, stats)
+            : await fetchHydrationVaultSnapshot(state.transport, vaultPath, stats, isStale);
     } catch (error) {
         if (runtimeState.vaultTransitionGeneration === transitionGeneration) {
             runtimeState.activatingVaultPath = null;
@@ -949,7 +969,8 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
     }
     state.vaultSnapshot = hydratedSnapshot;
     runtimeState.vaultSnapshotEpoch = state.activeVaultEpoch;
-    if (typeof state.transport.getSettings === "function") {
+    const skipConfigFetch = Boolean(hydrateOptions?.skipConfigFetch);
+    if (!skipConfigFetch && typeof state.transport.getSettings === "function") {
         try {
             const capturedWriteState = readConfigWriteState(context);
             const capturedConfigGeneration = context.nextConfigFetchGeneration?.();
@@ -974,6 +995,9 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
             );
             // Keep existing config snapshot on transient config fetch error.
         }
+    } else if (hydrateOptions?.preloadedConfig) {
+        const capturedWriteState = readConfigWriteState(context);
+        applyConfigSnapshotToShell(hydrateOptions.preloadedConfig, { capturedWriteState });
     }
     if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
         return null;
@@ -1243,64 +1267,51 @@ async function reconcileCoreResync(context, envelope) {
         if (!sameOpenVault) {
             pluginManager.unloadExternalUiPlugins();
         }
+        const hasGetSettings = typeof state.transport.getSettings === "function";
+        const hasSettingsGet = typeof state.transport.settingsGet === "function";
+        const capturedWriteState = hasGetSettings ? readConfigWriteState(context) : null;
+        const capturedConfigGeneration =
+            hasGetSettings || hasSettingsGet ? context.nextConfigFetchGeneration?.() : undefined;
+        const [fetchedConfig, contextMenusResult] = await Promise.all([
+            hasGetSettings ? state.transport.getSettings() : Promise.resolve(null),
+            hasSettingsGet
+                ? state.transport
+                      .settingsGet({
+                          key: null,
+                          scope: { kind: "global", name: "context-menus" },
+                          view: "device",
+                      })
+                      .catch(() => null)
+                : Promise.resolve(null),
+            refreshWindowState(),
+            settingsController.refreshServerStatus(),
+            vaultController.refreshVaults(),
+        ]);
+        if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
+            return;
+        }
         /** @type {SettingsSnapshot | null} */
         let refreshedSettings = null;
-        if (typeof state.transport.getSettings === "function") {
-            const capturedWriteState = readConfigWriteState(context);
-            const capturedConfigGeneration = context.nextConfigFetchGeneration?.();
-            const config = await state.transport.getSettings();
-            if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
-                return;
+        const isCurrentConfigFetch =
+            typeof context.getConfigFetchGeneration !== "function" ||
+            context.getConfigFetchGeneration() === capturedConfigGeneration;
+        if (isCurrentConfigFetch) {
+            if (hasGetSettings && fetchedConfig !== null) {
+                refreshedSettings = fetchedConfig;
+                applyConfigSnapshotToShell(fetchedConfig, { capturedWriteState });
+                emit("settings:changed", fetchedConfig);
             }
-            if (
-                typeof context.getConfigFetchGeneration !== "function" ||
-                context.getConfigFetchGeneration() === capturedConfigGeneration
-            ) {
-                refreshedSettings = config;
-                applyConfigSnapshotToShell(config, { capturedWriteState });
-                emit("settings:changed", config);
+            if (hasSettingsGet && contextMenusResult !== null) {
+                state.customContextMenus = extractContextMenusConfigFromEntries(
+                    contextMenusResult?.entries
+                );
+                settingsController.setCustomContextMenus?.(state.customContextMenus);
+            } else if (refreshedSettings?.effective?.global?.["context-menus"]) {
+                state.customContextMenus = extractContextMenusConfigFromEntries(
+                    refreshedSettings.effective.global["context-menus"]
+                );
+                settingsController.setCustomContextMenus?.(state.customContextMenus);
             }
-        }
-        if (typeof state.transport.settingsGet === "function") {
-            try {
-                const capturedContextMenusGeneration = context.getConfigFetchGeneration?.();
-                const contextMenusResult = await state.transport.settingsGet({
-                    key: null,
-                    scope: { kind: "global", name: "context-menus" },
-                    view: "device",
-                });
-                if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
-                    return;
-                }
-                if (
-                    typeof context.getConfigFetchGeneration !== "function" ||
-                    context.getConfigFetchGeneration() === capturedContextMenusGeneration
-                ) {
-                    state.customContextMenus = extractContextMenusConfigFromEntries(
-                        contextMenusResult?.entries
-                    );
-                    settingsController.setCustomContextMenus?.(state.customContextMenus);
-                }
-            } catch {
-                // Keep existing context menus on transient resync refresh failure.
-            }
-        } else if (refreshedSettings?.effective?.global?.["context-menus"]) {
-            state.customContextMenus = extractContextMenusConfigFromEntries(
-                refreshedSettings.effective.global["context-menus"]
-            );
-            settingsController.setCustomContextMenus?.(state.customContextMenus);
-        }
-        await refreshWindowState();
-        if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
-            return;
-        }
-        await settingsController.refreshServerStatus();
-        if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
-            return;
-        }
-        await vaultController.refreshVaults();
-        if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
-            return;
         }
         const capturedPluginsGeneration = context.nextPluginsFetchGeneration?.();
         const plugins = await settingsController.refreshPluginsList();
@@ -1343,7 +1354,11 @@ async function reconcileCoreResync(context, envelope) {
                     context,
                     runtime.vaultPath,
                     preserveStats ? (state.vaultSnapshot?.stats ?? null) : null,
-                    transitionGeneration
+                    transitionGeneration,
+                    {
+                        preloadedConfig: refreshedSettings,
+                        skipConfigFetch: refreshedSettings !== null,
+                    }
                 );
                 if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
                     return;

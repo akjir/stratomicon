@@ -40,9 +40,11 @@ import {
 import {
     computeLogLineKey,
     handleConsoleScroll,
+    invalidateConsoleVerticalPaddingCache,
     renderConsoleLines,
     scrollConsoleToBottom,
     scrollRowIndexIntoView,
+    syncSelectedLogRowInPlace,
 } from "./log_virtual_console.js";
 
 const BLOB_REVOKE_DELAY_MS = 1000;
@@ -840,19 +842,68 @@ export function createLogViewerController(options) {
             viewerState,
         });
 
+        /** @type {number | null} */
+        let scrollRafId = null;
+        /** @type {number | null} */
+        let resizeRafId = null;
+        const scheduleRaf =
+            typeof options.globalObject?.requestAnimationFrame === "function"
+                ? options.globalObject.requestAnimationFrame.bind(options.globalObject)
+                : null;
+        const cancelRaf =
+            typeof options.globalObject?.cancelAnimationFrame === "function"
+                ? options.globalObject.cancelAnimationFrame.bind(options.globalObject)
+                : null;
+        const cancelScheduledFrames = () => {
+            if (scrollRafId !== null) {
+                cancelRaf?.(scrollRafId);
+                scrollRafId = null;
+            }
+            if (resizeRafId !== null) {
+                cancelRaf?.(resizeRafId);
+                resizeRafId = null;
+            }
+        };
+        disposers.push(cancelScheduledFrames);
+
+        if (typeof options.shell?.on === "function") {
+            disposers.push(
+                options.shell.on("theme:changed", () => {
+                    invalidateConsoleVerticalPaddingCache(surface.consoleBody);
+                })
+            );
+        }
+
+        const flushConsoleScroll = () => {
+            if (!viewerState.viewportMounted || viewerState.isTileHidden) {
+                return;
+            }
+            handleConsoleScroll(
+                options.documentObject,
+                surface.consoleBody,
+                viewerState,
+                notifyStateChanged,
+                options.globalObject
+            );
+            syncFollowPill(options.getSelectedFileName?.() ?? null);
+        };
+
         registerDomListener(
             disposers,
             surface.consoleBody,
             "scroll",
             () => {
-                handleConsoleScroll(
-                    options.documentObject,
-                    surface.consoleBody,
-                    viewerState,
-                    notifyStateChanged,
-                    options.globalObject
-                );
-                syncFollowPill(options.getSelectedFileName?.() ?? null);
+                if (scheduleRaf === null) {
+                    flushConsoleScroll();
+                    return;
+                }
+                if (scrollRafId !== null) {
+                    return;
+                }
+                scrollRafId = scheduleRaf(() => {
+                    scrollRafId = null;
+                    flushConsoleScroll();
+                });
             },
             { passive: true }
         );
@@ -866,19 +917,12 @@ export function createLogViewerController(options) {
             if (selectionText.length > 0) {
                 return;
             }
-            const entry = resolveRowEntryFromEvent(event, viewerState);
-            if (!entry) {
+            const resolved = resolveRowFromEvent(event, viewerState);
+            if (!resolved) {
                 return;
             }
-            selectLogEntry(entry, true);
-            renderConsoleLines(
-                options.documentObject,
-                surface.consoleBody,
-                viewerState,
-                options.getSnapshot(),
-                viewerState.filteredLines,
-                options.globalObject
-            );
+            selectLogEntry(resolved.entry, true);
+            syncSelectedLogRowInPlace(surface.consoleBody, resolved.row);
         });
 
         registerDomListener(disposers, surface.consoleBody, "contextmenu", (event) => {
@@ -888,14 +932,18 @@ export function createLogViewerController(options) {
             ) {
                 return;
             }
-            const entry = resolveRowEntryFromEvent(event, viewerState);
-            if (!entry) {
+            const resolved = resolveRowFromEvent(event, viewerState);
+            if (!resolved) {
                 return;
             }
+            const { entry, row } = resolved;
             event.preventDefault?.();
             const parsed = parseLogEntry(entry);
             const mouseEvent = /** @type {MouseEvent} */ (event);
-            const inspectEvent = () => selectLogEntry(entry, true);
+            const inspectEvent = () => {
+                selectLogEntry(entry, true);
+                syncSelectedLogRowInPlace(surface.consoleBody, row);
+            };
             const copyLine = () => {
                 void copyTextToClipboard(
                     options.globalObject,
@@ -1050,7 +1098,8 @@ export function createLogViewerController(options) {
         }
 
         if (typeof options.globalObject?.ResizeObserver === "function") {
-            const resizeObserver = new options.globalObject.ResizeObserver(() => {
+            const flushConsoleResize = () => {
+                invalidateConsoleVerticalPaddingCache(surface.consoleBody);
                 if (
                     viewerState.viewportMounted &&
                     !viewerState.isTileHidden &&
@@ -1065,6 +1114,19 @@ export function createLogViewerController(options) {
                         options.globalObject
                     );
                 }
+            };
+            const resizeObserver = new options.globalObject.ResizeObserver(() => {
+                if (scheduleRaf === null) {
+                    flushConsoleResize();
+                    return;
+                }
+                if (resizeRafId !== null) {
+                    return;
+                }
+                resizeRafId = scheduleRaf(() => {
+                    resizeRafId = null;
+                    flushConsoleResize();
+                });
             });
             resizeObserver.observe(surface.consoleBody);
             disposers.push(() => resizeObserver.disconnect());
@@ -1228,6 +1290,8 @@ export function createLogViewerController(options) {
             }
             unmounted = true;
             clearSearchDebounce();
+            cancelScheduledFrames();
+            invalidateConsoleVerticalPaddingCache(surface.consoleBody);
             viewerState.pillAbortController?.abort();
             viewerState.pillAbortController = null;
             options.onUnmounted();
@@ -1816,7 +1880,7 @@ function renderFilterPills(documentObject, elements, viewerState, render, notify
     );
 }
 
-function resolveRowEntryFromEvent(event, viewerState) {
+function resolveRowFromEvent(event, viewerState) {
     const target = /** @type {HTMLElement | null} */ (event?.target);
     const row = /** @type {HTMLElement | null} */ (target?.closest?.(".log-line-row") ?? null);
     if (!row) {
@@ -1830,14 +1894,17 @@ function resolveRowEntryFromEvent(event, viewerState) {
             parsedIndex >= 0 &&
             parsedIndex < viewerState.filteredLines.length
         ) {
-            return viewerState.filteredLines[parsedIndex];
+            return { entry: viewerState.filteredLines[parsedIndex], row };
         }
     }
     return {
-        isHeader: false,
-        level: null,
-        sourceLabel: null,
-        text: row.textContent ?? "",
+        entry: {
+            isHeader: false,
+            level: null,
+            sourceLabel: null,
+            text: row.textContent ?? "",
+        },
+        row,
     };
 }
 

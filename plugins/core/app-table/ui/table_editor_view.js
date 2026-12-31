@@ -32,6 +32,7 @@ import {
 } from "./table_model.js";
 
 /**
+ * @typedef {import("./table_grip_menus.js").TableCommitPatchHint} TableCommitPatchHint
  * @typedef {import("./table_model.js").TableAlignment} TableAlignment
  * @typedef {import("./table_model.js").TableModel} TableModel
  * @typedef {{ col: number, row: number, section: "body" | "caption" | "header" }} CellLocation
@@ -74,10 +75,11 @@ export function appendRenderedCellText(documentObject, nom, target, rawText) {
  *   nom: Readonly<NomHandlerViewContext>,
  *   onModelChange: (nextModel: TableModel) => void,
  * }} options Editor configuration and callbacks.
- * @returns {{ dispose: () => void, getFocusTarget: () => HTMLElement | null, syncExternalModel: (nextModel: TableModel) => void }}
+ * @returns {{ dispose: () => void, getFocusTarget: () => HTMLElement | null, syncExternalModel: (nextModel: TableModel, nextNom?: Readonly<NomHandlerViewContext> | null) => void }}
  */
 export function mountTableEditorView(container, options) {
-    const { clipboard = null, documentObject, nom, onModelChange } = options;
+    const { clipboard = null, documentObject, onModelChange } = options;
+    let activeNom = options.nom;
     let model = options.initialModel;
     let disposed = false;
     let showCaptionInput = model.caption.trim().length > 0;
@@ -87,10 +89,16 @@ export function mountTableEditorView(container, options) {
     let openMenu = null;
     /** @type {HTMLTextAreaElement | HTMLInputElement | null} */
     let activeInputElement = null;
+    /** @type {HTMLButtonElement | null} */
+    let addRowRailButton = null;
     /** @type {HTMLInputElement | null} */
     let captionInputElement = null;
     /** @type {HTMLButtonElement | null} */
+    let captionToggleButton = null;
+    /** @type {HTMLButtonElement | null} */
     let pasteToggleButton = null;
+    /** @type {HTMLTableSectionElement | null} */
+    let tbodyElement = null;
     /** @type {CellLocation} */
     let activeCell = resolveInitialCell(model, options.initialFocusHint ?? null);
 
@@ -160,22 +168,366 @@ export function mountTableEditorView(container, options) {
         }
     };
 
-    const commitModelUpdate = (nextModel, nextCell = null, shouldRerender = true) => {
-        if (disposed) {
-            return;
+    const applyColumnAlignmentInPlace = (colIndex, alignment) => {
+        if (model.hasHeader) {
+            const headerCell =
+                cellElements.get(cellLocationKey({ col: colIndex, row: 0, section: "header" })) ??
+                null;
+            if (headerCell !== null) {
+                headerCell.setAttribute("data-align", alignment);
+                headerCell.classList.toggle("skit-tabular", alignment === "right");
+            }
         }
-        model = nextModel;
-        activeCell = clampCellLocation(model, nextCell ?? activeCell);
-        onModelChange(model);
-        if (shouldRerender) {
-            renderAll(true);
+        for (let rowIndex = 0; rowIndex < model.rows.length; rowIndex += 1) {
+            const bodyCell =
+                cellElements.get(cellLocationKey({ col: colIndex, row: rowIndex, section: "body" })) ??
+                null;
+            if (bodyCell !== null) {
+                bodyCell.setAttribute("data-align", alignment);
+                bodyCell.classList.toggle("skit-tabular", alignment === "right");
+            }
+        }
+        if (
+            activeInputElement !== null &&
+            activeInputElement.tagName === "TEXTAREA" &&
+            activeCell.section !== "caption" &&
+            activeCell.col === colIndex
+        ) {
+            activeInputElement.setAttribute("data-align", alignment);
         }
     };
 
+    const syncCaptionToggleState = () => {
+        if (captionToggleButton === null) {
+            return;
+        }
+        captionToggleButton.classList.toggle("is-active", showCaptionInput);
+        captionToggleButton.setAttribute("aria-pressed", String(showCaptionInput));
+    };
+
+    /**
+     * @param {CellLocation} location
+     * @param {TableModel} sourceModel
+     */
+    const deactivateGridCellInPlace = (location, sourceModel) => {
+        if (location.section === "caption") {
+            return;
+        }
+        const cellNode = cellElements.get(cellLocationKey(location)) ?? null;
+        if (cellNode === null) {
+            return;
+        }
+        cellNode.classList.remove("table-editor-cell-active");
+        cellNode.replaceChildren(
+            buildCellPreview(
+                documentObject,
+                activeNom,
+                location.section,
+                location.col,
+                readCellValue(sourceModel, location)
+            )
+        );
+    };
+
+    /**
+     * @param {CellLocation} location
+     * @returns {boolean}
+     */
+    const activateGridCellInPlace = (location) => {
+        if (location.section === "caption") {
+            activeInputElement = captionInputElement;
+            return captionInputElement !== null;
+        }
+        const targetNode = cellElements.get(cellLocationKey(location)) ?? null;
+        if (targetNode === null) {
+            return false;
+        }
+        const nextTextarea = createActiveCellTextarea(
+            location.section,
+            location.row,
+            location.col,
+            readCellValue(model, location),
+            model.align[location.col] ?? "left"
+        );
+        targetNode.classList.add("table-editor-cell-active");
+        targetNode.replaceChildren(nextTextarea);
+        activeInputElement = nextTextarea;
+        return true;
+    };
+
+    /**
+     * Inserts one body row incrementally without tearing down the table, toolbar, or untouched rows.
+     * @param {TableModel} prevModel
+     * @param {TableModel} nextModel
+     * @param {number} insertIndex
+     * @param {CellLocation} targetCell
+     * @param {boolean} shouldFocus
+     * @returns {boolean}
+     */
+    const patchInsertRowInPlace = (prevModel, nextModel, insertIndex, targetCell, shouldFocus) => {
+        const colCount = getColumnCount(nextModel);
+        if (
+            tbodyElement === null ||
+            tbodyElement.parentNode === null ||
+            prevModel.hasHeader !== nextModel.hasHeader ||
+            getColumnCount(prevModel) !== colCount ||
+            prevModel.rows.length + 1 !== nextModel.rows.length ||
+            tbodyElement.children.length !== prevModel.rows.length ||
+            insertIndex < 0 ||
+            insertIndex > prevModel.rows.length ||
+            (targetCell.section === "caption" && captionInputElement === null)
+        ) {
+            return false;
+        }
+
+        const mountedTbody = tbodyElement;
+        runWithFocusGuard(() => {
+            openMenu = null;
+            menuHost.replaceChildren();
+            syncGripExpandedState();
+
+            const prevActiveCell = { ...activeCell };
+            const prevShiftedRow =
+                prevActiveCell.section === "body" && prevActiveCell.row >= insertIndex
+                    ? prevActiveCell.row + 1
+                    : prevActiveCell.row;
+            const keepsSameDomCell =
+                prevActiveCell.section === targetCell.section &&
+                prevActiveCell.col === targetCell.col &&
+                (prevActiveCell.section !== "body" || prevShiftedRow === targetCell.row);
+
+            if (!keepsSameDomCell) {
+                deactivateGridCellInPlace(prevActiveCell, prevModel);
+            }
+
+            for (let oldRowIndex = prevModel.rows.length - 1; oldRowIndex >= insertIndex; oldRowIndex -= 1) {
+                const newRowIndex = oldRowIndex + 1;
+                const gripButton = rowGripButtons.get(oldRowIndex) ?? null;
+                if (gripButton !== null) {
+                    updateRowGripMetadata(gripButton, newRowIndex);
+                    rowGripButtons.set(newRowIndex, gripButton);
+                }
+                for (let colIndex = 0; colIndex < colCount; colIndex += 1) {
+                    const oldKey = cellLocationKey({ col: colIndex, row: oldRowIndex, section: "body" });
+                    const newKey = cellLocationKey({ col: colIndex, row: newRowIndex, section: "body" });
+                    const cellNode = cellElements.get(oldKey) ?? null;
+                    if (cellNode !== null) {
+                        cellNode.setAttribute("data-cell-row", String(newRowIndex));
+                        cellElements.set(newKey, cellNode);
+                    }
+                }
+            }
+
+            if (
+                keepsSameDomCell &&
+                prevActiveCell.section === "body" &&
+                prevActiveCell.row >= insertIndex &&
+                activeInputElement !== null &&
+                activeInputElement.tagName === "TEXTAREA"
+            ) {
+                activeInputElement.setAttribute(
+                    "aria-label",
+                    `Row ${prevShiftedRow + 1}, column ${targetCell.col + 1}`
+                );
+            }
+
+            const newRowBundle = buildBodyRowElement(documentObject, {
+                activeCell: keepsSameDomCell ? null : targetCell,
+                cellElements,
+                colCount,
+                createActiveTextarea: createActiveCellTextarea,
+                model: nextModel,
+                nom: activeNom,
+                openMenu,
+                rowGripButtons,
+                rowIndex: insertIndex,
+            });
+            insertChildAt(mountedTbody, newRowBundle.row, insertIndex);
+
+            activeCell = targetCell;
+            if (!keepsSameDomCell) {
+                if (newRowBundle.activeTextarea !== null) {
+                    activeInputElement = newRowBundle.activeTextarea;
+                } else {
+                    activateGridCellInPlace(targetCell);
+                }
+            }
+            if (addRowRailButton !== null) {
+                addRowRailButton.disabled = nextModel.rows.length >= MAX_TABLE_ROWS;
+            }
+            syncToolbarAlignmentState();
+            registerFormatHandler();
+            if (shouldFocus) {
+                focusActiveInput();
+            }
+        });
+        return true;
+    };
+
+    /**
+     * Deletes one body row incrementally without tearing down the table, toolbar, or surviving rows.
+     * @param {TableModel} prevModel
+     * @param {TableModel} nextModel
+     * @param {number} deletedRowIndex
+     * @param {CellLocation} targetCell
+     * @param {boolean} shouldFocus
+     * @returns {boolean}
+     */
+    const patchDeleteRowInPlace = (prevModel, nextModel, deletedRowIndex, targetCell, shouldFocus) => {
+        const colCount = getColumnCount(nextModel);
+        if (
+            tbodyElement === null ||
+            tbodyElement.parentNode === null ||
+            prevModel.hasHeader !== nextModel.hasHeader ||
+            getColumnCount(prevModel) !== colCount ||
+            prevModel.rows.length - 1 !== nextModel.rows.length ||
+            tbodyElement.children.length !== prevModel.rows.length ||
+            deletedRowIndex < 0 ||
+            deletedRowIndex >= prevModel.rows.length ||
+            (targetCell.section === "caption" && captionInputElement === null)
+        ) {
+            return false;
+        }
+
+        const mountedTbody = tbodyElement;
+        runWithFocusGuard(() => {
+            openMenu = null;
+            menuHost.replaceChildren();
+            syncGripExpandedState();
+
+            const prevActiveCell = { ...activeCell };
+            const prevWasDeleted =
+                prevActiveCell.section === "body" && prevActiveCell.row === deletedRowIndex;
+            const prevShiftedRow =
+                prevActiveCell.section === "body" && prevActiveCell.row > deletedRowIndex
+                    ? prevActiveCell.row - 1
+                    : prevActiveCell.row;
+            const keepsSameDomCell =
+                !prevWasDeleted &&
+                prevActiveCell.section === targetCell.section &&
+                prevActiveCell.col === targetCell.col &&
+                (prevActiveCell.section !== "body" || prevShiftedRow === targetCell.row);
+
+            if (!keepsSameDomCell && !prevWasDeleted) {
+                deactivateGridCellInPlace(prevActiveCell, prevModel);
+            }
+
+            mountedTbody.children[deletedRowIndex]?.remove();
+            rowGripButtons.delete(deletedRowIndex);
+            for (let colIndex = 0; colIndex < colCount; colIndex += 1) {
+                cellElements.delete(
+                    cellLocationKey({ col: colIndex, row: deletedRowIndex, section: "body" })
+                );
+            }
+
+            for (let oldRowIndex = deletedRowIndex + 1; oldRowIndex < prevModel.rows.length; oldRowIndex += 1) {
+                const newRowIndex = oldRowIndex - 1;
+                const gripButton = rowGripButtons.get(oldRowIndex) ?? null;
+                rowGripButtons.delete(oldRowIndex);
+                if (gripButton !== null) {
+                    updateRowGripMetadata(gripButton, newRowIndex);
+                    rowGripButtons.set(newRowIndex, gripButton);
+                }
+                for (let colIndex = 0; colIndex < colCount; colIndex += 1) {
+                    const oldKey = cellLocationKey({ col: colIndex, row: oldRowIndex, section: "body" });
+                    const newKey = cellLocationKey({ col: colIndex, row: newRowIndex, section: "body" });
+                    const cellNode = cellElements.get(oldKey) ?? null;
+                    cellElements.delete(oldKey);
+                    if (cellNode !== null) {
+                        cellNode.setAttribute("data-cell-row", String(newRowIndex));
+                        cellElements.set(newKey, cellNode);
+                    }
+                }
+            }
+
+            if (
+                keepsSameDomCell &&
+                prevActiveCell.section === "body" &&
+                prevActiveCell.row > deletedRowIndex &&
+                activeInputElement !== null &&
+                activeInputElement.tagName === "TEXTAREA"
+            ) {
+                activeInputElement.setAttribute(
+                    "aria-label",
+                    `Row ${prevShiftedRow + 1}, column ${targetCell.col + 1}`
+                );
+            }
+
+            activeCell = targetCell;
+            if (!keepsSameDomCell) {
+                activateGridCellInPlace(targetCell);
+            }
+            if (addRowRailButton !== null) {
+                addRowRailButton.disabled = nextModel.rows.length >= MAX_TABLE_ROWS;
+            }
+            syncToolbarAlignmentState();
+            registerFormatHandler();
+            if (shouldFocus) {
+                focusActiveInput();
+            }
+        });
+        return true;
+    };
+
+    /**
+     * @param {TableModel} nextModel
+     * @param {CellLocation | null} [nextCell]
+     * @param {boolean} [shouldRerender]
+     * @param {TableCommitPatchHint | null} [patchHint]
+     */
+    const commitModelUpdate = (nextModel, nextCell = null, shouldRerender = true, patchHint = null) => {
+        if (disposed) {
+            return;
+        }
+        const prevModel = model;
+        model = nextModel;
+        const targetCell = clampCellLocation(model, nextCell ?? activeCell);
+        onModelChange(model);
+        if (!shouldRerender) {
+            activeCell = targetCell;
+            return;
+        }
+        if (patchHint !== null) {
+            if (
+                patchHint.kind === "align-column" &&
+                prevModel.hasHeader === model.hasHeader &&
+                getColumnCount(prevModel) === getColumnCount(model) &&
+                prevModel.rows.length === model.rows.length &&
+                patchHint.colIndex >= 0 &&
+                patchHint.colIndex < getColumnCount(model)
+            ) {
+                activeCell = targetCell;
+                runWithFocusGuard(() => {
+                    applyColumnAlignmentInPlace(
+                        patchHint.colIndex,
+                        model.align[patchHint.colIndex] ?? "left"
+                    );
+                    syncToolbarAlignmentState();
+                    focusActiveInput();
+                });
+                return;
+            }
+            if (
+                patchHint.kind === "insert-row" &&
+                patchInsertRowInPlace(prevModel, model, patchHint.rowIndex, targetCell, true)
+            ) {
+                return;
+            }
+            if (
+                patchHint.kind === "delete-row" &&
+                patchDeleteRowInPlace(prevModel, model, patchHint.rowIndex, targetCell, true)
+            ) {
+                return;
+            }
+        }
+        activeCell = targetCell;
+        renderAll(true);
+    };
+
     const registerFormatHandler = () => {
-        nom.onRegisterFormatHandler?.((formatKind) => {
+        activeNom.onRegisterFormatHandler?.((formatKind) => {
             if (activeInputElement && !disposed) {
-                nom.onApplyFormat?.(activeInputElement, formatKind);
+                activeNom.onApplyFormat?.(activeInputElement, formatKind);
             }
         });
     };
@@ -188,7 +540,7 @@ export function mountTableEditorView(container, options) {
         if (activeInputElement.tagName === "TEXTAREA") {
             autoSizeTextarea(/** @type {HTMLTextAreaElement} */ (activeInputElement));
         }
-        nom.onRegisterFocusTarget?.(activeInputElement);
+        activeNom.onRegisterFocusTarget?.(activeInputElement);
     };
 
     const syncToolbarAlignmentState = () => {
@@ -222,7 +574,7 @@ export function mountTableEditorView(container, options) {
             if (shouldRestoreFocus) {
                 const restoreTarget = activeInputElement ?? getGripTriggerButton(previousMenu);
                 restoreTarget?.focus?.();
-                nom.onRegisterFocusTarget?.(restoreTarget);
+                activeNom.onRegisterFocusTarget?.(restoreTarget);
             }
             menuHost.replaceChildren();
         });
@@ -246,19 +598,30 @@ export function mountTableEditorView(container, options) {
             getModel: () => model,
             isDisposed: () => disposed,
             onCloseMenu: closeGripMenu,
-            onCommitModel: (nextModel, nextCell = null) => commitModelUpdate(nextModel, nextCell, true),
+            /**
+             * @param {TableModel} nextModel
+             * @param {CellLocation | null} [nextCell]
+             * @param {TableCommitPatchHint | null} [patchHint]
+             */
+            onCommitModel: (nextModel, nextCell = null, patchHint = null) =>
+                commitModelUpdate(nextModel, nextCell, true, patchHint),
         };
         const built =
             nextMenu.kind === "col"
-                ? buildColumnGripMenu(documentObject, { ...sharedMenuOptions, colCount, colIndex: nextMenu.index, nom })
+                ? buildColumnGripMenu(documentObject, {
+                      ...sharedMenuOptions,
+                      colCount,
+                      colIndex: nextMenu.index,
+                      nom: activeNom,
+                  })
                 : buildRowGripMenu(documentObject, { ...sharedMenuOptions, rowIndex: nextMenu.index });
 
         runWithFocusGuard(() => {
             menuHost.replaceChildren(built.menu);
-            positionGripMenu(built.menu, triggerButton, nom.globalObject, alignRight);
+            positionGripMenu(built.menu, triggerButton, activeNom.globalObject, alignRight);
             const focusTarget = built.firstFocusableItem ?? triggerButton ?? activeInputElement;
             focusTarget?.focus?.();
-            nom.onRegisterFocusTarget?.(focusTarget);
+            activeNom.onRegisterFocusTarget?.(focusTarget);
         });
     };
 
@@ -272,7 +635,7 @@ export function mountTableEditorView(container, options) {
             if (shouldRestoreFocus) {
                 const restoreTarget = activeInputElement ?? pasteToggleButton;
                 restoreTarget?.focus?.();
-                nom.onRegisterFocusTarget?.(restoreTarget);
+                activeNom.onRegisterFocusTarget?.(restoreTarget);
             }
             pasteHost.replaceChildren();
         });
@@ -306,7 +669,7 @@ export function mountTableEditorView(container, options) {
             });
             pasteHost.replaceChildren(drawerBundle.drawer);
             drawerBundle.textarea.focus?.();
-            nom.onRegisterFocusTarget?.(drawerBundle.textarea);
+            activeNom.onRegisterFocusTarget?.(drawerBundle.textarea);
         });
     };
 
@@ -334,7 +697,7 @@ export function mountTableEditorView(container, options) {
         }
         if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
-            nom.onCommitInline?.();
+            activeNom.onCommitInline?.();
             return;
         }
         const closeOpenMenu = () => {
@@ -347,8 +710,14 @@ export function mountTableEditorView(container, options) {
             closeOpenMenu();
             const move = resolveNextCellLocation(model, activeCell, Boolean(event.shiftKey));
             if (move.appendRow) {
-                const updated = insertRow(model, model.rows.length);
-                commitModelUpdate(updated, { col: 0, row: updated.rows.length - 1, section: "body" }, true);
+                const insertIndex = model.rows.length;
+                const updated = insertRow(model, insertIndex);
+                commitModelUpdate(
+                    updated,
+                    { col: 0, row: updated.rows.length - 1, section: "body" },
+                    true,
+                    { kind: "insert-row", rowIndex: insertIndex }
+                );
             } else if (move.nextCell !== null) {
                 switchActiveCell({ ...activeCell }, move.nextCell);
             }
@@ -359,11 +728,13 @@ export function mountTableEditorView(container, options) {
             closeOpenMenu();
             const move = resolveVerticalCellLocation(model, activeCell, 1, true);
             if (move.appendRow) {
-                const updated = insertRow(model, model.rows.length);
+                const insertIndex = model.rows.length;
+                const updated = insertRow(model, insertIndex);
                 commitModelUpdate(
                     updated,
                     { col: activeCell.col, row: updated.rows.length - 1, section: "body" },
-                    true
+                    true,
+                    { kind: "insert-row", rowIndex: insertIndex }
                 );
             } else if (move.nextCell !== null) {
                 switchActiveCell({ ...activeCell }, move.nextCell);
@@ -412,17 +783,66 @@ export function mountTableEditorView(container, options) {
         buildCellTextareaElement(documentObject, {
             alignment,
             colIndex,
-            nom,
+            nom: activeNom,
             onKeydown: handleCellKeydown,
             onPaste: handleCellPaste,
             onValueChange: (nextValue) => {
-                model = setCellValue(model, section, rowIndex, colIndex, nextValue);
+                if (activeCell.section === "caption") {
+                    return;
+                }
+                model = setCellValue(model, activeCell.section, activeCell.row, activeCell.col, nextValue);
                 onModelChange(model);
             },
             rawValue,
             rowIndex,
             section,
         });
+
+    const mountCaptionRow = () => {
+        const captionBundle = buildTableCaptionRow(documentObject, {
+            caption: model.caption,
+            onCommit: () => activeNom.onCommitInline?.(),
+            onEnterGrid: () => {
+                const prevCell = { ...activeCell };
+                /** @type {CellLocation} */
+                const nextCell = model.hasHeader
+                    ? { col: 0, row: 0, section: "header" }
+                    : { col: 0, row: 0, section: "body" };
+                switchActiveCell(prevCell, nextCell);
+            },
+            onFocus: (input) => {
+                runWithFocusGuard(() => {
+                    if (activeCell.section !== "caption") {
+                        const prevSection = activeCell.section;
+                        const prevCell = { ...activeCell, section: prevSection };
+                        activeCell = { ...activeCell, section: "caption" };
+                        const prevNode = cellElements.get(cellLocationKey(prevCell)) ?? null;
+                        if (prevNode !== null) {
+                            prevNode.classList.remove("table-editor-cell-active");
+                            prevNode.replaceChildren(
+                                buildCellPreview(
+                                    documentObject,
+                                    activeNom,
+                                    prevSection,
+                                    prevCell.col,
+                                    readCellValue(model, prevCell)
+                                )
+                            );
+                        }
+                    }
+                    activeInputElement = input;
+                    activeNom.onRegisterFocusTarget?.(input);
+                    registerFormatHandler();
+                });
+            },
+            onInput: (nextCaption) => {
+                model = setCaption(model, nextCaption);
+                onModelChange(model);
+            },
+        });
+        captionInputElement = captionBundle.input;
+        captionHost.replaceChildren(captionBundle.wrap);
+    };
 
     /**
      * Swaps only the previous and next cell DOM interiors in place (plus toolbar alignment state)
@@ -470,7 +890,13 @@ export function mountTableEditorView(container, options) {
             if (prevNode !== null && prevCell.section !== "caption") {
                 prevNode.classList.remove("table-editor-cell-active");
                 prevNode.replaceChildren(
-                    buildCellPreview(documentObject, nom, prevCell.section, prevCell.col, readCellValue(model, prevCell))
+                    buildCellPreview(
+                        documentObject,
+                        activeNom,
+                        prevCell.section,
+                        prevCell.col,
+                        readCellValue(model, prevCell)
+                    )
                 );
             }
             syncToolbarAlignmentState();
@@ -484,7 +910,10 @@ export function mountTableEditorView(container, options) {
         }
         runWithFocusGuard(() => {
             activeInputElement = null;
+            addRowRailButton = null;
             captionInputElement = null;
+            captionToggleButton = null;
+            tbodyElement = null;
             openMenu = null;
             menuHost.replaceChildren();
             activeCell = clampCellLocation(model, activeCell);
@@ -493,15 +922,20 @@ export function mountTableEditorView(container, options) {
                 activeAlign: model.align[activeCell.col] ?? "left",
                 alignButtons,
                 hasHeader: model.hasHeader,
-                nom,
+                nom: activeNom,
                 onAlign: (alignValue) => {
                     if (openMenu !== null) {
                         closeGripMenu(false);
                     }
-                    commitModelUpdate(setColumnAlignment(model, activeCell.col, alignValue));
+                    commitModelUpdate(
+                        setColumnAlignment(model, activeCell.col, alignValue),
+                        null,
+                        true,
+                        { colIndex: activeCell.col, kind: "align-column" }
+                    );
                 },
                 onCopyMarkdown: () => {
-                    void nom.onCopyText?.(serializeMarkdownTable(model), "Markdown table");
+                    void activeNom.onCopyText?.(serializeMarkdownTable(model), "Markdown table");
                 },
                 onToggleCaption: () => {
                     if (openMenu !== null) {
@@ -517,6 +951,10 @@ export function mountTableEditorView(container, options) {
                             true
                         );
                         return;
+                    } else if (activeCell.section === "caption") {
+                        activeCell = model.hasHeader
+                            ? { col: 0, row: 0, section: "header" }
+                            : { col: 0, row: 0, section: "body" };
                     }
                     renderAll(true);
                 },
@@ -530,49 +968,12 @@ export function mountTableEditorView(container, options) {
                 showCaptionInput,
                 showPasteDrawer,
             });
+            captionToggleButton = toolbarBundle.captionToggleButton;
             pasteToggleButton = toolbarBundle.pasteToggleButton;
             toolbarHost.replaceChildren(toolbarBundle.toolbar);
 
             if (showCaptionInput) {
-                const captionBundle = buildTableCaptionRow(documentObject, {
-                    caption: model.caption,
-                    onCommit: () => nom.onCommitInline?.(),
-                    onEnterGrid: () => {
-                        const prevCell = { ...activeCell };
-                        /** @type {CellLocation} */
-                        const nextCell = model.hasHeader
-                            ? { col: 0, row: 0, section: "header" }
-                            : { col: 0, row: 0, section: "body" };
-                        switchActiveCell(prevCell, nextCell);
-                    },
-                    onFocus: (input) => {
-                        if (activeCell.section !== "caption") {
-                            const prevSection = activeCell.section;
-                            const prevCell = { ...activeCell, section: prevSection };
-                            activeCell = { ...activeCell, section: "caption" };
-                            const prevNode = cellElements.get(cellLocationKey(prevCell)) ?? null;
-                            if (prevNode !== null) {
-                                prevNode.classList.remove("table-editor-cell-active");
-                                prevNode.replaceChildren(
-                                    buildCellPreview(
-                                        documentObject,
-                                        nom,
-                                        prevSection,
-                                        prevCell.col,
-                                        readCellValue(model, prevCell)
-                                    )
-                                );
-                            }
-                        }
-                        activeInputElement = input;
-                    },
-                    onInput: (nextCaption) => {
-                        model = setCaption(model, nextCaption);
-                        onModelChange(model);
-                    },
-                });
-                captionInputElement = captionBundle.input;
-                captionHost.replaceChildren(captionBundle.wrap);
+                mountCaptionRow();
                 if (activeCell.section === "caption") {
                     activeInputElement = captionInputElement;
                 }
@@ -606,7 +1007,7 @@ export function mountTableEditorView(container, options) {
                 createActiveTextarea: createActiveCellTextarea,
                 getActiveCell: () => activeCell,
                 model,
-                nom,
+                nom: activeNom,
                 onActivateCell: (location) => {
                     if (openMenu !== null) {
                         closeGripMenu(false);
@@ -625,8 +1026,14 @@ export function mountTableEditorView(container, options) {
                 },
                 onAddRow: () => {
                     openMenu = null;
-                    const updated = insertRow(model, model.rows.length);
-                    commitModelUpdate(updated, { col: 0, row: updated.rows.length - 1, section: "body" }, true);
+                    const insertIndex = model.rows.length;
+                    const updated = insertRow(model, insertIndex);
+                    commitModelUpdate(
+                        updated,
+                        { col: 0, row: updated.rows.length - 1, section: "body" },
+                        true,
+                        { kind: "insert-row", rowIndex: insertIndex }
+                    );
                 },
                 onToggleColMenu: (colIndex) => {
                     if (openMenu?.kind === "col" && openMenu.index === colIndex) {
@@ -645,6 +1052,8 @@ export function mountTableEditorView(container, options) {
                 openMenu,
                 rowGripButtons,
             });
+            addRowRailButton = gridBundle.addRowRailButton;
+            tbodyElement = gridBundle.tbody;
             if (gridBundle.activeTextarea !== null) {
                 activeInputElement = gridBundle.activeTextarea;
             }
@@ -663,8 +1072,11 @@ export function mountTableEditorView(container, options) {
         dispose() {
             disposed = true;
             activeInputElement = null;
+            addRowRailButton = null;
             captionInputElement = null;
+            captionToggleButton = null;
             pasteToggleButton = null;
+            tbodyElement = null;
             openMenu = null;
             alignButtons.clear();
             cellElements.clear();
@@ -674,15 +1086,161 @@ export function mountTableEditorView(container, options) {
         getFocusTarget() {
             return activeInputElement;
         },
-        syncExternalModel(nextModel) {
+        syncExternalModel(nextModel, nextNom = null) {
             if (disposed) {
                 return;
             }
-            model = nextModel;
-            if (model.caption.trim().length > 0) {
-                showCaptionInput = true;
+            if (nextNom !== null) {
+                activeNom = nextNom;
             }
-            activeCell = clampCellLocation(model, activeCell);
+            const prevModel = model;
+            const prevColCount = getColumnCount(prevModel);
+            const nextColCount = getColumnCount(nextModel);
+            const activeElement = documentObject.activeElement ?? null;
+            const editorHasFocus = activeElement !== null && root.contains(activeElement);
+            const activeInputWasFocused =
+                activeInputElement !== null && activeElement === activeInputElement;
+            const captionInputWasFocused =
+                captionInputElement !== null && activeElement === captionInputElement;
+
+            model = nextModel;
+
+            const structureUnchanged =
+                prevModel.hasHeader === nextModel.hasHeader &&
+                prevColCount === nextColCount &&
+                prevModel.rows.length === nextModel.rows.length &&
+                tbodyElement !== null &&
+                tbodyElement.children.length === prevModel.rows.length;
+
+            if (!structureUnchanged) {
+                if (nextModel.caption.trim().length > 0) {
+                    showCaptionInput = true;
+                } else if (
+                    prevModel.caption.trim().length > 0 &&
+                    !captionInputWasFocused &&
+                    activeCell.section !== "caption"
+                ) {
+                    showCaptionInput = false;
+                }
+                const prevSelectionStart = activeInputWasFocused
+                    ? activeInputElement?.selectionStart ?? null
+                    : null;
+                const prevSelectionEnd = activeInputWasFocused
+                    ? activeInputElement?.selectionEnd ?? null
+                    : null;
+                const prevActiveValue = activeInputWasFocused ? activeInputElement?.value ?? null : null;
+                activeCell = clampCellLocation(model, activeCell);
+                renderAll(editorHasFocus);
+                if (
+                    activeInputWasFocused &&
+                    activeInputElement !== null &&
+                    activeInputElement.value === prevActiveValue &&
+                    Number.isInteger(prevSelectionStart) &&
+                    Number.isInteger(prevSelectionEnd)
+                ) {
+                    activeInputElement.setSelectionRange?.(prevSelectionStart, prevSelectionEnd);
+                }
+                return;
+            }
+
+            runWithFocusGuard(() => {
+                if (nextModel.caption.trim().length > 0) {
+                    showCaptionInput = true;
+                } else if (prevModel.caption.trim().length > 0 && !captionInputWasFocused) {
+                    showCaptionInput = false;
+                }
+                syncCaptionToggleState();
+
+                if (showCaptionInput) {
+                    if (captionInputElement === null) {
+                        mountCaptionRow();
+                    } else if (!captionInputWasFocused && captionInputElement.value !== nextModel.caption) {
+                        captionInputElement.value = nextModel.caption;
+                    }
+                } else if (captionInputElement !== null) {
+                    if (activeCell.section === "caption") {
+                        /** @type {CellLocation} */
+                        const fallbackCell = model.hasHeader
+                            ? { col: 0, row: 0, section: "header" }
+                            : { col: 0, row: 0, section: "body" };
+                        activeCell = clampCellLocation(model, fallbackCell);
+                        activateGridCellInPlace(activeCell);
+                        registerFormatHandler();
+                    }
+                    captionInputElement = null;
+                    captionHost.replaceChildren();
+                }
+
+                for (let colIndex = 0; colIndex < nextColCount; colIndex += 1) {
+                    const prevAlign = prevModel.align[colIndex] ?? "left";
+                    const nextAlign = nextModel.align[colIndex] ?? "left";
+                    if (prevAlign !== nextAlign) {
+                        applyColumnAlignmentInPlace(colIndex, nextAlign);
+                    }
+                }
+                syncToolbarAlignmentState();
+
+                /**
+                 * @param {"body" | "header"} section
+                 * @param {number} rowIndex
+                 * @param {number} colIndex
+                 * @param {string} prevValue
+                 * @param {string} nextValue
+                 */
+                const reconcileCell = (section, rowIndex, colIndex, prevValue, nextValue) => {
+                    /** @type {CellLocation} */
+                    const location = { col: colIndex, row: rowIndex, section };
+                    if (isSameCellLocation(activeCell, location)) {
+                        if (
+                            !activeInputWasFocused &&
+                            activeInputElement !== null &&
+                            activeInputElement.value !== nextValue
+                        ) {
+                            activeInputElement.value = nextValue;
+                            if (activeInputElement.tagName === "TEXTAREA") {
+                                autoSizeTextarea(
+                                    /** @type {HTMLTextAreaElement} */ (activeInputElement)
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if (nextValue !== prevValue) {
+                        const cellNode = cellElements.get(cellLocationKey(location)) ?? null;
+                        if (cellNode !== null) {
+                            cellNode.replaceChildren(
+                                buildCellPreview(documentObject, activeNom, section, colIndex, nextValue)
+                            );
+                        }
+                    }
+                };
+
+                if (nextModel.hasHeader) {
+                    for (let colIndex = 0; colIndex < nextColCount; colIndex += 1) {
+                        reconcileCell(
+                            "header",
+                            0,
+                            colIndex,
+                            prevModel.header[colIndex] ?? "",
+                            nextModel.header[colIndex] ?? ""
+                        );
+                    }
+                }
+
+                for (let rowIndex = 0; rowIndex < nextModel.rows.length; rowIndex += 1) {
+                    const prevRow = prevModel.rows[rowIndex] ?? [];
+                    const nextRow = nextModel.rows[rowIndex] ?? [];
+                    for (let colIndex = 0; colIndex < nextColCount; colIndex += 1) {
+                        reconcileCell(
+                            "body",
+                            rowIndex,
+                            colIndex,
+                            prevRow[colIndex] ?? "",
+                            nextRow[colIndex] ?? ""
+                        );
+                    }
+                }
+            });
         },
     };
 }
@@ -699,6 +1257,66 @@ function autoSizeTextarea(textarea) {
     if (Number.isFinite(textarea.scrollHeight) && textarea.scrollHeight > 0) {
         textarea.style.height = `${textarea.scrollHeight}px`;
     }
+}
+
+/**
+ * Builds one body `<tr>` with its row grip button and body cells, updating `cellElements` and
+ * `rowGripButtons` without attaching per-cell event listeners.
+ * @param {Document} documentObject DOM document factory.
+ * @param {{
+ *   activeCell: CellLocation | null,
+ *   cellElements: Map<string, HTMLTableCellElement>,
+ *   colCount: number,
+ *   createActiveTextarea: (section: "body" | "header", rowIndex: number, colIndex: number, rawValue: string, alignment: TableAlignment) => HTMLTextAreaElement,
+ *   model: TableModel,
+ *   nom: Readonly<NomHandlerViewContext>,
+ *   openMenu: OpenGripMenu | null,
+ *   rowGripButtons: Map<number, HTMLButtonElement>,
+ *   rowIndex: number,
+ * }} spec Row build options.
+ * @returns {{ activeTextarea: HTMLTextAreaElement | null, row: HTMLTableRowElement }}
+ */
+function buildBodyRowElement(documentObject, spec) {
+    const tr = documentObject.createElement("tr");
+    tr.className = "table-editor-body-row";
+
+    const rowGripTd = documentObject.createElement("td");
+    rowGripTd.className = "table-editor-row-grip-cell";
+    const rowGripButton = documentObject.createElement("button");
+    rowGripButton.type = "button";
+    rowGripButton.className = "table-grip-btn";
+    rowGripButton.setAttribute("aria-haspopup", "menu");
+    rowGripButton.setAttribute(
+        "aria-expanded",
+        String(spec.openMenu?.kind === "row" && spec.openMenu.index === spec.rowIndex)
+    );
+    rowGripButton.textContent = "\u22EE";
+    updateRowGripMetadata(rowGripButton, spec.rowIndex);
+    spec.rowGripButtons.set(spec.rowIndex, rowGripButton);
+    rowGripTd.appendChild(rowGripButton);
+    tr.appendChild(rowGripTd);
+
+    /** @type {HTMLTextAreaElement | null} */
+    let activeTextarea = null;
+    const rowCells = spec.model.rows[spec.rowIndex] ?? [];
+    for (let colIndex = 0; colIndex < spec.colCount; colIndex += 1) {
+        const created = buildGridCellElement(documentObject, {
+            activeCell: spec.activeCell,
+            alignment: spec.model.align[colIndex] ?? "left",
+            cellElements: spec.cellElements,
+            colIndex,
+            createActiveTextarea: spec.createActiveTextarea,
+            nom: spec.nom,
+            rawValue: rowCells[colIndex] ?? "",
+            rowIndex: spec.rowIndex,
+            section: "body",
+        });
+        if (created.activeTextarea !== null) {
+            activeTextarea = created.activeTextarea;
+        }
+        tr.appendChild(created.cell);
+    }
+    return { activeTextarea, row: tr };
 }
 
 /**
@@ -803,6 +1421,59 @@ function buildEditorToolbarButton(documentObject, spec) {
 }
 
 /**
+ * Builds one header or body grid cell without attaching per-cell click/mousedown closures.
+ * @param {Document} documentObject DOM document factory.
+ * @param {{
+ *   activeCell: CellLocation | null,
+ *   alignment: TableAlignment,
+ *   cellElements: Map<string, HTMLTableCellElement>,
+ *   colIndex: number,
+ *   createActiveTextarea: (section: "body" | "header", rowIndex: number, colIndex: number, rawValue: string, alignment: TableAlignment) => HTMLTextAreaElement,
+ *   nom: Readonly<NomHandlerViewContext>,
+ *   rawValue: string,
+ *   rowIndex: number,
+ *   section: "body" | "header",
+ * }} spec Cell build options.
+ * @returns {{ activeTextarea: HTMLTextAreaElement | null, cell: HTMLTableCellElement }}
+ */
+function buildGridCellElement(documentObject, spec) {
+    const cell = /** @type {HTMLTableCellElement} */ (
+        documentObject.createElement(spec.section === "header" ? "th" : "td")
+    );
+    /** @type {CellLocation} */
+    const location = { col: spec.colIndex, row: spec.rowIndex, section: spec.section };
+    const isActive = spec.activeCell !== null && isSameCellLocation(spec.activeCell, location);
+    cell.className = isActive ? "table-editor-cell table-editor-cell-active" : "table-editor-cell";
+    if (spec.alignment === "right") {
+        cell.classList.add("skit-tabular");
+    }
+    cell.setAttribute("data-align", spec.alignment);
+    cell.setAttribute("data-cell-section", spec.section);
+    cell.setAttribute("data-cell-row", String(spec.rowIndex));
+    cell.setAttribute("data-cell-col", String(spec.colIndex));
+    cell.tabIndex = -1;
+
+    /** @type {HTMLTextAreaElement | null} */
+    let activeTextarea = null;
+    if (isActive) {
+        activeTextarea = spec.createActiveTextarea(
+            spec.section,
+            spec.rowIndex,
+            spec.colIndex,
+            spec.rawValue,
+            spec.alignment
+        );
+        cell.appendChild(activeTextarea);
+    } else {
+        cell.appendChild(
+            buildCellPreview(documentObject, spec.nom, spec.section, spec.colIndex, spec.rawValue)
+        );
+    }
+    spec.cellElements.set(cellLocationKey(location), cell);
+    return { activeTextarea, cell };
+}
+
+/**
  * Builds the optional table caption input row.
  * @param {Document} documentObject DOM document factory.
  * @param {{
@@ -857,7 +1528,7 @@ function buildTableCaptionRow(documentObject, spec) {
  *   openMenu: OpenGripMenu | null,
  *   rowGripButtons: Map<number, HTMLButtonElement>,
  * }} spec Grid build bindings.
- * @returns {{ activeTextarea: HTMLTextAreaElement | null, frame: HTMLDivElement }}
+ * @returns {{ activeTextarea: HTMLTextAreaElement | null, addRowRailButton: HTMLButtonElement, frame: HTMLDivElement, tbody: HTMLTableSectionElement }}
  */
 function buildTableGrid(documentObject, spec) {
     spec.cellElements.clear();
@@ -868,45 +1539,6 @@ function buildTableGrid(documentObject, spec) {
     /** @type {HTMLTextAreaElement | null} */
     let activeTextarea = null;
 
-    const createCell = (section, rowIndex, colIndex, rawValue, alignment) => {
-        const cell = /** @type {HTMLTableCellElement} */ (
-            documentObject.createElement(section === "header" ? "th" : "td")
-        );
-        const location = { col: colIndex, row: rowIndex, section };
-        const isActive = isSameCellLocation(spec.activeCell, location);
-        cell.className = isActive ? "table-editor-cell table-editor-cell-active" : "table-editor-cell";
-        if (alignment === "right") {
-            cell.classList.add("skit-tabular");
-        }
-        cell.setAttribute("data-align", alignment);
-        cell.setAttribute("data-cell-section", section);
-        cell.setAttribute("data-cell-row", String(rowIndex));
-        cell.setAttribute("data-cell-col", String(colIndex));
-        cell.tabIndex = -1;
-
-        cell.addEventListener("mousedown", (event) => {
-            if (!isSameCellLocation(spec.getActiveCell(), location)) {
-                event.preventDefault();
-            }
-        });
-        cell.addEventListener("click", (event) => {
-            if (isSameCellLocation(spec.getActiveCell(), location)) {
-                return;
-            }
-            event.stopPropagation();
-            spec.onActivateCell(location);
-        });
-
-        if (isActive) {
-            activeTextarea = spec.createActiveTextarea(section, rowIndex, colIndex, rawValue, alignment);
-            cell.appendChild(activeTextarea);
-        } else {
-            cell.appendChild(buildCellPreview(documentObject, spec.nom, section, colIndex, rawValue));
-        }
-        spec.cellElements.set(cellLocationKey(location), cell);
-        return cell;
-    };
-
     const frame = documentObject.createElement("div");
     frame.className = "table-editor-canvas-wrap";
     const topRow = documentObject.createElement("div");
@@ -915,6 +1547,50 @@ function buildTableGrid(documentObject, spec) {
     scrollWrap.className = "table-editor-scroll";
     const table = documentObject.createElement("table");
     table.className = "table-editor-table";
+
+    table.addEventListener("mousedown", (event) => {
+        const targetElement = resolveEventTargetElement(event.target);
+        const gripButton = targetElement?.closest?.(".table-grip-btn") ?? null;
+        if (gripButton !== null && table.contains(gripButton)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
+        const location = resolveGridCellLocation(table, targetElement);
+        if (location !== null && !isSameCellLocation(spec.getActiveCell(), location)) {
+            event.preventDefault();
+        }
+    });
+    table.addEventListener("click", (event) => {
+        const targetElement = resolveEventTargetElement(event.target);
+        const gripButton = targetElement?.closest?.(".table-grip-btn") ?? null;
+        if (gripButton !== null && table.contains(gripButton)) {
+            const colGripRaw = gripButton.getAttribute("data-col-grip");
+            if (colGripRaw !== null) {
+                const colIndex = Number.parseInt(colGripRaw, 10);
+                if (Number.isInteger(colIndex)) {
+                    event.stopPropagation();
+                    spec.onToggleColMenu(colIndex);
+                }
+                return;
+            }
+            const rowGripRaw = gripButton.getAttribute("data-row-grip");
+            if (rowGripRaw !== null) {
+                const rowIndex = Number.parseInt(rowGripRaw, 10);
+                if (Number.isInteger(rowIndex)) {
+                    event.stopPropagation();
+                    spec.onToggleRowMenu(rowIndex);
+                }
+                return;
+            }
+        }
+        const location = resolveGridCellLocation(table, targetElement);
+        if (location === null || isSameCellLocation(spec.getActiveCell(), location)) {
+            return;
+        }
+        event.stopPropagation();
+        spec.onActivateCell(location);
+    });
 
     const thead = documentObject.createElement("thead");
     const gripRow = documentObject.createElement("tr");
@@ -932,14 +1608,12 @@ function buildTableGrid(documentObject, spec) {
         gripButton.title = `Column ${col + 1} options`;
         gripButton.setAttribute("aria-label", `Column ${col + 1} options`);
         gripButton.setAttribute("aria-haspopup", "menu");
-        gripButton.setAttribute("aria-expanded", String(spec.openMenu?.kind === "col" && spec.openMenu.index === col));
+        gripButton.setAttribute(
+            "aria-expanded",
+            String(spec.openMenu?.kind === "col" && spec.openMenu.index === col)
+        );
         gripButton.setAttribute("data-col-grip", String(col));
         gripButton.textContent = "\u22EF";
-        guardMouseDown(gripButton);
-        gripButton.addEventListener("click", (event) => {
-            event.stopPropagation();
-            spec.onToggleColMenu(col);
-        });
         spec.colGripButtons.set(col, gripButton);
         th.appendChild(gripButton);
         gripRow.appendChild(th);
@@ -956,9 +1630,21 @@ function buildTableGrid(documentObject, spec) {
         headerRow.appendChild(headerSpacer);
 
         for (let col = 0; col < colCount; col += 1) {
-            headerRow.appendChild(
-                createCell("header", 0, col, spec.model.header[col] ?? "", spec.model.align[col] ?? "left")
-            );
+            const created = buildGridCellElement(documentObject, {
+                activeCell: spec.activeCell,
+                alignment: spec.model.align[col] ?? "left",
+                cellElements: spec.cellElements,
+                colIndex: col,
+                createActiveTextarea: spec.createActiveTextarea,
+                nom: spec.nom,
+                rawValue: spec.model.header[col] ?? "",
+                rowIndex: 0,
+                section: "header",
+            });
+            if (created.activeTextarea !== null) {
+                activeTextarea = created.activeTextarea;
+            }
+            headerRow.appendChild(created.cell);
         }
         thead.appendChild(headerRow);
     }
@@ -966,35 +1652,21 @@ function buildTableGrid(documentObject, spec) {
 
     const tbody = documentObject.createElement("tbody");
     for (let rowIndex = 0; rowIndex < spec.model.rows.length; rowIndex += 1) {
-        const tr = documentObject.createElement("tr");
-        tr.className = "table-editor-body-row";
-        const rowGripTd = documentObject.createElement("td");
-        rowGripTd.className = "table-editor-row-grip-cell";
-        const rowGripButton = documentObject.createElement("button");
-        rowGripButton.type = "button";
-        rowGripButton.className = "table-grip-btn";
-        rowGripButton.title = `Row ${rowIndex + 1} options`;
-        rowGripButton.setAttribute("aria-label", `Row ${rowIndex + 1} options`);
-        rowGripButton.setAttribute("aria-haspopup", "menu");
-        rowGripButton.setAttribute("aria-expanded", String(spec.openMenu?.kind === "row" && spec.openMenu.index === rowIndex));
-        rowGripButton.setAttribute("data-row-grip", String(rowIndex));
-        rowGripButton.textContent = "\u22EE";
-        guardMouseDown(rowGripButton);
-        rowGripButton.addEventListener("click", (event) => {
-            event.stopPropagation();
-            spec.onToggleRowMenu(rowIndex);
+        const rowBundle = buildBodyRowElement(documentObject, {
+            activeCell: spec.activeCell,
+            cellElements: spec.cellElements,
+            colCount,
+            createActiveTextarea: spec.createActiveTextarea,
+            model: spec.model,
+            nom: spec.nom,
+            openMenu: spec.openMenu,
+            rowGripButtons: spec.rowGripButtons,
+            rowIndex,
         });
-        spec.rowGripButtons.set(rowIndex, rowGripButton);
-        rowGripTd.appendChild(rowGripButton);
-        tr.appendChild(rowGripTd);
-
-        const rowCells = spec.model.rows[rowIndex];
-        for (let col = 0; col < colCount; col += 1) {
-            tr.appendChild(
-                createCell("body", rowIndex, col, rowCells[col] ?? "", spec.model.align[col] ?? "left")
-            );
+        if (rowBundle.activeTextarea !== null) {
+            activeTextarea = rowBundle.activeTextarea;
         }
-        tbody.appendChild(tr);
+        tbody.appendChild(rowBundle.row);
     }
     table.appendChild(tbody);
     scrollWrap.appendChild(table);
@@ -1029,7 +1701,7 @@ function buildTableGrid(documentObject, spec) {
     });
 
     frame.append(topRow, addRowRail);
-    return { activeTextarea, frame };
+    return { activeTextarea, addRowRailButton: addRowRail, frame, tbody };
 }
 
 /**
@@ -1093,7 +1765,7 @@ function buildTablePasteDrawer(documentObject, spec) {
  *   showCaptionInput: boolean,
  *   showPasteDrawer: boolean,
  * }} spec Toolbar bindings.
- * @returns {{ pasteToggleButton: HTMLButtonElement, toolbar: HTMLDivElement }}
+ * @returns {{ captionToggleButton: HTMLButtonElement, pasteToggleButton: HTMLButtonElement, toolbar: HTMLDivElement }}
  */
 function buildTableToolbar(documentObject, spec) {
     spec.alignButtons.clear();
@@ -1168,7 +1840,7 @@ function buildTableToolbar(documentObject, spec) {
     rightGroup.appendChild(copyButton);
 
     toolbar.append(leftGroup, rightGroup);
-    return { pasteToggleButton, toolbar };
+    return { captionToggleButton: captionToggle, pasteToggleButton, toolbar };
 }
 
 /**
@@ -1226,6 +1898,28 @@ function createOptionalIcon(nom, iconName) {
 }
 
 /**
+ * Inserts `child` at `index` inside `parent`, using `insertBefore` in real DOM and preserving
+ * existing element identities in minimal mock DOM harnesses.
+ * @param {HTMLElement} parent Container element.
+ * @param {HTMLElement} child New child element.
+ * @param {number} index Zero-based target index.
+ */
+function insertChildAt(parent, child, index) {
+    const referenceNode = parent.children[index] ?? null;
+    if (referenceNode === null) {
+        parent.appendChild(child);
+        return;
+    }
+    if (typeof parent.insertBefore === "function") {
+        parent.insertBefore(child, referenceNode);
+        return;
+    }
+    const ordered = [...parent.children];
+    ordered.splice(index, 0, child);
+    parent.replaceChildren(...ordered);
+}
+
+/**
  * Returns true when two cell locations address the same cell.
  * @param {CellLocation} left First location.
  * @param {CellLocation} right Second location.
@@ -1270,6 +1964,46 @@ function readCellValue(model, location) {
         return model.rows[location.row]?.[location.col] ?? "";
     }
     return model.caption;
+}
+
+/**
+ * Resolves the nearest element node for a DOM event target (unwrapping text nodes cleanly).
+ * @param {EventTarget | null} target Event target.
+ * @returns {HTMLElement | null}
+ */
+function resolveEventTargetElement(target) {
+    if (!target || typeof target !== "object") {
+        return null;
+    }
+    const candidate = /** @type {Node} */ (target);
+    if (candidate.nodeType === 1) {
+        return /** @type {HTMLElement} */ (candidate);
+    }
+    return candidate.parentElement ?? null;
+}
+
+/**
+ * Resolves the `(section, row, col)` grid cell location from a delegated event inside `table`.
+ * @param {HTMLTableElement} table Delegated table element.
+ * @param {HTMLElement | null} targetElement Event target element.
+ * @returns {CellLocation | null}
+ */
+function resolveGridCellLocation(table, targetElement) {
+    const cell = targetElement?.closest?.(".table-editor-cell") ?? null;
+    if (cell === null || !table.contains(cell)) {
+        return null;
+    }
+    const section = cell.getAttribute("data-cell-section");
+    const row = Number.parseInt(cell.getAttribute("data-cell-row") ?? "", 10);
+    const col = Number.parseInt(cell.getAttribute("data-cell-col") ?? "", 10);
+    if (
+        (section !== "header" && section !== "body") ||
+        !Number.isInteger(row) ||
+        !Number.isInteger(col)
+    ) {
+        return null;
+    }
+    return { col, row, section };
 }
 
 /**
@@ -1370,4 +2104,15 @@ function resolveVerticalCellLocation(model, activeCell, delta, createRowAtEnd) {
                 ? { col: activeCell.col, row: 0, section: "header" }
                 : { col: activeCell.col, row: nextVisualRow - (hasHeader ? 1 : 0), section: "body" },
     };
+}
+
+/**
+ * Synchronizes row grip button attributes and accessible labels after row index shifts.
+ * @param {HTMLButtonElement} button Row grip trigger button.
+ * @param {number} rowIndex Zero-based body row index.
+ */
+function updateRowGripMetadata(button, rowIndex) {
+    button.title = `Row ${rowIndex + 1} options`;
+    button.setAttribute("aria-label", `Row ${rowIndex + 1} options`);
+    button.setAttribute("data-row-grip", String(rowIndex));
 }

@@ -1,56 +1,44 @@
 # Mode 4: `all [push]` (Autonomous Sequential Batch Merge)
 
-Load when `/wt-merge all` or `/wt-merge all push` is invoked. Modeled on `.agents/skills/autonomous-campaign/SKILL.md` and `.agents/skills/wt-campaign/SKILL.md`: merges strictly `WT: MERGE: <Title>` ready `wt/*` worktrees one after another without follow-up questions while excluding `WTC: MERGE:` campaigns, active `WT:`/`WTC:` tasks, `WT(C): MERGE: RUN:` merges, empty-base prefixes, running conversations, and unbound/dirty worktrees, isolating OOM blast radius, and keeping every conversation title accurate.
+Load for `/wt-merge all` or `/wt-merge all push`. Sequentially merges strictly `WT: MERGE: <Title>` ready `wt/*` worktrees without pauses while skipping `WTC: MERGE:` campaigns, active `WT:`/`WTC:` tasks, `WT(C): MERGE: RUN:` merges, empty titles, running conversations, and unbound/dirty worktrees.
 
 ## Autonomous Guardrails
-- Never call `ask_question` or pause for approval mid-batch. Decide unambiguous mechanical conflicts and repairs autonomously within `AGENTS.md`; on any fundamental architectural, contract, security, dependency, or UX ambiguity, roll back `main`, leave that worktree intact, restore its originating conversation to `WT: MERGE:`, record the blocker, and continue to the next queued worktree.
-- Execute strictly sequentially (`1` worktree at a time; never run overlapping merges or concurrent `cargo` builds).
-- Wrap heavy verification runs (`scripts/verify.sh --changed --since main`, `scripts/verify.sh --changed --mode merge`, `scripts/verify.sh --push`) in `systemd-run --user --scope -p MemoryMax=... --` on Linux hosts where `systemd-run --user --scope` is available, always with bounded `CARGO_BUILD_JOBS`, OS `timeout`, and `NotificationTimeoutSeconds`.
+- **Zero pauses:** Resolve unambiguous mechanical conflicts/repairs autonomously within `AGENTS.md`. On design, contract, security, dependency, or UX ambiguity: run `rollback-main`, keep `<worktree>`, restore originating title to `WT: MERGE:`, record blocker, and continue.
+- **Sequential & OOM-capped:** Merge `1` worktree at a time (never overlap `cargo`). Use `scripts/verify.sh --memory-cap <limit>` with `CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}"`, OS `timeout`, and `NotificationTimeoutSeconds`.
 
 ## Procedure
 
-1. **Preflight and Fail-Closed Queue Snapshot (Before Mutating Runner Title):**
-   - Verify primary checkout is on `main` and clean (`git branch --show-current` equals `main` and `git status --porcelain` is empty). If not, report the blocker and abort without modifying any conversation titles.
-   - **Only if `push`:** Verify `git remote get-url origin` succeeds before mutating anything; abort cleanly if missing.
-   - Run `scripts/wt.sh ready-list --porcelain` (BEFORE calling `scripts/wt.sh title merging` so a self-owned `WT: MERGE:` branch is still recognized as `ready`).
-   - Collect all `ready` rows in their deterministic oldest-tip-first order (strictly `WT: MERGE: <Title>` with non-empty base title and `RUN_STATE_IDLE`; `WTC: MERGE:` campaign branches are skipped as `conversation_campaign`) and retain all `skip` rows with their exact reasons. Record if the current conversation ID itself owns any queued slug (`self_owned_slug`) via `git config --get-all "branch.wt/<slug>.antigravityConversationId"`.
-   - If `0` worktrees are `ready`: run `scripts/wt.sh ready-list` for readable output, report all skipped worktrees and reasons, and stop without modifying any conversation title.
+### 1. Preflight & Queue Snapshot (Before Mutating Runner Title)
+- **Clean `main` & remote:** Confirm `main` branch, empty `git status --porcelain`, and (with `push`) `git remote get-url origin`; abort without mutating titles if any fail.
+- **Snapshot:** Run `scripts/wt.sh ready-list --porcelain` BEFORE `title merging` so self-owned `WT: MERGE:` stays `ready`. Keep `ready` rows (oldest-tip-first, `RUN_STATE_IDLE`, non-campaign) and `skip` reasons; track `self_owned_slug` via `branch.wt/<slug>.antigravityConversationId`.
+- **Empty queue:** If `0` ready, print `scripts/wt.sh ready-list` + skips and stop cleanly.
 
-2. **Mark Batch Runner Running and Publish Checklist:**
-   - Run `scripts/wt.sh title merging --fallback "Merge all ready worktrees"` so the batch runner conversation displays `WT: MERGE: RUN: <Batch Title>`.
-   - Publish a live checklist via `update_steps` containing one step per queued `<slug>` plus a final verification/report step.
+### 2. Mark Runner & Publish Checklist
+- Run `scripts/wt.sh title merging --fallback "Merge all ready worktrees"` (`WT: MERGE: RUN: <Batch Title>`).
+- Publish `update_steps` with one step per queued `<slug>` plus a final verification/report step.
 
-3. **Sequential Per-Worktree Loop (`1..N`):**
-   For each queued `<slug>` in order:
-   1. **Live TOCTOU Re-Check:** Verify primary `main` is clean and re-check live readiness via `scripts/wt.sh ready-list --slug <slug> --allow-current-merging --porcelain`. If status is no longer `ready` (for example, another conversation started `/wt-task continue` mid-batch), record `<slug>` as skipped with the live reason, update `update_steps`, and continue to the next item.
-   2. **Mark Originating Conversation Merging:** Run `scripts/wt.sh title merging --slug <slug> --origin-only` so `<slug>`'s originating conversation(s) switch from `WT: MERGE:` to `WT: MERGE: RUN:` while the batch runner keeps `WT: MERGE: RUN: <Batch Title>` and is never recorded in `branch.wt/<slug>.antigravityConversationId`.
-   3. **Squash-Merge, Rebase, Bump, Verify, and Commit (Mode 3 Steps 2 to 5 in [SKILL.md](../SKILL.md), Local Gate):**
-      - Run `scripts/wt.sh merge-squash <slug>`. On conflict, execute Mode 3 Step 2 automatic rebase, conflict resolution, bidirectional post-rebase semantic drift check (`main...HEAD`), and OOM-isolated `<worktree>` verification (`scripts/verify.sh --changed --since main`, max `2` bounded passes).
-      - If the squashed diff is empty or `wt/<slug>` has `0` commits ahead after rebase: do not auto-discard; ensure `main` is clean, run `scripts/wt.sh title ready --slug <slug> --origin-only`, record `<slug>` as blocked (`already on main; run /wt-merge discard <slug>`), and continue to the next item.
-      - Preview `python3 -B scripts/bump-versions.py --staged`, verify behavioral changes, then run `--apply` (rebuilding `plugins/core/app-pdf/pdf_toolkit.wasm` when `stratomicon-pdf-toolkit` bumped) in a separate turn before verification.
-      - Run OOM-isolated local merge verification on `main`:
-        ```bash
-        systemd-run --user --scope -p MemoryMax=14G -- env CARGO_BUILD_JOBS=10 timeout 360 bash scripts/verify.sh --changed --mode merge
-        ```
-        (Omit `systemd-run --user --scope -p MemoryMax=14G --` on platforms without `systemd-run`.)
-      - **On verification or staging-guard failure:** Immediately run `scripts/wt.sh rollback-main`. For unambiguous mechanical failures, apply minimal repair + verify + commit strictly inside `<worktree>` and retry from `merge-squash` (max `2` passes). On fundamental architectural, contract, security, dependency, or UX choices, staging-guard violations, or after `2` failed passes: abort any active rebase in `<worktree>`, ensure `scripts/wt.sh rollback-main` succeeded, run `scripts/wt.sh title ready --slug <slug> --origin-only` so originating conversation(s) return to `WT: MERGE:`, keep `wt/<slug>` intact, record `<slug>` and the exact failure, update `update_steps`, and continue to the next queued worktree.
-      - On green verification: enforce the Mode 3 Step 5 artifact/secret staging guard and commit on `main` (with `Versions:` trailer when bumped).
-   4. **Cleanup Worktree and Strip Originating Title:**
-      - Run `scripts/wt.sh cleanup <slug> --origin-only`. This removes `../stratomicon-wt/<slug>`, deletes local `wt/<slug>`, strips originating conversation(s) back to `<Title>`, and runs automatic Cargo GC while the batch runner keeps `WT: MERGE: RUN: <Batch Title>`.
-   5. Mark the item step `done` in `update_steps` with a 1-sentence status note before starting the next item.
-
-4. **Single Pre-Push Verification and Push (Only if `push` and at least `1` Commit Landed):**
-   - Run one OOM-isolated full pre-push gate on `main`:
+### 3. Sequential Per-Worktree Loop (`1..N`)
+For each queued `<slug>`:
+1. **Live TOCTOU check:** Confirm clean `main` and run `scripts/wt.sh ready-list --slug <slug> --allow-current-merging --porcelain`. If no longer `ready`, record live skip reason, update `update_steps`, and continue.
+2. **Mark originating merging:** Run `scripts/wt.sh title merging --slug <slug> --origin-only` so originating conversation(s) show `WT: MERGE: RUN:` while the batch runner is never recorded on the branch.
+3. **Squash-merge, rebase, bump & verify (Mode 3 Steps 2-5 in [SKILL.md](../SKILL.md)):**
+   - Run `scripts/wt.sh merge-squash <slug>`. On conflict, execute Mode 3 Step 2 rebase, `main...HEAD` drift check, and `<worktree>` verification (`scripts/verify.sh --changed --since main --memory-cap 14G`, max `2` passes).
+   - On empty squashed diff or `0` commits ahead: never auto-discard; restore `scripts/wt.sh title ready --slug <slug> --origin-only`, record blocker (`already on main; run /wt-merge discard <slug>`), and continue.
+   - Run `python3 -B scripts/bump-versions.py --staged --json`, verify behavioral changes, then `--apply` (rebuild `pdf_toolkit.wasm` if bumped) before verification.
+   - Verify on `main`:
      ```bash
-     systemd-run --user --scope -p MemoryMax=16G -- env CARGO_BUILD_JOBS=10 timeout 900 bash scripts/verify.sh --push
+     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" timeout 360 bash scripts/verify.sh --changed --mode merge --memory-cap 14G
      ```
-   - On green exit, run `git push origin main` (the managed `pre-push` hook reuses `build/.verify-stamp`). If `--push` or `git push` fails, report the exact failure without reverting already-landed local commits on `main`.
+   - **On failure:** Run `rollback-main`. Repair mechanical errors in `<worktree>` and retry (max `2` passes). On design choices, staging violations, or `2` failed passes: abort rebase, confirm `rollback-main`, restore `title ready --slug <slug> --origin-only`, record blocker, and continue.
+   - **On green:** Enforce [commit/SKILL.md](../../commit/SKILL.md) Step 4 and commit on `main` (`Versions:` trailer if bumped).
+4. **Cleanup & GC:** Run `scripts/wt.sh cleanup <slug> --origin-only` (removes worktree/branch, strips originating title, runs `cargo-gc.py`; runner keeps `WT: MERGE: RUN:`). Mark item `done` in `update_steps`.
 
-5. **Finalize Runner Title and Report:**
-   - Restore or clear the batch runner conversation title cleanly: if the runner conversation itself owned a queued branch (`self_owned_slug`) that ended blocked and remains open, run `scripts/wt.sh title ready --slug <self_owned_slug>`; if the runner conversation originally carried `WT:` or `WTC:` for an unqueued active worktree that remains open, run `scripts/wt.sh title active`; otherwise run `scripts/wt.sh title clear` to strip `WT: MERGE: RUN:` back to `<Batch Title>` (each blocked originating conversation retains its own `WT: MERGE:` prefix).
-   - Run `scripts/wt.sh ready-list` and `git status -sb` to capture any remaining worktrees or tasks that became ready mid-batch.
-   - Mark all `update_steps` `done` and report concisely:
-     - Merged items (`slug`, `main` commit `git log -n 1 --oneline`, bumped versions, rebase/repair notes)
-     - Blocked items (`slug`, exact conflict/verification reason, confirmation that `main` is clean and `wt/<slug>` stays intact with `WT: MERGE:`)
-     - Skipped items (initial and mid-batch skips with exact reasons, plus any newly ready worktrees)
-     - Push result (when `push` was requested) and final `git status -sb`.
+### 4. Single Pre-Push Gate & Push (If `push` and `>= 1` Commit Landed)
+```bash
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" timeout 900 bash scripts/verify.sh --push --memory-cap 16G
+```
+- On green exit, run `git push origin main` (`pre-push` hook reuses stamp). On failure, report without reverting landed commits.
+
+### 5. Finalize Runner Title & Report
+- **Restore title:** If `self_owned_slug` ended blocked and open, run `title ready --slug <self_owned_slug>`; if runner owns an unqueued active worktree, run `title active`; else `title clear`.
+- **Report:** Run `scripts/wt.sh ready-list` and `git status -sb`, mark all `update_steps` `done`, and report merged items (commit, versions, rebase/repair notes), blocked items, skipped/newly ready items, push result, and `git status -sb`.

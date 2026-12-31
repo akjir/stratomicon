@@ -8,6 +8,12 @@
 
 import { sortByOrderThenId } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
+import {
+    attachCapturePointerDragListeners,
+    createClickSuppressor,
+    releaseCapturedPointer,
+    tryCapturePointer,
+} from "../shared/pointer_drag_utils.js";
 
 const CLICK_SUPPRESSION_MS = 240;
 const DRAG_THRESHOLD_PX = 6;
@@ -100,6 +106,8 @@ export function createRibbonDragController(options) {
      * } | null}
      */
     let activeSession = null;
+    /** @type {(() => void) | null} */
+    let detachSessionListeners = null;
     let disposed = false;
     /** @type {HTMLElement | null} */
     let ghostElement = null;
@@ -112,26 +120,7 @@ export function createRibbonDragController(options) {
     let indicatorClass = "";
     let lastGhostIcon = "";
     let lastGhostTitle = "";
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let suppressClickTimer = null;
-    let suppressClickUntil = 0;
-
-    const clearSuppressedClick = () => {
-        if (suppressClickTimer !== null) {
-            clearTimeout(suppressClickTimer);
-            suppressClickTimer = null;
-        }
-        suppressClickUntil = 0;
-        documentObject.removeEventListener("click", handleSuppressedClick, true);
-    };
-
-    const handleSuppressedClick = (event) => {
-        if (Date.now() <= suppressClickUntil) {
-            event.preventDefault();
-            event.stopPropagation();
-        }
-        clearSuppressedClick();
-    };
+    const clickSuppressor = createClickSuppressor(documentObject, CLICK_SUPPRESSION_MS);
 
     const setDropIndicator = (nextButton, nextEdge) => {
         const nextClass =
@@ -217,26 +206,14 @@ export function createRibbonDragController(options) {
         }
         setDropIndicator(null, null);
 
-        globalObject?.removeEventListener?.("pointermove", handlePointerMove);
-        globalObject?.removeEventListener?.("pointerup", handlePointerUp);
-        globalObject?.removeEventListener?.("pointercancel", handlePointerCancel);
-        globalObject?.removeEventListener?.("keydown", handleKeyDown, true);
-        globalObject?.removeEventListener?.("blur", handleWindowBlur);
+        if (detachSessionListeners !== null) {
+            const detach = detachSessionListeners;
+            detachSessionListeners = null;
+            detach();
+        }
 
         if (suppressClick) {
-            clearSuppressedClick();
-            suppressClickUntil = Date.now() + CLICK_SUPPRESSION_MS;
-            documentObject.addEventListener("click", handleSuppressedClick, true);
-            suppressClickTimer = setTimeout(() => {
-                suppressClickTimer = null;
-                clearSuppressedClick();
-            }, CLICK_SUPPRESSION_MS);
-            const timerHandle = /** @type {{ unref?: () => void }} */ (
-                /** @type {unknown} */ (suppressClickTimer)
-            );
-            if (typeof timerHandle?.unref === "function") {
-                timerHandle.unref();
-            }
+            clickSuppressor.arm();
         }
     };
 
@@ -260,13 +237,7 @@ export function createRibbonDragController(options) {
             : Number(container.scrollTop ?? 0);
         session.itemMetrics = measureZoneButtonMetrics(buttons, horizontal);
 
-        if (session.pointerId !== null && typeof session.button.setPointerCapture === "function") {
-            try {
-                session.button.setPointerCapture(session.pointerId);
-            } catch {
-                // Ignore synthetic or non-capturable pointer environments.
-            }
-        }
+        tryCapturePointer(session.button, session.pointerId);
         documentObject.body?.classList.add("tile-is-dragging");
         session.button.classList.add("is-ribbon-dragging-source");
         return true;
@@ -441,11 +412,22 @@ export function createRibbonDragController(options) {
             startX,
             startY,
         };
-        globalObject?.addEventListener?.("pointermove", handlePointerMove);
-        globalObject?.addEventListener?.("pointerup", handlePointerUp);
-        globalObject?.addEventListener?.("pointercancel", handlePointerCancel);
-        globalObject?.addEventListener?.("keydown", handleKeyDown, true);
-        globalObject?.addEventListener?.("blur", handleWindowBlur);
+        detachSessionListeners?.();
+        detachSessionListeners = attachCapturePointerDragListeners(
+            {
+                blurTarget: globalObject,
+                keyTarget: globalObject,
+                pointerTarget: globalObject,
+                secondaryPointerEndTarget: documentObject,
+            },
+            {
+                onBlur: handleWindowBlur,
+                onKeyDown: handleKeyDown,
+                onPointerCancel: handlePointerCancel,
+                onPointerMove: handlePointerMove,
+                onPointerUp: handlePointerUp,
+            }
+        );
     };
 
     container.addEventListener("pointerdown", handlePointerDown);
@@ -457,7 +439,7 @@ export function createRibbonDragController(options) {
         dispose() {
             disposed = true;
             cleanupSession(false);
-            clearSuppressedClick();
+            clickSuppressor.clear();
             container.removeEventListener("pointerdown", handlePointerDown);
             if (ghostElement !== null) {
                 ghostElement.remove();
@@ -808,22 +790,6 @@ function moveArrayItem(items, fromIndex, toIndex) {
     const [moved] = next.splice(fromIndex, 1);
     next.splice(toIndex, 0, moved);
     return next;
-}
-
-/**
- * Releases pointer capture safely on `element` without throwing in synthetic DOM environments.
- * @param {HTMLElement | null} element Captured element.
- * @param {number | null} pointerId Captured pointer identifier.
- */
-function releaseCapturedPointer(element, pointerId) {
-    if (element === null || pointerId === null || typeof element.releasePointerCapture !== "function") {
-        return;
-    }
-    try {
-        element.releasePointerCapture(pointerId);
-    } catch {
-        // Ignore already-released or synthetic pointer captures.
-    }
 }
 
 /**

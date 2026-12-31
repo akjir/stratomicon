@@ -3,10 +3,11 @@
 
 //! Bounded Server-Sent Events (SSE) stream bridge backed by shared `stratomicon-protocol` event DTOs.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use axum::response::sse::Event;
@@ -18,17 +19,132 @@ use stratomicon_protocol::{CoreBridge, CoreEventDto, CoreEventEnvelopeDto};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 
+/// Maximum concurrent offloaded background diagnostic log tasks permitted per server instance.
+const MAX_INFLIGHT_ASYNC_LOGS: usize = 32;
+
 /// Maximum buffered outbound SSE frames per connected HTTP client.
 const SSE_CLIENT_CHANNEL_CAPACITY: usize = 128;
+
+/// RAII guard releasing one bounded background async-log slot when the blocking task exits.
+struct AsyncLogSlotGuard {
+    inflight: Arc<AtomicUsize>,
+}
+
+impl Drop for AsyncLogSlotGuard {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Offloads a lazy [`CoreBridge::log_event_lazy`] call onto Tokio's blocking pool with a bounded
+/// in-flight task cap so async worker threads never block on `Mutex<CoreApi>`.
+pub(crate) fn spawn_bridge_log_event_lazy<F>(
+    bridge: &CoreBridge,
+    inflight: &Arc<AtomicUsize>,
+    level: LogLevel,
+    subsystem: LogSubsystem,
+    event: &'static str,
+    message: Option<String>,
+    build_fields: F,
+) where
+    F: FnOnce(&mut BTreeMap<String, String>) + Send + 'static,
+{
+    if !bridge.should_log_core(level) {
+        return;
+    }
+    if inflight
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_INFLIGHT_ASYNC_LOGS).then_some(current + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let slot = AsyncLogSlotGuard {
+        inflight: Arc::clone(inflight),
+    };
+    let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
+        let _ = bridge.log_event_lazy(level, subsystem, event, message.as_deref(), build_fields);
+        drop(slot);
+        return;
+    };
+    let worker_bridge = bridge.clone();
+    drop(runtime_handle.spawn_blocking(move || {
+        let _slot = slot;
+        let _ =
+            worker_bridge.log_event_lazy(level, subsystem, event, message.as_deref(), build_fields);
+    }));
+}
+
+/// Core event wrapper broadcast across SSE subscribers with lazy off-lock JSON serialization.
+pub(crate) struct BroadcastCoreEvent {
+    envelope: CoreEventEnvelope,
+    serialized: OnceLock<Result<Arc<str>, String>>,
+}
+
+impl BroadcastCoreEvent {
+    /// Captures one committed [`CoreEventEnvelope`] without serializing JSON while holding `CoreApi`.
+    #[must_use]
+    pub(crate) const fn new(envelope: CoreEventEnvelope) -> Self {
+        Self {
+            envelope,
+            serialized: OnceLock::new(),
+        }
+    }
+
+    /// Returns the static SSE event type name (`entity_created`, `vault_opened`, and so on).
+    #[must_use]
+    pub(crate) const fn event_type(&self) -> &'static str {
+        self.envelope.event.event_type()
+    }
+
+    /// Returns the committed monotonic core event sequence number.
+    #[must_use]
+    pub(crate) const fn sequence(&self) -> u64 {
+        self.envelope.seq
+    }
+
+    /// Returns the committed core vault epoch at the time this event fired.
+    #[must_use]
+    pub(crate) const fn vault_epoch(&self) -> u64 {
+        self.envelope.vault_epoch
+    }
+
+    /// Lazily serializes the envelope JSON once off-lock and shares the result across consumers.
+    fn serialized_json(&self) -> Option<&str> {
+        self.serialized
+            .get_or_init(|| {
+                let envelope_dto = CoreEventEnvelopeDto::from(self.envelope.clone());
+                serde_json::to_string(&envelope_dto)
+                    .map(Arc::<str>::from)
+                    .map_err(|error| error.to_string())
+            })
+            .as_deref()
+            .ok()
+    }
+
+    /// Converts this broadcast event into an `axum` SSE [`Event`], serializing JSON lazily once.
+    fn to_sse_event(&self) -> Option<Event> {
+        let data = self.serialized_json()?;
+        Some(
+            Event::default()
+                .id(self.sequence().to_string())
+                .event(self.event_type())
+                .data(data),
+        )
+    }
+}
 
 /// Initial state collected atomically before spawning an HTTP client's SSE bridge task.
 pub(crate) struct EventStreamSetup {
     /// Optional core bridge used to emit lazy `server.sse.lagged` diagnostics on broadcast lag.
     pub bridge: Option<CoreBridge>,
     /// Live broadcast receiver registered before inspecting the core replay buffer.
-    pub broadcast_receiver: broadcast::Receiver<Arc<PreparedSseEvent>>,
+    pub broadcast_receiver: broadcast::Receiver<Arc<BroadcastCoreEvent>>,
     /// Latest committed event sequence number at subscribe time.
     pub current_sequence: u64,
+    /// Shared bounded counter capping concurrent offloaded async diagnostic log tasks.
+    pub inflight_async_logs: Arc<AtomicUsize>,
     /// Shared atomic counter tracking the latest committed core event sequence.
     pub latest_sequence: Arc<AtomicU64>,
     /// Shared atomic counter tracking the latest committed core vault epoch.
@@ -39,44 +155,6 @@ pub(crate) struct EventStreamSetup {
     pub shutdown_receiver: watch::Receiver<bool>,
     /// Current core vault epoch counter at subscribe time.
     pub vault_epoch: u64,
-}
-
-/// Pre-serialized SSE frame shared across all active subscribers to avoid per-client JSON encoding.
-pub(crate) struct PreparedSseEvent {
-    /// Canonical JSON payload serialized once per committed core event.
-    pub data: Arc<str>,
-    /// Static SSE event type name (`entity_created`, `vault_opened`, and so on).
-    pub event_type: &'static str,
-    /// Committed monotonic core event sequence number.
-    pub sequence: u64,
-    /// Committed core vault epoch at the time this event fired.
-    pub vault_epoch: u64,
-}
-
-impl PreparedSseEvent {
-    /// Serializes one committed [`CoreEventEnvelope`] once for shared broadcast fan-out.
-    #[must_use]
-    pub(crate) fn from_envelope(envelope: CoreEventEnvelope) -> Option<Self> {
-        let event_type = envelope.event.event_type();
-        let sequence = envelope.seq;
-        let vault_epoch = envelope.vault_epoch;
-        let envelope_dto = CoreEventEnvelopeDto::from(envelope);
-        let serialized = serde_json::to_string(&envelope_dto).ok()?;
-        Some(Self {
-            data: Arc::from(serialized),
-            event_type,
-            sequence,
-            vault_epoch,
-        })
-    }
-
-    /// Converts this pre-serialized payload into an `axum` SSE [`Event`].
-    fn to_sse_event(&self) -> Event {
-        Event::default()
-            .id(self.sequence.to_string())
-            .event(self.event_type)
-            .data(self.data.as_ref())
-    }
 }
 
 /// RAII slot guard decrementing the active SSE connection counter when dropped.
@@ -152,16 +230,17 @@ impl Stream for SseEventStream {
 /// Mutable cursor state maintained by one active SSE bridge task.
 struct SseBridgeCursor {
     bridge: Option<CoreBridge>,
+    inflight_async_logs: Arc<AtomicUsize>,
     last_sent_sequence: u64,
     last_vault_epoch: u64,
     latest_sequence: Arc<AtomicU64>,
     latest_vault_epoch: Arc<AtomicU64>,
 }
 
-/// Registers the server's pre-serializing fan-out listener on an already-locked [`CoreApi`].
+/// Registers the server's lazy fan-out listener on an already-locked [`CoreApi`].
 pub(crate) fn subscribe_core_event_bus(
     core: &mut CoreApi,
-    event_broadcast: &broadcast::Sender<Arc<PreparedSseEvent>>,
+    event_broadcast: &broadcast::Sender<Arc<BroadcastCoreEvent>>,
     latest_event_sequence: &Arc<AtomicU64>,
     latest_vault_epoch: &Arc<AtomicU64>,
 ) -> Option<EventSubscriptionId> {
@@ -179,9 +258,7 @@ pub(crate) fn subscribe_core_event_bus(
         if event_sender.receiver_count() == 0 {
             return;
         }
-        if let Some(prepared) = PreparedSseEvent::from_envelope(envelope.clone()) {
-            let _ = event_sender.send(Arc::new(prepared));
-        }
+        let _ = event_sender.send(Arc::new(BroadcastCoreEvent::new(envelope.clone())));
     })) {
         Ok(subscription_id) => Some(subscription_id),
         Err(error) => {
@@ -212,19 +289,22 @@ fn format_resync_sse_event(current_sequence: u64, vault_epoch: u64, reason: &str
 
 /// Processes one live broadcast receive result, returning `false` when the stream should end.
 async fn handle_broadcast_outcome(
-    outcome: Result<Arc<PreparedSseEvent>, RecvError>,
+    outcome: Result<Arc<BroadcastCoreEvent>, RecvError>,
     cursor: &mut SseBridgeCursor,
     sender: &mpsc::Sender<Event>,
     shutdown_receiver: &mut watch::Receiver<bool>,
 ) -> bool {
     match outcome {
-        Ok(prepared) => {
-            if prepared.sequence <= cursor.last_sent_sequence {
+        Ok(broadcast_event) => {
+            if broadcast_event.sequence() <= cursor.last_sent_sequence {
                 return true;
             }
-            cursor.last_sent_sequence = prepared.sequence;
-            cursor.last_vault_epoch = prepared.vault_epoch;
-            send_frame_or_shutdown(sender, shutdown_receiver, prepared.to_sse_event()).await
+            cursor.last_sent_sequence = broadcast_event.sequence();
+            cursor.last_vault_epoch = broadcast_event.vault_epoch();
+            let Some(frame) = broadcast_event.to_sse_event() else {
+                return true;
+            };
+            send_frame_or_shutdown(sender, shutdown_receiver, frame).await
         }
         Err(RecvError::Lagged(skipped)) => {
             let current_sequence = cursor
@@ -238,12 +318,14 @@ async fn handle_broadcast_outcome(
             cursor.last_sent_sequence = current_sequence;
             cursor.last_vault_epoch = current_epoch;
             if let Some(bridge) = cursor.bridge.as_ref() {
-                let _ = bridge.log_event_lazy(
+                spawn_bridge_log_event_lazy(
+                    bridge,
+                    &cursor.inflight_async_logs,
                     LogLevel::Warn,
                     LogSubsystem::Transport,
                     "server.sse.lagged",
                     None,
-                    |fields| {
+                    move |fields| {
                         fields.insert("current_seq".to_owned(), current_sequence.to_string());
                         fields.insert("skipped".to_owned(), skipped.to_string());
                         fields.insert("vault_epoch".to_owned(), current_epoch.to_string());
@@ -276,11 +358,10 @@ async fn replay_missed_events(
                 }
                 cursor.last_sent_sequence = envelope.seq;
                 cursor.last_vault_epoch = envelope.vault_epoch;
-                let Some(prepared) = PreparedSseEvent::from_envelope(envelope) else {
+                let Some(frame) = BroadcastCoreEvent::new(envelope).to_sse_event() else {
                     continue;
                 };
-                if !send_frame_or_shutdown(sender, shutdown_receiver, prepared.to_sse_event()).await
-                {
+                if !send_frame_or_shutdown(sender, shutdown_receiver, frame).await {
                     return false;
                 }
             }
@@ -307,6 +388,7 @@ async fn run_sse_bridge(setup: EventStreamSetup, sender: mpsc::Sender<Event>) {
     let mut shutdown_receiver = setup.shutdown_receiver;
     let mut cursor = SseBridgeCursor {
         bridge: setup.bridge,
+        inflight_async_logs: setup.inflight_async_logs,
         last_sent_sequence: setup.current_sequence,
         last_vault_epoch: setup.vault_epoch,
         latest_sequence: setup.latest_sequence,
@@ -379,6 +461,7 @@ mod tests {
             bridge: None,
             broadcast_receiver,
             current_sequence: 0,
+            inflight_async_logs: Arc::new(AtomicUsize::new(0)),
             latest_sequence: Arc::new(AtomicU64::new(0)),
             latest_vault_epoch: Arc::new(AtomicU64::new(0)),
             replay: None,
@@ -451,12 +534,12 @@ mod tests {
 
         // Overflow the 2-slot broadcast buffer before spawning the consumer so recv() returns Lagged.
         for sequence in 1..=5_u64 {
-            let _ = broadcast_sender.send(Arc::new(PreparedSseEvent {
-                data: Arc::from("{}"),
-                event_type: "entity_updated",
-                sequence,
+            let _ = broadcast_sender.send(Arc::new(BroadcastCoreEvent::new(CoreEventEnvelope {
+                event: stratomicon_core::CoreEvent::PluginsChanged,
+                seq: sequence,
+                source: MutationSource::Api,
                 vault_epoch: 2,
-            }));
+            })));
         }
 
         let mut stream = SseEventStream::spawn(
@@ -464,6 +547,7 @@ mod tests {
                 bridge: Some(bridge.clone()),
                 broadcast_receiver,
                 current_sequence: 0,
+                inflight_async_logs: Arc::new(AtomicUsize::new(0)),
                 latest_sequence,
                 latest_vault_epoch,
                 replay: None,
@@ -484,13 +568,68 @@ mod tests {
             "lagged stream must emit resync frame"
         );
 
-        let logs = bridge.get_logs().expect("read logs");
+        let logged = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let logs = bridge.get_logs().expect("read logs");
+                if logs.lines.iter().any(|entry| {
+                    entry.event.as_deref() == Some("server.sse.lagged")
+                        && entry.level == Some("warn")
+                }) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         assert!(
-            logs.lines.iter().any(|entry| {
-                entry.event.as_deref() == Some("server.sse.lagged") && entry.level == Some("warn")
-            }),
-            "lagged SSE stream must log warn server.sse.lagged: {:?}",
-            logs.lines
+            logged.is_ok(),
+            "lagged SSE stream must log warn server.sse.lagged asynchronously"
         );
+    }
+
+    #[test]
+    fn broadcast_core_event_serializes_lazily_off_lock_with_exact_dto_parity() {
+        use stratomicon_core::{CoreEvent, MutationSource};
+
+        let envelope = CoreEventEnvelope {
+            event: CoreEvent::EntityUpdated {
+                block_count: Some(3),
+                entity_directive: "document".to_owned(),
+                entity_id: "4wElC0mE1a".to_owned(),
+                modified: Some("2026-12-31T00:00:00Z".to_owned()),
+                relative_path: "notes/Welcome.nom".to_owned(),
+                revision: Some(
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_owned(),
+                ),
+                title: "Welcome".to_owned(),
+            },
+            seq: 17,
+            source: MutationSource::Api,
+            vault_epoch: 4,
+        };
+        let expected_json = serde_json::to_string(&CoreEventEnvelopeDto::from(envelope.clone()))
+            .expect("serialize expected DTO");
+
+        let broadcast_event = BroadcastCoreEvent::new(envelope);
+        assert!(
+            broadcast_event.serialized.get().is_none(),
+            "BroadcastCoreEvent::new must defer JSON serialization off the CoreApi mutex"
+        );
+        assert_eq!(broadcast_event.event_type(), "entity_updated");
+        assert_eq!(broadcast_event.sequence(), 17);
+        assert_eq!(broadcast_event.vault_epoch(), 4);
+
+        let first_json = broadcast_event
+            .serialized_json()
+            .expect("lazy serialization must succeed");
+        assert_eq!(first_json, expected_json);
+        assert!(broadcast_event.serialized.get().is_some());
+
+        let second_json = broadcast_event
+            .serialized_json()
+            .expect("subsequent consumer must reuse cached JSON");
+        assert_eq!(first_json.as_ptr(), second_json.as_ptr());
+        assert!(broadcast_event.to_sse_event().is_some());
     }
 }

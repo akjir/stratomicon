@@ -4,7 +4,9 @@
 //! Strictly read-only catalog, search, folder, file listing, and vault snapshot service
 //! ([`QueryService`]) over [`FileStore`] and [`IndexService`].
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::thread;
 
 use stratomicon_ruleset::CompiledRegistry;
 
@@ -18,8 +20,8 @@ use crate::storage::files::{
     MAX_VAULT_FILES_PAGE_LIMIT,
 };
 use crate::storage::index::{
-    encode_offset_cursor, resolve_pagination_offset, EntityFilter, EntityPage, IndexService,
-    LinkGraph, LinkGraphRequest,
+    encode_offset_cursor, resolve_pagination_offset, EntityFilter, EntityPage, EntityPathMetadata,
+    IndexService, LinkGraph, LinkGraphRequest,
 };
 use crate::storage::vault::{OpenVault, VaultSnapshot};
 
@@ -105,19 +107,26 @@ impl<'a> QueryService<'a> {
     ///
     /// Returns [`CoreError`] when non-degraded index lookup or directory traversal fails.
     pub(crate) fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
-        let metadata = match self.index.list_entity_path_metadata() {
-            Ok(entries) => entries,
-            Err(CoreError::IndexDegraded) => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let mut entity_meta_by_path = HashMap::with_capacity(metadata.len());
-        for entry in &metadata {
-            entity_meta_by_path.insert(
-                entry.relative_path.as_str(),
-                (entry.id.as_str(), entry.directive.as_str()),
-            );
-        }
-        self.files.discover_files(&entity_meta_by_path)
+        let empty_meta: HashMap<&str, (&str, &str)> = HashMap::new();
+        let (metadata_result, files_result) = thread::scope(|scope| {
+            let files_store = self.files;
+            let empty_meta_ref = &empty_meta;
+            let fs_handle = scope.spawn(move || files_store.discover_files(empty_meta_ref));
+            let meta_res = match self.index.list_entity_path_metadata() {
+                Ok(entries) => Ok(entries),
+                Err(CoreError::IndexDegraded) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            };
+            let fs_res = match fs_handle.join() {
+                Ok(result) => result,
+                Err(_) => files_store.discover_files(empty_meta_ref),
+            };
+            (meta_res, fs_res)
+        });
+        let metadata = metadata_result?;
+        let mut files = files_result?;
+        attach_sorted_entity_path_metadata_to_files(&mut files, metadata);
+        Ok(files)
     }
 
     /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files.
@@ -160,18 +169,12 @@ impl<'a> QueryService<'a> {
             Err(CoreError::IndexDegraded) => Vec::new(),
             Err(error) => return Err(error),
         };
-        let mut entity_meta_by_path = HashMap::with_capacity(metadata.len());
-        for entry in &metadata {
-            entity_meta_by_path.insert(
-                entry.relative_path.as_str(),
-                (entry.id.as_str(), entry.directive.as_str()),
-            );
-        }
 
+        let empty_meta = HashMap::new();
         let mut all_entries = self.files.discover_files_scoped(
             validated_prefix.as_ref().map(RelativeFolderPath::as_str),
             recursive,
-            &entity_meta_by_path,
+            &empty_meta,
         )?;
         let total_count = all_entries.len();
         if effective_offset >= total_count {
@@ -188,7 +191,9 @@ impl<'a> QueryService<'a> {
         let end_offset = effective_offset
             .saturating_add(effective_limit)
             .min(total_count);
-        let items: Vec<VaultFileEntry> = all_entries.drain(effective_offset..end_offset).collect();
+        let mut items: Vec<VaultFileEntry> =
+            all_entries.drain(effective_offset..end_offset).collect();
+        attach_sorted_entity_path_metadata_to_files(&mut items, metadata);
         let has_more = end_offset < total_count;
         let next_offset = has_more.then_some(end_offset);
         let next_cursor = next_offset.map(encode_offset_cursor);
@@ -245,17 +250,22 @@ impl<'a> QueryService<'a> {
             });
         }
 
-        let (entities, stats) = self.index.list_all_entities_with_stats()?;
-        let mut entity_meta_by_path = HashMap::with_capacity(entities.len());
-        for summary in &entities {
-            entity_meta_by_path.insert(
-                summary.relative_path.as_str(),
-                (summary.id.as_str(), summary.directive.as_str()),
-            );
-        }
-        let (files, folders) = self
-            .files
-            .discover_files_and_folders(&entity_meta_by_path)?;
+        let empty_meta: HashMap<&str, (&str, &str)> = HashMap::new();
+        let (index_result, fs_result) = thread::scope(|scope| {
+            let files_store = self.files;
+            let empty_meta_ref = &empty_meta;
+            let fs_handle =
+                scope.spawn(move || files_store.discover_files_and_folders(empty_meta_ref));
+            let index_res = self.index.list_all_entities_with_stats();
+            let fs_res = match fs_handle.join() {
+                Ok(result) => result,
+                Err(_) => files_store.discover_files_and_folders(empty_meta_ref),
+            };
+            (index_res, fs_res)
+        });
+        let (entities, stats) = index_result?;
+        let (mut files, folders) = fs_result?;
+        attach_entity_metadata_to_files(&mut files, &entities);
         Ok(VaultSnapshot {
             entities,
             files,
@@ -264,5 +274,70 @@ impl<'a> QueryService<'a> {
             stats,
             vault_path: self.files.vault_path().as_str().to_owned(),
         })
+    }
+}
+
+/// Attaches indexed `.nom` entity IDs and directives onto already-discovered vault files.
+pub(super) fn attach_entity_metadata_to_files(
+    files: &mut [VaultFileEntry],
+    entities: &[EntitySummary],
+) {
+    if entities.is_empty() || files.is_empty() {
+        return;
+    }
+    let mut entity_meta_by_path: HashMap<&str, (&str, &str)> =
+        HashMap::with_capacity(entities.len());
+    for summary in entities {
+        entity_meta_by_path.insert(
+            summary.relative_path.as_str(),
+            (summary.id.as_str(), summary.directive.as_str()),
+        );
+    }
+    for entry in files {
+        if !entry.is_nom {
+            continue;
+        }
+        if let Some(&(entity_id, entity_directive)) =
+            entity_meta_by_path.get(entry.relative_path.as_str())
+        {
+            entry.entity_id = Some(entity_id.to_owned());
+            entry.entity_directive = Some(entity_directive.to_owned());
+        }
+    }
+}
+
+/// Merges `relative_path`-sorted indexed `.nom` metadata into `relative_path`-sorted discovered
+/// vault files in linear `O(F + E)` time without allocating a `HashMap` or cloning strings.
+pub(super) fn attach_sorted_entity_path_metadata_to_files(
+    files: &mut [VaultFileEntry],
+    metadata: Vec<EntityPathMetadata>,
+) {
+    if metadata.is_empty() || files.is_empty() {
+        return;
+    }
+    let mut meta_iter = metadata.into_iter().peekable();
+    for entry in files {
+        if !entry.is_nom {
+            continue;
+        }
+        while let Some(next_meta) = meta_iter.peek() {
+            match next_meta
+                .relative_path
+                .as_str()
+                .cmp(entry.relative_path.as_str())
+            {
+                Ordering::Less => {
+                    let _ = meta_iter.next();
+                }
+                Ordering::Equal => {
+                    if let Some(matched) = meta_iter.next() {
+                        entry.entity_id = Some(matched.id);
+                        entry.entity_directive = Some(matched.directive);
+                    }
+                    break;
+                }
+                Ordering::Greater => break,
+            }
+        }
     }
 }

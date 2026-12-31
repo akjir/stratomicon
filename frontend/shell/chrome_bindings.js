@@ -6,6 +6,7 @@
  * platform capability synchronization, and defensive shell listener/IPC error reporting.
  */
 
+import { logShellDiagnostic } from "./diagnostics.js";
 import {
     createDefaultWindowState,
     formatShellError,
@@ -306,18 +307,14 @@ export function createWindowChromeController(context) {
  * @param {unknown} error Caught listener error.
  */
 export function logShellListenerError(state, eventName, error) {
-    if (typeof state.transport?.logEvent !== "function") {
-        return;
-    }
-    void state.transport
-        .logEvent(
-            "warn",
-            "ui",
-            "shell.event_listener_failed",
-            { error: formatShellError(error), eventName: String(eventName ?? "") },
-            null
-        )
-        .catch(() => {});
+    logShellDiagnostic(
+        state,
+        "warn",
+        "ui",
+        "shell.event_listener_failed",
+        { error: formatShellError(error), eventName: String(eventName ?? "") },
+        null
+    );
 }
 
 /**

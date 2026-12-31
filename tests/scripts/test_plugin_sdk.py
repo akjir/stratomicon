@@ -7,6 +7,7 @@ and standalone isolated external-plugin verification strictly against an extract
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import pathlib
 import shutil
@@ -20,8 +21,22 @@ from tests.scripts.shell_helpers import resolve_bash_executable
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync-plugin-api.py"
+SYNC_API_OVERVIEW_SCRIPT = REPO_ROOT / "scripts" / "sync-api-overview.py"
 BUILD_SDK_SCRIPT = REPO_ROOT / "scripts" / "build-plugin-sdk.sh"
 HYGIENE_SCRIPT = REPO_ROOT / "sdk" / "tools" / "check-plugin-hygiene.py"
+
+
+def load_sync_plugin_api_module():
+    """Loads scripts/sync-plugin-api.py directly for declaration parser unit tests."""
+    spec = importlib.util.spec_from_file_location("stratomicon_sync_plugin_api_unit", SYNC_SCRIPT)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {SYNC_SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SYNC_PLUGIN_API = load_sync_plugin_api_module()
 EXAMPLE_PLUGIN_DIRS = (
     REPO_ROOT / "plugins" / "examples" / "mock-external",
     REPO_ROOT / "plugins" / "examples" / "task-tracker",
@@ -315,6 +330,62 @@ class PluginDevSdkTests(unittest.TestCase):
                 0,
                 f"check-plugin-hygiene.py failed on {plugin_dir.name}:\n{result.stdout}\n{result.stderr}",
             )
+
+    def test_sync_api_overview_check_passes(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-B", str(SYNC_API_OVERVIEW_SCRIPT), "--check"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"sync-api-overview.py --check failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
+    def test_dts_parser_preserves_urls_with_double_slash_and_strips_core_only_jsdoc(self) -> None:
+        dts_sample = (
+            'type EndpointScheme = "https://example.com/api";\n'
+            'interface UrlHolder {\n'
+            '    baseUrl: "https://stratomicon.local/v1"; // trailing comment\n'
+            '}\n'
+        )
+        parsed = dict(SYNC_PLUGIN_API._parse_dts_declarations(dts_sample))
+        self.assertIn("EndpointScheme", parsed)
+        self.assertIn('"https://example.com/api";', parsed["EndpointScheme"])
+        self.assertIn("UrlHolder", parsed)
+        self.assertIn('"https://stratomicon.local/v1";', parsed["UrlHolder"])
+
+        shell_api_block = "\n".join(
+            [
+                "/** Public shell API. */",
+                "interface ShellPluginApi {",
+                "    /** Core-only diagnostics reset. */",
+                "    clearBridgeDiagnostics?: () => boolean;",
+                "    /** Kept public close method. */",
+                "    closeSettings: () => void;",
+                "    /**",
+                "     * Core-only multi-line JSDoc.",
+                "     */",
+                "    nomViews: Readonly<ShellNomViewsApi>;",
+                "    /** Kept public notify method. */",
+                "    notify: (message: string) => void;",
+                "}",
+            ]
+        )
+        stripped = SYNC_PLUGIN_API._strip_core_only_shell_members(shell_api_block)
+        self.assertNotIn("Core-only diagnostics reset", stripped)
+        self.assertNotIn("clearBridgeDiagnostics", stripped)
+        self.assertNotIn("Core-only multi-line JSDoc", stripped)
+        self.assertNotIn("nomViews", stripped)
+        self.assertIn("Kept public close method", stripped)
+        self.assertIn("closeSettings", stripped)
+        self.assertIn("Kept public notify method", stripped)
+        self.assertIn("notify", stripped)
 
 
 if __name__ == "__main__":

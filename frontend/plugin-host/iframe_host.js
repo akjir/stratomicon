@@ -29,6 +29,7 @@ import {
     extractValidRequestId,
     inspectUntrustedPayloadBounds,
 } from "./iframe_rpc.js";
+import { recordHostTrustedInteraction } from "./iframe_rpc_methods.js";
 import {
     SANDBOX_IFRAME_ATTRIBUTE,
     activateSandboxedExternalPluginWithMount,
@@ -220,29 +221,8 @@ export function mountSandboxedPluginIframe(container, options) {
     let latestCapturedCloseState = null;
     let unmounting = false;
     let initialized = false;
+    let lastTrustedInteractionMs = -Infinity;
     let sessionGeneration = 0;
-    let nextBeforeCloseRequestId = 1;
-    let nextCaptureCloseStateRequestId = 1;
-    let nextClipboardRequestId = 1;
-    let nextDiagnosticsProbeRequestId = 1;
-    let nextStateFlushRequestId = 1;
-    let nextTransferRequestId = 1;
-    /** @type {Map<number, { resolve: (allowed: boolean) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingBeforeCloseChecks = new Map();
-    /** @type {Map<number, { resolve: (captured: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingCaptureCloseStateChecks = new Map();
-    /** @type {Map<number, { resolve: (counts: SandboxBlobCounts) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingDiagnosticsProbes = new Map();
-    /** @type {Map<number, { resolve: () => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingStateFlushChecks = new Map();
-    /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingClipboardActionChecks = new Map();
-    /** @type {Map<number, { fallback: unknown, resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingClipboardTargetChecks = new Map();
-    /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingTransferDropChecks = new Map();
-    /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
-    const pendingTransferOverChecks = new Map();
     /** @type {Record<string, unknown> | null} */
     let latestNomContext = options.nomContext
         ? serializeNomContextSnapshot(options.nomContext, surface)
@@ -287,6 +267,19 @@ export function mountSandboxedPluginIframe(container, options) {
                 (typeof options.shellApi?.isModalOpen === "function" &&
                     options.shellApi.isModalOpen())
         );
+    const beforeCloseTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const captureCloseStateTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const stateFlushTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const diagnosticsProbeTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const clipboardActionTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const clipboardTargetTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const transferOverTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const transferDropTracker = createPendingBridgeRequestTracker({ isModalOpen });
+    const recordTrustedInteraction = () => {
+        const nowMs = nowFunction();
+        lastTrustedInteractionMs = nowMs;
+        recordHostTrustedInteraction(globalObject, nowMs);
+    };
     /** @type {MessagePort | null} */
     let activePort = null;
     /** @type {string | null} */
@@ -530,6 +523,7 @@ export function mountSandboxedPluginIframe(container, options) {
                 typeof currentIframe?.getBoundingClientRect === "function"
                     ? currentIframe.getBoundingClientRect()
                     : null,
+            getLastTrustedInteractionMs: () => lastTrustedInteractionMs,
             getPluginDescriptor,
             globalObject,
             isAlive: () =>
@@ -602,65 +596,17 @@ export function mountSandboxedPluginIframe(container, options) {
     };
 
     const resolvePendingBeforeCloseChecks = (allowed) => {
-        for (const [checkId, pending] of [...pendingBeforeCloseChecks.entries()]) {
-            pendingBeforeCloseChecks.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve(allowed);
-        }
-        for (const [checkId, pending] of [...pendingCaptureCloseStateChecks.entries()]) {
-            pendingCaptureCloseStateChecks.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve(latestCapturedCloseState);
-        }
-        for (const [checkId, pending] of [...pendingStateFlushChecks.entries()]) {
-            pendingStateFlushChecks.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve();
-        }
-        for (const [checkId, pending] of [...pendingDiagnosticsProbes.entries()]) {
-            pendingDiagnosticsProbes.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve({ moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 });
-        }
+        beforeCloseTracker.clearAll(() => allowed);
+        captureCloseStateTracker.clearAll(() => latestCapturedCloseState);
+        stateFlushTracker.clearAll();
+        diagnosticsProbeTracker.clearAll();
     };
 
     const resolvePendingTransferChecks = () => {
-        for (const [checkId, pending] of [...pendingTransferOverChecks.entries()]) {
-            pendingTransferOverChecks.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve({ accepted: false, effect: "none", label: null });
-        }
-        for (const [checkId, pending] of [...pendingTransferDropChecks.entries()]) {
-            pendingTransferDropChecks.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve({ accepted: false, effect: "none" });
-        }
-        for (const [checkId, pending] of [...pendingClipboardActionChecks.entries()]) {
-            pendingClipboardActionChecks.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve({ accepted: false, consumeCut: false, effect: "none", message: null });
-        }
-        for (const [checkId, pending] of [...pendingClipboardTargetChecks.entries()]) {
-            pendingClipboardTargetChecks.delete(checkId);
-            if (pending.timerId !== null) {
-                clearTimeout(pending.timerId);
-            }
-            pending.resolve(pending.fallback);
-        }
+        transferOverTracker.clearAll();
+        transferDropTracker.clearAll();
+        clipboardActionTracker.clearAll();
+        clipboardTargetTracker.clearAll();
     };
 
     const syncDrawersCallback = /** @type {((payload: Record<string, any> | null) => void) | undefined} */ (
@@ -680,6 +626,7 @@ export function mountSandboxedPluginIframe(container, options) {
         hasCaptureCloseStateHandler = false;
         latestCapturedCloseState = null;
         initialized = false;
+        lastTrustedInteractionMs = -Infinity;
         pendingPreMountEvents.length = 0;
         errorLogRateLimiter.reset();
         focusRateLimiter.reset();
@@ -792,47 +739,18 @@ export function mountSandboxedPluginIframe(container, options) {
         if (disposed || unmounting || !initialized || port === null || !hasBeforeCloseGuard) {
             return Promise.resolve(true);
         }
-        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, beforeCloseTimeoutMs);
-        const requestId = nextBeforeCloseRequestId;
-        nextBeforeCloseRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                resolve: (allowed) => resolve(Boolean(allowed)),
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            const armTimer = () => {
-                entry.timerId = setTimeout(() => {
-                    if (!pendingBeforeCloseChecks.has(requestId)) {
-                        return;
-                    }
-                    if (isModalOpen()) {
-                        armTimer();
-                        return;
-                    }
-                    pendingBeforeCloseChecks.delete(requestId);
-                    entry.timerId = null;
-                    resolve(true);
-                }, effectiveTimeoutMs);
-                const timerHandle = /** @type {{ unref?: () => void }} */ (/** @type {unknown} */ (entry.timerId));
-                if (typeof timerHandle?.unref === "function") {
-                    timerHandle.unref();
-                }
-            };
-            pendingBeforeCloseChecks.set(requestId, entry);
-            armTimer();
-            try {
+        return beforeCloseTracker.track({
+            defaultTimeoutMs: beforeCloseTimeoutMs,
+            dispatch: (requestId) => {
                 port.postMessage({
                     protocol: PLUGIN_BRIDGE_PROTOCOL,
                     requestId,
                     type: "host:before-close-check",
                 });
-            } catch {
-                pendingBeforeCloseChecks.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve(true);
-            }
+            },
+            explicitTimeoutMs,
+            getFallback: () => true,
+            rearmWhileModalOpen: true,
         });
     };
 
@@ -841,45 +759,17 @@ export function mountSandboxedPluginIframe(container, options) {
         if (disposed || unmounting || !initialized || port === null || !hasCaptureCloseStateHandler) {
             return Promise.resolve(latestCapturedCloseState);
         }
-        const effectiveTimeoutMs = resolvePositiveMs(
-            explicitTimeoutMs,
-            DEFAULT_CAPTURE_CLOSE_STATE_TIMEOUT_MS
-        );
-        const requestId = nextCaptureCloseStateRequestId;
-        nextCaptureCloseStateRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                resolve: (captured) => resolve(captured),
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            entry.timerId = setTimeout(() => {
-                if (!pendingCaptureCloseStateChecks.has(requestId)) {
-                    return;
-                }
-                pendingCaptureCloseStateChecks.delete(requestId);
-                entry.timerId = null;
-                resolve(latestCapturedCloseState);
-            }, effectiveTimeoutMs);
-            const timerHandle = /** @type {{ unref?: () => void }} */ (
-                /** @type {unknown} */ (entry.timerId)
-            );
-            if (typeof timerHandle?.unref === "function") {
-                timerHandle.unref();
-            }
-            pendingCaptureCloseStateChecks.set(requestId, entry);
-            try {
+        return captureCloseStateTracker.track({
+            defaultTimeoutMs: DEFAULT_CAPTURE_CLOSE_STATE_TIMEOUT_MS,
+            dispatch: (requestId) => {
                 port.postMessage({
                     protocol: PLUGIN_BRIDGE_PROTOCOL,
                     requestId,
                     type: "host:capture-close-state",
                 });
-            } catch {
-                pendingCaptureCloseStateChecks.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve(latestCapturedCloseState);
-            }
+            },
+            explicitTimeoutMs,
+            getFallback: () => latestCapturedCloseState,
         });
     };
 
@@ -891,43 +781,15 @@ export function mountSandboxedPluginIframe(container, options) {
         if (disposed || unmounting || !initialized || port === null) {
             return Promise.resolve();
         }
-        const effectiveTimeoutMs = resolvePositiveMs(
+        return stateFlushTracker.track({
+            defaultTimeoutMs: DEFAULT_STATE_FLUSH_TIMEOUT_MS,
+            dispatch: (requestId) =>
+                sendEvent("session-state:flush", {
+                    captureAll: Boolean(captureAll),
+                    flushRequestId: requestId,
+                }),
             explicitTimeoutMs,
-            DEFAULT_STATE_FLUSH_TIMEOUT_MS
-        );
-        const requestId = nextStateFlushRequestId;
-        nextStateFlushRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                resolve: () => resolve(undefined),
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            entry.timerId = setTimeout(() => {
-                if (!pendingStateFlushChecks.has(requestId)) {
-                    return;
-                }
-                pendingStateFlushChecks.delete(requestId);
-                entry.timerId = null;
-                resolve(undefined);
-            }, effectiveTimeoutMs);
-            const timerHandle = /** @type {{ unref?: () => void }} */ (
-                /** @type {unknown} */ (entry.timerId)
-            );
-            if (typeof timerHandle?.unref === "function") {
-                timerHandle.unref();
-            }
-            pendingStateFlushChecks.set(requestId, entry);
-            const sent = sendEvent("session-state:flush", {
-                captureAll: Boolean(captureAll),
-                flushRequestId: requestId,
-            });
-            if (!sent) {
-                pendingStateFlushChecks.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve(undefined);
-            }
+            getFallback: () => undefined,
         });
     };
 
@@ -937,40 +799,14 @@ export function mountSandboxedPluginIframe(container, options) {
         surfaceContext,
         explicitTimeoutMs = DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS
     ) => {
-        const fallback = { accepted: false, consumeCut: false, effect: "none", message: null };
+        const fallback = () => ({ accepted: false, consumeCut: false, effect: "none", message: null });
         const port = activePort;
         if (disposed || unmounting || !initialized || port === null) {
-            return Promise.resolve(fallback);
+            return Promise.resolve(fallback());
         }
-        const effectiveTimeoutMs = resolvePositiveMs(
-            explicitTimeoutMs,
-            DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS
-        );
-        const requestId = nextClipboardRequestId;
-        nextClipboardRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                resolve,
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            const armTimer = () => {
-                entry.timerId = setTimeout(() => {
-                    if (!pendingClipboardActionChecks.has(requestId)) {
-                        return;
-                    }
-                    if (isModalOpen()) {
-                        armTimer();
-                        return;
-                    }
-                    pendingClipboardActionChecks.delete(requestId);
-                    entry.timerId = null;
-                    resolve(fallback);
-                }, effectiveTimeoutMs);
-                /** @type {any} */ (entry.timerId)?.unref?.();
-            };
-            pendingClipboardActionChecks.set(requestId, entry);
-            armTimer();
-            try {
+        return clipboardActionTracker.track({
+            defaultTimeoutMs: DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS,
+            dispatch: (requestId) => {
                 port.postMessage({
                     actionId,
                     payload,
@@ -979,13 +815,10 @@ export function mountSandboxedPluginIframe(container, options) {
                     surfaceContext: sanitizeExternalSurfaceContext(surfaceContext),
                     type: "host:clipboard-action-run",
                 });
-            } catch {
-                pendingClipboardActionChecks.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve(fallback);
-            }
+            },
+            explicitTimeoutMs,
+            getFallback: fallback,
+            rearmWhileModalOpen: true,
         });
     };
 
@@ -1004,46 +837,22 @@ export function mountSandboxedPluginIframe(container, options) {
         const defaultTimeout = isProbe
             ? DEFAULT_CLIPBOARD_PROBE_TIMEOUT_MS
             : DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS;
-        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, defaultTimeout);
-        const requestId = nextClipboardRequestId;
-        nextClipboardRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                fallback,
-                resolve,
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            const armTimer = () => {
-                entry.timerId = setTimeout(() => {
-                    if (!pendingClipboardTargetChecks.has(requestId)) {
-                        return;
-                    }
-                    if (!isProbe && isModalOpen()) {
-                        armTimer();
-                        return;
-                    }
-                    pendingClipboardTargetChecks.delete(requestId);
-                    entry.timerId = null;
-                    resolve(fallback);
-                }, effectiveTimeoutMs);
-                /** @type {any} */ (entry.timerId)?.unref?.();
-            };
-            pendingClipboardTargetChecks.set(requestId, entry);
-            armTimer();
-            const safeArgs =
-                args && typeof args === "object" && !Array.isArray(args)
-                    ? {
-                          ...args,
-                          ...(Object.hasOwn(args, "surfaceContext")
-                              ? {
-                                    surfaceContext: sanitizeExternalSurfaceContext(
-                                        /** @type {{ surfaceContext?: unknown }} */ (args).surfaceContext
-                                    ),
-                                }
-                              : {}),
-                      }
-                    : {};
-            try {
+        const safeArgs =
+            args && typeof args === "object" && !Array.isArray(args)
+                ? {
+                      ...args,
+                      ...(Object.hasOwn(args, "surfaceContext")
+                          ? {
+                                surfaceContext: sanitizeExternalSurfaceContext(
+                                    /** @type {{ surfaceContext?: unknown }} */ (args).surfaceContext
+                                ),
+                            }
+                          : {}),
+                  }
+                : {};
+        return clipboardTargetTracker.track({
+            defaultTimeoutMs: defaultTimeout,
+            dispatch: (requestId) => {
                 port.postMessage({
                     args: safeArgs,
                     operation,
@@ -1051,40 +860,22 @@ export function mountSandboxedPluginIframe(container, options) {
                     requestId,
                     type: "host:clipboard-target-invoke",
                 });
-            } catch {
-                pendingClipboardTargetChecks.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve(fallback);
-            }
+            },
+            explicitTimeoutMs,
+            getFallback: () => fallback,
+            rearmWhileModalOpen: !isProbe,
         });
     };
 
     const requestTransferOver = (sessionId, offer, explicitTimeoutMs = DEFAULT_TRANSFER_OVER_TIMEOUT_MS) => {
+        const fallback = () => ({ accepted: false, effect: "none", label: null });
         const port = activePort;
         if (disposed || unmounting || !initialized || port === null) {
-            return Promise.resolve({ accepted: false, effect: "none", label: null });
+            return Promise.resolve(fallback());
         }
-        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, DEFAULT_TRANSFER_OVER_TIMEOUT_MS);
-        const requestId = nextTransferRequestId;
-        nextTransferRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                resolve,
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            entry.timerId = setTimeout(() => {
-                if (!pendingTransferOverChecks.has(requestId)) {
-                    return;
-                }
-                pendingTransferOverChecks.delete(requestId);
-                entry.timerId = null;
-                resolve({ accepted: false, effect: "none", label: null });
-            }, effectiveTimeoutMs);
-            /** @type {any} */ (entry.timerId)?.unref?.();
-            pendingTransferOverChecks.set(requestId, entry);
-            try {
+        return transferOverTracker.track({
+            defaultTimeoutMs: DEFAULT_TRANSFER_OVER_TIMEOUT_MS,
+            dispatch: (requestId) => {
                 port.postMessage({
                     offer,
                     protocol: PLUGIN_BRIDGE_PROTOCOL,
@@ -1092,47 +883,21 @@ export function mountSandboxedPluginIframe(container, options) {
                     sessionId,
                     type: "host:transfer-over",
                 });
-            } catch {
-                pendingTransferOverChecks.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve({ accepted: false, effect: "none", label: null });
-            }
+            },
+            explicitTimeoutMs,
+            getFallback: fallback,
         });
     };
 
     const requestTransferDrop = (sessionId, transfer, explicitTimeoutMs = DEFAULT_TRANSFER_DROP_TIMEOUT_MS) => {
+        const fallback = () => ({ accepted: false, effect: "none" });
         const port = activePort;
         if (disposed || unmounting || !initialized || port === null) {
-            return Promise.resolve({ accepted: false, effect: "none" });
+            return Promise.resolve(fallback());
         }
-        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, DEFAULT_TRANSFER_DROP_TIMEOUT_MS);
-        const requestId = nextTransferRequestId;
-        nextTransferRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                resolve,
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            const armTimer = () => {
-                entry.timerId = setTimeout(() => {
-                    if (!pendingTransferDropChecks.has(requestId)) {
-                        return;
-                    }
-                    if (isModalOpen()) {
-                        armTimer();
-                        return;
-                    }
-                    pendingTransferDropChecks.delete(requestId);
-                    entry.timerId = null;
-                    resolve({ accepted: false, effect: "none" });
-                }, effectiveTimeoutMs);
-                /** @type {any} */ (entry.timerId)?.unref?.();
-            };
-            pendingTransferDropChecks.set(requestId, entry);
-            armTimer();
-            try {
+        return transferDropTracker.track({
+            defaultTimeoutMs: DEFAULT_TRANSFER_DROP_TIMEOUT_MS,
+            dispatch: (requestId) => {
                 port.postMessage({
                     protocol: PLUGIN_BRIDGE_PROTOCOL,
                     requestId,
@@ -1140,13 +905,10 @@ export function mountSandboxedPluginIframe(container, options) {
                     transfer,
                     type: "host:transfer-drop",
                 });
-            } catch {
-                pendingTransferDropChecks.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve({ accepted: false, effect: "none" });
-            }
+            },
+            explicitTimeoutMs,
+            getFallback: fallback,
+            rearmWhileModalOpen: true,
         });
     };
 
@@ -1238,6 +1000,25 @@ export function mountSandboxedPluginIframe(container, options) {
     };
 
     const attachHostObservers = () => {
+        if (typeof documentObject?.addEventListener === "function") {
+            const onHostTrustedEvent = (event) => {
+                if (event?.isTrusted === true) {
+                    recordTrustedInteraction();
+                }
+            };
+            documentObject.addEventListener("pointerdown", onHostTrustedEvent, {
+                capture: true,
+                passive: true,
+            });
+            documentObject.addEventListener("keydown", onHostTrustedEvent, {
+                capture: true,
+                passive: true,
+            });
+            hostCleanups.push(() => {
+                documentObject.removeEventListener?.("pointerdown", onHostTrustedEvent, true);
+                documentObject.removeEventListener?.("keydown", onHostTrustedEvent, true);
+            });
+        }
         attachSandboxHostObservers({
             container,
             documentObject,
@@ -1368,163 +1149,107 @@ export function mountSandboxedPluginIframe(container, options) {
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:before-close-result"
             ) {
-                const pending = pendingBeforeCloseChecks.get(payload.requestId);
-                if (pending) {
-                    pendingBeforeCloseChecks.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
-                    pending.resolve(payload.allowed !== false);
-                }
+                beforeCloseTracker.resolve(payload.requestId, () => payload.allowed !== false);
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:capture-close-state-result"
             ) {
-                const pending = pendingCaptureCloseStateChecks.get(payload.requestId);
-                if (pending) {
-                    pendingCaptureCloseStateChecks.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
+                captureCloseStateTracker.resolve(payload.requestId, () => {
                     const sanitized = sanitizeCapturedCloseState(payload.state);
                     latestCapturedCloseState = sanitized;
                     options.windowShellCallbacks?.setCapturedCloseState?.(sanitized);
-                    pending.resolve(sanitized);
-                }
+                    return sanitized;
+                });
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:diagnostics-report"
             ) {
-                const pending = pendingDiagnosticsProbes.get(payload.requestId);
-                if (pending) {
-                    pendingDiagnosticsProbes.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
-                    pending.resolve({
-                        moduleBlobUrls:
-                            typeof payload.moduleBlobUrls === "number" &&
-                            Number.isSafeInteger(payload.moduleBlobUrls) &&
-                            payload.moduleBlobUrls >= 0
-                                ? payload.moduleBlobUrls
-                                : 0,
-                        thumbnailBlobUrls:
-                            typeof payload.thumbnailBlobUrls === "number" &&
-                            Number.isSafeInteger(payload.thumbnailBlobUrls) &&
-                            payload.thumbnailBlobUrls >= 0
-                                ? payload.thumbnailBlobUrls
-                                : 0,
-                        thumbnailPoolEntries:
-                            typeof payload.thumbnailPoolEntries === "number" &&
-                            Number.isSafeInteger(payload.thumbnailPoolEntries) &&
-                            payload.thumbnailPoolEntries >= 0
-                                ? payload.thumbnailPoolEntries
-                                : 0,
-                    });
-                }
+                diagnosticsProbeTracker.resolve(payload.requestId, () => ({
+                    moduleBlobUrls:
+                        typeof payload.moduleBlobUrls === "number" &&
+                        Number.isSafeInteger(payload.moduleBlobUrls) &&
+                        payload.moduleBlobUrls >= 0
+                            ? payload.moduleBlobUrls
+                            : 0,
+                    thumbnailBlobUrls:
+                        typeof payload.thumbnailBlobUrls === "number" &&
+                        Number.isSafeInteger(payload.thumbnailBlobUrls) &&
+                        payload.thumbnailBlobUrls >= 0
+                            ? payload.thumbnailBlobUrls
+                            : 0,
+                    thumbnailPoolEntries:
+                        typeof payload.thumbnailPoolEntries === "number" &&
+                        Number.isSafeInteger(payload.thumbnailPoolEntries) &&
+                        payload.thumbnailPoolEntries >= 0
+                            ? payload.thumbnailPoolEntries
+                            : 0,
+                }));
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:state-flush-done"
             ) {
-                const pending = pendingStateFlushChecks.get(payload.requestId);
-                if (pending) {
-                    pendingStateFlushChecks.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
-                    pending.resolve();
-                }
+                stateFlushTracker.resolve(payload.requestId, () => undefined);
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:clipboard-action-result"
             ) {
-                const pending = pendingClipboardActionChecks.get(payload.requestId);
-                if (pending) {
-                    pendingClipboardActionChecks.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
-                    const fallback = {
-                        accepted: false,
-                        consumeCut: false,
-                        effect: "none",
-                        message: null,
-                    };
+                clipboardActionTracker.resolve(payload.requestId, (fallback) => {
                     const sanitized = sanitizeReverseRpcResult(
                         "sandbox:clipboard-action-result",
                         payload.result,
                         fallback
                     );
-                    pending.resolve(sanitized ?? fallback);
-                }
+                    return sanitized ?? fallback;
+                });
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:clipboard-target-result"
             ) {
-                const pending = pendingClipboardTargetChecks.get(payload.requestId);
-                if (pending) {
-                    pendingClipboardTargetChecks.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
-                    pending.resolve(
-                        sanitizeReverseRpcResult(
-                            "sandbox:clipboard-target-result",
-                            payload.result,
-                            pending.fallback
-                        )
-                    );
-                }
+                clipboardTargetTracker.resolve(payload.requestId, (fallback) =>
+                    sanitizeReverseRpcResult(
+                        "sandbox:clipboard-target-result",
+                        payload.result,
+                        fallback
+                    )
+                );
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:transfer-over-result"
             ) {
-                const pending = pendingTransferOverChecks.get(payload.requestId);
-                if (pending) {
-                    pendingTransferOverChecks.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
-                    const fallback = { accepted: false, effect: "none", label: null };
+                transferOverTracker.resolve(payload.requestId, (fallback) => {
                     const sanitized = sanitizeReverseRpcResult(
                         "sandbox:transfer-over-result",
                         payload.result,
                         fallback
                     );
-                    pending.resolve(sanitized ?? fallback);
-                }
+                    return sanitized ?? fallback;
+                });
                 return;
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:transfer-drop-result"
             ) {
-                const pending = pendingTransferDropChecks.get(payload.requestId);
-                if (pending) {
-                    pendingTransferDropChecks.delete(payload.requestId);
-                    if (pending.timerId !== null) {
-                        clearTimeout(pending.timerId);
-                    }
-                    const fallback = { accepted: false, effect: "none" };
+                transferDropTracker.resolve(payload.requestId, (fallback) => {
                     const sanitized = sanitizeReverseRpcResult(
                         "sandbox:transfer-drop-result",
                         payload.result,
                         fallback
                     );
-                    pending.resolve(sanitized ?? fallback);
-                }
+                    return sanitized ?? fallback;
+                });
                 return;
             }
             if (
@@ -1686,6 +1411,7 @@ export function mountSandboxedPluginIframe(container, options) {
             return loadPluginModuleGraph({
                 entryPath: resolvedPath,
                 fetchModuleText: sessionModuleFetcher,
+                graphCache: sessionRewriteCache.graphCache,
                 knownPaths,
                 rewriteCache: sessionRewriteCache.rewriteCache,
                 rewriteCacheKeyPrefix: sessionRewriteCache.rewriteCacheKeyPrefix,
@@ -1792,45 +1518,22 @@ export function mountSandboxedPluginIframe(container, options) {
     };
 
     const probeBlobCounts = (explicitTimeoutMs = DEFAULT_DIAGNOSTICS_PROBE_TIMEOUT_MS) => {
-        const empty = { moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 };
+        const empty = () => ({ moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 });
         const port = activePort;
         if (disposed || unmounting || !initialized || port === null) {
-            return Promise.resolve(empty);
+            return Promise.resolve(empty());
         }
-        const effectiveTimeoutMs = resolvePositiveMs(
-            explicitTimeoutMs,
-            DEFAULT_DIAGNOSTICS_PROBE_TIMEOUT_MS
-        );
-        const requestId = nextDiagnosticsProbeRequestId;
-        nextDiagnosticsProbeRequestId += 1;
-        return new Promise((resolve) => {
-            const entry = {
-                resolve,
-                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
-            };
-            entry.timerId = setTimeout(() => {
-                if (!pendingDiagnosticsProbes.has(requestId)) {
-                    return;
-                }
-                pendingDiagnosticsProbes.delete(requestId);
-                entry.timerId = null;
-                resolve(empty);
-            }, effectiveTimeoutMs);
-            /** @type {any} */ (entry.timerId)?.unref?.();
-            pendingDiagnosticsProbes.set(requestId, entry);
-            try {
+        return diagnosticsProbeTracker.track({
+            defaultTimeoutMs: DEFAULT_DIAGNOSTICS_PROBE_TIMEOUT_MS,
+            dispatch: (requestId) => {
                 port.postMessage({
                     protocol: PLUGIN_BRIDGE_PROTOCOL,
                     requestId,
                     type: "host:diagnostics-probe",
                 });
-            } catch {
-                pendingDiagnosticsProbes.delete(requestId);
-                if (entry.timerId !== null) {
-                    clearTimeout(entry.timerId);
-                }
-                resolve(empty);
-            }
+            },
+            explicitTimeoutMs,
+            getFallback: empty,
         });
     };
 
@@ -1891,6 +1594,137 @@ export function mountSandboxedPluginIframe(container, options) {
                 lastSentTheme = themePayload.theme;
                 sendEvent("theme:changed", themePayload);
             }
+        },
+    };
+}
+
+/**
+ * Creates a reusable tracker for host-initiated reverse-RPC requests over the sandbox
+ * `MessagePort` with bounded timeouts, optional modal-aware timer re-arming, deterministic
+ * settlement, and bulk teardown cancellation.
+ * @param {{ isModalOpen: () => boolean }} deps Modal-state predicate for interactive timeouts.
+ */
+function createPendingBridgeRequestTracker(deps) {
+    const { isModalOpen } = deps;
+    let nextRequestId = 1;
+    /** @type {Map<number, { fallback: () => unknown, resolve: (value: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pending = new Map();
+
+    const clearPendingEntry = (requestId) => {
+        const entry = pending.get(requestId);
+        if (!entry) {
+            return null;
+        }
+        pending.delete(requestId);
+        if (entry.timerId !== null) {
+            clearTimeout(entry.timerId);
+            entry.timerId = null;
+        }
+        return entry;
+    };
+
+    return {
+        /**
+         * Resolves all pending requests with their fallback (or mapped) values and clears timers.
+         * @param {((fallbackValue: unknown) => unknown) | null} [overrideValue] Optional value mapper.
+         */
+        clearAll(overrideValue = null) {
+            for (const requestId of [...pending.keys()]) {
+                const entry = clearPendingEntry(requestId);
+                if (entry !== null) {
+                    const fallbackValue = entry.fallback();
+                    entry.resolve(
+                        typeof overrideValue === "function"
+                            ? overrideValue(fallbackValue)
+                            : fallbackValue
+                    );
+                }
+            }
+        },
+        /**
+         * Settles one pending request by numeric request ID when still registered.
+         * @param {unknown} requestId Candidate request ID from the sandbox reply.
+         * @param {(fallbackValue: unknown) => unknown} resolveValue Value builder receiving the entry's fallback.
+         * @returns {boolean}
+         */
+        resolve(requestId, resolveValue) {
+            if (typeof requestId !== "number") {
+                return false;
+            }
+            const entry = clearPendingEntry(requestId);
+            if (entry === null) {
+                return false;
+            }
+            entry.resolve(resolveValue(entry.fallback()));
+            return true;
+        },
+        /**
+         * Registers one pending reverse-RPC request with timeout and dispatches it immediately.
+         * @template T
+         * @param {{
+         *   defaultTimeoutMs: number,
+         *   dispatch: (requestId: number) => boolean | void,
+         *   explicitTimeoutMs?: number,
+         *   getFallback: () => T,
+         *   rearmWhileModalOpen?: boolean,
+         * }} requestOptions Request configuration.
+         * @returns {Promise<T>}
+         */
+        track(requestOptions) {
+            const {
+                defaultTimeoutMs,
+                dispatch,
+                explicitTimeoutMs,
+                getFallback,
+                rearmWhileModalOpen = false,
+            } = requestOptions;
+            const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, defaultTimeoutMs);
+            const requestId = nextRequestId;
+            nextRequestId += 1;
+            return new Promise((resolve) => {
+                const entry = {
+                    fallback: getFallback,
+                    resolve: /** @type {(value: unknown) => void} */ (resolve),
+                    timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+                };
+                const armTimer = () => {
+                    entry.timerId = setTimeout(() => {
+                        if (!pending.has(requestId)) {
+                            return;
+                        }
+                        if (rearmWhileModalOpen && isModalOpen()) {
+                            armTimer();
+                            return;
+                        }
+                        pending.delete(requestId);
+                        entry.timerId = null;
+                        resolve(getFallback());
+                    }, effectiveTimeoutMs);
+                    const timerHandle = /** @type {{ unref?: () => void }} */ (
+                        /** @type {unknown} */ (entry.timerId)
+                    );
+                    if (typeof timerHandle?.unref === "function") {
+                        timerHandle.unref();
+                    }
+                };
+                pending.set(requestId, entry);
+                armTimer();
+                let dispatched = true;
+                try {
+                    const dispatchResult = dispatch(requestId);
+                    if (dispatchResult === false) {
+                        dispatched = false;
+                    }
+                } catch {
+                    dispatched = false;
+                }
+                if (!dispatched) {
+                    const canceled = clearPendingEntry(requestId);
+                    if (canceled !== null) {
+                        resolve(getFallback());
+                    }
+                }
+            });
         },
     };
 }

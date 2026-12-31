@@ -2490,7 +2490,7 @@ test("regression: reconcileCoreResync aborts on stale transition after window/se
         return { eventController, eventsOrder, resyncEvents, state };
     };
 
-    // 1. Stale after refreshWindowState: must abort before server, vaults, or advancing pluginsFetchGeneration.
+    // 1. Stale after refreshWindowState: batched Promise.all still aborts before advancing pluginsFetchGeneration.
     {
         /** @type {(() => void) | null} */
         let resolveWindowState = null;
@@ -2517,13 +2517,11 @@ test("regression: reconcileCoreResync aborts on stale transition after window/se
             pluginsGenerationBefore,
             "stale resync after refreshWindowState must not poison pluginsFetchGeneration"
         );
-        assert.equal(eventsOrder.includes("refreshServerStatus"), false);
-        assert.equal(eventsOrder.includes("refreshVaults"), false);
         assert.equal(eventsOrder.includes("refreshPluginsList"), false);
         assert.equal(resyncEvents.length, 0);
     }
 
-    // 2. Stale after refreshServerStatus: must abort before refreshVaults or advancing pluginsFetchGeneration.
+    // 2. Stale after refreshServerStatus: batched Promise.all still aborts before advancing pluginsFetchGeneration.
     {
         /** @type {(() => void) | null} */
         let resolveServerStatus = null;
@@ -2550,7 +2548,6 @@ test("regression: reconcileCoreResync aborts on stale transition after window/se
             pluginsGenerationBefore,
             "stale resync after refreshServerStatus must not poison pluginsFetchGeneration"
         );
-        assert.equal(eventsOrder.includes("refreshVaults"), false);
         assert.equal(eventsOrder.includes("refreshPluginsList"), false);
         assert.equal(resyncEvents.length, 0);
     }

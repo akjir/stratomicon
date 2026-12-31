@@ -5830,3 +5830,86 @@ test("subscribeTauriCoreEvents emits diagnostics on payload normalization throws
         "both sync throw and async rejection from event.listen must emit transport.tauri.listen_failed"
     );
 });
+
+test("subscribeHttpCoreEvents backs off exponentially on immediate-EOF 200 OK and tracks bufferedBytes incrementally across chunks", async (t) => {
+    const encoder = new TextEncoder();
+    /** @type {Array<number>} */
+    const attemptTimestamps = [];
+    let fetchCalls = 0;
+    const received = [];
+
+    const unsubscribe = subscribeHttpCoreEvents({
+        baseUrl: "http://127.0.0.1:4123",
+        fetchFunction: async () => {
+            fetchCalls += 1;
+            attemptTimestamps.push(Date.now());
+            if (fetchCalls <= 3) {
+                // Immediate-EOF 200 OK must NOT reset retryAttempt = 0.
+                return /** @type {any} */ ({
+                    body: {
+                        getReader() {
+                            return {
+                                async cancel() {},
+                                async read() {
+                                    return { done: true, value: undefined };
+                                },
+                            };
+                        },
+                    },
+                    ok: true,
+                    status: 200,
+                });
+            }
+            // Attempt 4 delivers a multi-chunk CRLF-split SSE frame exercising incremental bufferedBytes.
+            const chunks = [
+                encoder.encode('data: {"seq":10,"vaultEpoch":1,"source":"core","event":{"type":"entity_updated","entityId":"e1"'),
+                encoder.encode(',"relativePath":"notes/'),
+                encoder.encode("é".repeat(128)),
+                encoder.encode('.nom"}}\r'),
+                encoder.encode("\n\r\n"),
+            ];
+            let chunkIndex = 0;
+            return /** @type {any} */ ({
+                body: {
+                    getReader() {
+                        return {
+                            async cancel() {},
+                            async read() {
+                                if (chunkIndex < chunks.length) {
+                                    return { done: false, value: chunks[chunkIndex++] };
+                                }
+                                return { done: true, value: undefined };
+                            },
+                        };
+                    },
+                },
+                ok: true,
+                status: 200,
+            });
+        },
+        handler: (envelope) => {
+            if (envelope.event?.type === "entity_updated") {
+                received.push(envelope);
+            }
+        },
+        options: { retryDelayMs: 25 },
+    });
+    t.after(() => unsubscribe());
+
+    const deadline = Date.now() + 2000;
+    while (received.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    unsubscribe();
+
+    assert.equal(received.length, 1, "multi-chunk CRLF SSE frame must parse and deliver cleanly");
+    assert.equal(received[0].seq, 10);
+    assert.equal(attemptTimestamps.length >= 4, true);
+    const delay1 = attemptTimestamps[1] - attemptTimestamps[0];
+    const delay3 = attemptTimestamps[3] - attemptTimestamps[2];
+    assert.equal(
+        delay3 > delay1,
+        true,
+        `immediate-EOF 200 OK must back off exponentially (delay1=${delay1}ms, delay3=${delay3}ms)`
+    );
+});

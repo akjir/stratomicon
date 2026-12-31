@@ -130,7 +130,8 @@ struct PrefixBinding {
     prefix: String,
 }
 
-/// Metadata recorded for the first `<rdf:Description>` block to enable property-preserving updates.
+/// Metadata recorded for the first top-level `<rdf:Description>` block to enable
+/// property-preserving updates.
 #[derive(Clone, Debug)]
 struct DescriptionSpan {
     close_tag_start_byte: usize,
@@ -138,6 +139,7 @@ struct DescriptionSpan {
     digikam_binding: PrefixBinding,
     is_self_closing: bool,
     lr_binding: PrefixBinding,
+    open_start_byte: usize,
     open_tag_close_byte: usize,
     raw_name: String,
     rdf_binding: PrefixBinding,
@@ -146,9 +148,9 @@ struct DescriptionSpan {
 /// Active element entry pushed onto the bounded XML parser stack.
 struct StackFrame<'a> {
     canonical_name: Option<String>,
-    is_description: bool,
     is_rdf_li: bool,
     is_rdf_root: bool,
+    is_top_level_description: bool,
     namespaces: Vec<(String, String)>,
     raw_name: &'a str,
     start_byte: usize,
@@ -985,9 +987,9 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
                 result.non_tag_tokens.push(NonTagToken::End(end_name));
             }
 
-            if popped.is_description {
+            if popped.is_top_level_description {
                 if let Some(desc) = result.first_description.as_mut() {
-                    if desc.close_tag_start_byte == 0 && !desc.is_self_closing {
+                    if popped.start_byte == desc.open_start_byte && !desc.is_self_closing {
                         desc.close_tag_start_byte = tag_start;
                     }
                 }
@@ -1025,15 +1027,18 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
 
         let (raw_prefix, local_name, ns_uri) = resolve_qualified_name(raw_name, &stack, &local_ns);
         let is_rdf_root = ns_uri.as_deref() == Some(RDF_NAMESPACE) && local_name == "RDF";
-        let is_description =
-            ns_uri.as_deref() == Some(RDF_NAMESPACE) && local_name == "Description";
+        let is_top_level_description = ns_uri.as_deref() == Some(RDF_NAMESPACE)
+            && local_name == "Description"
+            && stack.last().is_some_and(|frame| frame.is_rdf_root);
         let is_rdf_li = ns_uri.as_deref() == Some(RDF_NAMESPACE) && local_name == "li";
 
         if is_rdf_root {
             result.has_rdf_root = true;
         }
 
-        let parent_is_description = stack.last().is_some_and(|frame| frame.is_description);
+        let parent_is_description = stack
+            .last()
+            .is_some_and(|frame| frame.is_top_level_description);
         let tag_property = if parent_is_description {
             classify_tag_property(ns_uri.as_deref(), local_name)
         } else {
@@ -1044,7 +1049,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
             result.has_foreign_metadata = true;
         }
 
-        if is_description {
+        if is_top_level_description {
             for attr in &attrs {
                 if attr.name == "xmlns" || attr.name.starts_with("xmlns:") {
                     continue;
@@ -1107,6 +1112,7 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
                         &stack,
                         &local_ns,
                     ),
+                    open_start_byte: tag_start,
                     open_tag_close_byte: close_pos,
                     raw_name: raw_name.to_owned(),
                     rdf_binding,
@@ -1171,9 +1177,9 @@ fn scan_xmp(xml: &str, collect_non_tag_tokens: bool) -> Result<ScannedXmp, XmpEr
 
         stack.push(StackFrame {
             canonical_name: canonical_el_name,
-            is_description,
             is_rdf_li,
             is_rdf_root,
+            is_top_level_description,
             namespaces: local_ns,
             raw_name,
             start_byte: tag_start,
@@ -1612,5 +1618,96 @@ mod tests {
                 .expect("changed rating compare"),
             "actual non-tag metadata change must still be detected"
         );
+    }
+
+    #[test]
+    fn update_preserves_nested_rdf_description_in_exif_flash_and_xmpmm_history() {
+        let nested_xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:dc="http://purl.org/dc/elements/1.1/"
+        xmlns:exif="http://ns.adobe.com/exif/1.0/"
+        xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
+        xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#">
+      <exif:Flash>
+        <rdf:Description>
+          <exif:Fired>True</exif:Fired>
+          <exif:Return>0</exif:Return>
+          <dc:subject><rdf:Bag><rdf:li>NestedIgnored</rdf:li></rdf:Bag></dc:subject>
+        </rdf:Description>
+      </exif:Flash>
+      <xmpMM:History>
+        <rdf:Seq>
+          <rdf:li>
+            <rdf:Description stEvt:action="saved" stEvt:instanceID="xmp.iid:1234">
+              <stEvt:when>2026-01-01T00:00:00Z</stEvt:when>
+            </rdf:Description>
+          </rdf:li>
+        </rdf:Seq>
+      </xmpMM:History>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+
+        // Nested dc:subject inside <exif:Flash><rdf:Description> must not be extracted as document tags.
+        let initial = extract_tags_from_xmp_bytes(nested_xmp).expect("initial extract");
+        assert!(initial.has_foreign_metadata);
+        assert!(
+            initial.tags.is_empty(),
+            "nested rdf:Description children must not be misclassified as top-level document tags"
+        );
+
+        // First tag update must insert tags inside the top-level <rdf:Description>, not nested blocks.
+        let updated = update_xmp_packet_tags(
+            Some(nested_xmp),
+            &["Camera/Flash".to_owned(), "Events/2026".to_owned()],
+        )
+        .expect("first update")
+        .expect("packet must remain");
+        let updated_text = std::str::from_utf8(&updated).expect("utf8");
+        let history_close = updated_text
+            .find("</xmpMM:History>")
+            .expect("xmpMM:History close preserved");
+        let digikam_open = updated_text
+            .find("<digiKam:TagsList>")
+            .expect("top-level digiKam:TagsList emitted");
+        assert!(
+            digikam_open > history_close,
+            "tags must be inserted at top-level Description end after nested blocks: {updated_text}"
+        );
+        assert!(
+            updated_text.contains("<exif:Fired>True</exif:Fired>")
+                && updated_text.contains("NestedIgnored")
+                && updated_text.contains("<stEvt:when>2026-01-01T00:00:00Z</stEvt:when>"),
+            "nested exif:Flash and xmpMM:History structures must remain intact: {updated_text}"
+        );
+        assert!(
+            !has_non_tag_xmp_difference(nested_xmp, &updated).expect("non-tag diff"),
+            "tag update must not alter non-tag nested rdf:Description metadata"
+        );
+
+        let extracted = extract_tags_from_xmp_bytes(&updated).expect("extract updated");
+        assert!(extracted.has_foreign_metadata);
+        assert_eq!(
+            extracted.tags,
+            vec!["Camera/Flash".to_owned(), "Events/2026".to_owned()]
+        );
+
+        // Second update and clearing tags must round-trip cleanly without duplicating or corrupting XML.
+        let replaced = update_xmp_packet_tags(Some(&updated), &["Solo".to_owned()])
+            .expect("second update")
+            .expect("packet must remain");
+        let replaced_extracted = extract_tags_from_xmp_bytes(&replaced).expect("extract replaced");
+        assert!(replaced_extracted.has_foreign_metadata);
+        assert_eq!(replaced_extracted.tags, vec!["Solo".to_owned()]);
+        assert!(!has_non_tag_xmp_difference(nested_xmp, &replaced).expect("non-tag diff 2"));
+
+        let cleared = update_xmp_packet_tags(Some(&replaced), &[])
+            .expect("clear tags")
+            .expect("foreign metadata retains packet");
+        let cleared_extracted = extract_tags_from_xmp_bytes(&cleared).expect("extract cleared");
+        assert!(cleared_extracted.has_foreign_metadata);
+        assert_eq!(cleared_extracted.tags, Vec::<String>::new());
+        assert!(!has_non_tag_xmp_difference(nested_xmp, &cleared).expect("non-tag diff 3"));
     }
 }

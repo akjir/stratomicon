@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::inflate::{
     apply_pdf_predictor, inflate_zlib, PdfDecodeParms, MAX_INFLATED_STREAM_BYTES,
-    MAX_TOTAL_INFLATED_BYTES,
 };
 use crate::pdf_reader::{CachedPdfReader, StreamReadError};
 use crate::pdf_syntax::{
@@ -27,11 +26,11 @@ const HEADER_PROBE_BYTES: usize = 4096;
 /// Initial window read when inspecting a top-level indirect object header (`4 KiB`).
 const INITIAL_OBJECT_HEADER_READ_BYTES: usize = 4 * 1024;
 
-/// Maximum object dictionary bytes read when inspecting a top-level indirect object header.
-const MAX_OBJECT_HEADER_READ_BYTES: usize = 128 * 1024;
+/// Maximum total retained bytes cached across unpacked `/Type /ObjStm` streams (`2 MiB`).
+const MAX_CACHED_OBJ_STM_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum `/Pages` tree depth permitted before aborting against cyclic or pathological trees.
-const MAX_PAGES_TREE_DEPTH: usize = 32;
+/// Maximum distinct unpacked `/Type /ObjStm` streams retained simultaneously in `obj_stm_cache`.
+const MAX_CACHED_OBJ_STMS: usize = 8;
 
 /// Maximum total pages collected from `/Pages` tree traversal.
 const MAX_COLLECTED_PAGES: usize = 16_384;
@@ -39,14 +38,27 @@ const MAX_COLLECTED_PAGES: usize = 16_384;
 /// Maximum chained indirect reference hops followed when resolving dictionary entries.
 const MAX_INDIRECT_VALUE_HOPS: usize = 4;
 
+/// Maximum object dictionary bytes read when inspecting a top-level indirect object header.
+const MAX_OBJECT_HEADER_READ_BYTES: usize = 128 * 1024;
+
+/// Maximum `/Pages` tree depth permitted before aborting against cyclic or pathological trees.
+const MAX_PAGES_TREE_DEPTH: usize = 32;
+
 /// Maximum indirect entries materialized inside a document `/Info` dictionary.
 const MAX_RESOLVED_INFO_ENTRIES: usize = 64;
+
+/// Maximum cumulative metadata stream bytes (uncompressed and inflated `/XRef` and `/ObjStm`
+/// payloads combined) decoded across one WASM invocation (`4 MiB`).
+const MAX_TOTAL_METADATA_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum `/Prev` cross-reference chain hops followed.
 const MAX_XREF_CHAIN_DEPTH: usize = 16;
 
 /// Maximum indirect objects indexed in the cross-reference table.
 const MAX_XREF_OBJECTS: usize = 65_536;
+
+/// Platform-independent accounted byte cost per parsed `/ObjStm` `(obj_num, rel_offset)` index entry.
+const OBJ_STM_ENTRY_ACCOUNTED_BYTES: usize = 8;
 
 /// Maximum trailing window scanned for `startxref` and `%%EOF`.
 const TAIL_SEARCH_WINDOW: usize = 32 * 1024;
@@ -111,11 +123,13 @@ where
     pub(crate) is_linearized: bool,
     pub(crate) linearized_page_count: Option<usize>,
     loading_obj_stms: BTreeSet<u32>,
+    obj_stm_access_tick: u64,
     obj_stm_cache: BTreeMap<u32, UnpackedObjStm>,
+    obj_stm_retained_bytes: usize,
     pub(crate) pages: Vec<ResolvedPageEntry>,
     pub(crate) pdf_version: Option<String>,
     pub(crate) reader: CachedPdfReader<F>,
-    total_inflated_bytes: usize,
+    total_metadata_bytes: usize,
     pub(crate) xref: BTreeMap<u32, XrefEntry>,
 }
 
@@ -140,6 +154,18 @@ struct UnpackedObjStm {
     bytes: Vec<u8>,
     entries: Vec<(u32, usize)>,
     first: usize,
+    last_used: u64,
+}
+
+impl UnpackedObjStm {
+    /// Returns the deterministic accounted memory footprint of this cached `/ObjStm` entry.
+    fn retained_bytes(&self) -> usize {
+        self.bytes.len().saturating_add(
+            self.entries
+                .len()
+                .saturating_mul(OBJ_STM_ENTRY_ACCOUNTED_BYTES),
+        )
+    }
 }
 
 /// Errors encountered while loading the structural PDF index.
@@ -173,11 +199,13 @@ where
             is_linearized: false,
             linearized_page_count: None,
             loading_obj_stms: BTreeSet::new(),
+            obj_stm_access_tick: 0,
             obj_stm_cache: BTreeMap::new(),
+            obj_stm_retained_bytes: 0,
             pages: Vec::new(),
             pdf_version: None,
             reader: CachedPdfReader::new(total_size, read_slice),
-            total_inflated_bytes: 0,
+            total_metadata_bytes: 0,
             xref: BTreeMap::new(),
         };
 
@@ -299,7 +327,8 @@ where
         Ok(Some(current))
     }
 
-    /// Reads and decodes a metadata stream (`/XRef` or `/ObjStm`) enforcing inflate caps.
+    /// Reads and decodes a metadata stream (`/XRef` or `/ObjStm`) charging both uncompressed and
+    /// inflated payloads against [`MAX_TOTAL_METADATA_BYTES`].
     fn decode_metadata_stream(
         &mut self,
         dict: &PdfValue,
@@ -309,34 +338,56 @@ where
         if stream_length > MAX_INFLATED_STREAM_BYTES {
             return Ok(None);
         }
-        let raw_bytes = self.reader.read_range(stream_offset, stream_length)?;
-        if raw_bytes.len() != stream_length {
-            return Ok(None);
-        }
-
         let filter_name = self.resolve_single_filter_name(dict)?;
-        let decoded = match filter_name {
-            FilterSpec::None => raw_bytes,
+        let remaining_budget = MAX_TOTAL_METADATA_BYTES.saturating_sub(self.total_metadata_bytes);
+        match filter_name {
+            FilterSpec::None => {
+                if stream_length > remaining_budget {
+                    return Ok(None);
+                }
+                let raw_bytes = self.reader.read_range(stream_offset, stream_length)?;
+                if raw_bytes.len() != stream_length {
+                    return Ok(None);
+                }
+                self.total_metadata_bytes =
+                    self.total_metadata_bytes.saturating_add(raw_bytes.len());
+                Ok(Some(raw_bytes))
+            }
             FilterSpec::FlateDecode => {
-                let remaining_budget =
-                    MAX_TOTAL_INFLATED_BYTES.saturating_sub(self.total_inflated_bytes);
                 let cap = remaining_budget.min(MAX_INFLATED_STREAM_BYTES);
+                if cap == 0 {
+                    return Ok(None);
+                }
+                let raw_bytes = self.reader.read_range(stream_offset, stream_length)?;
+                if raw_bytes.len() != stream_length {
+                    return Ok(None);
+                }
                 let Ok(inflated) = inflate_zlib(&raw_bytes, cap) else {
                     return Ok(None);
                 };
-                self.total_inflated_bytes =
-                    self.total_inflated_bytes.saturating_add(inflated.len());
+                let inflated_len = inflated.len();
+                self.total_metadata_bytes = self.total_metadata_bytes.saturating_add(inflated_len);
                 let Some(parms) = self.extract_decode_parms(dict)? else {
                     return Ok(None);
                 };
-                let Ok(unfiltered) = apply_pdf_predictor(inflated, parms, cap) else {
+                let predictor_cap = MAX_TOTAL_METADATA_BYTES
+                    .saturating_sub(self.total_metadata_bytes)
+                    .saturating_add(inflated_len)
+                    .min(MAX_INFLATED_STREAM_BYTES);
+                let Ok(unfiltered) = apply_pdf_predictor(inflated, parms, predictor_cap) else {
                     return Ok(None);
                 };
-                unfiltered
+                if unfiltered.len() > inflated_len {
+                    let delta = unfiltered.len() - inflated_len;
+                    if delta > MAX_TOTAL_METADATA_BYTES.saturating_sub(self.total_metadata_bytes) {
+                        return Ok(None);
+                    }
+                    self.total_metadata_bytes = self.total_metadata_bytes.saturating_add(delta);
+                }
+                Ok(Some(unfiltered))
             }
-            FilterSpec::Unsupported => return Ok(None),
-        };
-        Ok(Some(decoded))
+            FilterSpec::Unsupported => Ok(None),
+        }
     }
 
     /// Parses `/DecodeParms` predictor settings from `dict`, resolving indirect references.
@@ -533,50 +584,78 @@ where
         Ok(())
     }
 
+    /// Deterministically evicts least-recently-used `/ObjStm` cache entries (breaking ties by
+    /// lowest object number) until `incoming_bytes` fits within both entry and byte caps.
+    fn evict_obj_stm_cache_for(&mut self, incoming_bytes: usize) {
+        while !self.obj_stm_cache.is_empty()
+            && (self.obj_stm_cache.len() >= MAX_CACHED_OBJ_STMS
+                || self.obj_stm_retained_bytes.saturating_add(incoming_bytes)
+                    > MAX_CACHED_OBJ_STM_BYTES)
+        {
+            let Some((&evict_key, _)) = self
+                .obj_stm_cache
+                .iter()
+                .min_by_key(|(&obj_num, entry)| (entry.last_used, obj_num))
+            else {
+                break;
+            };
+            if let Some(removed) = self.obj_stm_cache.remove(&evict_key) {
+                self.obj_stm_retained_bytes = self
+                    .obj_stm_retained_bytes
+                    .saturating_sub(removed.retained_bytes());
+            }
+        }
+    }
+
     /// Loads an object stored inside a compressed `/Type /ObjStm` stream while guarding against
-    /// recursive or self-referential `/ObjStm` cycles.
+    /// recursive or self-referential `/ObjStm` cycles and enforcing bounded deterministic caching.
     fn load_compressed_object(
         &mut self,
         obj_stm_num: u32,
         target_obj_num: u32,
         hint_index: u32,
     ) -> Result<Option<LoadedObject>, PdfLoadError> {
-        if !self.obj_stm_cache.contains_key(&obj_stm_num) {
-            if !self.loading_obj_stms.insert(obj_stm_num) {
-                return Ok(None);
-            }
-            let unpacked_result = self.unpack_obj_stm(obj_stm_num);
-            self.loading_obj_stms.remove(&obj_stm_num);
-            let Some(unpacked) = unpacked_result? else {
-                return Ok(None);
-            };
-            self.obj_stm_cache.insert(obj_stm_num, unpacked);
+        if let Some(cached) = self.obj_stm_cache.get_mut(&obj_stm_num) {
+            self.obj_stm_access_tick = self.obj_stm_access_tick.saturating_add(1);
+            cached.last_used = self.obj_stm_access_tick;
+            return Ok(parse_object_from_unpacked_obj_stm(
+                cached,
+                target_obj_num,
+                hint_index,
+            ));
         }
 
-        let Some(unpacked) = self.obj_stm_cache.get(&obj_stm_num) else {
-            return Ok(None);
-        };
-        let entry_offset = usize::try_from(hint_index)
-            .ok()
-            .and_then(|idx| unpacked.entries.get(idx))
-            .filter(|(obj_id, _)| *obj_id == target_obj_num)
-            .map(|(_, rel_offset)| *rel_offset)
-            .or_else(|| {
-                unpacked
-                    .entries
-                    .iter()
-                    .find(|(obj_id, _)| *obj_id == target_obj_num)
-                    .map(|(_, rel_offset)| *rel_offset)
-            });
-        let Some(rel_offset) = entry_offset else {
-            return Ok(None);
-        };
-        let start = unpacked.first.saturating_add(rel_offset);
-        if start >= unpacked.bytes.len() {
+        if !self.loading_obj_stms.insert(obj_stm_num) {
             return Ok(None);
         }
-        let mut parser = PdfParser::new(&unpacked.bytes, start);
-        Ok(parser.parse_value().map(LoadedObject::Value))
+        let unpacked_result = self.unpack_obj_stm(obj_stm_num);
+        self.loading_obj_stms.remove(&obj_stm_num);
+        let Some(mut unpacked) = unpacked_result? else {
+            return Ok(None);
+        };
+
+        let entry_bytes = unpacked.retained_bytes();
+        if entry_bytes <= MAX_CACHED_OBJ_STM_BYTES {
+            self.evict_obj_stm_cache_for(entry_bytes);
+            self.obj_stm_access_tick = self.obj_stm_access_tick.saturating_add(1);
+            unpacked.last_used = self.obj_stm_access_tick;
+            self.obj_stm_retained_bytes = self.obj_stm_retained_bytes.saturating_add(entry_bytes);
+            self.obj_stm_cache.insert(obj_stm_num, unpacked);
+            let Some(cached) = self.obj_stm_cache.get(&obj_stm_num) else {
+                return Ok(None);
+            };
+            return Ok(parse_object_from_unpacked_obj_stm(
+                cached,
+                target_obj_num,
+                hint_index,
+            ));
+        }
+
+        Ok(parse_object_from_unpacked_obj_stm(
+            &unpacked,
+            target_obj_num,
+            hint_index,
+        ))
     }
 
     /// Loads one top-level indirect object at `offset`, starting with a `4 KiB` header window and
@@ -694,6 +773,7 @@ where
             bytes: decoded_bytes,
             entries,
             first,
+            last_used: 0,
         }))
     }
 
@@ -1098,6 +1178,32 @@ pub(crate) fn normalize_rotation(raw: i64) -> u16 {
         270 => 270,
         _ => 0,
     }
+}
+
+/// Parses `target_obj_num` from an already-unpacked [`UnpackedObjStm`].
+fn parse_object_from_unpacked_obj_stm(
+    unpacked: &UnpackedObjStm,
+    target_obj_num: u32,
+    hint_index: u32,
+) -> Option<LoadedObject> {
+    let entry_offset = usize::try_from(hint_index)
+        .ok()
+        .and_then(|idx| unpacked.entries.get(idx))
+        .filter(|(obj_id, _)| *obj_id == target_obj_num)
+        .map(|(_, rel_offset)| *rel_offset)
+        .or_else(|| {
+            unpacked
+                .entries
+                .iter()
+                .find(|(obj_id, _)| *obj_id == target_obj_num)
+                .map(|(_, rel_offset)| *rel_offset)
+        })?;
+    let start = unpacked.first.saturating_add(entry_offset);
+    if start >= unpacked.bytes.len() {
+        return None;
+    }
+    let mut parser = PdfParser::new(&unpacked.bytes, start);
+    parser.parse_value().map(LoadedObject::Value)
 }
 
 /// Parses one top-level indirect object header within `window`, requesting a larger window when
@@ -1689,5 +1795,174 @@ mod tests {
         );
         assert_eq!(extract_info_string(info, "Subject"), None);
         assert!(doc.active_loads.is_empty());
+    }
+
+    fn build_multi_uncompressed_objstm_pdf(stream_count: u32, stream_body_pad: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let obj1_offset = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let obj2_offset = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+
+        // ObjStm objects live at `10 .. 10 + stream_count`, compressed values at `10 + stream_count ..`.
+        let first_stm_id: u32 = 10;
+        let first_val_id: u32 = first_stm_id + stream_count;
+        let xref_obj_id: u32 = first_val_id + stream_count;
+        let mut stm_offsets =
+            Vec::with_capacity(usize::try_from(stream_count).expect("fits usize"));
+
+        for index in 0..stream_count {
+            let stm_id = first_stm_id + index;
+            let val_id = first_val_id + index;
+            let header = format!("{val_id} 0 ");
+            let value_text = format!("{}", 42 + index);
+            let total_len = header.len() + value_text.len() + stream_body_pad;
+            stm_offsets.push(pdf.len());
+            pdf.extend_from_slice(
+                format!(
+                    "{stm_id} 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {total_len} >>\nstream\n",
+                    header.len()
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(header.as_bytes());
+            pdf.extend_from_slice(value_text.as_bytes());
+            pdf.resize(pdf.len() + stream_body_pad, b' ');
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+
+        let xref_offset = pdf.len();
+        let mut xref_rows = Vec::new();
+        let push_row = |rows: &mut Vec<u8>, entry_type: u8, field1: u32, field2: u8| {
+            rows.push(entry_type);
+            rows.extend_from_slice(&field1.to_be_bytes());
+            rows.push(field2);
+        };
+        push_row(&mut xref_rows, 0, 0, 255); // 0
+        push_row(
+            &mut xref_rows,
+            1,
+            u32::try_from(obj1_offset).expect("u32"),
+            0,
+        ); // 1
+        push_row(
+            &mut xref_rows,
+            1,
+            u32::try_from(obj2_offset).expect("u32"),
+            0,
+        ); // 2
+        for _ in 3..first_stm_id {
+            push_row(&mut xref_rows, 0, 0, 0);
+        }
+        for &offset in &stm_offsets {
+            push_row(&mut xref_rows, 1, u32::try_from(offset).expect("u32"), 0);
+        }
+        for index in 0..stream_count {
+            push_row(&mut xref_rows, 2, first_stm_id + index, 0);
+        }
+        push_row(
+            &mut xref_rows,
+            1,
+            u32::try_from(xref_offset).expect("u32"),
+            0,
+        );
+
+        pdf.extend_from_slice(
+            format!(
+                "{xref_obj_id} 0 obj\n<< /Type /XRef /Size {} /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_obj_id + 1,
+                xref_rows.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&xref_rows);
+        pdf.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn uncompressed_obj_stms_charge_total_metadata_budget_and_evict_cache_deterministically() {
+        // 1. Large multi-ObjStm PDF (16 x ~320 KiB = ~5 MiB uncompressed) exercises both
+        //    MAX_CACHED_OBJ_STM_BYTES eviction and MAX_TOTAL_METADATA_BYTES (4 MiB) rejection.
+        let large_pdf = build_multi_uncompressed_objstm_pdf(16, 320 * 1024);
+        let mut doc = load_doc_from_bytes(&large_pdf);
+        let mut loaded_count: u32 = 0;
+        let mut rejected_count: u32 = 0;
+
+        for index in 0..16_u32 {
+            let val_obj_id = 26 + index;
+            match doc.load_object(val_obj_id).expect("must not trap") {
+                Some(LoadedObject::Value(PdfValue::Int(val))) => {
+                    assert_eq!(val, i64::from(42 + index));
+                    loaded_count += 1;
+                }
+                None => {
+                    rejected_count += 1;
+                }
+                other => {
+                    assert!(
+                        other.is_none(),
+                        "unexpected loaded object variant for obj {val_obj_id}: {other:?}"
+                    );
+                }
+            }
+            assert!(
+                doc.obj_stm_cache.len() <= MAX_CACHED_OBJ_STMS,
+                "obj_stm_cache entry count must remain bounded"
+            );
+            assert!(
+                doc.obj_stm_retained_bytes <= MAX_CACHED_OBJ_STM_BYTES,
+                "obj_stm_cache retained bytes must remain <= {MAX_CACHED_OBJ_STM_BYTES}"
+            );
+            assert!(
+                doc.total_metadata_bytes <= MAX_TOTAL_METADATA_BYTES,
+                "cumulative metadata bytes must remain <= {MAX_TOTAL_METADATA_BYTES}"
+            );
+            let recomputed_retained: usize = doc
+                .obj_stm_cache
+                .values()
+                .map(UnpackedObjStm::retained_bytes)
+                .sum();
+            assert_eq!(doc.obj_stm_retained_bytes, recomputed_retained);
+        }
+
+        assert_eq!(
+            loaded_count, 12,
+            "12 x ~320 KiB uncompressed ObjStms fit within the 4 MiB total metadata budget"
+        );
+        assert_eq!(
+            rejected_count, 4,
+            "subsequent uncompressed ObjStms past 4 MiB must fail closed cleanly without trapping"
+        );
+        assert!(
+            !doc.obj_stm_cache.contains_key(&10),
+            "oldest ObjStm 10 must have been deterministically evicted"
+        );
+        assert!(
+            doc.obj_stm_cache.contains_key(&21),
+            "most recently decoded ObjStm 21 must remain cached"
+        );
+
+        // 2. Small multi-ObjStm PDF (12 small streams) exercises MAX_CACHED_OBJ_STMS entry cap.
+        let small_pdf = build_multi_uncompressed_objstm_pdf(12, 16);
+        let mut small_doc = load_doc_from_bytes(&small_pdf);
+        for index in 0..12_u32 {
+            let loaded = small_doc
+                .load_object(22 + index)
+                .expect("small objstm load");
+            assert_eq!(
+                loaded,
+                Some(LoadedObject::Value(PdfValue::Int(i64::from(42 + index))))
+            );
+        }
+        assert_eq!(small_doc.obj_stm_cache.len(), MAX_CACHED_OBJ_STMS);
+        let cached_keys: Vec<u32> = small_doc.obj_stm_cache.keys().copied().collect();
+        assert_eq!(
+            cached_keys,
+            vec![14, 15, 16, 17, 18, 19, 20, 21],
+            "LRU eviction must deterministically keep the 8 most recently used ObjStm streams"
+        );
     }
 }

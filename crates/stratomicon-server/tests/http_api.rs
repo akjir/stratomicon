@@ -2125,12 +2125,18 @@ mod tests {
             Some(index_etag.as_str())
         );
 
-        let weak_etag = format!("W/{index_etag}");
+        assert!(
+            index_etag.starts_with("W/\""),
+            "static frontend route must emit metadata-derived weak ETag, got `{index_etag}`"
+        );
+        let strong_equivalent = index_etag
+            .strip_prefix("W/")
+            .expect("weak ETag carries W/ prefix");
         let (weak_status, _, weak_bytes) = send_raw(
             &router,
             Method::GET,
             "/",
-            &[("if-none-match", weak_etag.as_str())],
+            &[("if-none-match", strong_equivalent)],
         )
         .await;
         assert_eq!(weak_status, StatusCode::NOT_MODIFIED);
@@ -5367,8 +5373,7 @@ mod tests {
         );
         assert!(matches!(ok_outcome, McpOutcome::Response { .. }));
 
-        let logs = state.core().get_logs().expect("read diagnostic logs");
-        for expected_event in [
+        let expected_events = [
             "server.http.host_denied",
             "server.http.origin_denied",
             "server.http.auth_denied",
@@ -5378,7 +5383,24 @@ mod tests {
             "mcp.tool.not_found",
             "mcp.tool.failed",
             "mcp.tool.called",
-        ] {
+        ];
+        let logs = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let snapshot = state.core().get_logs().expect("read diagnostic logs");
+                if expected_events.iter().all(|expected_event| {
+                    snapshot
+                        .lines
+                        .iter()
+                        .any(|line| line.event.as_deref() == Some(*expected_event))
+                }) {
+                    return snapshot;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| state.core().get_logs().expect("read final diagnostic logs"));
+        for expected_event in expected_events {
             assert!(
                 logs.lines
                     .iter()
@@ -5421,5 +5443,404 @@ mod tests {
                 line.text
             );
         }
+    }
+
+    #[tokio::test]
+    async fn http_api_embedded_mode_blocks_plugin_policy_mutations_while_standalone_allows() {
+        let workspace = unique_temp_dir("embedded-plugin-policy");
+        let vault_directory = workspace.join("vault");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
+        let plugin_directory = vault_directory
+            .join(".stratomicon")
+            .join("plugins")
+            .join("ext-policy");
+        fs::create_dir_all(&plugin_directory).expect("create external plugin dir");
+        fs::write(
+            plugin_directory.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7eXtPoLi01 2026-12-30T00:00:00Z {\n",
+                "    plugin_spec 0.5.0\n",
+                "    id ext-policy\n",
+                "    name \"External Policy\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n",
+                "    permissions system_fs:read wasm:execute\n",
+                "    wasm wasm-main 2026-12-30T00:00:00Z {\n",
+                "        path \"mod.wasm\"\n",
+                "        mode optional\n",
+                "        commands ping\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write external plugin.nom");
+        fs::write(plugin_directory.join("mod.wasm"), b"\0asm\x01\0\0\0").expect("write wasm");
+
+        let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        {
+            let mut core = shared_core.lock().expect("lock core");
+            core.configure_settings_path(&settings_path)
+                .expect("settings path");
+            core.open_vault(vault_directory.to_str().expect("utf8 vault"), false)
+                .expect("open vault");
+            let logging_scope = SettingsScope::global("logging").expect("logging scope");
+            let _ = core
+                .settings_set(
+                    &logging_scope,
+                    "enabled",
+                    SettingsValue::Bool(true),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("enable logging");
+            let _ = core
+                .settings_set(
+                    &logging_scope,
+                    "level",
+                    SettingsValue::String("warn".to_owned()),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("set warn log level");
+        }
+
+        let embedded_state = ServerState::from_shared_core_with_mode(
+            Arc::clone(&shared_core),
+            ServerHostMode::Embedded,
+        );
+        let embedded_router = build_router(embedded_state.clone());
+
+        let policy_routes = [
+            ("/api/plugins/external-allowed", json!({ "allowed": true })),
+            ("/api/plugins/wasm-enabled", json!({ "enabled": true })),
+            (
+                "/api/plugins/host-permissions",
+                json!({ "pluginId": "ext-policy", "permissions": ["system_fs:read"] }),
+            ),
+            (
+                "/api/plugins/wasm-approval",
+                json!({ "pluginId": "ext-policy", "approved": true }),
+            ),
+        ];
+
+        for (route, payload) in &policy_routes {
+            let (status, body) = send_json(
+                &embedded_router,
+                Method::POST,
+                route,
+                Some(payload.clone()),
+                &[],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "embedded mode must reject `{route}` with 409 Conflict"
+            );
+            assert_eq!(
+                body["code"],
+                json!("plugin_policy_locked_by_app"),
+                "embedded mode must return plugin_policy_locked_by_app for `{route}`"
+            );
+        }
+
+        let logged_warnings = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let logs = embedded_state.core().get_logs().expect("read logs");
+                let locked_routes: Vec<&str> = logs
+                    .lines
+                    .iter()
+                    .filter(|entry| {
+                        entry.event.as_deref() == Some("server.plugin_policy.locked_by_app")
+                            && entry.level == Some("warn")
+                    })
+                    .filter_map(|entry| entry.fields.get("route").map(String::as_str))
+                    .collect();
+                if policy_routes
+                    .iter()
+                    .all(|(route, _)| locked_routes.contains(route))
+                {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            logged_warnings.is_ok(),
+            "embedded plugin policy rejections must emit warn server.plugin_policy.locked_by_app diagnostics"
+        );
+
+        let standalone_router = build_router(ServerState::from_shared_core_with_mode(
+            Arc::clone(&shared_core),
+            ServerHostMode::Standalone,
+        ));
+        for (route, payload) in &policy_routes {
+            let (status, body) = send_json(
+                &standalone_router,
+                Method::POST,
+                route,
+                Some(payload.clone()),
+                &[],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "standalone mode must allow `{route}`, got {body}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn static_frontend_head_and_if_none_match_use_metadata_weak_etag_for_root_and_fallback() {
+        let frontend_dir = unique_temp_dir("static-head-304");
+        fs::create_dir_all(frontend_dir.join("assets")).expect("create assets dir");
+        let index_html = b"<!doctype html><main>Stratomicon</main>";
+        let script_js = b"export const ready = true;\n";
+        fs::write(frontend_dir.join("index.html"), index_html).expect("write index.html");
+        fs::write(frontend_dir.join("assets/app.js"), script_js).expect("write app.js");
+
+        let state =
+            ServerState::new(RuntimeMode::LocalVault).with_frontend_dir(Some(frontend_dir.clone()));
+        let router = build_router(state);
+
+        for (uri, expected_mime, expected_body) in [
+            ("/", "text/html; charset=utf-8", index_html.as_slice()),
+            (
+                "/assets/app.js",
+                "text/javascript; charset=utf-8",
+                script_js.as_slice(),
+            ),
+        ] {
+            let (head_status, head_headers, head_body) =
+                send_raw(&router, Method::HEAD, uri, &[("host", "127.0.0.1:3847")]).await;
+            assert_eq!(head_status, StatusCode::OK, "HEAD {uri}");
+            assert!(head_body.is_empty(), "HEAD {uri} must return empty body");
+            assert_eq!(
+                head_headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(expected_mime)
+            );
+            assert_eq!(
+                head_headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok()),
+                Some(expected_body.len().to_string().as_str())
+            );
+            assert!(
+                head_headers.get("content-security-policy").is_none(),
+                "static frontend route {uri} must not apply untrusted sandbox CSP"
+            );
+            let etag = head_headers
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .expect("HEAD static asset must emit weak ETag")
+                .to_owned();
+            assert!(etag.starts_with("W/\""), "expected weak ETag, got `{etag}`");
+
+            let (head_304_status, _, head_304_body) = send_raw(
+                &router,
+                Method::HEAD,
+                uri,
+                &[("host", "127.0.0.1:3847"), ("if-none-match", etag.as_str())],
+            )
+            .await;
+            assert_eq!(head_304_status, StatusCode::NOT_MODIFIED);
+            assert_eq!(head_304_body, b"");
+
+            let (get_304_status, get_304_headers, get_304_body) = send_raw(
+                &router,
+                Method::GET,
+                uri,
+                &[("host", "127.0.0.1:3847"), ("if-none-match", etag.as_str())],
+            )
+            .await;
+            assert_eq!(get_304_status, StatusCode::NOT_MODIFIED);
+            assert_eq!(get_304_body, b"");
+            assert_eq!(
+                get_304_headers
+                    .get(header::ETAG)
+                    .and_then(|value| value.to_str().ok()),
+                Some(etag.as_str())
+            );
+
+            let (get_status, get_headers, get_body) =
+                send_raw(&router, Method::GET, uri, &[("host", "127.0.0.1:3847")]).await;
+            assert_eq!(get_status, StatusCode::OK);
+            assert_eq!(get_body.as_slice(), expected_body);
+            assert_eq!(
+                get_headers
+                    .get(header::ETAG)
+                    .and_then(|value| value.to_str().ok()),
+                Some(etag.as_str()),
+                "GET and HEAD must emit identical metadata-derived weak ETags for {uri}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&frontend_dir);
+    }
+
+    #[test]
+    fn blocked_core_mutex_does_not_stall_static_or_preflight_on_two_worker_runtime() {
+        let frontend_dir = unique_temp_dir("two-worker-no-stall");
+        fs::create_dir_all(&frontend_dir).expect("create frontend dir");
+        fs::write(frontend_dir.join("index.html"), "<!doctype html>ok").expect("write index");
+
+        let state = ServerState::new(RuntimeMode::LocalVault)
+            .with_auth_token(Some("expected-token".to_owned()))
+            .with_frontend_dir(Some(frontend_dir.clone()));
+        {
+            let mut core = state.core().lock_core().expect("lock core");
+            let logging_scope = SettingsScope::global("logging").expect("logging scope");
+            let _ = core
+                .settings_set(
+                    &logging_scope,
+                    "enabled",
+                    SettingsValue::Bool(true),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("enable logging");
+            let _ = core
+                .settings_set(
+                    &logging_scope,
+                    "level",
+                    SettingsValue::String("warn".to_owned()),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("set warn log level");
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build 2-worker runtime");
+        let router = build_router(state.clone());
+
+        // Hold Mutex<CoreApi> across all denied + preflight + static requests so any synchronous
+        // CoreApi logging on Tokio async worker threads would wedge the 2-worker pool immediately.
+        let held_guard = state.core().lock_core().expect("hold core mutex");
+
+        runtime.block_on(async {
+            let denied_and_healthy = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                async {
+                    let host_denied = send_raw(
+                        &router,
+                        Method::GET,
+                        "/api/runtime/status",
+                        &[("host", "evil.example.com")],
+                    );
+                    let origin_denied = send_raw(
+                        &router,
+                        Method::GET,
+                        "/api/runtime/status",
+                        &[
+                            ("host", "127.0.0.1:3847"),
+                            ("origin", "https://attacker.example"),
+                        ],
+                    );
+                    let auth_denied = send_raw(
+                        &router,
+                        Method::GET,
+                        "/api/runtime/status",
+                        &[
+                            ("host", "127.0.0.1:3847"),
+                            ("authorization", "Bearer wrong-token"),
+                        ],
+                    );
+                    let mcp_denied = send_raw(
+                        &router,
+                        Method::POST,
+                        "/mcp",
+                        &[
+                            ("host", "127.0.0.1:3847"),
+                            ("authorization", "Bearer expected-token"),
+                            ("content-type", "text/plain"),
+                        ],
+                    );
+                    let preflight = send_raw(
+                        &router,
+                        Method::OPTIONS,
+                        "/api/runtime/status",
+                        &[
+                            ("host", "127.0.0.1:3847"),
+                            ("origin", "http://127.0.0.1:3847"),
+                        ],
+                    );
+                    let static_root = send_raw(
+                        &router,
+                        Method::GET,
+                        "/",
+                        &[("host", "127.0.0.1:3847")],
+                    );
+
+                    let (
+                        host_outcome,
+                        origin_outcome,
+                        auth_outcome,
+                        mcp_outcome,
+                        preflight_outcome,
+                        static_outcome,
+                    ) = tokio::join!(
+                        host_denied,
+                        origin_denied,
+                        auth_denied,
+                        mcp_denied,
+                        preflight,
+                        static_root
+                    );
+                    assert_eq!(host_outcome.0, StatusCode::MISDIRECTED_REQUEST);
+                    assert_eq!(origin_outcome.0, StatusCode::FORBIDDEN);
+                    assert_eq!(auth_outcome.0, StatusCode::UNAUTHORIZED);
+                    assert_eq!(mcp_outcome.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+                    assert_eq!(preflight_outcome.0, StatusCode::NO_CONTENT);
+                    assert_eq!(static_outcome.0, StatusCode::OK);
+                    assert_eq!(static_outcome.2, b"<!doctype html>ok");
+                },
+            )
+            .await;
+            assert!(
+                denied_and_healthy.is_ok(),
+                "blocked CoreApi lock must never stall static or preflight endpoints on a 2-worker Tokio runtime"
+            );
+        });
+
+        drop(held_guard);
+
+        let delivered = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    let logs = state.core().get_logs().expect("read logs");
+                    let all_present = [
+                        "server.http.host_denied",
+                        "server.http.origin_denied",
+                        "server.http.auth_denied",
+                        "mcp.request.rejected",
+                    ]
+                    .iter()
+                    .all(|expected| {
+                        logs.lines
+                            .iter()
+                            .any(|line| line.event.as_deref() == Some(*expected))
+                    });
+                    if all_present {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        });
+        assert!(
+            delivered,
+            "offloaded async diagnostic logs must persist once CoreApi mutex is released"
+        );
+
+        let _ = fs::remove_dir_all(&frontend_dir);
     }
 }

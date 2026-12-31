@@ -432,9 +432,13 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("shared.txt", conflict.stderr + conflict.stdout)
 
-        # Primary main checkout is completely clean after conflict rollback.
+        # Primary main checkout is completely clean after conflict rollback, including SQUASH_MSG cleanup.
         main_status = run_cmd(["git", "status", "--porcelain"], cwd=self.repo_dir).stdout
         self.assertEqual(main_status.strip(), "")
+        self.assertFalse(
+            (self.repo_dir / ".git" / "SQUASH_MSG").exists(),
+            ".git/SQUASH_MSG must be cleaned up after conflicted squash rollback",
+        )
         self.assertEqual(
             (self.repo_dir / "shared.txt").read_text(encoding="utf-8"),
             "from main\n",
@@ -987,6 +991,13 @@ class WorktreeScriptTests(unittest.TestCase):
         hook_text = hook_path.read_text(encoding="utf-8")
         self.assertIn("STRATOMICON-MANAGED-PRE-PUSH-HOOK", hook_text)
         self.assertIn("scripts/verify.sh --push", hook_text)
+        self.assertIn("tr -d '\\r'", hook_text)
+
+        # Repeated install-hooks is idempotent and does not rewrite the identical hook inode.
+        first_stat = hook_path.stat()
+        self.run_wt("install-hooks")
+        second_stat = hook_path.stat()
+        self.assertEqual(first_stat.st_ino, second_stat.st_ino)
 
         # Pushing a wt/* branch ref through the hook must fail closed.
         blocked = subprocess.run(
@@ -1023,6 +1034,22 @@ class WorktreeScriptTests(unittest.TestCase):
         real = self.run_wt("gc", "--min-age-hours", "0")
         self.assertIn("Reclaimed", real.stdout)
         self.assertEqual(len(list(inc_dir.iterdir())), 1)
+
+        # gc also prunes ${CARGO_CACHE_DIR}-wasm when present.
+        wasm_cache_dir = self.wt_base / ".target-wasm"
+        wasm_inc_dir = wasm_cache_dir / "debug" / "incremental"
+        wasm_inc_dir.mkdir(parents=True, exist_ok=True)
+        (wasm_cache_dir / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for idx in range(3):
+            d = wasm_inc_dir / f"stratomicon_pdf_toolkit-cafebabe0{idx}"
+            d.mkdir()
+            (d / "cache.bin").write_bytes(b"b" * 1024)
+        self.run_wt("gc", "--min-age-hours", "0")
+        self.assertEqual(len(list(wasm_inc_dir.iterdir())), 1)
 
     def test_create_rejects_reserved_subcommand_slugs(self) -> None:
         """create rejects reserved /wt-merge subcommand names so slugs never shadow commands."""

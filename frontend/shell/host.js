@@ -170,6 +170,7 @@ export function createShellHost(options) {
         getRadialMenuTrigger: () => state.radialMenuTrigger,
         globalObject,
         isModalOpen,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
         onOpenCommandPalette: () => getFastSwitcherSafe()?.open({ initialScope: "commands" }),
         onOpenStateChange: () => emitOverlayStateIfChanged(),
     });
@@ -316,6 +317,7 @@ export function createShellHost(options) {
         container: elements.ribbon,
         documentObject,
         globalObject,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
         onLaunchPlugin: actions.launchWindowFromRibbon,
         onOpenFastSwitcher: (anchor) =>
             fastSwitcher?.open({ anchor: anchor ?? null, initialScope: "workspace" }),
@@ -361,6 +363,7 @@ export function createShellHost(options) {
                 null
             );
         },
+        onError: (topic, error) => logShellListenerError(state, topic, error),
         onFocusWindow: (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: false }),
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
         onRegisterClipboardTarget: (windowId, pluginId, spec) =>
@@ -746,6 +749,8 @@ export function createShellHost(options) {
 
     const handleBackNavigation = createAndroidBackHandler({
         contextMenu,
+        dataTransferController,
+        dragController,
         elements,
         fastSwitcher,
         overlayController,
@@ -850,30 +855,68 @@ async function bootstrapShellHost(hostDeps, transport) {
     );
     settingsController.setExternalPluginErrors?.(runtime.externalPluginErrors ?? []);
 
+    const alreadyOpenVaultPath =
+        runtime.vaultState === "open" &&
+        typeof runtime.vaultPath === "string" &&
+        runtime.vaultPath.trim().length > 0
+            ? runtime.vaultPath.trim()
+            : null;
+    const needsVaultRegistryAtBootstrap =
+        alreadyOpenVaultPath !== null ||
+        !(typeof runtime.vaultPath === "string" && runtime.vaultPath.trim().length > 0);
     const capturedConfigWriteState = captureConfigWriteState?.() ?? null;
-    const [, , config, plugins, , contextMenusResult] = await Promise.all([
+    const [
+        ,
+        ,
+        config,
+        plugins,
+        ,
+        prefetchedVaultRegistry,
+        ,
+        prefetchedVaultSnapshotResult,
+    ] = await Promise.all([
         windowChrome.refreshWindowState(),
         windowChrome.refreshPlatformCapabilities(),
         fetchOptionalBootstrapConfig(transport),
         settingsController.refreshPluginsList(),
         settingsController.refreshLinkHandlers?.(),
-        typeof transport.settingsGet === "function"
-            ? transport
-                  .settingsGet({
-                      key: null,
-                      scope: { kind: "global", name: "context-menus" },
-                      view: "device",
-                  })
-                  .catch(() => null)
+        needsVaultRegistryAtBootstrap ? vaultController.refreshVaults() : Promise.resolve(null),
+        alreadyOpenVaultPath !== null
+            ? settingsController.refreshFileHandlers()
+            : Promise.resolve(null),
+        alreadyOpenVaultPath !== null && typeof transport.getVaultSnapshot === "function"
+            ? transport.getVaultSnapshot().then(
+                  (snapshot) => ({ error: null, snapshot }),
+                  (error) => ({ error, snapshot: null })
+              )
             : Promise.resolve(null),
     ]);
     if (state.disposed) {
         return;
     }
-    const resolvedContextMenus = extractContextMenusConfigFromEntries(
-        contextMenusResult?.entries ?? config?.effective?.global?.["context-menus"]
-    );
-    if (contextMenusResult !== null || resolvedContextMenus !== null) {
+    let contextMenusEntries =
+        config?.device?.global?.["context-menus"] ??
+        config?.effective?.global?.["context-menus"] ??
+        null;
+    if (
+        config === null &&
+        contextMenusEntries === null &&
+        typeof transport.settingsGet === "function"
+    ) {
+        const contextMenusResult = await transport
+            .settingsGet({
+                key: null,
+                scope: { kind: "global", name: "context-menus" },
+                view: "device",
+            })
+            .catch(() => null);
+        if (state.disposed) {
+            return;
+        }
+        contextMenusEntries = contextMenusResult?.entries ?? null;
+    }
+    const resolvedContextMenus = extractContextMenusConfigFromEntries(contextMenusEntries);
+    if (contextMenusEntries !== null || resolvedContextMenus !== null) {
         state.customContextMenus = resolvedContextMenus;
         settingsController.setCustomContextMenus?.(state.customContextMenus);
     }
@@ -891,28 +934,24 @@ async function bootstrapShellHost(hostDeps, transport) {
         return;
     }
 
-    const alreadyOpenVaultPath =
-        runtime.vaultState === "open" &&
-        typeof runtime.vaultPath === "string" &&
-        runtime.vaultPath.trim().length > 0
-            ? runtime.vaultPath.trim()
-            : null;
     /** @type {{ mustExist: boolean, path: string, seedIfEmpty: boolean } | null} */
     let startupTarget = null;
     /** @type {(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null} */
     let openedVault = null;
     if (alreadyOpenVaultPath !== null) {
-        await Promise.all([
-            vaultController.refreshVaults(),
-            settingsController.refreshFileHandlers(),
-        ]);
-        if (state.disposed) {
-            return;
-        }
         try {
+            if (prefetchedVaultSnapshotResult?.error) {
+                throw prefetchedVaultSnapshotResult.error;
+            }
             openedVault = await eventController.hydrateOpenVaultSnapshot(
                 alreadyOpenVaultPath,
-                null
+                null,
+                null,
+                {
+                    preloadedConfig: config,
+                    preloadedSnapshot: prefetchedVaultSnapshotResult?.snapshot ?? null,
+                    skipConfigFetch: config !== null,
+                }
             );
         } catch (error) {
             if (!state.disposed) {
@@ -930,7 +969,11 @@ async function bootstrapShellHost(hostDeps, transport) {
             settingsController.setExternalPluginErrors?.(runtime.externalPluginErrors ?? []);
         }
     } else {
-        startupTarget = await resolveStartupVaultTarget(runtime, vaultController);
+        startupTarget = await resolveStartupVaultTarget(
+            runtime,
+            vaultController,
+            prefetchedVaultRegistry
+        );
         if (state.disposed) {
             return;
         }
@@ -956,14 +999,27 @@ async function bootstrapShellHost(hostDeps, transport) {
             notify("No vault selected. Create a new vault or open an existing folder.", "info");
         }
     }
-    await settingsController.refreshServerStatus();
-    if (state.disposed) {
-        return;
-    }
-    if (!state.disposed) {
-        hostDeps.hideStartupErrorScreen?.();
-        subscribeTransportStreams(hostDeps, transport);
-    }
+    hostDeps.hideStartupErrorScreen?.();
+    subscribeTransportStreams(hostDeps, transport);
+    void Promise.resolve()
+        .then(() => {
+            if (!state.disposed) {
+                return settingsController.refreshServerStatus();
+            }
+            return undefined;
+        })
+        .catch((error) => {
+            if (!state.disposed) {
+                logShellDiagnostic(
+                    state,
+                    "warn",
+                    "ui",
+                    "shell.bootstrap.server_status_failed",
+                    { error: formatShellError(error) },
+                    null
+                );
+            }
+        });
 }
 
 /**

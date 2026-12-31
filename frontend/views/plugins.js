@@ -6,14 +6,13 @@
  * filtering, alphabetical sorting, and expandable plugin rows.
  */
 
-import { createShellIcon } from "../shared/icons.js";
 import {
     createBadge,
     createBanner,
     createButton,
     createCard,
     createEmptyState,
-    createInput,
+    createSearchInput,
 } from "../stratomicon-ui/components.js";
 import {
     CODE_AUDITABILITY_LABELS,
@@ -180,7 +179,7 @@ export function renderPluginsOverview(container, plugins, options) {
             existing.currentQuery = String(existing.searchInput.value ?? "");
         } else {
             existing.currentQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
-            existing.searchInput.value = existing.currentQuery;
+            existing.searchControl.setValue(existing.currentQuery);
         }
         renderPluginRows(
             existing.rowList,
@@ -211,19 +210,33 @@ export function renderPluginsOverview(container, plugins, options) {
 
     const searchRow = documentObject.createElement("div");
     searchRow.className = "settings-search-row plugins-search-row";
-    searchRow.appendChild(
-        createShellIcon(documentObject, "search", "ui-icon-xs settings-search-icon plugins-search-icon")
-    );
 
-    const searchInput = createInput(documentObject, {
+    const rowList = documentObject.createElement("div");
+    rowList.className = "plugins-row-list";
+
+    const searchControl = createSearchInput(documentObject, {
         ariaLabel: "Search plugins",
-        attrs: { "data-action": "search-plugins" },
-        className: "settings-search-input plugins-search-input",
+        className: "settings-search-control plugins-search-control",
+        onInput: (nextQuery) => {
+            mountState.currentQuery = String(nextQuery ?? "");
+            if (typeof mountState.onSearchChange === "function") {
+                mountState.onSearchChange(mountState.currentQuery);
+            }
+            renderPluginRows(
+                rowList,
+                mountState.currentPlugins,
+                mountState.currentQuery,
+                mountState.currentRowOptions
+            );
+        },
         placeholder: "Search plugins...",
-        type: "search",
+        size: "sm",
         value: initialQuery,
     });
-    searchRow.appendChild(searchInput);
+    const searchInput = searchControl.input;
+    searchInput.setAttribute("data-action", "search-plugins");
+    searchInput.classList.add("settings-search-input", "plugins-search-input");
+    searchRow.appendChild(searchControl.root);
 
     const reloadButton = createButton(documentObject, {
         ariaLabel: "Reload plugins",
@@ -234,9 +247,6 @@ export function renderPluginsOverview(container, plugins, options) {
         size: "xs",
     });
     searchRow.appendChild(reloadButton);
-
-    const rowList = documentObject.createElement("div");
-    rowList.className = "plugins-row-list";
 
     const panel = createCard(documentObject, {
         children: [searchRow, rowList],
@@ -256,6 +266,7 @@ export function renderPluginsOverview(container, plugins, options) {
         policyList,
         reloadButton,
         rowList,
+        searchControl,
         searchInput,
     };
 
@@ -263,19 +274,6 @@ export function renderPluginsOverview(container, plugins, options) {
         if (!reloadButton.disabled && typeof mountState.onReloadPlugins === "function") {
             mountState.onReloadPlugins();
         }
-    });
-
-    searchInput.addEventListener("input", () => {
-        mountState.currentQuery = String(searchInput.value ?? "");
-        if (typeof mountState.onSearchChange === "function") {
-            mountState.onSearchChange(mountState.currentQuery);
-        }
-        renderPluginRows(
-            rowList,
-            mountState.currentPlugins,
-            mountState.currentQuery,
-            mountState.currentRowOptions
-        );
     });
 
     renderPluginRows(rowList, mountState.currentPlugins, mountState.currentQuery, rowOptions);

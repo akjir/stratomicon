@@ -390,6 +390,40 @@ export function reportRevisionConflict(runtime, controllers, pane, error, target
 }
 
 /**
+ * Resolves the latest live committed `NomFile` for `entityId` across `preferredDoc`,
+ * `runtime.documentStore`, `pane`, and open sibling panes so queued serialized saves diff
+ * against the most recently committed on-disk state rather than a stale pre-queue snapshot.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime | null | undefined} pane Preferred viewport pane runtime.
+ * @param {string} entityId Target entity identifier.
+ * @param {DocumentInstance | null} [preferredDoc] Optional pre-resolved shared document handle.
+ * @returns {NomFile | null}
+ */
+export function resolveCommittedEntityFile(runtime, pane, entityId, preferredDoc = null) {
+    if (
+        preferredDoc?.state?.detail?.file?.entity?.id === entityId
+    ) {
+        return preferredDoc.state.detail.file;
+    }
+    if (pane?.document?.state?.detail?.file?.entity?.id === entityId) {
+        return pane.document.state.detail.file;
+    }
+    const storedDetail = runtime.documentStore?.findByEntityId(entityId)?.state?.detail ?? null;
+    if (storedDetail?.file?.entity?.id === entityId) {
+        return storedDetail.file;
+    }
+    if (pane?.activeDetail?.file?.entity?.id === entityId) {
+        return pane.activeDetail.file;
+    }
+    for (const candidate of runtime.getVisiblePanes()) {
+        if (candidate.activeDetail?.file?.entity?.id === entityId) {
+            return candidate.activeDetail.file;
+        }
+    }
+    return null;
+}
+
+/**
  * Resolves the latest known expected revision for `entityId` across `pane`'s shared `DocumentInstance`,
  * `DocumentStore`, sibling panes, and the vault revision cache before issuing an entity write or move.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.

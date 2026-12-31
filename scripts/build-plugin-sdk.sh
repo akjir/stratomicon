@@ -8,7 +8,10 @@
 
 set -euo pipefail
 
-REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/_shell_common.sh
+source "${SCRIPT_DIR}/_shell_common.sh"
 OUT_DIR="${REPOSITORY_ROOT}/dist/sdk"
 VERSION_OVERRIDE=""
 
@@ -41,29 +44,25 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-PYTHON_BIN="${PYTHON:-}"
-if [[ -z "${PYTHON_BIN}" ]]; then
-    if command -v python3 >/dev/null 2>&1; then
-        PYTHON_BIN="python3"
-    elif command -v python >/dev/null 2>&1; then
-        PYTHON_BIN="python"
-    else
-        echo "python3 or python is required to build the Stratomicon Plugin Dev SDK." >&2
-        exit 1
-    fi
-fi
+resolve_python_cmd || exit 1
 
-"${PYTHON_BIN}" -B "${REPOSITORY_ROOT}/scripts/sync-plugin-api.py" --check
+NATIVE_SYNC_SCRIPT="$(to_native_path "${REPOSITORY_ROOT}/scripts/sync-plugin-api.py")"
+NATIVE_REPO_ROOT="$(to_native_path "${REPOSITORY_ROOT}")"
+NATIVE_OUT_DIR="$(to_native_path "${OUT_DIR}")"
 
-"${PYTHON_BIN}" -B - "${REPOSITORY_ROOT}" "${OUT_DIR}" "${VERSION_OVERRIDE}" <<'PY'
+"${PYTHON_CMD[@]}" "${NATIVE_SYNC_SCRIPT}" --check
+
+"${PYTHON_CMD[@]}" - "${NATIVE_REPO_ROOT}" "${NATIVE_OUT_DIR}" "${VERSION_OVERRIDE}" <<'PY'
 import gzip
 import hashlib
 import io
 import json
+import os
 import pathlib
 import re
 import sys
 import tarfile
+import tempfile
 
 repo_root = pathlib.Path(sys.argv[1]).resolve()
 out_dir = pathlib.Path(sys.argv[2]).resolve()
@@ -201,9 +200,27 @@ with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, compresslevel=9, mtim
     gz.write(raw_tar.getvalue())
 
 tarball_bytes = gz_buf.getvalue()
-tarball_path.write_bytes(tarball_bytes)
 digest = hashlib.sha256(tarball_bytes).hexdigest()
-sha_path.write_text(f"{digest}  {tarball_name}\n", encoding="utf-8", newline="\n")
+
+
+def write_bytes_atomically(dest_path: pathlib.Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest_path.name}.",
+        suffix=".tmp",
+        dir=str(dest_path.parent),
+    )
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+write_bytes_atomically(tarball_path, tarball_bytes)
+write_bytes_atomically(sha_path, f"{digest}  {tarball_name}\n".encode("utf-8"))
 
 print(f"Built {tarball_path} ({len(tarball_bytes)} bytes, sha256={digest})")
 PY

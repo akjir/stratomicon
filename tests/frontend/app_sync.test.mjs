@@ -12,6 +12,7 @@ import test from "node:test";
 
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import { activate as activateAppSync } from "../../plugins/core/app-sync/ui/app-sync.js";
+import { createSyncConflictController } from "../../plugins/core/app-sync/ui/sync_conflict_controller.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 function createAppSyncHarness(overrides = {}) {
@@ -1483,5 +1484,165 @@ test("app-sync emits secret-free structured logs across conflict and settings fl
         unmountSettings();
         activated.dispose();
         abortController.abort();
+    }
+});
+
+test("app-sync preserves syncing top-bar pill when core:sync:started arrives during initial refreshStatus", async () => {
+    const harness = createAppSyncHarness();
+    const abortController = new AbortController();
+
+    /** @type {((status: any) => void) | null} */
+    let resolveInitialStatus = null;
+    let statusRequestCount = 0;
+    harness.transport.getSyncStatus = () => {
+        statusRequestCount += 1;
+        if (statusRequestCount === 1) {
+            return new Promise((resolve) => {
+                resolveInitialStatus = resolve;
+            });
+        }
+        return Promise.resolve({
+            baselineEntryCount: 5,
+            configured: true,
+            enabled: true,
+            hasCredentials: true,
+            lastError: null,
+            lastSyncGeneration: 2,
+            lastSyncedAt: "2026-12-31T07:00:00Z",
+            syncInProgress: false,
+            syncIntervalSeconds: 300,
+            syncMode: "manual",
+            unresolvedConflictCount: 0,
+        });
+    };
+
+    const activationPromise = activateAppSync({
+        documentObject: harness.documentObject,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+
+    const pillHost = harness.documentObject.createElement("div");
+    const unmountPill = harness.getTopBarRegistration().mount(pillHost);
+
+    try {
+        assert.equal(typeof resolveInitialStatus, "function");
+        const pillButton = pillHost.querySelector("#sync-conflicts-status-button");
+        assert.equal(pillButton !== null, true);
+
+        // Emit core:sync:started before the initial getSyncStatus() resolves.
+        harness.shell.emit("core:sync:started", {});
+        assert.equal(
+            pillButton.hidden,
+            false,
+            "core:sync:started during initial refreshStatus must show syncing pill immediately"
+        );
+        assert.equal(pillButton.dataset.syncTone, "syncing");
+        assert.equal(pillButton.textContent, "Syncing...");
+        assert.equal(pillButton.getAttribute("aria-busy"), "true");
+
+        // Resolving the stale pre-sync getSyncStatus() must not hide or overwrite the syncing pill.
+        resolveInitialStatus({
+            baselineEntryCount: 4,
+            configured: true,
+            enabled: true,
+            hasCredentials: true,
+            lastError: null,
+            lastSyncGeneration: 1,
+            lastSyncedAt: "2026-12-30T10:00:00Z",
+            syncInProgress: false,
+            syncIntervalSeconds: 300,
+            syncMode: "manual",
+            unresolvedConflictCount: 0,
+        });
+        const activated = await activationPromise;
+        try {
+            assert.equal(
+                pillButton.hidden,
+                false,
+                "stale initial refreshStatus completion must not drop pill into hidden null state"
+            );
+            assert.equal(pillButton.dataset.syncTone, "syncing");
+            assert.equal(pillButton.textContent, "Syncing...");
+
+            // Completing sync refreshes status cleanly to ready.
+            harness.shell.emit("core:sync:completed", {});
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            assert.equal(pillButton.dataset.syncTone, "ready");
+            assert.equal(pillButton.textContent, "Sync");
+        } finally {
+            activated.dispose();
+        }
+    } finally {
+        unmountPill();
+        abortController.abort();
+    }
+});
+
+test("sync_conflict_controller guards onResolve with per-dialog resolving lock and pre-IPC dialogGeneration check", async () => {
+    const harness = createAppSyncHarness();
+    let resolveCalls = 0;
+    /** @type {Array<(value: any) => void>} */
+    const pendingResolvers = [];
+
+    harness.transport.resolveSyncConflict = (request) => {
+        resolveCalls += 1;
+        return new Promise((resolve) => {
+            pendingResolvers.push(() =>
+                resolve({
+                    entityId: "4aLpHa0001",
+                    relativePath: "notes/plan.nom",
+                    remainingConflictCount: 0,
+                    revision: "sha256:resolved",
+                    strategy: request.strategy,
+                })
+            );
+        });
+    };
+
+    const controller = createSyncConflictController({
+        documentObject: harness.documentObject,
+        getVaultEpoch: () => 1,
+        isDisposed: () => false,
+        shell: harness.shell,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+
+    try {
+        await controller.openConflictById("conf-1", { fromOverview: false });
+        const dialog = harness.getCurrentDialog();
+        assert.equal(dialog !== null, true);
+
+        const keepLocalButton = dialog.bodyHost.querySelector(
+            '[data-conflict-action="sync-keep_local"]'
+        );
+        assert.equal(keepLocalButton !== null, true);
+
+        // Rapid double-click must only invoke resolveSyncConflict once while first call is in flight.
+        keepLocalButton.click();
+        keepLocalButton.click();
+        assert.equal(
+            resolveCalls,
+            1,
+            "per-dialog resolving lock must prevent duplicate resolveSyncConflict calls on double-click"
+        );
+        assert.equal(pendingResolvers.length, 1);
+
+        pendingResolvers.shift()();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // Pre-IPC dialogGeneration guard: clicking an already-closed stale dialog button must not call IPC.
+        keepLocalButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(
+            resolveCalls,
+            1,
+            "pre-IPC dialogGeneration guard must ignore stale dialog clicks after dialog closes"
+        );
+    } finally {
+        controller.dispose();
     }
 });

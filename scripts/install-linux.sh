@@ -13,7 +13,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${ROOT_DIR}/crates/stratomicon-app"
 ICONS_SRC_DIR="${APP_DIR}/icons"
-CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT_DIR}/build/cargo}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    if [[ "${CARGO_TARGET_DIR}" != /* ]]; then
+        if command -v realpath >/dev/null 2>&1; then
+            CARGO_TARGET_ROOT="$(realpath -m -- "${CARGO_TARGET_DIR}")"
+        else
+            CARGO_TARGET_ROOT="${PWD}/${CARGO_TARGET_DIR#./}"
+        fi
+        export CARGO_TARGET_DIR="${CARGO_TARGET_ROOT}"
+    else
+        CARGO_TARGET_ROOT="${CARGO_TARGET_DIR}"
+    fi
+else
+    CARGO_TARGET_ROOT="${ROOT_DIR}/build/cargo"
+fi
 BUILD_PROFILE="release"
 RELEASE_BIN_DIR="${CARGO_TARGET_ROOT}/release"
 
@@ -23,13 +36,14 @@ ACTION="install"
 NO_BUILD=false
 WITH_SERVER=false
 WITH_WASM=false
+USE_SUDO=false
 TEMP_FILES=()
 
 cleanup() {
     local file
     for file in "${TEMP_FILES[@]}"; do
-        if [[ -n "$file" && -e "$file" ]]; then
-            rm -f "$file"
+        if [[ -n "$file" && ( -e "$file" || -L "$file" ) ]]; then
+            rm -f -- "$file" 2>/dev/null || run_privileged rm -f -- "$file" 2>/dev/null || true
         fi
     done
 }
@@ -189,15 +203,14 @@ install_binary_atomically() {
     [[ -f "$source_bin" && -x "$source_bin" ]] || die "Built binary not found or not executable: ${source_bin}"
     target_dir="$(dirname "$target_bin")"
     target_name="$(basename "$target_bin")"
-    staged_bin="${target_dir}/.${target_name}.install.$$"
 
     run_privileged install -d -m 0755 "$target_dir"
+    staged_bin="$(run_privileged mktemp "${target_dir}/.${target_name}.install-XXXXXX")"
+    TEMP_FILES+=("$staged_bin")
     if ! run_privileged install -m 0755 "$source_bin" "$staged_bin"; then
-        run_privileged rm -f "$staged_bin" 2>/dev/null || true
         die "Failed to stage binary at ${staged_bin}."
     fi
-    if ! run_privileged mv -f "$staged_bin" "$target_bin"; then
-        run_privileged rm -f "$staged_bin" 2>/dev/null || true
+    if ! run_privileged mv -f -- "$staged_bin" "$target_bin"; then
         die "Failed to promote staged binary to ${target_bin}."
     fi
 }
@@ -228,7 +241,7 @@ install_desktop_entry() {
     local bin_path="$1"
     local applications_dir="$2"
     local desktop_target="${applications_dir}/stratomicon.desktop"
-    local escaped_exec tmp_desktop
+    local escaped_exec tmp_desktop staged_desktop
 
     escaped_exec="$(escape_desktop_exec_arg "$bin_path")"
     tmp_desktop="$(mktemp)"
@@ -251,7 +264,10 @@ StartupWMClass=stratomicon
 EOF
 
     run_privileged install -d -m 0755 "$applications_dir"
-    run_privileged install -m 0644 "$tmp_desktop" "$desktop_target"
+    staged_desktop="$(run_privileged mktemp "${applications_dir}/.stratomicon.desktop-XXXXXX")"
+    TEMP_FILES+=("$staged_desktop")
+    run_privileged install -m 0644 "$tmp_desktop" "$staged_desktop"
+    run_privileged mv -f -- "$staged_desktop" "$desktop_target"
 }
 
 write_install_metadata() {
@@ -259,7 +275,7 @@ write_install_metadata() {
     local app_version="$2"
     local git_rev="$3"
     local prefix="$4"
-    local tmp_meta installed_utc
+    local meta_dir tmp_meta staged_meta installed_utc
 
     installed_utc="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     tmp_meta="$(mktemp)"
@@ -274,8 +290,12 @@ with_server=${WITH_SERVER}
 installed_utc=${installed_utc}
 EOF
 
-    run_privileged install -d -m 0755 "$(dirname "$meta_file")"
-    run_privileged install -m 0644 "$tmp_meta" "$meta_file"
+    meta_dir="$(dirname "$meta_file")"
+    run_privileged install -d -m 0755 "$meta_dir"
+    staged_meta="$(run_privileged mktemp "${meta_dir}/.install-meta-XXXXXX")"
+    TEMP_FILES+=("$staged_meta")
+    run_privileged install -m 0644 "$tmp_meta" "$staged_meta"
+    run_privileged mv -f -- "$staged_meta" "$meta_file"
 }
 
 refresh_desktop_caches() {

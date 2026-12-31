@@ -19,14 +19,26 @@ export { budgetContextMenuItems };
 
 /**
  * Creates a reusable, leak-free custom context menu attached to `documentObject.body`.
- * @param {{ documentObject: Document, globalObject?: StratomiconGlobalObject, onOpenStateChange?: (isOpen: boolean) => void }} options Controller options.
+ * @param {{ documentObject: Document, globalObject?: StratomiconGlobalObject, onError?: ((topic: string, error: unknown) => void) | null, onOpenStateChange?: (isOpen: boolean) => void }} options Controller options.
  * @returns {ContextMenuController & { closeForOwner: (ownerPluginId: string | null) => void, open: (clientX: number, clientY: number, items: ContextMenuItem[], ownerPluginId?: string | null) => void }}
  */
 export function createContextMenu(options) {
     const documentObject = options.documentObject;
     const globalObject = options.globalObject ?? globalThis;
+    const onError = typeof options.onError === "function" ? options.onError : null;
     const onOpenStateChange =
         typeof options.onOpenStateChange === "function" ? options.onOpenStateChange : null;
+
+    const reportError = (topic, error) => {
+        if (onError === null) {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from context menu execution.
+        }
+    };
 
     const rootMenuElement = documentObject.createElement("div");
     rootMenuElement.className = "context-menu";
@@ -167,8 +179,8 @@ export function createContextMenu(options) {
                 if (typeof item.onSelect === "function") {
                     try {
                         item.onSelect();
-                    } catch {
-                        // Isolate context menu item selection failures.
+                    } catch (error) {
+                        reportError(`context_menu.select:${item.actionId ?? item.label ?? ""}`, error);
                     }
                 }
             });

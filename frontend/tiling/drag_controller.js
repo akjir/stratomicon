@@ -8,6 +8,15 @@
  */
 
 import { createShellIcon } from "../shared/icons.js";
+import {
+    attachCapturePointerDragListeners,
+    collectWorkspacePillTargets,
+    createClickSuppressor,
+    findWorkspacePillAtPoint,
+    releaseCapturedPointer,
+    resolvePointerCaptureElement,
+    tryCapturePointer,
+} from "../shared/pointer_drag_utils.js";
 import { clampSplitRatioForBounds, resolveDropZone } from "./layout_solver.js";
 
 const CLICK_SUPPRESSION_MS = 240;
@@ -48,11 +57,11 @@ export function createTileDragController(options) {
 
     /** @type {Record<string, any> | null} */
     let activeSession = null;
+    /** @type {(() => void) | null} */
+    let detachSessionListeners = null;
     /** @type {HTMLElement | null} */
     let hoveredPill = null;
-    let suppressClickUntil = 0;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let suppressClickTimer = null;
+    const clickSuppressor = createClickSuppressor(documentObject, CLICK_SUPPRESSION_MS);
 
     const ghostElement = documentObject.createElement("div");
     ghostElement.className = "tile-drag-ghost";
@@ -72,23 +81,6 @@ export function createTileDragController(options) {
     let lastGhostBadgeText = "";
     ghostElement.append(ghostTitleElement, ghostBadgeElement);
     documentObject.body?.appendChild(ghostElement);
-
-    const clearSuppressedClick = () => {
-        if (suppressClickTimer !== null) {
-            clearTimeout(suppressClickTimer);
-            suppressClickTimer = null;
-        }
-        suppressClickUntil = 0;
-        documentObject.removeEventListener("click", handleSuppressedClick, true);
-    };
-
-    const handleSuppressedClick = (event) => {
-        if (Date.now() <= suppressClickUntil) {
-            event.preventDefault();
-            event.stopPropagation();
-        }
-        clearSuppressedClick();
-    };
 
     const setHoveredPill = (nextPill) => {
         if (hoveredPill === nextPill) {
@@ -154,31 +146,19 @@ export function createTileDragController(options) {
         }
         releaseCapturedPointer(session.captureElement, session.pointerId);
 
-        globalObject.removeEventListener?.("pointermove", handlePointerMove);
-        globalObject.removeEventListener?.("pointerup", handlePointerUp);
-        globalObject.removeEventListener?.("pointercancel", handlePointerCancel);
-        globalObject.removeEventListener?.("keydown", handleKeyDown, true);
-        globalObject.removeEventListener?.("blur", handleWindowBlur);
+        if (detachSessionListeners !== null) {
+            const detach = detachSessionListeners;
+            detachSessionListeners = null;
+            detach();
+        }
 
         if (suppressClick) {
-            clearSuppressedClick();
-            suppressClickUntil = Date.now() + CLICK_SUPPRESSION_MS;
-            documentObject.addEventListener("click", handleSuppressedClick, true);
-            suppressClickTimer = setTimeout(() => {
-                suppressClickTimer = null;
-                clearSuppressedClick();
-            }, CLICK_SUPPRESSION_MS);
-            const timerHandle = /** @type {{ unref?: () => void }} */ (
-                /** @type {unknown} */ (suppressClickTimer)
-            );
-            if (typeof timerHandle?.unref === "function") {
-                timerHandle.unref();
-            }
+            clickSuppressor.arm();
         }
     };
 
     const resolveWindowDropTarget = (session, clientX, clientY) => {
-        const workspaceTarget = findCachedWorkspacePillAtPoint(
+        const workspaceTarget = findWorkspacePillAtPoint(
             session.workspacePillTargets,
             clientX,
             clientY
@@ -384,11 +364,22 @@ export function createTileDragController(options) {
     };
 
     const attachSessionListeners = () => {
-        globalObject.addEventListener?.("pointermove", handlePointerMove, { passive: true });
-        globalObject.addEventListener?.("pointerup", handlePointerUp);
-        globalObject.addEventListener?.("pointercancel", handlePointerCancel);
-        globalObject.addEventListener?.("keydown", handleKeyDown, true);
-        globalObject.addEventListener?.("blur", handleWindowBlur);
+        detachSessionListeners?.();
+        detachSessionListeners = attachCapturePointerDragListeners(
+            {
+                blurTarget: globalObject,
+                keyTarget: globalObject,
+                pointerTarget: globalObject,
+                secondaryPointerEndTarget: documentObject,
+            },
+            {
+                onBlur: handleWindowBlur,
+                onKeyDown: handleKeyDown,
+                onPointerCancel: handlePointerCancel,
+                onPointerMove: handlePointerMove,
+                onPointerUp: handlePointerUp,
+            }
+        );
     };
 
     return {
@@ -396,7 +387,7 @@ export function createTileDragController(options) {
 
         dispose() {
             cancelActiveSession();
-            clearSuppressedClick();
+            clickSuppressor.clear();
             ghostElement.remove();
         },
 
@@ -410,7 +401,7 @@ export function createTileDragController(options) {
             if (!shell) {
                 return;
             }
-            clearSuppressedClick();
+            clickSuppressor.clear();
             const drawerState = shell.getDrawerState();
             const initialSize =
                 side === "left"
@@ -418,7 +409,10 @@ export function createTileDragController(options) {
                     : side === "right"
                       ? drawerState.rightWidthPx
                       : drawerState.bottomHeightPx;
-            const captureElement = tryCapturePointer(resolveCaptureElement(event), event.pointerId);
+            const captureElement = tryCapturePointer(
+                resolvePointerCaptureElement(event),
+                event.pointerId
+            );
             activeSession = {
                 activated: true,
                 captureElement,
@@ -449,9 +443,12 @@ export function createTileDragController(options) {
             if (!stageElement) {
                 return;
             }
-            clearSuppressedClick();
+            clickSuppressor.clear();
             const stageRect = stageElement.getBoundingClientRect();
-            const captureElement = tryCapturePointer(resolveCaptureElement(event), event.pointerId);
+            const captureElement = tryCapturePointer(
+                resolvePointerCaptureElement(event),
+                event.pointerId
+            );
             activeSession = {
                 activated: true,
                 axis: gutterDescriptor.axis,
@@ -494,8 +491,11 @@ export function createTileDragController(options) {
             if (!record || !shell) {
                 return;
             }
-            clearSuppressedClick();
-            const captureElement = tryCapturePointer(resolveCaptureElement(event), event.pointerId);
+            clickSuppressor.clear();
+            const captureElement = tryCapturePointer(
+                resolvePointerCaptureElement(event),
+                event.pointerId
+            );
             activeSession = {
                 activated: false,
                 captureElement,
@@ -518,26 +518,6 @@ export function createTileDragController(options) {
     };
 }
 
-function collectWorkspacePillTargets(documentObject) {
-    const pills = documentObject.querySelectorAll?.("[data-workspace-drop-target]");
-    if (!pills) {
-        return [];
-    }
-    /** @type {Array<{ element: HTMLElement, rect: DOMRect, workspaceId: number }>} */
-    const targets = [];
-    for (const pill of pills) {
-        const workspaceId = Number.parseInt(pill.dataset.workspaceDropTarget, 10);
-        if (Number.isSafeInteger(workspaceId)) {
-            targets.push({
-                element: pill,
-                rect: pill.getBoundingClientRect(),
-                workspaceId,
-            });
-        }
-    }
-    return targets;
-}
-
 function computeDraggedSplitRatio(session, splitNode, minSizeMap) {
     if (!splitNode) {
         return session.initialRatio;
@@ -553,21 +533,6 @@ function computeDraggedSplitRatio(session, splitNode, minSizeMap) {
     });
 }
 
-function findCachedWorkspacePillAtPoint(workspacePillTargets, clientX, clientY) {
-    for (const target of workspacePillTargets) {
-        const { rect } = target;
-        if (
-            clientX >= rect.left &&
-            clientX <= rect.right &&
-            clientY >= rect.top &&
-            clientY <= rect.bottom
-        ) {
-            return target;
-        }
-    }
-    return null;
-}
-
 function formatDropBadge(target) {
     if (!target) {
         return "";
@@ -579,43 +544,4 @@ function formatDropBadge(target) {
         return ROOT_DROP_LABELS[target.placement] ?? "Dock";
     }
     return LEAF_DROP_LABELS[target.placement] ?? "";
-}
-
-function releaseCapturedPointer(element, pointerId) {
-    if (
-        !element ||
-        typeof element.releasePointerCapture !== "function" ||
-        !Number.isFinite(pointerId)
-    ) {
-        return;
-    }
-    try {
-        element.releasePointerCapture(pointerId);
-    } catch {
-        // Ignore release errors when the pointer is no longer captured.
-    }
-}
-
-function resolveCaptureElement(event) {
-    const current = event?.currentTarget;
-    if (current && typeof current.setPointerCapture === "function") {
-        return current;
-    }
-    const target = event?.target;
-    if (target && typeof target.setPointerCapture === "function") {
-        return target;
-    }
-    return null;
-}
-
-function tryCapturePointer(element, pointerId) {
-    if (!element || typeof element.setPointerCapture !== "function" || !Number.isFinite(pointerId)) {
-        return null;
-    }
-    try {
-        element.setPointerCapture(pointerId);
-        return element;
-    } catch {
-        return null;
-    }
 }

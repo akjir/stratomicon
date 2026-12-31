@@ -10,6 +10,7 @@ import { createShellIcon } from "../shared/icons.js";
 import {
     createButton,
     createIconButton,
+    createKeyValueList,
     createToggle,
 } from "../stratomicon-ui/components.js";
 import {
@@ -205,17 +206,6 @@ export function buildToggleSwitch(documentObject, switchSpec) {
     return button;
 }
 
-function appendDetailRow(documentObject, gridElement, label, value, monospace = false) {
-    const row = documentObject.createElement("div");
-    row.className = "plugin-detail-row";
-    const valueClass = monospace ? "plugin-detail-value plugin-detail-mono" : "plugin-detail-value";
-    row.append(
-        createStyledSpan(documentObject, "plugin-detail-label", label),
-        createStyledSpan(documentObject, valueClass, value)
-    );
-    gridElement.appendChild(row);
-}
-
 /**
  * Builds a read-only built-in host-permissions display for verified Core plugins without revoke controls.
  * @param {Document} documentObject DOM document factory.
@@ -364,7 +354,7 @@ function buildHostPermissionsSection(
  * @param {Array<string>} declaredHostPermissions Declared host permissions.
  * @param {Array<string>} approvedHostPermissions Approved host permissions.
  * @param {Map<string, string> | null} [pluginNamesById] Optional plugin ID to display-name map.
- * @returns {HTMLDivElement}
+ * @returns {HTMLElement}
  */
 function buildPluginDetailGrid(
     documentObject,
@@ -375,24 +365,22 @@ function buildPluginDetailGrid(
     approvedHostPermissions,
     pluginNamesById = null
 ) {
-    const detailGrid = documentObject.createElement("div");
-    detailGrid.className = "plugin-detail-grid";
-    appendDetailRow(
-        documentObject,
-        detailGrid,
-        "Plugin ID",
-        `${plugin.id} (v${plugin.version || "0.0.0"})`,
-        true
-    );
+    /** @type {Array<UiKeyValueItem>} */
+    const items = [
+        {
+            label: "Plugin ID",
+            mono: true,
+            value: `${plugin.id} (v${plugin.version || "0.0.0"})`,
+        },
+    ];
     if (plugin.devMode === true) {
-        appendDetailRow(
-            documentObject,
-            detailGrid,
-            "Development mode",
-            plugin.devTrustActive === true
-                ? "Active (in-memory session trust)"
-                : "Active (session trust not yet approved)"
-        );
+        items.push({
+            label: "Development mode",
+            value:
+                plugin.devTrustActive === true
+                    ? "Active (in-memory session trust)"
+                    : "Active (session trust not yet approved)",
+        });
     }
     const requiresList = Array.isArray(plugin.requires)
         ? plugin.requires.filter((entry) => typeof entry === "string" && entry.length > 0)
@@ -405,54 +393,52 @@ function buildPluginDetailGrid(
             const label = formatDependencyLabel(depId, pluginNamesById);
             return missingSet.has(depId) ? `${label} (inactive)` : label;
         });
-        appendDetailRow(documentObject, detailGrid, "Requires", formattedDependencies.join(", "));
+        items.push({ label: "Requires", value: formattedDependencies.join(", ") });
     }
-    appendDetailRow(
-        documentObject,
-        detailGrid,
-        "Execution model",
-        EXECUTION_MODEL_LABELS.get(trustProfile.executionModel) ?? trustProfile.executionModel
-    );
-    appendDetailRow(
-        documentObject,
-        detailGrid,
-        "Technical isolation",
-        ISOLATION_LEVEL_LABELS.get(trustProfile.isolationLevel) ?? trustProfile.isolationLevel
-    );
-    appendDetailRow(
-        documentObject,
-        detailGrid,
-        "Code auditability",
-        CODE_AUDITABILITY_LABELS.get(trustProfile.codeAuditability) ?? trustProfile.codeAuditability
-    );
-    appendDetailRow(
-        documentObject,
-        detailGrid,
-        "Trust requirement",
-        TRUST_REQUIREMENT_LABELS.get(trustProfile.trustRequirement) ?? trustProfile.trustRequirement
-    );
-    appendDetailRow(
-        documentObject,
-        detailGrid,
-        "WASM support",
-        WASM_MODE_DESCRIPTIONS.get(wasmModeKey) ?? "No WebAssembly module"
+    items.push(
+        {
+            label: "Execution model",
+            value:
+                EXECUTION_MODEL_LABELS.get(trustProfile.executionModel) ??
+                trustProfile.executionModel,
+        },
+        {
+            label: "Technical isolation",
+            value:
+                ISOLATION_LEVEL_LABELS.get(trustProfile.isolationLevel) ??
+                trustProfile.isolationLevel,
+        },
+        {
+            label: "Code auditability",
+            value:
+                CODE_AUDITABILITY_LABELS.get(trustProfile.codeAuditability) ??
+                trustProfile.codeAuditability,
+        },
+        {
+            label: "Trust requirement",
+            value:
+                TRUST_REQUIREMENT_LABELS.get(trustProfile.trustRequirement) ??
+                trustProfile.trustRequirement,
+        },
+        {
+            label: "WASM support",
+            value: WASM_MODE_DESCRIPTIONS.get(wasmModeKey) ?? "No WebAssembly module",
+        }
     );
 
     const permissions = Array.isArray(plugin.permissions) ? plugin.permissions : [];
     if (permissions.length > 0) {
-        appendDetailRow(documentObject, detailGrid, "Permissions", permissions.join(", "), true);
+        items.push({ label: "Permissions", mono: true, value: permissions.join(", ") });
     }
     const globalReadDomains = Array.isArray(plugin.globalReadDomains)
         ? plugin.globalReadDomains.filter((domain) => typeof domain === "string" && domain.length > 0)
         : [];
     if (globalReadDomains.length > 0) {
-        appendDetailRow(
-            documentObject,
-            detailGrid,
-            "Global read domains",
-            globalReadDomains.join(", "),
-            true
-        );
+        items.push({
+            label: "Global read domains",
+            mono: true,
+            value: globalReadDomains.join(", "),
+        });
     }
     const globalWriteDomains = Array.isArray(plugin.globalWriteDomains)
         ? plugin.globalWriteDomains.filter(
@@ -460,13 +446,11 @@ function buildPluginDetailGrid(
           )
         : [];
     if (globalWriteDomains.length > 0) {
-        appendDetailRow(
-            documentObject,
-            detailGrid,
-            "Global write domains",
-            globalWriteDomains.join(", "),
-            true
-        );
+        items.push({
+            label: "Global write domains",
+            mono: true,
+            value: globalWriteDomains.join(", "),
+        });
     }
     const settingsSections = Array.isArray(plugin.configSections)
         ? plugin.configSections
@@ -474,13 +458,11 @@ function buildPluginDetailGrid(
               .map((entry) => `${entry.section} (${entry.storageBucket || "device"})`)
         : [];
     if (settingsSections.length > 0) {
-        appendDetailRow(
-            documentObject,
-            detailGrid,
-            "Settings sections",
-            settingsSections.join(", "),
-            true
-        );
+        items.push({
+            label: "Settings sections",
+            mono: true,
+            value: settingsSections.join(", "),
+        });
     }
     if (declaredHostPermissions.length > 0) {
         const hostSummary =
@@ -489,15 +471,15 @@ function buildPluginDetailGrid(
                 : approvedHostPermissions.length > 0
                   ? `Approved: ${approvedHostPermissions.join(", ")}`
                   : "Not approved";
-        appendDetailRow(documentObject, detailGrid, "Host access", hostSummary, true);
+        items.push({ label: "Host access", mono: true, value: hostSummary });
     }
     const extensions = collectHandlerExtensions(plugin.fileHandlers);
     if (extensions.length > 0) {
-        appendDetailRow(documentObject, detailGrid, "Handles", extensions.join(", "), true);
+        items.push({ label: "Handles", mono: true, value: extensions.join(", ") });
     }
     const regions = collectSlotRegions(plugin.uiSlots);
     if (regions.length > 0) {
-        appendDetailRow(documentObject, detailGrid, "UI regions", regions.join(", "), true);
+        items.push({ label: "UI regions", mono: true, value: regions.join(", ") });
     }
     const rulesets = Array.isArray(plugin.rulesets)
         ? plugin.rulesets
@@ -505,7 +487,7 @@ function buildPluginDetailGrid(
               .filter((path) => path.length > 0)
         : [];
     if (rulesets.length > 0) {
-        appendDetailRow(documentObject, detailGrid, "Rulesets", rulesets.join(", "), true);
+        items.push({ label: "Rulesets", mono: true, value: rulesets.join(", ") });
     }
     const declarativeViews = Array.isArray(plugin.declarativeViews)
         ? plugin.declarativeViews
@@ -517,25 +499,22 @@ function buildPluginDetailGrid(
               .filter((label) => label.length > 0)
         : [];
     if (declarativeViews.length > 0) {
-        appendDetailRow(
-            documentObject,
-            detailGrid,
-            "Declarative views",
-            declarativeViews.join(", ")
-        );
+        items.push({ label: "Declarative views", value: declarativeViews.join(", ") });
     }
     const viewDiagnostics = Array.isArray(plugin.declarativeViewDiagnostics)
         ? plugin.declarativeViewDiagnostics
         : [];
     if (viewDiagnostics.length > 0) {
-        appendDetailRow(
-            documentObject,
-            detailGrid,
-            "View diagnostics",
-            `${viewDiagnostics.length} invalid view definition(s)`
-        );
+        items.push({
+            label: "View diagnostics",
+            value: `${viewDiagnostics.length} invalid view definition(s)`,
+        });
     }
-    return detailGrid;
+    return createKeyValueList(documentObject, {
+        className: "plugin-detail-grid",
+        compact: true,
+        items,
+    }).root;
 }
 
 /**

@@ -11,6 +11,9 @@ import {
     createPluginLogApi,
     defaultDynamicImport,
     detachAndDisconnectElement,
+    ensureCustomElementsRegistered,
+    getCachedCorePluginModule,
+    setCachedCorePluginModule,
 } from "./helpers.js";
 import { mountSandboxedPluginIframe } from "./iframe_host.js";
 import {
@@ -264,13 +267,18 @@ export async function mountPluginHostView(container, openedFile, options) {
     }
 
     try {
-        const loadedModule = await importModule(entryUrl);
-        if (isStale()) {
-            disposed = true;
-            mountAbortController.abort();
-            disposeUnregisteredLazyModule(loadedModule, openedFile.pluginId);
-            detachStylesheet();
-            return { dispose };
+        /** @type {unknown} */
+        let loadedModule = getCachedCorePluginModule(importModule, entryUrl);
+        if (loadedModule === undefined) {
+            loadedModule = await importModule(entryUrl);
+            if (isStale()) {
+                disposed = true;
+                mountAbortController.abort();
+                disposeUnregisteredLazyModule(loadedModule, openedFile.pluginId);
+                detachStylesheet();
+                return { dispose };
+            }
+            setCachedCorePluginModule(importModule, entryUrl, loadedModule);
         }
         registerLazyPluginModule(targetPlugin, loadedModule);
         unregisterMount = registerLazyPluginMount(
@@ -282,6 +290,7 @@ export async function mountPluginHostView(container, openedFile, options) {
                 packageSha256: targetPlugin.packageSha256 ?? null,
             }
         );
+        ensureCustomElementsRegistered(loadedModule, globalObject, tagName, STRATOMICON_UI);
         const element = /** @type {PluginHostElement} */ (documentObject.createElement(tagName));
         element.className = "plugin-mounted-element";
         container.replaceChildren(element);
@@ -295,6 +304,38 @@ export async function mountPluginHostView(container, openedFile, options) {
             getPluginDescriptor
         );
         const pluginContext = Object.freeze({
+            file: Object.freeze({
+                fileName: openedFile.fileName,
+                relativePath: openedFile.relativePath,
+                sizeBytes: openedFile.sizeBytes,
+            }),
+            files: createScopedPluginFilesApi(scopedTransport, targetPlugin, {
+                globalObject,
+                signal: mountAbortController.signal,
+            }),
+            handler: freezeFileHandlerSpec(openedFile.handler),
+            hasWasm: Boolean(openedFile.hasWasm),
+            log: createPluginLogApi(scopedTransport, openedFile.pluginId),
+            openExternally: async () => {
+                if (isStale()) {
+                    return false;
+                }
+                if (typeof openExternally === "function") {
+                    await openExternally(openedFile.relativePath);
+                    return true;
+                }
+                if (typeof scopedTransport.openFileExternally === "function") {
+                    await scopedTransport.openFileExternally(openedFile.relativePath);
+                    return true;
+                }
+                return false;
+            },
+            pluginId: openedFile.pluginId,
+            previews: createScopedPluginPreviewsApi(
+                options.transport,
+                targetPlugin,
+                getPluginDescriptor
+            ),
             settings: createScopedPluginSettingsApi(scopedTransport, targetPlugin, {
                 getVaultEpoch:
                     typeof options.getVaultEpoch === "function"
@@ -308,24 +349,6 @@ export async function mountPluginHostView(container, openedFile, options) {
                     typeof options.onShellEvent === "function" ? options.onShellEvent : null,
                 signal: mountAbortController.signal,
             }),
-            file: Object.freeze({
-                fileName: openedFile.fileName,
-                relativePath: openedFile.relativePath,
-                sizeBytes: openedFile.sizeBytes,
-            }),
-            files: createScopedPluginFilesApi(scopedTransport, targetPlugin, {
-                globalObject,
-                signal: mountAbortController.signal,
-            }),
-            handler: freezeFileHandlerSpec(openedFile.handler),
-            hasWasm: Boolean(openedFile.hasWasm),
-            log: createPluginLogApi(scopedTransport, openedFile.pluginId),
-            pluginId: openedFile.pluginId,
-            previews: createScopedPluginPreviewsApi(
-                options.transport,
-                targetPlugin,
-                getPluginDescriptor
-            ),
             signal: mountAbortController.signal,
             syncRules: openedFile.syncRules ?? null,
             thumbnails: createScopedPluginThumbnailsApi(options.transport, targetPlugin, {

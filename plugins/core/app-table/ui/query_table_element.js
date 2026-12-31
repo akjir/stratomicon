@@ -34,6 +34,16 @@ import {
 
 export const QUERY_TABLE_TAG_NAME = "stratomicon-query-table-block";
 
+/** @type {Set<QueryTableBlockController>} */
+const ACTIVE_QUERY_TABLE_CONTROLLERS = new Set();
+const ENTITY_REACTIVE_TOPICS = new Set([
+    "core:entity:created",
+    "core:entity:deleted",
+    "core:entity:moved",
+    "core:entity:updated",
+]);
+/** @type {WeakMap<HTMLElement, QueryTableBlockController>} */
+const HOST_CONTROLLERS = new WeakMap();
 const REACTIVE_REFRESH_DEBOUNCE_MS = 180;
 const REACTIVE_TOPICS = Object.freeze([
     "core:entity:created",
@@ -43,12 +53,20 @@ const REACTIVE_TOPICS = Object.freeze([
     "core:index:rebuilt",
     "core:resync",
 ]);
-
-/** @type {Set<QueryTableBlockController>} */
-const ACTIVE_QUERY_TABLE_CONTROLLERS = new Set();
-
-/** @type {WeakMap<HTMLElement, QueryTableBlockController>} */
-const HOST_CONTROLLERS = new WeakMap();
+/**
+ * @typedef {{
+ *   epoch: number | null,
+ *   generation: number,
+ *   inFlightEpoch: number | null,
+ *   inFlightPromise: Promise<Array<PluginDescriptor>> | null,
+ *   inFlightVersion: number,
+ *   plugins: Array<PluginDescriptor> | null,
+ *   version: number,
+ * }} SharedPluginsCacheEntry
+ */
+/** @type {WeakMap<object, SharedPluginsCacheEntry>} */
+const SHARED_PLUGINS_CACHE = new WeakMap();
+const SHARED_PLUGINS_STATE = { generation: 0 };
 
 /**
  * Lifecycle controller attached to each `<stratomicon-query-table-block>` host element.
@@ -58,10 +76,6 @@ class QueryTableBlockController {
     #host;
     /** @type {QuerySort | null} */
     #activeSort = null;
-    /** @type {Array<PluginDescriptor> | null} */
-    #cachedPlugins = null;
-    /** @type {number | null} */
-    #cachedPluginsEpoch = null;
     /** @type {(() => void) | null} */
     #cancelRefreshTimer = null;
     /** @type {NomPluginContext | null} */
@@ -80,18 +94,20 @@ class QueryTableBlockController {
     #editingBlockId = null;
     /** @type {ReturnType<typeof mountQueryTableEditorView> | null} */
     #editorHandle = null;
+    /** @type {string} */
+    #effectiveEntityType = "";
     /** @type {unknown} */
     #error = null;
     /** @type {boolean} */
     #expandedFreshBlock = false;
-    /** @type {number | null} */
-    #inFlightPluginsEpoch = null;
-    /** @type {Promise<Array<PluginDescriptor>> | null} */
-    #inFlightPluginsPromise = null;
-    /** @type {number} */
-    #inFlightPluginsVersion = 0;
     /** @type {number} */
     #lastRerenderSeq = 0;
+    /** @type {NomBlock | null} */
+    #lastSignatureBlock = null;
+    /** @type {string} */
+    #lastSignatureEntityId = "";
+    /** @type {number} */
+    #lastSignatureVaultEpoch = 0;
     /** @type {string} */
     #lastSpecSignature = "";
     /** @type {NomBlock | null} */
@@ -109,17 +125,35 @@ class QueryTableBlockController {
     /** @type {boolean} */
     #loading = false;
     /** @type {NomBlock | null} */
+    #memoizedBlock = null;
+    /** @type {DeclarativeViewSpec | null} */
+    #memoizedPreviewBaseView = null;
+    /** @type {NomBlock | null} */
+    #memoizedPreviewBlock = null;
+    /** @type {ReturnType<typeof compileQueryTableSpec> | null} */
+    #memoizedPreviewCompiled = null;
+    /** @type {string | null} */
+    #memoizedPreviewSelfId = null;
+    /** @type {QuerySort | null} */
+    #memoizedPreviewSort = null;
+    /** @type {import("./query_table_model.js").QueryTableSpec | null} */
+    #memoizedSpec = null;
+    /** @type {NomBlock | null} */
     #mountedEditBlock = null;
-    /** @type {number} */
-    #pluginsCacheVersion = 0;
     /** @type {string} */
     #quickFilter = "";
     /** @type {number} */
     #requestGeneration = 0;
+    /** @type {DeclarativeViewSpec | null} */
+    #resolvedBaseViewSpec = null;
+    /** @type {string} */
+    #resolvedViewRef = "";
     /** @type {{ bodyHost: HTMLElement, countPill: HTMLElement, filterSearch: ReturnType<typeof buildQuerySearchInput>, footerHost: HTMLElement, noticeHost: HTMLElement, root: HTMLElement, titleEl: HTMLElement } | null} */
     #restingRefs = null;
     /** @type {ReturnType<typeof createQueryElementScope> | null} */
     #restingScope = null;
+    /** @type {{ headerSignature: string, scrollWrap: HTMLElement, table: HTMLTableElement, tbody: HTMLTableSectionElement, thead: HTMLTableSectionElement } | null} */
+    #tableRefs = null;
     /** @type {boolean} */
     #tileHidden = false;
     /** @type {(() => void) | null} */
@@ -144,7 +178,6 @@ class QueryTableBlockController {
         this.#disposeTileVisibility();
         this.#disposeRestingScope();
         this.#disposeEditor();
-        this.#invalidatePluginCache();
         if (this.#lifecycleScope !== null) {
             const scope = this.#lifecycleScope;
             this.#lifecycleScope = null;
@@ -153,9 +186,24 @@ class QueryTableBlockController {
         this.#context = null;
         this.#dirtyWhileEditing = false;
         this.#dirtyWhileHidden = false;
+        this.#effectiveEntityType = "";
+        this.#lastSignatureBlock = null;
+        this.#lastSignatureEntityId = "";
+        this.#lastSignatureVaultEpoch = 0;
+        this.#lastSpecSignature = "";
         this.#latestBlock = null;
         this.#latestResult = null;
+        this.#memoizedBlock = null;
+        this.#memoizedPreviewBaseView = null;
+        this.#memoizedPreviewBlock = null;
+        this.#memoizedPreviewCompiled = null;
+        this.#memoizedPreviewSelfId = null;
+        this.#memoizedPreviewSort = null;
+        this.#memoizedSpec = null;
+        this.#resolvedBaseViewSpec = null;
+        this.#resolvedViewRef = "";
         this.#restingRefs = null;
+        this.#tableRefs = null;
         this.#tileHidden = false;
     }
 
@@ -185,10 +233,18 @@ class QueryTableBlockController {
             this.dispose();
             return;
         }
+        const previousTransport = this.#context?.transport ?? null;
         this.#disposed = false;
         this.#context = context;
         this.#dirtyWhileHidden = false;
         this.#tileHidden = false;
+        if (previousTransport !== null && previousTransport !== context.transport) {
+            this.#lastSignatureBlock = null;
+            this.#lastSpecSignature = "";
+            this.#resolvedBaseViewSpec = null;
+            this.#resolvedViewRef = "";
+            this.#memoizedPreviewCompiled = null;
+        }
         ACTIVE_QUERY_TABLE_CONTROLLERS.add(this);
 
         const scope = createQueryElementScope(
@@ -267,6 +323,7 @@ class QueryTableBlockController {
             this.#restingScope = null;
             scope.dispose();
         }
+        this.#tableRefs = null;
     }
 
     #disposeTileVisibility() {
@@ -286,7 +343,10 @@ class QueryTableBlockController {
             return;
         }
 
-        const spec = parseQueryTableBlock(block);
+        const spec = this.#getParsedSpec(block);
+        if (spec === null) {
+            return;
+        }
         const target = spec.target === "blocks" ? "blocks" : "entities";
         const hasViewRef = spec.viewRef.length > 0;
 
@@ -328,7 +388,7 @@ class QueryTableBlockController {
                 /** @type {Array<PluginDescriptor>} */
                 let plugins;
                 try {
-                    plugins = await this.#loadPluginsCached(transport, capturedVaultEpoch);
+                    plugins = await loadSharedPluginsCached(transport, capturedVaultEpoch);
                 } catch (pluginError) {
                     if (isStale()) {
                         return;
@@ -353,6 +413,8 @@ class QueryTableBlockController {
                     return;
                 }
                 baseViewSpec = resolveViewRefFromPlugins(plugins, spec.viewRef);
+                this.#resolvedBaseViewSpec = baseViewSpec;
+                this.#resolvedViewRef = spec.viewRef;
                 if (baseViewSpec === null) {
                     extraWarnings.push(`Referenced declarative view "${spec.viewRef}" is not active.`);
                     emitTableLog(
@@ -367,14 +429,23 @@ class QueryTableBlockController {
                         "Referenced declarative view is not active."
                     );
                 }
+            } else {
+                this.#resolvedBaseViewSpec = null;
+                this.#resolvedViewRef = "";
             }
 
+            this.#updateEffectiveEntityType(spec, baseViewSpec);
             const compiled = compileQueryTableSpec(spec, {
                 activeSort: this.#activeSort,
                 baseViewSpec,
                 cursor: this.#currentCursor,
                 selfEntityId: nom.file?.entity?.id ?? null,
             });
+            this.#memoizedPreviewBlock = block;
+            this.#memoizedPreviewBaseView = baseViewSpec;
+            this.#memoizedPreviewSort = this.#activeSort ? { ...this.#activeSort } : null;
+            this.#memoizedPreviewSelfId = nom.file?.entity?.id ?? null;
+            this.#memoizedPreviewCompiled = compiled;
             this.#latestColumns = compiled.columns;
             this.#latestTitle = compiled.title;
             this.#latestWarnings = [...extraWarnings, ...compiled.warnings];
@@ -452,6 +523,58 @@ class QueryTableBlockController {
     }
 
     /**
+     * Returns the memoized compiled spec preview for `(block, resolvedBaseViewSpec, activeSort, selfEntityId)`.
+     * @param {NomBlock} block Source query block AST.
+     * @param {Readonly<NomHandlerViewContext>} nom Active `.nom` context.
+     * @returns {ReturnType<typeof compileQueryTableSpec>}
+     */
+    #getCompiledPreview(block, nom) {
+        const selfEntityId = nom.file?.entity?.id ?? null;
+        if (
+            this.#memoizedPreviewCompiled !== null &&
+            this.#memoizedPreviewBlock === block &&
+            this.#memoizedPreviewBaseView === this.#resolvedBaseViewSpec &&
+            this.#memoizedPreviewSelfId === selfEntityId &&
+            isSameSortWithDirection(this.#memoizedPreviewSort, this.#activeSort)
+        ) {
+            return this.#memoizedPreviewCompiled;
+        }
+        const spec = this.#getParsedSpec(block);
+        const compiled = compileQueryTableSpec(
+            /** @type {import("./query_table_model.js").QueryTableSpec} */ (spec),
+            {
+                activeSort: this.#activeSort,
+                baseViewSpec: this.#resolvedBaseViewSpec,
+                selfEntityId,
+            }
+        );
+        this.#memoizedPreviewBlock = block;
+        this.#memoizedPreviewBaseView = this.#resolvedBaseViewSpec;
+        this.#memoizedPreviewSort = this.#activeSort ? { ...this.#activeSort } : null;
+        this.#memoizedPreviewSelfId = selfEntityId;
+        this.#memoizedPreviewCompiled = compiled;
+        return compiled;
+    }
+
+    /**
+     * Memoizes `parseQueryTableBlock(block)` per `block` object reference.
+     * @param {NomBlock | null} [block] Candidate block AST.
+     * @returns {import("./query_table_model.js").QueryTableSpec | null}
+     */
+    #getParsedSpec(block = this.#latestBlock) {
+        if (!block) {
+            return null;
+        }
+        if (block === this.#memoizedBlock && this.#memoizedSpec !== null) {
+            return this.#memoizedSpec;
+        }
+        const parsed = parseQueryTableBlock(block);
+        this.#memoizedBlock = block;
+        this.#memoizedSpec = parsed;
+        return parsed;
+    }
+
+    /**
      * @param {string} topic
      * @param {unknown} payload
      */
@@ -459,7 +582,7 @@ class QueryTableBlockController {
         if (this.#disposed) {
             return;
         }
-        if (topic === "core:entity:updated" && this.#shouldIgnoreEntityUpdated(payload)) {
+        if (ENTITY_REACTIVE_TOPICS.has(topic) && this.#shouldIgnoreEntityEvent(payload)) {
             return;
         }
         if (this.#context?.nom?.isEditing) {
@@ -505,7 +628,7 @@ class QueryTableBlockController {
             return;
         }
         try {
-            const plugins = await this.#loadPluginsCached(transport, capturedVaultEpoch);
+            const plugins = await loadSharedPluginsCached(transport, capturedVaultEpoch);
             if (this.#disposed || this.#editorHandle !== editorHandle) {
                 return;
             }
@@ -531,7 +654,7 @@ class QueryTableBlockController {
             if (this.#disposed || this.#editorHandle !== editorHandle) {
                 return;
             }
-            const spec = this.#latestBlock ? parseQueryTableBlock(this.#latestBlock) : null;
+            const spec = this.#getParsedSpec();
             emitTableLog(
                 this.#context?.log,
                 "warn",
@@ -547,53 +670,11 @@ class QueryTableBlockController {
     }
 
     #invalidatePluginCache() {
-        this.#pluginsCacheVersion += 1;
-        this.#cachedPlugins = null;
-        this.#cachedPluginsEpoch = null;
-        this.#inFlightPluginsEpoch = null;
-        this.#inFlightPluginsPromise = null;
-    }
-
-    /**
-     * Loads and caches `transport.listPlugins()` per `vaultEpoch` until invalidated by `plugins:changed`.
-     * @param {Partial<StratomiconTransport>} transport Active transport.
-     * @param {number | null} capturedVaultEpoch Vault epoch for the query.
-     * @returns {Promise<Array<PluginDescriptor>>}
-     */
-    async #loadPluginsCached(transport, capturedVaultEpoch) {
-        if (this.#cachedPlugins !== null && this.#cachedPluginsEpoch === capturedVaultEpoch) {
-            return this.#cachedPlugins;
-        }
-        const requestVersion = this.#pluginsCacheVersion;
-        if (
-            this.#inFlightPluginsPromise !== null &&
-            this.#inFlightPluginsEpoch === capturedVaultEpoch &&
-            this.#inFlightPluginsVersion === requestVersion
-        ) {
-            return this.#inFlightPluginsPromise;
-        }
-        const promise = Promise.resolve(transport.listPlugins());
-        this.#inFlightPluginsPromise = promise;
-        this.#inFlightPluginsEpoch = capturedVaultEpoch;
-        this.#inFlightPluginsVersion = requestVersion;
-        try {
-            const plugins = await promise;
-            const normalized = Array.isArray(plugins) ? plugins : [];
-            if (
-                !this.#disposed &&
-                this.#pluginsCacheVersion === requestVersion &&
-                (this.#context?.nom?.vaultEpoch ?? null) === capturedVaultEpoch
-            ) {
-                this.#cachedPlugins = normalized;
-                this.#cachedPluginsEpoch = capturedVaultEpoch;
-            }
-            return normalized;
-        } finally {
-            if (this.#inFlightPluginsPromise === promise) {
-                this.#inFlightPluginsPromise = null;
-                this.#inFlightPluginsEpoch = null;
-            }
-        }
+        invalidateSharedPluginsCache(this.#context?.transport ?? null);
+        this.#resolvedBaseViewSpec = null;
+        this.#resolvedViewRef = "";
+        this.#memoizedPreviewCompiled = null;
+        this.#updateEffectiveEntityType(this.#getParsedSpec(), null);
     }
 
     /**
@@ -671,9 +752,31 @@ class QueryTableBlockController {
         this.#disposeEditor();
         nom.onRegisterCardChrome?.("framed");
 
-        const signature = `${block.id}::${nom.file?.entity?.id ?? ""}::${nom.vaultEpoch ?? 0}::${JSON.stringify(block.children ?? [])}`;
-        if (signature !== this.#lastSpecSignature) {
-            this.#lastSpecSignature = signature;
+        const entityId = nom.file?.entity?.id ?? "";
+        const vaultEpoch = nom.vaultEpoch ?? 0;
+        const spec = this.#getParsedSpec(block);
+        let signatureChanged = false;
+        if (
+            block !== this.#lastSignatureBlock ||
+            entityId !== this.#lastSignatureEntityId ||
+            vaultEpoch !== this.#lastSignatureVaultEpoch ||
+            this.#lastSpecSignature.length === 0
+        ) {
+            const signature = `${block.id}::${entityId}::${vaultEpoch}::${JSON.stringify(block.children ?? [])}`;
+            this.#lastSignatureBlock = block;
+            this.#lastSignatureEntityId = entityId;
+            this.#lastSignatureVaultEpoch = vaultEpoch;
+            if (signature !== this.#lastSpecSignature) {
+                this.#lastSpecSignature = signature;
+                signatureChanged = true;
+            }
+        }
+        if (signatureChanged) {
+            if (spec !== null && spec.viewRef !== this.#resolvedViewRef) {
+                this.#resolvedBaseViewSpec = null;
+                this.#resolvedViewRef = "";
+            }
+            this.#updateEffectiveEntityType(spec, this.#resolvedBaseViewSpec);
             this.#dirtyWhileEditing = false;
             this.#activeSort = null;
             this.#currentCursor = null;
@@ -699,18 +802,128 @@ class QueryTableBlockController {
         this.#renderRestingSurface();
     }
 
-    #renderRestingSurface() {
+    /**
+     * Builds the reusable `scrollWrap > table > (thead, tbody)` structure for one column/sort state.
+     * @param {Document} documentObject DOM document factory.
+     * @param {Array<import("./query_table_model.js").QueryTableColumn>} columns Visible columns.
+     * @param {"blocks" | "entities"} target Query target kind.
+     * @param {string} headerSignature Serialized header/sort cache signature.
+     * @returns {{ headerSignature: string, scrollWrap: HTMLElement, table: HTMLTableElement, tbody: HTMLTableSectionElement, thead: HTMLTableSectionElement }}
+     */
+    #buildResultTableShell(documentObject, columns, target, headerSignature) {
+        const scrollWrap = documentObject.createElement("div");
+        scrollWrap.className = "table-block-scroll";
+        const table = documentObject.createElement("table");
+        table.className = "table-block-table query-table-grid";
+
+        const thead = documentObject.createElement("thead");
+        const headerRow = documentObject.createElement("tr");
+        for (const column of columns) {
+            const th = documentObject.createElement("th");
+            th.scope = "col";
+            th.className =
+                column.align === "right" ? "table-block-th skit-tabular" : "table-block-th";
+            th.setAttribute("data-align", column.align);
+            th.setAttribute("data-query-col", column.fieldRef);
+
+            const candidateSort = resolveQueryColumnSort(column, "asc", target);
+            if (candidateSort === null) {
+                th.textContent = column.label;
+            } else {
+                const isSorted = isSameSortClause(this.#activeSort, candidateSort);
+                th.setAttribute(
+                    "aria-sort",
+                    isSorted
+                        ? this.#activeSort?.direction === "desc"
+                            ? "descending"
+                            : "ascending"
+                        : "none"
+                );
+                const sortBtn = documentObject.createElement("button");
+                sortBtn.type = "button";
+                sortBtn.className = "query-table-sort-btn";
+                sortBtn.setAttribute("data-query-sort", column.fieldRef);
+                const labelSpan = documentObject.createElement("span");
+                labelSpan.textContent = column.label;
+                sortBtn.appendChild(labelSpan);
+                if (isSorted) {
+                    const arrow = documentObject.createElement("span");
+                    arrow.className = "query-table-sort-indicator";
+                    arrow.setAttribute("aria-hidden", "true");
+                    arrow.textContent = this.#activeSort?.direction === "desc" ? "\u25BC" : "\u25B2";
+                    sortBtn.appendChild(arrow);
+                }
+                sortBtn.addEventListener("click", (event) => {
+                    event.stopPropagation();
+                    const currentlySorted = isSameSortClause(this.#activeSort, candidateSort);
+                    const nextDir =
+                        currentlySorted && this.#activeSort?.direction === "asc" ? "desc" : "asc";
+                    this.#activeSort = resolveQueryColumnSort(column, nextDir, target);
+                    this.#currentCursor = null;
+                    this.#cursorHistory = [];
+                    void this.#executeQuery();
+                });
+                th.appendChild(sortBtn);
+            }
+            headerRow.appendChild(th);
+        }
+        thead.appendChild(headerRow);
+
+        const tbody = documentObject.createElement("tbody");
+        table.append(thead, tbody);
+        scrollWrap.appendChild(table);
+        return { headerSignature, scrollWrap, table, tbody, thead };
+    }
+
+    /**
+     * Patches `tbody` rows via one `DocumentFragment` without touching `<thead>` nodes or listeners.
+     * @param {Document} documentObject DOM document factory.
+     * @param {Readonly<NomHandlerViewContext>} nom Host context.
+     * @param {Readonly<StratomiconUiApi> | null} ui Optional UI kit namespace.
+     * @param {HTMLTableSectionElement} tbody Target table body element.
+     * @param {Array<QueryResultItem>} visibleItems Filtered visible hits.
+     * @param {Array<import("./query_table_model.js").QueryTableColumn>} columns Visible columns.
+     */
+    #patchTableBodyRows(documentObject, nom, ui, tbody, visibleItems, columns) {
+        const fragment = documentObject.createDocumentFragment();
+        for (const hit of visibleItems) {
+            const tr = documentObject.createElement("tr");
+            tr.className = "query-table-row";
+            const navTarget = extractQueryHitTarget(hit);
+            if (navTarget !== null) {
+                tr.setAttribute("data-entity-id", navTarget.entityId);
+            }
+            for (const column of columns) {
+                const td = documentObject.createElement("td");
+                td.className =
+                    column.align === "right" ? "table-block-td skit-tabular" : "table-block-td";
+                td.setAttribute("data-align", column.align);
+                td.setAttribute("data-query-col", column.fieldRef);
+                renderQueryCell(documentObject, nom, td, hit, column, navTarget, ui);
+                tr.appendChild(td);
+            }
+            fragment.appendChild(tr);
+        }
+        tbody.replaceChildren(fragment);
+    }
+
+    /**
+     * Renders the resting query card, patching only `tbody` rows during quick-filter keystrokes.
+     * @param {{ filterOnly?: boolean }} [options] Render mode options.
+     */
+    #renderRestingSurface(options = {}) {
         if (this.#disposed || !this.#context?.nom || !this.#latestBlock) {
             return;
         }
+        const filterOnly = Boolean(options.filterOnly);
         const nom = this.#context.nom;
         const ui = this.#context.ui ?? null;
         const documentObject = this.#host.ownerDocument ?? globalThis.document;
-        const spec = parseQueryTableBlock(this.#latestBlock);
-        const compiledPreview = compileQueryTableSpec(spec, {
-            activeSort: this.#activeSort,
-            selfEntityId: nom.file?.entity?.id ?? null,
-        });
+        const spec = this.#getParsedSpec(this.#latestBlock);
+        if (spec === null) {
+            return;
+        }
+        const compiledPreview = this.#getCompiledPreview(this.#latestBlock, nom);
         const columns = this.#latestColumns.length > 0 ? this.#latestColumns : compiledPreview.columns;
         const title = this.#latestTitle || compiledPreview.title;
         const target = spec.target === "blocks" ? "blocks" : "entities";
@@ -727,46 +940,56 @@ class QueryTableBlockController {
             : visibleItems.length;
 
         const refs = this.#ensureRestingShell(documentObject, nom, title);
-        refs.titleEl.textContent = title;
         refs.countPill.textContent =
             needle.length > 0 ? `${visibleItems.length} / ${total}` : String(total);
-        refs.filterSearch.input.setAttribute("aria-label", `Filter ${title}`);
-        if (refs.filterSearch.input.value !== this.#quickFilter) {
-            refs.filterSearch.setValue(this.#quickFilter);
-        }
 
-        const noticeNodes = [];
-        if (this.#latestWarnings.length > 0) {
-            noticeNodes.push(
-                buildQueryBanner(documentObject, ui, {
-                    className: "query-table-notice query-table-notice-warn",
-                    message: this.#latestWarnings.join(" "),
-                    tone: "warn",
-                })
-            );
+        if (!filterOnly) {
+            refs.titleEl.textContent = title;
+            refs.filterSearch.input.setAttribute("aria-label", `Filter ${title}`);
+            if (refs.filterSearch.input.value !== this.#quickFilter) {
+                refs.filterSearch.setValue(this.#quickFilter);
+            }
+
+            const noticeNodes = [];
+            if (this.#latestWarnings.length > 0) {
+                noticeNodes.push(
+                    buildQueryBanner(documentObject, ui, {
+                        className: "query-table-notice query-table-notice-warn",
+                        message: this.#latestWarnings.join(" "),
+                        tone: "warn",
+                    })
+                );
+            }
+            refs.noticeHost.replaceChildren(...noticeNodes);
         }
-        refs.noticeHost.replaceChildren(...noticeNodes);
 
         if (this.#error !== null) {
-            const isDegraded = isIndexDegradedError(this.#error);
-            const errorBox = buildQueryBanner(documentObject, ui, {
-                className: isDegraded
-                    ? "query-table-notice query-table-notice-warn"
-                    : "query-table-notice query-table-notice-error",
-                message: isDegraded
-                    ? "The local SQLite index is rebuilding or degraded. Retry once indexing finishes."
-                    : formatQueryError(this.#error),
-                tone: isDegraded ? "warn" : "danger",
-            });
-            refs.bodyHost.replaceChildren(errorBox);
+            if (!filterOnly) {
+                const isDegraded = isIndexDegradedError(this.#error);
+                const errorBox = buildQueryBanner(documentObject, ui, {
+                    className: isDegraded
+                        ? "query-table-notice query-table-notice-warn"
+                        : "query-table-notice query-table-notice-error",
+                    message: isDegraded
+                        ? "The local SQLite index is rebuilding or degraded. Retry once indexing finishes."
+                        : formatQueryError(this.#error),
+                    tone: isDegraded ? "warn" : "danger",
+                });
+                refs.bodyHost.replaceChildren(errorBox);
+            }
         } else if (this.#loading && this.#latestResult === null) {
-            refs.bodyHost.replaceChildren(
-                buildQueryEmptyState(documentObject, ui, {
-                    className: "query-table-empty",
-                    title: "Loading query results...",
-                })
-            );
+            if (!filterOnly) {
+                refs.bodyHost.replaceChildren(
+                    buildQueryEmptyState(documentObject, ui, {
+                        className: "query-table-empty",
+                        title: "Loading query results...",
+                    })
+                );
+            }
         } else if (visibleItems.length === 0) {
+            if (this.#tableRefs !== null) {
+                this.#tableRefs.tbody.replaceChildren();
+            }
             refs.bodyHost.replaceChildren(
                 buildQueryEmptyState(documentObject, ui, {
                     className: "query-table-empty",
@@ -774,123 +997,70 @@ class QueryTableBlockController {
                 })
             );
         } else {
-            const scrollWrap = documentObject.createElement("div");
-            scrollWrap.className = "table-block-scroll";
-            const table = documentObject.createElement("table");
-            table.className = "table-block-table query-table-grid";
-
-            const thead = documentObject.createElement("thead");
-            const headerRow = documentObject.createElement("tr");
-            for (const column of columns) {
-                const th = documentObject.createElement("th");
-                th.scope = "col";
-                th.className =
-                    column.align === "right" ? "table-block-th skit-tabular" : "table-block-th";
-                th.setAttribute("data-align", column.align);
-                th.setAttribute("data-query-col", column.fieldRef);
-
-                const candidateSort = resolveQueryColumnSort(column, "asc", target);
-                if (candidateSort === null) {
-                    th.textContent = column.label;
-                } else {
-                    const isSorted = isSameSortClause(this.#activeSort, candidateSort);
-                    th.setAttribute(
-                        "aria-sort",
-                        isSorted
-                            ? this.#activeSort?.direction === "desc"
-                                ? "descending"
-                                : "ascending"
-                            : "none"
-                    );
-                    const sortBtn = documentObject.createElement("button");
-                    sortBtn.type = "button";
-                    sortBtn.className = "query-table-sort-btn";
-                    sortBtn.setAttribute("data-query-sort", column.fieldRef);
-                    const labelSpan = documentObject.createElement("span");
-                    labelSpan.textContent = column.label;
-                    sortBtn.appendChild(labelSpan);
-                    if (isSorted) {
-                        const arrow = documentObject.createElement("span");
-                        arrow.className = "query-table-sort-indicator";
-                        arrow.setAttribute("aria-hidden", "true");
-                        arrow.textContent = this.#activeSort?.direction === "desc" ? "\u25BC" : "\u25B2";
-                        sortBtn.appendChild(arrow);
-                    }
-                    sortBtn.addEventListener("click", (event) => {
-                        event.stopPropagation();
-                        const nextDir =
-                            isSorted && this.#activeSort?.direction === "asc" ? "desc" : "asc";
-                        this.#activeSort = resolveQueryColumnSort(column, nextDir, target);
-                        this.#currentCursor = null;
-                        this.#cursorHistory = [];
-                        void this.#executeQuery();
-                    });
-                    th.appendChild(sortBtn);
-                }
-                headerRow.appendChild(th);
+            const headerSignature =
+                filterOnly && this.#tableRefs !== null
+                    ? this.#tableRefs.headerSignature
+                    : buildTableHeaderSignature(columns, target, this.#activeSort);
+            if (this.#tableRefs === null || this.#tableRefs.headerSignature !== headerSignature) {
+                this.#tableRefs = this.#buildResultTableShell(
+                    documentObject,
+                    columns,
+                    target,
+                    headerSignature
+                );
+                refs.bodyHost.replaceChildren(this.#tableRefs.scrollWrap);
+            } else if (this.#tableRefs.scrollWrap.parentNode !== refs.bodyHost) {
+                refs.bodyHost.replaceChildren(this.#tableRefs.scrollWrap);
             }
-            thead.appendChild(headerRow);
-
-            const tbody = documentObject.createElement("tbody");
-            for (const hit of visibleItems) {
-                const tr = documentObject.createElement("tr");
-                tr.className = "query-table-row";
-                const navTarget = extractQueryHitTarget(hit);
-                if (navTarget !== null) {
-                    tr.setAttribute("data-entity-id", navTarget.entityId);
-                }
-                for (const column of columns) {
-                    const td = documentObject.createElement("td");
-                    td.className =
-                        column.align === "right" ? "table-block-td skit-tabular" : "table-block-td";
-                    td.setAttribute("data-align", column.align);
-                    td.setAttribute("data-query-col", column.fieldRef);
-                    renderQueryCell(documentObject, nom, td, hit, column, navTarget, ui);
-                    tr.appendChild(td);
-                }
-                tbody.appendChild(tr);
-            }
-            table.append(thead, tbody);
-            scrollWrap.appendChild(table);
-            refs.bodyHost.replaceChildren(scrollWrap);
+            this.#patchTableBodyRows(
+                documentObject,
+                nom,
+                ui,
+                this.#tableRefs.tbody,
+                visibleItems,
+                columns
+            );
         }
 
-        if (this.#latestResult && (this.#latestResult.hasMore || this.#cursorHistory.length > 0)) {
-            const footer = documentObject.createElement("div");
-            footer.className = "query-table-footer";
-            const summary = documentObject.createElement("span");
-            summary.className = "query-table-footer-summary skit-tabular";
-            const offset = this.#latestResult.offset ?? 0;
-            const start = allItems.length === 0 ? 0 : offset + 1;
-            const end = offset + allItems.length;
-            summary.textContent = `Showing ${start} to ${end} of ${this.#latestResult.totalCount}`;
+        if (!filterOnly) {
+            if (this.#latestResult && (this.#latestResult.hasMore || this.#cursorHistory.length > 0)) {
+                const footer = documentObject.createElement("div");
+                footer.className = "query-table-footer";
+                const summary = documentObject.createElement("span");
+                summary.className = "query-table-footer-summary skit-tabular";
+                const offset = this.#latestResult.offset ?? 0;
+                const start = allItems.length === 0 ? 0 : offset + 1;
+                const end = offset + allItems.length;
+                summary.textContent = `Showing ${start} to ${end} of ${this.#latestResult.totalCount}`;
 
-            const pager = documentObject.createElement("div");
-            pager.className = "query-table-pager";
-            const prevBtn = buildQueryActionButton(documentObject, {
-                action: "prev-page",
-                disabled: this.#loading || this.#cursorHistory.length === 0,
-                label: "Previous",
-                onClick: () => {
-                    this.#currentCursor = this.#cursorHistory.pop() ?? null;
-                    void this.#executeQuery();
-                },
-            });
-            const nextBtn = buildQueryActionButton(documentObject, {
-                action: "next-page",
-                disabled: this.#loading || !this.#latestResult?.hasMore || !this.#latestResult?.nextCursor,
-                label: "Next",
-                onClick: () => {
-                    this.#cursorHistory.push(this.#currentCursor);
-                    this.#currentCursor = this.#latestResult?.nextCursor ?? null;
-                    void this.#executeQuery();
-                },
-            });
-            pager.append(prevBtn, nextBtn);
-            footer.append(summary, pager);
-            refs.footerHost.replaceChildren(footer);
-        } else {
-            refs.footerHost.replaceChildren();
+                const pager = documentObject.createElement("div");
+                pager.className = "query-table-pager";
+                const prevBtn = buildQueryActionButton(documentObject, {
+                    action: "prev-page",
+                    disabled: this.#loading || this.#cursorHistory.length === 0,
+                    label: "Previous",
+                    onClick: () => {
+                        this.#currentCursor = this.#cursorHistory.pop() ?? null;
+                        void this.#executeQuery();
+                    },
+                });
+                const nextBtn = buildQueryActionButton(documentObject, {
+                    action: "next-page",
+                    disabled:
+                        this.#loading || !this.#latestResult?.hasMore || !this.#latestResult?.nextCursor,
+                    label: "Next",
+                    onClick: () => {
+                        this.#cursorHistory.push(this.#currentCursor);
+                        this.#currentCursor = this.#latestResult?.nextCursor ?? null;
+                        void this.#executeQuery();
+                    },
+                });
+                pager.append(prevBtn, nextBtn);
+                footer.append(summary, pager);
+                refs.footerHost.replaceChildren(footer);
+            } else {
+                refs.footerHost.replaceChildren();
+            }
         }
     }
 
@@ -952,7 +1122,7 @@ class QueryTableBlockController {
                     return;
                 }
                 this.#quickFilter = nextValue;
-                this.#renderRestingSurface();
+                this.#renderRestingSurface({ filterOnly: true });
             },
             placeholder: "Filter...",
             signal: restingScope.signal,
@@ -971,14 +1141,10 @@ class QueryTableBlockController {
                 if (!liveNom || !this.#latestBlock) {
                     return;
                 }
-                const liveSpec = parseQueryTableBlock(this.#latestBlock);
                 const liveColumns =
                     this.#latestColumns.length > 0
                         ? this.#latestColumns
-                        : compileQueryTableSpec(liveSpec, {
-                              activeSort: this.#activeSort,
-                              selfEntityId: liveNom.file?.entity?.id ?? null,
-                          }).columns;
+                        : this.#getCompiledPreview(this.#latestBlock, liveNom).columns;
                 const liveItems = Array.isArray(this.#latestResult?.items)
                     ? this.#latestResult.items
                     : [];
@@ -1065,18 +1231,19 @@ class QueryTableBlockController {
     }
 
     /**
-     * Ignores `core:entity:updated` when a static `entityType` target is set, no link/backlink
-     * filters are configured, and the event explicitly declares a different entity directive.
+     * Ignores `core:entity:{created,updated,deleted,moved}` when an effective `entityType` is
+     * resolved (from the block spec or resolved `view_ref` base spec), no link/backlink filters
+     * are configured, and the event explicitly declares a different entity directive.
      * @param {unknown} payload Delivered event payload.
      * @returns {boolean}
      */
-    #shouldIgnoreEntityUpdated(payload) {
-        if (!this.#latestBlock) {
+    #shouldIgnoreEntityEvent(payload) {
+        const spec = this.#getParsedSpec();
+        if (spec === null) {
             return false;
         }
-        const spec = parseQueryTableBlock(this.#latestBlock);
-        const staticEntityType = spec.entityType.trim();
-        if (staticEntityType.length === 0) {
+        const effectiveEntityType = this.#effectiveEntityType || spec.entityType.trim();
+        if (effectiveEntityType.length === 0) {
             return false;
         }
         if (spec.linksTo.trim().length > 0 || spec.linkedFrom.trim().length > 0) {
@@ -1086,7 +1253,7 @@ class QueryTableBlockController {
         if (eventDirective === null) {
             return false;
         }
-        return eventDirective !== staticEntityType;
+        return eventDirective !== effectiveEntityType;
     }
 
     /**
@@ -1110,12 +1277,27 @@ class QueryTableBlockController {
             })
         );
     }
+
+    /**
+     * Updates the cached effective `entityType` from explicit block spec or resolved `view_ref`.
+     * @param {import("./query_table_model.js").QueryTableSpec | null} spec Parsed query spec.
+     * @param {DeclarativeViewSpec | null} baseViewSpec Resolved declarative view spec.
+     */
+    #updateEffectiveEntityType(spec, baseViewSpec) {
+        const explicitEntityType = spec ? spec.entityType.trim() : "";
+        const inheritedEntityType =
+            typeof baseViewSpec?.source?.entityType === "string"
+                ? baseViewSpec.source.entityType.trim()
+                : "";
+        this.#effectiveEntityType = explicitEntityType || inheritedEntityType;
+    }
 }
 
 /**
  * Disposes all mounted `<stratomicon-query-table-block>` instances during plugin unload.
  */
 export function disposeAllQueryTableBlockElements() {
+    SHARED_PLUGINS_STATE.generation += 1;
     for (const controller of [...ACTIVE_QUERY_TABLE_CONTROLLERS]) {
         controller.dispose();
     }
@@ -1166,6 +1348,26 @@ export function registerQueryTableBlockElement(globalObject = globalThis) {
     }
 
     registry.define(QUERY_TABLE_TAG_NAME, StratomiconQueryTableBlock);
+}
+
+/**
+ * Produces a deterministic header signature so quick-filter updates can reuse `<thead>` safely.
+ * @param {Array<import("./query_table_model.js").QueryTableColumn>} columns Effective table columns.
+ * @param {"blocks" | "entities"} target Query target kind.
+ * @param {QuerySort | null} activeSort Active interactive sort clause.
+ * @returns {string}
+ */
+function buildTableHeaderSignature(columns, target, activeSort) {
+    const sortPart = activeSort
+        ? `${activeSort.by}:${activeSort.direction}:${activeSort.field ?? ""}:${activeSort.blockDirective ?? ""}`
+        : "none";
+    const columnPart = columns
+        .map(
+            (column) =>
+                `${column.fieldRef}|${column.label}|${column.align}|${column.sortable ? "1" : "0"}`
+        )
+        .join(";");
+    return `${target}::${sortPart}::${columnPart}`;
 }
 
 /**
@@ -1326,6 +1528,25 @@ function getOrCreateController(host) {
 }
 
 /**
+ * Invalidates the shared module-level `listPlugins()` cache for `transport`.
+ * @param {Partial<StratomiconTransport> | null | undefined} transport Active transport.
+ */
+function invalidateSharedPluginsCache(transport) {
+    if (!transport || typeof transport !== "object") {
+        return;
+    }
+    const entry = SHARED_PLUGINS_CACHE.get(transport);
+    if (!entry) {
+        return;
+    }
+    entry.version += 1;
+    entry.plugins = null;
+    entry.epoch = null;
+    entry.inFlightPromise = null;
+    entry.inFlightEpoch = null;
+}
+
+/**
  * Returns true when `host` currently resides inside a hidden `.tile-window` container.
  * @param {HTMLElement} host Custom element host node.
  * @returns {boolean}
@@ -1340,6 +1561,95 @@ function isEnclosingTileHidden(host) {
         tileWindow.classList?.contains("is-hidden-tile") ||
             tileWindow.getAttribute?.("aria-hidden") === "true"
     );
+}
+
+/**
+ * Returns true when two optional `QuerySort` clauses match on key, field, blockDirective, and direction.
+ * @param {QuerySort | null} left First sort clause.
+ * @param {QuerySort | null} right Second sort clause.
+ * @returns {boolean}
+ */
+function isSameSortWithDirection(left, right) {
+    if (left === right) {
+        return true;
+    }
+    if (!left || !right) {
+        return false;
+    }
+    return isSameSortClause(left, right) && left.direction === right.direction;
+}
+
+/**
+ * Loads and caches `transport.listPlugins()` in a shared module-level `(vaultEpoch, version)`
+ * cache per transport so multiple `view_ref` blocks issue one request instead of `N`.
+ * @param {Partial<StratomiconTransport>} transport Active transport.
+ * @param {number | null} capturedVaultEpoch Vault epoch for the query.
+ * @returns {Promise<Array<PluginDescriptor>>}
+ */
+function loadSharedPluginsCached(transport, capturedVaultEpoch) {
+    let entry = SHARED_PLUGINS_CACHE.get(transport);
+    if (!entry) {
+        entry = {
+            epoch: null,
+            generation: SHARED_PLUGINS_STATE.generation,
+            inFlightEpoch: null,
+            inFlightPromise: null,
+            inFlightVersion: 0,
+            plugins: null,
+            version: 0,
+        };
+        SHARED_PLUGINS_CACHE.set(transport, entry);
+    } else if (entry.generation !== SHARED_PLUGINS_STATE.generation) {
+        entry.generation = SHARED_PLUGINS_STATE.generation;
+        entry.version += 1;
+        entry.plugins = null;
+        entry.epoch = null;
+        entry.inFlightPromise = null;
+        entry.inFlightEpoch = null;
+    }
+
+    if (entry.plugins !== null && entry.epoch === capturedVaultEpoch) {
+        return Promise.resolve(entry.plugins);
+    }
+
+    const requestGeneration = entry.generation;
+    const requestVersion = entry.version;
+    if (
+        entry.inFlightPromise !== null &&
+        entry.inFlightEpoch === capturedVaultEpoch &&
+        entry.inFlightVersion === requestVersion
+    ) {
+        return entry.inFlightPromise;
+    }
+
+    const listPlugins = transport.listPlugins;
+    if (typeof listPlugins !== "function") {
+        return Promise.resolve([]);
+    }
+    const rawPromise = Promise.resolve(listPlugins.call(transport)).then((plugins) => {
+        const normalized = Array.isArray(plugins) ? plugins : [];
+        if (
+            entry.generation === requestGeneration &&
+            entry.version === requestVersion &&
+            entry.inFlightPromise === rawPromise
+        ) {
+            entry.plugins = normalized;
+            entry.epoch = capturedVaultEpoch;
+        }
+        return normalized;
+    });
+    entry.inFlightPromise = rawPromise;
+    entry.inFlightEpoch = capturedVaultEpoch;
+    entry.inFlightVersion = requestVersion;
+
+    const clearInFlight = () => {
+        if (entry.inFlightPromise === rawPromise) {
+            entry.inFlightPromise = null;
+            entry.inFlightEpoch = null;
+        }
+    };
+    rawPromise.then(clearInFlight, clearInFlight);
+    return rawPromise;
 }
 
 /**

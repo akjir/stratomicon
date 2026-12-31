@@ -18,6 +18,7 @@ import os
 import pathlib
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -29,13 +30,20 @@ DEFAULT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 JS_COMMENT_OR_STRING_RE = re.compile(
     r"""//[^\n]*|/\*[\s\S]*?\*/|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"|`[^`\\]*(?:\\[\s\S][^`\\]*)*`"""
 )
-JS_IMPORT_RE = re.compile(
-    r"""(?:import|export(?!\s+(?:const|let|var|function|async|class|default)\b))\s+(?:[^'";=]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
+JS_STATIC_IMPORT_RE = re.compile(
+    r"""import\s+(?:[^'";=]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
+)
+JS_STATIC_EXPORT_RE = re.compile(
+    r"""export(?!\s+(?:const|let|var|function|async|class|default)\b)\s+(?:[^'";=]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
 )
 JS_DYNAMIC_IMPORT_RE = re.compile(
-    r"""\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
+    r"""import\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
 )
 JS_GRAPH_SKIP_DIRS = frozenset({"vendor", "node_modules", "wasm", "target", ".git"})
+SVG_MATRIX_HEADING_PREFIX = "### 1.1 "
+SVG_ROW_LINK_RE = re.compile(r"\[\`(docs/assets/[^`]+\.svg)\`\]")
+BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
+GIT_DIFF_BATCH_SIZE = 200
 RUST_MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTILINE)
 PLATFORM_CFG_RE = re.compile(
     r"""(?:\bcfg(?:_attr)?\s*\([^)]*\b(?:target_os|windows|unix|android|linux)\b|\bstd::os::)"""
@@ -289,9 +297,90 @@ def _discover_js_graph_files(
     return candidates, prod_sources, helper_sources, all_frontend_tests
 
 
+def configure_utf8_stdio() -> None:
+    """Configures UTF-8 stdout/stderr encoding with replacement fallback on Windows/POSIX."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def _has_js_keyword_boundary(text: str, start: int) -> bool:
+    """Returns True when `start` is not preceded by an identifier or member-access character."""
+    if start <= 0:
+        return True
+    prev = text[start - 1]
+    return not (prev.isalnum() or prev in "_$.")
+
+
+def extract_js_relative_specifiers(code_text: str) -> list[str]:
+    """Extracts relative ES-module static/export/dynamic import specifiers from comment-free JS."""
+    has_import = "import" in code_text
+    has_export = "export" in code_text
+    if not has_import and not has_export:
+        return []
+    specifiers: list[str] = []
+    if has_import:
+        for pattern in (JS_STATIC_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
+            for match in pattern.finditer(code_text):
+                if _has_js_keyword_boundary(code_text, match.start()):
+                    specifiers.append(match.group(1))
+    if has_export and "from" in code_text:
+        for match in JS_STATIC_EXPORT_RE.finditer(code_text):
+            if _has_js_keyword_boundary(code_text, match.start()):
+                specifiers.append(match.group(1))
+    return specifiers
+
+
+def _extract_js_specifiers_from_raw(raw: str) -> list[str]:
+    """Extracts relative ES-module specifiers from raw JS, stripping only the prefix when comments precede matches."""
+    has_import = "import" in raw
+    has_export = "export" in raw
+    if not has_import and not has_export:
+        return []
+    matches: list[tuple[int, int, str]] = []
+    if has_import:
+        for pattern in (JS_STATIC_IMPORT_RE, JS_DYNAMIC_IMPORT_RE):
+            for match in pattern.finditer(raw):
+                if _has_js_keyword_boundary(raw, match.start()):
+                    matches.append((match.start(), match.end(), match.group(1)))
+    if has_export and "from" in raw:
+        for match in JS_STATIC_EXPORT_RE.finditer(raw):
+            if _has_js_keyword_boundary(raw, match.start()):
+                matches.append((match.start(), match.end(), match.group(1)))
+    if not matches:
+        return []
+
+    first_block = raw.find("/*")
+    needs_strip = False
+    max_end = 0
+    for start, end, _spec in matches:
+        if end > max_end:
+            max_end = end
+        if first_block != -1 and first_block < start:
+            needs_strip = True
+        else:
+            line_start = raw.rfind("\n", 0, start) + 1
+            if "//" in raw[line_start:start]:
+                needs_strip = True
+    if not needs_strip:
+        return [spec for _start, _end, spec in matches]
+
+    cut = raw.find("\n", max_end)
+    if cut == -1:
+        prefix = raw
+    else:
+        if first_block != -1 and first_block < cut and raw.rfind("/*", 0, cut) > raw.rfind("*/", 0, cut):
+            close_block = raw.find("*/", cut)
+            cut = (close_block + 2) if close_block != -1 else len(raw)
+        prefix = raw[:cut]
+    return extract_js_relative_specifiers(strip_js_comments(prefix))
+
+
 def _build_js_import_graph_with_inventory(
     root: pathlib.Path,
     preloaded_js: dict[str, str] | None = None,
+    specifiers_by_rel: dict[str, list[str]] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], set[str], set[str]]:
     """Builds static forward/reverse ES-module import maps and returns file inventory sets."""
     rev_deps: dict[str, set[str]] = defaultdict(set)
@@ -299,26 +388,24 @@ def _build_js_import_graph_with_inventory(
     candidates, prod_sources, helper_sources, all_frontend_tests = _discover_js_graph_files(root)
 
     for rel, file_path in candidates:
-        if preloaded_js is not None and rel in preloaded_js:
-            stripped = preloaded_js[rel]
+        if specifiers_by_rel is not None and rel in specifiers_by_rel:
+            specifiers = [spec for spec in specifiers_by_rel[rel] if spec.startswith(".")]
+        elif preloaded_js is not None and rel in preloaded_js:
+            specifiers = extract_js_relative_specifiers(preloaded_js[rel])
         else:
             raw = file_path.read_text(encoding="utf-8", errors="replace")
-            stripped = strip_js_comments(raw) if ("//" in raw or "/*" in raw) else raw
+            specifiers = _extract_js_specifiers_from_raw(raw)
 
-        has_import = "import" in stripped
-        if not has_import and "export" not in stripped:
+        if not specifiers:
             continue
         rel_dir = posixpath.dirname(rel)
-        patterns = (JS_IMPORT_RE, JS_DYNAMIC_IMPORT_RE) if has_import else (JS_IMPORT_RE,)
-        for pattern in patterns:
-            for match in pattern.finditer(stripped):
-                spec = match.group(1)
-                joined = f"{rel_dir}/{spec}" if rel_dir else spec
-                target_rel = posixpath.normpath(joined)
-                if target_rel == ".." or target_rel.startswith("../"):
-                    continue
-                fwd_deps[rel].add(target_rel)
-                rev_deps[target_rel].add(rel)
+        for spec in specifiers:
+            joined = f"{rel_dir}/{spec}" if rel_dir else spec
+            target_rel = posixpath.normpath(joined)
+            if target_rel == ".." or target_rel.startswith("../"):
+                continue
+            fwd_deps[rel].add(target_rel)
+            rev_deps[target_rel].add(rel)
 
     return rev_deps, fwd_deps, all_frontend_tests, prod_sources, helper_sources
 
@@ -326,10 +413,15 @@ def _build_js_import_graph_with_inventory(
 def build_js_import_graph(
     root: pathlib.Path,
     preloaded_js: dict[str, str] | None = None,
+    specifiers_by_rel: dict[str, list[str]] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
     """Builds static forward/reverse ES-module import maps for frontend, Core plugins, and tests."""
     rev_deps, fwd_deps, all_frontend_tests, _prod_sources, _helper_sources = (
-        _build_js_import_graph_with_inventory(root, preloaded_js=preloaded_js)
+        _build_js_import_graph_with_inventory(
+            root,
+            preloaded_js=preloaded_js,
+            specifiers_by_rel=specifiers_by_rel,
+        )
     )
     return rev_deps, fwd_deps, all_frontend_tests
 
@@ -407,32 +499,71 @@ def collect_git_changed_paths(
     return sorted(paths)
 
 
+def git_diff_text_for_files(
+    root: pathlib.Path,
+    rel_paths: list[str],
+    since_ref: str | None,
+    staged_only: bool,
+    inside_git: bool | None = None,
+) -> str | None:
+    """Returns batched unified diff lines across `rel_paths` inside a Git repository, or None."""
+    if not rel_paths:
+        return None
+    if inside_git is None:
+        inside = run_git(root, "rev-parse", "--is-inside-work-tree")
+        if inside.returncode != 0:
+            return None
+    elif not inside_git:
+        return None
+
+    chunks: list[str] = []
+    for offset in range(0, len(rel_paths), GIT_DIFF_BATCH_SIZE):
+        batch = rel_paths[offset : offset + GIT_DIFF_BATCH_SIZE]
+        if since_ref:
+            res = run_git(
+                root, "diff", "--no-ext-diff", "--no-color", "-U0", f"{since_ref}...HEAD", "--", *batch
+            )
+            if res.returncode == 0 and res.stdout:
+                chunks.append(res.stdout)
+        if staged_only:
+            res = run_git(root, "diff", "--no-ext-diff", "--no-color", "-U0", "--cached", "--", *batch)
+            if res.returncode == 0 and res.stdout:
+                chunks.append(res.stdout)
+        else:
+            res = run_git(root, "diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--", *batch)
+            if res.returncode == 0 and res.stdout:
+                chunks.append(res.stdout)
+    return "\n".join(chunks) if chunks else None
+
+
 def git_diff_text_for_file(
     root: pathlib.Path,
     rel_path: str,
     since_ref: str | None,
     staged_only: bool,
+    inside_git: bool | None = None,
 ) -> str | None:
     """Returns unified diff lines for `rel_path` when inside a Git repository, or None."""
-    inside = run_git(root, "rev-parse", "--is-inside-work-tree")
-    if inside.returncode != 0:
-        return None
-    chunks: list[str] = []
-    if since_ref:
-        res = run_git(
-            root, "diff", "--no-ext-diff", "--no-color", "-U0", f"{since_ref}...HEAD", "--", rel_path
-        )
-        if res.returncode == 0 and res.stdout:
-            chunks.append(res.stdout)
-    if staged_only:
-        res = run_git(root, "diff", "--no-ext-diff", "--no-color", "-U0", "--cached", "--", rel_path)
-        if res.returncode == 0 and res.stdout:
-            chunks.append(res.stdout)
-    else:
-        res = run_git(root, "diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--", rel_path)
-        if res.returncode == 0 and res.stdout:
-            chunks.append(res.stdout)
-    return "\n".join(chunks) if chunks else None
+    return git_diff_text_for_files(root, [rel_path], since_ref, staged_only, inside_git=inside_git)
+
+
+def _split_batched_diff_changed_lines(diff_text: str) -> dict[str, list[str]]:
+    """Parses batched `git diff` text into changed content lines keyed by target relative path."""
+    changed_by_path: dict[str, list[str]] = defaultdict(list)
+    current_path: str | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            current_path = None
+            marker = " b/"
+            idx = line.rfind(marker)
+            if idx != -1:
+                current_path = line[idx + len(marker) :].strip().strip('"').replace("\\", "/")
+            continue
+        if line.startswith(("+++", "---", "@@")) or current_path is None:
+            continue
+        if line.startswith(("+", "-")):
+            changed_by_path[current_path].append(line[1:])
+    return changed_by_path
 
 
 def is_plugin_manifest_version_only_diff(
@@ -441,32 +572,32 @@ def is_plugin_manifest_version_only_diff(
     since_ref: str | None,
     staged_only: bool,
     from_git: bool,
+    inside_git: bool | None = None,
+    precomputed_changed_lines: list[str] | None = None,
 ) -> bool:
     """Returns True when a tracked `plugin.nom` diff only modifies its `version X.Y.Z` line."""
     if not from_git:
         return False
-    diff_text = git_diff_text_for_file(root, rel_path, since_ref, staged_only)
-    if not diff_text:
-        return False
-    changed_content_lines: list[str] = []
-    for line in diff_text.splitlines():
-        if line.startswith(("+++", "---", "@@")):
-            continue
-        if line.startswith(("+", "-")):
-            changed_content_lines.append(line[1:])
+    if precomputed_changed_lines is not None:
+        changed_content_lines = precomputed_changed_lines
+    else:
+        diff_text = git_diff_text_for_file(
+            root, rel_path, since_ref, staged_only, inside_git=inside_git
+        )
+        if not diff_text:
+            return False
+        changed_content_lines = [
+            line[1:]
+            for line in diff_text.splitlines()
+            if line.startswith(("+", "-")) and not line.startswith(("+++", "---", "@@"))
+        ]
     if not changed_content_lines:
         return False
     return all(PLUGIN_VERSION_LINE_RE.match(content) is not None for content in changed_content_lines)
 
 
-def is_platform_sensitive_rust_change(
-    root: pathlib.Path,
-    rel_path: str,
-    since_ref: str | None,
-    staged_only: bool,
-    from_git: bool,
-) -> bool:
-    """Returns True when a changed Rust/platform path touches OS-conditional code."""
+def _is_platform_sensitive_path_or_disk(root: pathlib.Path, rel_path: str) -> bool:
+    """Checks path patterns and on-disk `.rs` content for OS-conditional code without invoking git."""
     normalized = f"/{rel_path.lstrip('/')}"
     for pattern in PLATFORM_SENSITIVE_PATH_PATTERNS:
         if pattern.startswith("/"):
@@ -477,14 +608,32 @@ def is_platform_sensitive_rust_change(
 
     if not rel_path.endswith(".rs"):
         return False
-    if from_git:
-        diff_text = git_diff_text_for_file(root, rel_path, since_ref, staged_only)
-        if diff_text and PLATFORM_CFG_RE.search(diff_text):
-            return True
     file_path = root / rel_path
     if file_path.is_file():
         content = file_path.read_text(encoding="utf-8", errors="replace")
         if PLATFORM_CFG_RE.search(content):
+            return True
+    return False
+
+
+def is_platform_sensitive_rust_change(
+    root: pathlib.Path,
+    rel_path: str,
+    since_ref: str | None,
+    staged_only: bool,
+    from_git: bool,
+    inside_git: bool | None = None,
+) -> bool:
+    """Returns True when a changed Rust/platform path touches OS-conditional code."""
+    if _is_platform_sensitive_path_or_disk(root, rel_path):
+        return True
+    if not rel_path.endswith(".rs"):
+        return False
+    if from_git:
+        diff_text = git_diff_text_for_file(
+            root, rel_path, since_ref, staged_only, inside_git=inside_git
+        )
+        if diff_text and PLATFORM_CFG_RE.search(diff_text):
             return True
     return False
 
@@ -539,13 +688,79 @@ def frontend_layer_seeds(
     return seeds, extra_tests
 
 
-def resolve_script_tests_for_path(root: pathlib.Path, rel_path: str) -> tuple[set[str], set[str]]:
-    """Maps a changed script or script test file to matching Python unittests and bash -n targets."""
-    all_script_tests = sorted(
+def discover_all_script_tests(root: pathlib.Path) -> list[str]:
+    """Lists all `tests/scripts/test_*.py` relative paths once per resolution run."""
+    scripts_test_dir = root / "tests" / "scripts"
+    if not scripts_test_dir.is_dir():
+        return []
+    return sorted(
         path.relative_to(root).as_posix()
-        for path in (root / "tests" / "scripts").glob("test_*.py")
+        for path in scripts_test_dir.glob("test_*.py")
         if path.is_file()
     )
+
+
+def parse_svg_trigger_matrix(root: pathlib.Path) -> list[tuple[str, list[str]]]:
+    """Parses `docs/codebase-map.md` Section 1.1 into `(svg_rel, trigger_prefixes)` entries."""
+    map_path = root / "docs" / "codebase-map.md"
+    if not map_path.is_file():
+        return []
+    text = map_path.read_text(encoding="utf-8", errors="replace")
+    entries: list[tuple[str, list[str]]] = []
+    in_section = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith(SVG_MATRIX_HEADING_PREFIX):
+            in_section = True
+            continue
+        if in_section and stripped.startswith(("## ", "### ")):
+            break
+        if not in_section or not stripped.startswith("|"):
+            continue
+        svg_match = SVG_ROW_LINK_RE.search(stripped)
+        if svg_match is None:
+            continue
+        svg_rel = svg_match.group(1)
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        triggers = [token.strip() for token in BACKTICK_TOKEN_RE.findall(cells[-1]) if token.strip()]
+        if triggers:
+            entries.append((svg_rel, triggers))
+    return entries
+
+
+def match_triggered_svgs(root: pathlib.Path, changed_paths: list[str]) -> list[str]:
+    """Returns sorted `docs/assets/*.svg` paths whose Section 1.1 triggers match `changed_paths`."""
+    if not changed_paths:
+        return []
+    matched: set[str] = set()
+    for svg_rel, triggers in parse_svg_trigger_matrix(root):
+        for trigger in triggers:
+            is_dir_trigger = trigger.endswith("/")
+            dir_prefix = trigger if is_dir_trigger else f"{trigger}/"
+            stripped_trigger = trigger.rstrip("/")
+            for rel_path in changed_paths:
+                if is_dir_trigger:
+                    if rel_path.startswith(trigger) or rel_path == stripped_trigger:
+                        matched.add(svg_rel)
+                        break
+                elif rel_path == trigger or rel_path.startswith(dir_prefix):
+                    matched.add(svg_rel)
+                    break
+            if svg_rel in matched:
+                break
+    return sorted(matched)
+
+
+def resolve_script_tests_for_path(
+    root: pathlib.Path,
+    rel_path: str,
+    all_script_tests: list[str] | set[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Maps a changed script or script test file to matching Python unittests and bash -n targets."""
+    if all_script_tests is None:
+        all_script_tests = discover_all_script_tests(root)
     script_tests: set[str] = set()
     shell_checks: set[str] = set()
 
@@ -556,7 +771,12 @@ def resolve_script_tests_for_path(root: pathlib.Path, rel_path: str) -> tuple[se
         script_tests.add("tests/scripts/test_wt.py")
     elif rel_path == "scripts/cargo-gc.py":
         script_tests.update({"tests/scripts/test_cargo_gc.py", "tests/scripts/test_wt.py"})
-    elif rel_path in {"scripts/verify.sh", "scripts/impact-scope.py", "scripts/node-test-reporter.mjs"}:
+    elif rel_path in {
+        "scripts/verify.sh",
+        "scripts/_verify_helpers.py",
+        "scripts/impact-scope.py",
+        "scripts/node-test-reporter.mjs",
+    }:
         script_tests.update(
             {
                 "tests/scripts/test_verify.py",
@@ -564,12 +784,32 @@ def resolve_script_tests_for_path(root: pathlib.Path, rel_path: str) -> tuple[se
                 "tests/scripts/test_check_rules.py",
             }
         )
+    elif rel_path == "scripts/_lib.py":
+        script_tests.update(all_script_tests)
+    elif rel_path == "scripts/_shell_common.sh":
+        script_tests.update(
+            {
+                "tests/scripts/test_verify.py",
+                "tests/scripts/test_wt.py",
+                "tests/scripts/test_plugin_sdk.py",
+            }
+        )
     elif rel_path == "scripts/bump-versions.py":
         script_tests.add("tests/scripts/test_bump_versions.py")
-    elif rel_path == "scripts/check-rules.py":
+    elif rel_path == "scripts/check-rules.py" or (
+        rel_path.startswith("scripts/rules/") and rel_path.endswith(".py")
+    ):
+        script_tests.add("tests/scripts/test_check_rules.py")
+    elif rel_path == "scripts/sync-api-overview.py":
         script_tests.add("tests/scripts/test_check_rules.py")
     elif rel_path in {"scripts/sync-plugin-api.py", "scripts/build-plugin-sdk.sh"}:
         script_tests.add("tests/scripts/test_plugin_sdk.py")
+    elif rel_path == "scripts/agent-orient.py":
+        script_tests.add("tests/scripts/test_agent_orient.py")
+    elif rel_path == "scripts/pack-plugin.sh":
+        script_tests.update({"tests/scripts/test_check_rules.py", "tests/scripts/test_plugin_sdk.py"})
+    elif rel_path == "scripts/build-plugin-wasm.sh":
+        script_tests.update({"tests/scripts/test_check_rules.py", "tests/scripts/test_verify.py"})
     elif rel_path == "tests/scripts/shell_helpers.py":
         script_tests.update(all_script_tests)
     elif rel_path.startswith("tests/scripts/test_") and rel_path.endswith(".py"):
@@ -581,12 +821,17 @@ def resolve_script_tests_for_path(root: pathlib.Path, rel_path: str) -> tuple[se
 
 
 def verify_frontend_test_coverage(
-    root: pathlib.Path,
+    repo_root: pathlib.Path,
     preloaded_js: dict[str, str] | None = None,
+    specifiers_by_rel: dict[str, list[str]] | None = None,
 ) -> list[str]:
     """Verifies every `tests/frontend/*.test.mjs` is reachable via graph or explicit bindings."""
     rev_deps, fwd_deps, all_frontend_tests, prod_sources, helper_sources = (
-        _build_js_import_graph_with_inventory(root, preloaded_js=preloaded_js)
+        _build_js_import_graph_with_inventory(
+            repo_root,
+            preloaded_js=preloaded_js,
+            specifiers_by_rel=specifiers_by_rel,
+        )
     )
     errors: list[str] = []
 
@@ -628,6 +873,8 @@ def resolve_impact_plan(
     """Resolves the complete automated verification plan for the given inputs."""
     workspace_crates, dir_to_crate, reverse_deps, integration_mods = parse_cargo_workspace_dag(root)
     workspace_crate_set = set(workspace_crates)
+    all_script_tests = discover_all_script_tests(root)
+    inside_git: bool | None = True if from_git else None
     rev_js_deps: dict[str, set[str]] | None = None
     all_frontend_tests: set[str] | None = None
 
@@ -642,6 +889,8 @@ def resolve_impact_plan(
     full_test_crates: set[str] = set()
     crate_test_filters: dict[str, set[str]] = defaultdict(set)
     platform_triggered = False
+    pending_platform_rs_paths: list[str] = []
+    pending_plugin_manifests: list[tuple[str, str]] = []
     rust_wasm = False
 
     js_source_seeds: set[str] = set()
@@ -773,10 +1022,11 @@ def resolve_impact_plan(
                     else:
                         prod_changed_crates.add(crate_name)
                         full_test_crates.add(crate_name)
-                    if is_platform_sensitive_rust_change(
-                        root, rel_path, since_ref, staged_only, from_git
-                    ):
-                        platform_triggered = True
+                    if not platform_triggered:
+                        if _is_platform_sensitive_path_or_disk(root, rel_path):
+                            platform_triggered = True
+                        elif from_git and rel_path.endswith(".rs"):
+                            pending_platform_rs_paths.append(rel_path)
             continue
 
         if rel_path.startswith("plugins/core/app-pdf/wasm/"):
@@ -799,18 +1049,7 @@ def resolve_impact_plan(
                 if sub_path == "plugin.nom":
                     js_source_seeds.update(plugin_js_seeds(root, plugin_id))
                     run_tsc = True
-                    if is_plugin_manifest_version_only_diff(
-                        root, rel_path, since_ref, staged_only, from_git
-                    ):
-                        add_existing_crates(("stratomicon-plugin",), full_tests=(mode != "task"))
-                        if mode == "task":
-                            crate_test_filters["stratomicon-plugin"].update(
-                                {"plugin_system::", "plugin_packaging::"}
-                            )
-                        reasons.append(f"{rel_path} (version-only bump) -> stratomicon-plugin + {plugin_id} JS")
-                    else:
-                        add_existing_crates(CORE_PLUGIN_MANIFEST_RUST_CRATES, full_tests=True)
-                        reasons.append(f"{rel_path} -> plugin/core/server/app + {plugin_id} JS")
+                    pending_plugin_manifests.append((rel_path, plugin_id))
                 elif sub_path.startswith(("rulesets/", "assets/starter/", "views/")):
                     js_source_seeds.update(plugin_js_seeds(root, plugin_id))
                     add_existing_crates(CORE_PLUGIN_MANIFEST_RUST_CRATES, full_tests=True)
@@ -850,6 +1089,12 @@ def resolve_impact_plan(
         if rel_path.startswith("types/frontend/"):
             run_tsc = True
             rule_paths.add(rel_path)
+            if rel_path.endswith(".d.ts"):
+                add_existing_js_tests(PLUGIN_API_CONTRACT_JS_TESTS)
+                if (root / "tests/scripts/test_plugin_sdk.py").is_file():
+                    script_tests.add("tests/scripts/test_plugin_sdk.py")
+                if mode == "merge":
+                    check_full_rules = True
             if rel_path == "types/frontend/runtime_transport.d.ts":
                 add_existing_js_tests(API_CONTRACT_JS_TESTS)
             continue
@@ -881,11 +1126,22 @@ def resolve_impact_plan(
             continue
 
         if rel_path.startswith(("scripts/", "tests/scripts/")):
-            matched_tests, matched_shells = resolve_script_tests_for_path(root, rel_path)
+            matched_tests, matched_shells = resolve_script_tests_for_path(
+                root, rel_path, all_script_tests=all_script_tests
+            )
             script_tests.update(matched_tests)
             shell_check_files.update(matched_shells)
             rule_paths.add(rel_path)
-            if rel_path == "scripts/check-rules.py":
+            if rel_path in {
+                "scripts/check-rules.py",
+                "scripts/_lib.py",
+                "scripts/_verify_helpers.py",
+                "scripts/_shell_common.sh",
+                "scripts/sync-api-overview.py",
+                "scripts/sync-plugin-api.py",
+                "scripts/pack-plugin.sh",
+                "scripts/build-plugin-wasm.sh",
+            } or (rel_path.startswith("scripts/rules/") and rel_path.endswith(".py")):
                 check_full_rules = True
             continue
 
@@ -910,6 +1166,50 @@ def resolve_impact_plan(
             continue
 
         rule_paths.add(rel_path)
+
+    # 2b. Batch git-diff checks for changed Core plugin manifests and remaining `.rs` files.
+    if pending_plugin_manifests:
+        manifest_diff_map: dict[str, list[str]] = {}
+        if from_git:
+            manifest_diff_text = git_diff_text_for_files(
+                root,
+                [item[0] for item in pending_plugin_manifests],
+                since_ref,
+                staged_only,
+                inside_git=inside_git,
+            )
+            if manifest_diff_text:
+                manifest_diff_map = _split_batched_diff_changed_lines(manifest_diff_text)
+        for rel_path, plugin_id in pending_plugin_manifests:
+            if is_plugin_manifest_version_only_diff(
+                root,
+                rel_path,
+                since_ref,
+                staged_only,
+                from_git,
+                inside_git=inside_git,
+                precomputed_changed_lines=manifest_diff_map.get(rel_path, []),
+            ):
+                add_existing_crates(("stratomicon-plugin",), full_tests=(mode != "task"))
+                if mode == "task":
+                    crate_test_filters["stratomicon-plugin"].update(
+                        {"plugin_system::", "plugin_packaging::"}
+                    )
+                reasons.append(f"{rel_path} (version-only bump) -> stratomicon-plugin + {plugin_id} JS")
+            else:
+                add_existing_crates(CORE_PLUGIN_MANIFEST_RUST_CRATES, full_tests=True)
+                reasons.append(f"{rel_path} -> plugin/core/server/app + {plugin_id} JS")
+
+    if not platform_triggered and from_git and pending_platform_rs_paths:
+        diff_text = git_diff_text_for_files(
+            root,
+            pending_platform_rs_paths,
+            since_ref,
+            staged_only,
+            inside_git=inside_git,
+        )
+        if diff_text and PLATFORM_CFG_RE.search(diff_text):
+            platform_triggered = True
 
     # 3. Expand Rust reverse-DAG for crates with production changes.
     transitive_crates = compute_reverse_closure(prod_changed_crates, reverse_deps)
@@ -943,6 +1243,7 @@ def resolve_impact_plan(
     existing_rule_paths = sorted(
         path for path in rule_paths if (root / path).exists()
     )
+    triggered_svgs = match_triggered_svgs(root, changed_paths)
 
     return {
         "changed_paths": changed_paths,
@@ -962,6 +1263,7 @@ def resolve_impact_plan(
         "script_tests": sorted(script_tests),
         "shell_check_files": sorted(shell_check_files),
         "transitive_crates": sorted(transitive_crates - direct_crates),
+        "triggered_svgs": triggered_svgs,
     }
 
 
@@ -983,6 +1285,7 @@ def emit_shell_records(plan: dict[str, object]) -> None:
         ("SCRIPT_TEST", "script_tests"),
         ("SHELL_CHECK", "shell_check_files"),
         ("RULE_PATH", "rule_paths"),
+        ("TRIGGERED_SVG", "triggered_svgs"),
         ("REASON", "reasons"),
     )
     for tag, key in list_fields:
@@ -993,6 +1296,79 @@ def emit_shell_records(plan: dict[str, object]) -> None:
         for crate_name, mod_filters in sorted(filters.items()):
             for mod_filter in mod_filters:
                 print(f"RUST_TEST_FILTER\t{crate_name}\t{mod_filter}")
+
+
+def format_inner_loop_commands(plan: dict[str, object]) -> list[str]:
+    """Builds exact copy-pasteable minimal inner-loop verification commands for `plan`."""
+    commands: list[str] = []
+    if plan["check_full_rules"]:
+        commands.append("python3 -B scripts/check-rules.py")
+    elif plan["rule_paths"]:
+        rule_paths = list(plan["rule_paths"])  # type: ignore[arg-type]
+        if len(rule_paths) <= 25:
+            quoted_paths = " ".join(shlex.quote(path) for path in rule_paths)
+            commands.append(f"python3 -B scripts/check-rules.py --paths {quoted_paths}")
+        else:
+            commands.append("python3 -B scripts/check-rules.py")
+
+    if plan["run_tsc"]:
+        commands.append("tsc --noEmit -p jsconfig.json && tsc --noEmit -p jsconfig.strict.json")
+
+    js_tests = list(plan["js_tests"])  # type: ignore[arg-type]
+    if js_tests:
+        quoted_tests = " ".join(shlex.quote(item) for item in js_tests)
+        commands.append(
+            f"timeout 60 node --test --test-force-exit --test-timeout=30000 {quoted_tests}"
+        )
+
+    script_tests = list(plan["script_tests"])  # type: ignore[arg-type]
+    if script_tests:
+        quoted_script_tests = " ".join(shlex.quote(item) for item in script_tests)
+        commands.append(f"python3 -B -m unittest {quoted_script_tests}")
+
+    shell_files = list(plan["shell_check_files"])  # type: ignore[arg-type]
+    if shell_files:
+        quoted_shells = " ".join(shlex.quote(item) for item in shell_files)
+        commands.append(f"bash -n {quoted_shells}")
+
+    rust_crates = list(plan["rust_crates"])  # type: ignore[arg-type]
+    rust_filters = plan["rust_test_filters"]
+    filtered_crates = set(rust_filters.keys()) if isinstance(rust_filters, dict) else set()
+    if isinstance(rust_filters, dict):
+        for crate_name, mod_filters in sorted(rust_filters.items()):
+            for mod_filter in mod_filters:
+                commands.append(
+                    f"cargo test -q -p {shlex.quote(crate_name)} --test integration {shlex.quote(mod_filter)}"
+                )
+    unfiltered_crates = [crate for crate in rust_crates if crate not in filtered_crates]
+    if unfiltered_crates:
+        pkg_flags = " ".join(f"-p {shlex.quote(crate)}" for crate in unfiltered_crates)
+        commands.append(f"cargo test -q {pkg_flags}")
+
+    if plan["rust_wasm"]:
+        commands.append("cargo test -q --manifest-path plugins/core/app-pdf/wasm/Cargo.toml")
+
+    no_default_crates = list(plan["no_default_features_crates"])  # type: ignore[arg-type]
+    if no_default_crates:
+        pkg_flags = " ".join(f"-p {shlex.quote(crate)}" for crate in no_default_crates)
+        commands.append(f"cargo check --no-default-features {pkg_flags}")
+
+    cross_crates = list(plan["cross_clippy_crates"])  # type: ignore[arg-type]
+    if cross_crates:
+        pkg_flags = " ".join(f"-p {shlex.quote(crate)}" for crate in cross_crates)
+        commands.append(f"cargo clippy {pkg_flags} --all-targets -- -D warnings")
+
+    return commands
+
+
+def emit_commands(plan: dict[str, object]) -> None:
+    """Prints minimal inner-loop commands one per line."""
+    commands = format_inner_loop_commands(plan)
+    if not commands:
+        print("# No verification commands required for this scope.")
+        return
+    for command in commands:
+        print(command)
 
 
 def emit_human_summary(plan: dict[str, object]) -> None:
@@ -1018,11 +1394,16 @@ def emit_human_summary(plan: dict[str, object]) -> None:
     if plan["run_tsc"]:
         print("  tsc:          enabled (standard + strict)")
     if plan["js_tests"]:
-        print(f"  js-tests:     {len(plan['js_tests'])} file(s)")  # type: ignore[arg-type]
+        js_tests = list(plan["js_tests"])  # type: ignore[arg-type]
+        shown = [posixpath.basename(item) for item in js_tests[:12]]
+        overflow = f", ... (+{len(js_tests) - 12} more)" if len(js_tests) > 12 else ""
+        print(f"  js-tests:     {len(js_tests)} file(s) ({', '.join(shown)}{overflow})")
     if plan["script_tests"]:
         print(f"  script-tests: {' '.join(plan['script_tests'])}")  # type: ignore[arg-type]
     if plan["shell_check_files"]:
         print(f"  shell-syntax: {' '.join(plan['shell_check_files'])}")  # type: ignore[arg-type]
+    if plan.get("triggered_svgs"):
+        print(f"  svgs:         {', '.join(plan['triggered_svgs'])}")  # type: ignore[arg-type]
     if plan["check_full_rules"]:
         print("  rules:        full")
     elif plan["rule_paths"]:
@@ -1089,7 +1470,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--format",
-        choices=("summary", "json", "shell"),
+        choices=("summary", "json", "shell", "commands"),
         default="summary",
         help="Output format.",
     )
@@ -1103,10 +1484,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for scripts/impact-scope.py."""
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if callable(reconfigure):
-            reconfigure(encoding="utf-8", errors="replace")
+    configure_utf8_stdio()
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -1171,6 +1549,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2, sort_keys=True))
     elif args.format == "shell":
         emit_shell_records(plan)
+    elif args.format == "commands":
+        emit_commands(plan)
     else:
         emit_human_summary(plan)
     return 0

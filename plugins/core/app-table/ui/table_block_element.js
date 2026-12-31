@@ -151,7 +151,7 @@ class TableBlockController {
                 if (block !== this.#mountedEditBlock) {
                     this.#mountedEditBlock = block;
                     this.#latestBlock = block;
-                    this.#editorHandle.syncExternalModel(parseTableBlock(block));
+                    this.#editorHandle.syncExternalModel(parseTableBlock(block), nom);
                 }
                 return;
             }
@@ -168,6 +168,7 @@ class TableBlockController {
                 this.#expandedFreshBlock = true;
                 const seededBlock = serializeTableBlock(block, initialModel);
                 this.#latestBlock = seededBlock;
+                this.#mountedEditBlock = seededBlock;
                 nom.onInputBlock?.(seededBlock);
             }
 
@@ -181,7 +182,8 @@ class TableBlockController {
                     const baseBlock = this.#latestBlock ?? block;
                     const serialized = serializeTableBlock(baseBlock, nextModel);
                     this.#latestBlock = serialized;
-                    nom.onInputBlock?.(serialized);
+                    this.#mountedEditBlock = serialized;
+                    (this.#context?.nom ?? nom).onInputBlock?.(serialized);
                 },
             });
             return;

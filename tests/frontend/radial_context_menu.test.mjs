@@ -778,12 +778,16 @@ test("regression: radial_layout reserves pinned/back angles without collisions a
         { altKey: false, buttons: 2, ctrlKey: false, metaKey: false, shiftKey: false, source: "pointer" }
     );
     assert.equal(menu.isOpen(), true);
-    assert.equal(activeIntervals, 1, "marking mode opens dwell poll interval");
+    assert.equal(
+        activeIntervals,
+        0,
+        "marking mode must not run a continuous background poll interval when idle"
+    );
 
-    // pointercancel dismisses menu, clears dwell interval, and restores focus to triggerBtn.
+    // pointercancel dismisses menu, leaves zero active intervals, and restores focus to triggerBtn.
     documentObject.dispatchEvent({ type: "pointercancel" });
     assert.equal(menu.isOpen(), false, "pointercancel must dismiss radial menu");
-    assert.equal(activeIntervals, 0, "pointercancel must clear 60ms dwellIntervalId");
+    assert.equal(activeIntervals, 0, "pointercancel must keep active intervals at 0");
     assert.equal(documentObject.activeElement === triggerBtn, true, "close must restore prior focus");
 
     // Reopen, highlight slice 0, verify Ctrl+Space / Alt+Space do NOT execute slice, Tab is trapped, Escape restores focus.

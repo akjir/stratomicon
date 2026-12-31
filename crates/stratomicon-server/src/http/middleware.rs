@@ -144,13 +144,14 @@ pub(super) async fn security_middleware(
     let route_group = classify_http_route_group(request.uri().path());
 
     if let Err(error) = validate_request_host(request.uri(), request.headers()) {
-        let _ = state.core().log_event_lazy(
+        let log_method = method.clone();
+        state.log_event_lazy_async(
             LogLevel::Warn,
             LogSubsystem::Transport,
             "server.http.host_denied",
             None,
-            |fields| {
-                fields.insert("method".to_owned(), method.as_str().to_owned());
+            move |fields| {
+                fields.insert("method".to_owned(), log_method.as_str().to_owned());
                 fields.insert("route".to_owned(), route_group.to_owned());
                 fields.insert("status".to_owned(), "421".to_owned());
             },
@@ -160,13 +161,14 @@ pub(super) async fn security_middleware(
     let validated_origin = match validate_request_origin(request.headers()) {
         Ok(origin) => origin,
         Err(error) => {
-            let _ = state.core().log_event_lazy(
+            let log_method = method.clone();
+            state.log_event_lazy_async(
                 LogLevel::Warn,
                 LogSubsystem::Transport,
                 "server.http.origin_denied",
                 None,
-                |fields| {
-                    fields.insert("method".to_owned(), method.as_str().to_owned());
+                move |fields| {
+                    fields.insert("method".to_owned(), log_method.as_str().to_owned());
                     fields.insert("route".to_owned(), route_group.to_owned());
                     fields.insert("status".to_owned(), "403".to_owned());
                 },
@@ -215,12 +217,12 @@ pub(super) async fn security_middleware(
     let mut response = next.run(request).await;
     if response.status().is_server_error() {
         let status_code = response.status().as_u16();
-        let _ = state.core().log_event_lazy(
+        state.log_event_lazy_async(
             LogLevel::Error,
             LogSubsystem::Transport,
             "server.http.server_error",
             None,
-            |fields| {
+            move |fields| {
                 fields.insert("method".to_owned(), method.as_str().to_owned());
                 fields.insert("route".to_owned(), route_group.to_owned());
                 fields.insert("status".to_owned(), status_code.to_string());
@@ -340,13 +342,14 @@ fn log_auth_denied(
     route_group: &'static str,
     reason: &'static str,
 ) {
-    let _ = state.core().log_event_lazy(
+    let log_method = method.clone();
+    state.log_event_lazy_async(
         LogLevel::Warn,
         LogSubsystem::Transport,
         "server.http.auth_denied",
         None,
-        |fields| {
-            fields.insert("method".to_owned(), method.as_str().to_owned());
+        move |fields| {
+            fields.insert("method".to_owned(), log_method.as_str().to_owned());
             fields.insert("reason".to_owned(), reason.to_owned());
             fields.insert("route".to_owned(), route_group.to_owned());
             fields.insert("status".to_owned(), "401".to_owned());

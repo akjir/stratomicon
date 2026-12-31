@@ -10,14 +10,15 @@
 //! TLS enforcement, disabled redirects, bounded transient backoff retries (`423`, `429`, `502`,
 //! `503`, `504`, socket resets/timeouts), and full credential redaction.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use stratomicon_library::{
-    is_forbidden_control_or_bidi, sanitize_single_line_label, trim_http_ows,
+    is_forbidden_control_or_bidi, sanitize_single_line_label, trim_http_ows, NomUtcTimestamp,
 };
 use ureq::config::Config as UreqConfig;
 use ureq::http::{Method, Request as HttpRequest, Response as UreqResponse};
@@ -36,11 +37,15 @@ use crate::sync::webdav_config::{
     MIN_WEBDAV_REQUEST_TIMEOUT_MS,
 };
 use crate::sync::webdav_xml::{
-    parse_http_or_iso_timestamp, parse_propfind_multistatus, MAX_PROPFIND_XML_BYTES,
+    parse_http_or_iso_timestamp, parse_propfind_multistatus, DavPropfindEntry,
+    MAX_PROPFIND_XML_BYTES,
 };
 
 /// Maximum collection nesting depth traversed during `PROPFIND` `Depth: 1` BFS discovery.
 const MAX_COLLECTION_DEPTH: usize = 64;
+
+/// Maximum concurrent `PROPFIND` collection requests issued per BFS level to avoid `423 Locked` storms.
+const MAX_CONCURRENT_LIST_REQUESTS: usize = 4;
 
 /// Maximum full-BFS restarts when a child collection disappears mid-listing (`HTTP 404`).
 const MAX_LIST_DRIFT_RETRIES: usize = 1;
@@ -96,6 +101,13 @@ pub struct WebDavRemote {
     retry_events: Mutex<Vec<WebDavRetryDiagnostic>>,
     #[cfg(test)]
     sleep_recorder: Option<Mutex<Vec<u64>>>,
+}
+
+/// Outcome of one collection-level `PROPFIND` (`Depth: 1`) request inside [`WebDavRemote::list_objects`].
+enum CollectionPropfindOutcome {
+    Drift404,
+    Entries(Vec<DavPropfindEntry>),
+    Error(RemoteError),
 }
 
 impl WebDavRemote {
@@ -649,6 +661,147 @@ impl WebDavRemote {
         })
     }
 
+    /// Executes `PROPFIND` (`Depth: 1`) across all collections in one BFS level using a bounded
+    /// worker pool (`<= MAX_CONCURRENT_LIST_REQUESTS`) sharing `self.agent`, cancelling remaining
+    /// queued collections atomically on tree-drift `404` or fatal transport/protocol errors.
+    fn propfind_collection_level(
+        &self,
+        collections: &[String],
+    ) -> Vec<Option<CollectionPropfindOutcome>> {
+        if collections.len() <= 1 {
+            return collections
+                .iter()
+                .map(|collection| Some(self.propfind_collection_once(collection)))
+                .collect();
+        }
+        let next_index = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let worker_count = collections.len().min(MAX_CONCURRENT_LIST_REQUESTS);
+        let mut ordered_outcomes: Vec<Option<CollectionPropfindOutcome>> =
+            (0..collections.len()).map(|_| None).collect();
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut local_results = Vec::new();
+                    loop {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let index = next_index.fetch_add(1, Ordering::Relaxed);
+                        if index >= collections.len() {
+                            break;
+                        }
+                        let outcome = self.propfind_collection_once(&collections[index]);
+                        if !matches!(outcome, CollectionPropfindOutcome::Entries(_)) {
+                            cancel.store(true, Ordering::Release);
+                        }
+                        local_results.push((index, outcome));
+                    }
+                    local_results
+                }));
+            }
+            for handle in handles {
+                if let Ok(worker_results) = handle.join() {
+                    for (index, outcome) in worker_results {
+                        ordered_outcomes[index] = Some(outcome);
+                    }
+                }
+            }
+        });
+        ordered_outcomes
+    }
+
+    /// Executes one `PROPFIND` (`Depth: 1`) request for `current_collection` and parses its XML.
+    fn propfind_collection_once(&self, current_collection: &str) -> CollectionPropfindOutcome {
+        let url = match self.endpoint.collection_url(current_collection) {
+            Ok(resolved) => resolved,
+            Err(error) => return CollectionPropfindOutcome::Error(error),
+        };
+        let response = match self.send_with_retry(
+            "PROPFIND",
+            &url,
+            &[
+                ("Content-Type", "application/xml; charset=utf-8"),
+                ("Depth", "1"),
+            ],
+            PROPFIND_REQUEST_BODY,
+            true,
+        ) {
+            Ok(resp) => resp,
+            Err(error) => return CollectionPropfindOutcome::Error(error),
+        };
+        let status = response.status().as_u16();
+        if status == 404 {
+            if current_collection.is_empty() {
+                let missing_path = if self.endpoint.base_path().is_empty() {
+                    "/".to_owned()
+                } else {
+                    self.endpoint.base_path().to_owned()
+                };
+                return CollectionPropfindOutcome::Error(RemoteError::NotFound {
+                    path: missing_path,
+                });
+            }
+            return CollectionPropfindOutcome::Drift404;
+        }
+        if status != 207 && status != 200 {
+            let path_label = if current_collection.is_empty() {
+                "/"
+            } else {
+                current_collection
+            };
+            return CollectionPropfindOutcome::Error(
+                self.map_http_error_status(status, path_label),
+            );
+        }
+        match read_and_validate_propfind_xml(response) {
+            Ok(entries) => CollectionPropfindOutcome::Entries(entries),
+            Err(error) => CollectionPropfindOutcome::Error(error),
+        }
+    }
+
+    /// Validates `Content-Length`, extracts `Last-Modified`, and reads a bounded `GET` response body.
+    fn read_bounded_get_body(
+        &self,
+        response: UreqResponse<Body>,
+        normalized: &str,
+    ) -> Result<(Vec<u8>, Option<NomUtcTimestamp>), RemoteError> {
+        let max_read = u64::try_from(MAX_REMOTE_OBJECT_BYTES).unwrap_or(u64::MAX);
+        if let Some(content_length) = response
+            .headers()
+            .get("content-length")
+            .and_then(|val| val.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+        {
+            if content_length > max_read {
+                return Err(RemoteError::LimitExceeded {
+                    limit: MAX_REMOTE_OBJECT_BYTES,
+                    path: normalized.to_owned(),
+                });
+            }
+        }
+        let modified_utc = response
+            .headers()
+            .get("last-modified")
+            .and_then(|val| val.to_str().ok())
+            .and_then(parse_http_or_iso_timestamp);
+        let bytes = response
+            .into_body()
+            .into_with_config()
+            .limit(max_read)
+            .read_to_vec()
+            .map_err(|error| self.map_ureq_error(&error, normalized))?;
+        if bytes.len() > MAX_REMOTE_OBJECT_BYTES {
+            return Err(RemoteError::LimitExceeded {
+                limit: MAX_REMOTE_OBJECT_BYTES,
+                path: normalized.to_owned(),
+            });
+        }
+        Ok((bytes, modified_utc))
+    }
+
     /// Executes a single `PUT` request with CAS headers (`If-None-Match` or `If-Match`).
     fn execute_put_once(
         &self,
@@ -695,127 +848,122 @@ impl Debug for WebDavRemote {
 impl SyncRemote for WebDavRemote {
     fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
         'drift_retry: for drift_attempt in 0..=MAX_LIST_DRIFT_RETRIES {
-            let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+            let mut current_level: Vec<String> = vec![String::new()];
+            let mut depth: usize = 0;
             let mut visited: BTreeSet<String> = BTreeSet::new();
             let mut objects: BTreeMap<String, RemoteObjectMeta> = BTreeMap::new();
-            queue.push_back((String::new(), 0));
             visited.insert(String::new());
 
-            while let Some((current_collection, depth)) = queue.pop_front() {
-                let url = self.endpoint.collection_url(&current_collection)?;
-                let response = self.send_with_retry(
-                    "PROPFIND",
-                    &url,
-                    &[
-                        ("Content-Type", "application/xml; charset=utf-8"),
-                        ("Depth", "1"),
-                    ],
-                    PROPFIND_REQUEST_BODY,
-                    true,
-                )?;
-                let status = response.status().as_u16();
-                if status == 404 {
-                    if current_collection.is_empty() {
-                        let missing_path = if self.endpoint.base_path().is_empty() {
-                            "/".to_owned()
-                        } else {
-                            self.endpoint.base_path().to_owned()
-                        };
-                        return Err(RemoteError::NotFound { path: missing_path });
-                    }
-                    if drift_attempt < MAX_LIST_DRIFT_RETRIES {
-                        self.record_retry_diagnostic(
-                            "PROPFIND",
-                            drift_attempt + 1,
-                            0,
-                            Some(404),
-                            "tree_drift_404",
-                        );
-                        continue 'drift_retry;
-                    }
-                    return Err(RemoteError::Unavailable {
-                        message: "WebDAV directory tree changed concurrently during listing (HTTP 404 on child collection)."
-                            .to_owned(),
-                    });
-                }
-                if status != 207 && status != 200 {
-                    let path_label = if current_collection.is_empty() {
-                        "/"
-                    } else {
-                        current_collection.as_str()
-                    };
-                    return Err(self.map_http_error_status(status, path_label));
-                }
-
-                let entries = read_and_validate_propfind_xml(response)?;
-                for entry in entries {
-                    let Some(relative_path) = self.endpoint.relative_path_from_href(&entry.href)?
-                    else {
-                        continue;
-                    };
-                    if relative_path == current_collection {
-                        continue;
-                    }
-                    // Strictly exclude local metadata (.stratomicon/) and any hidden files/folders.
-                    if is_hidden_or_metadata_path(&relative_path) {
-                        continue;
-                    }
-
-                    if entry.is_collection {
-                        let segment_depth = relative_path.split('/').count();
-                        if depth >= MAX_COLLECTION_DEPTH || segment_depth > MAX_COLLECTION_DEPTH {
-                            return Err(RemoteError::LimitExceeded {
-                                limit: MAX_COLLECTION_DEPTH,
-                                path: relative_path,
+            while !current_level.is_empty() {
+                let mut outcomes = self.propfind_collection_level(&current_level);
+                for slot in &mut outcomes {
+                    match slot {
+                        Some(CollectionPropfindOutcome::Error(_)) => {
+                            if let Some(CollectionPropfindOutcome::Error(error)) = slot.take() {
+                                return Err(error);
+                            }
+                        }
+                        Some(CollectionPropfindOutcome::Drift404) => {
+                            if drift_attempt < MAX_LIST_DRIFT_RETRIES {
+                                self.record_retry_diagnostic(
+                                    "PROPFIND",
+                                    drift_attempt + 1,
+                                    0,
+                                    Some(404),
+                                    "tree_drift_404",
+                                );
+                                continue 'drift_retry;
+                            }
+                            return Err(RemoteError::Unavailable {
+                                message: "WebDAV directory tree changed concurrently during listing (HTTP 404 on child collection)."
+                                    .to_owned(),
                             });
                         }
-                        if !is_direct_child_path(&current_collection, &relative_path) {
+                        Some(CollectionPropfindOutcome::Entries(_)) | None => {}
+                    }
+                }
+
+                let mut next_level: Vec<String> = Vec::new();
+                for (current_collection, maybe_outcome) in current_level.into_iter().zip(outcomes) {
+                    let Some(CollectionPropfindOutcome::Entries(entries)) = maybe_outcome else {
+                        return Err(RemoteError::Unavailable {
+                            message: "WebDAV directory listing worker terminated unexpectedly."
+                                .to_owned(),
+                        });
+                    };
+                    for entry in entries {
+                        let Some(relative_path) =
+                            self.endpoint.relative_path_from_href(&entry.href)?
+                        else {
+                            continue;
+                        };
+                        if relative_path == current_collection {
                             continue;
                         }
-                        if !visited.contains(&relative_path) {
-                            if visited.len() >= MAX_REMOTE_COLLECTIONS {
+                        // Strictly exclude local metadata (.stratomicon/) and any hidden files/folders.
+                        if is_hidden_or_metadata_path(&relative_path) {
+                            continue;
+                        }
+
+                        if entry.is_collection {
+                            let segment_depth = relative_path.split('/').count();
+                            if depth >= MAX_COLLECTION_DEPTH || segment_depth > MAX_COLLECTION_DEPTH
+                            {
                                 return Err(RemoteError::LimitExceeded {
-                                    limit: MAX_REMOTE_COLLECTIONS,
+                                    limit: MAX_COLLECTION_DEPTH,
                                     path: relative_path,
                                 });
                             }
-                            visited.insert(relative_path.clone());
-                            queue.push_back((relative_path, depth + 1));
+                            if !is_direct_child_path(&current_collection, &relative_path) {
+                                continue;
+                            }
+                            if !visited.contains(&relative_path) {
+                                if visited.len() >= MAX_REMOTE_COLLECTIONS {
+                                    return Err(RemoteError::LimitExceeded {
+                                        limit: MAX_REMOTE_COLLECTIONS,
+                                        path: relative_path,
+                                    });
+                                }
+                                visited.insert(relative_path.clone());
+                                next_level.push(relative_path);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    if !is_direct_child_path(&current_collection, &relative_path) {
-                        continue;
-                    }
+                        if !is_direct_child_path(&current_collection, &relative_path) {
+                            continue;
+                        }
 
-                    let normalized_file = validate_webdav_object_path(&relative_path)?;
-                    let etag = if let Some(parsed) =
-                        entry.etag.as_deref().and_then(normalize_webdav_etag)
-                    {
-                        parsed
-                    } else {
-                        let file_url = self.endpoint.object_url(&normalized_file)?;
-                        self.fetch_etag_fallback(&file_url, &normalized_file)?
-                    };
-                    if !objects.contains_key(&normalized_file)
-                        && objects.len() >= MAX_REMOTE_OBJECTS
-                    {
-                        return Err(RemoteError::LimitExceeded {
-                            limit: MAX_REMOTE_OBJECTS,
-                            path: normalized_file,
-                        });
+                        let normalized_file = validate_webdav_object_path(&relative_path)?;
+                        let etag = if let Some(parsed) =
+                            entry.etag.as_deref().and_then(normalize_webdav_etag)
+                        {
+                            parsed
+                        } else {
+                            let file_url = self.endpoint.object_url(&normalized_file)?;
+                            self.fetch_etag_fallback(&file_url, &normalized_file)?
+                        };
+                        if !objects.contains_key(&normalized_file)
+                            && objects.len() >= MAX_REMOTE_OBJECTS
+                        {
+                            return Err(RemoteError::LimitExceeded {
+                                limit: MAX_REMOTE_OBJECTS,
+                                path: normalized_file,
+                            });
+                        }
+                        objects.insert(
+                            normalized_file.clone(),
+                            RemoteObjectMeta {
+                                etag,
+                                modified_utc: entry.last_modified,
+                                path: normalized_file,
+                                size_bytes: entry.content_length.unwrap_or(0),
+                            },
+                        );
                     }
-                    objects.insert(
-                        normalized_file.clone(),
-                        RemoteObjectMeta {
-                            etag,
-                            modified_utc: entry.last_modified,
-                            path: normalized_file,
-                            size_bytes: entry.content_length.unwrap_or(0),
-                        },
-                    );
                 }
+                current_level = next_level;
+                depth += 1;
             }
 
             return Ok(objects.into_values().collect());
@@ -838,43 +986,51 @@ impl SyncRemote for WebDavRemote {
             return Err(self.map_http_error_status(status, &normalized));
         }
 
-        if let Some(content_length) = response
-            .headers()
-            .get("content-length")
-            .and_then(|val| val.to_str().ok())
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-        {
-            if content_length > u64::try_from(MAX_REMOTE_OBJECT_BYTES).unwrap_or(u64::MAX) {
-                return Err(RemoteError::LimitExceeded {
-                    limit: MAX_REMOTE_OBJECT_BYTES,
+        if let Some(etag) = extract_response_etag(&response) {
+            let (bytes, modified_utc) = self.read_bounded_get_body(response, &normalized)?;
+            let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            return Ok(Some(RemoteObject {
+                bytes,
+                meta: RemoteObjectMeta {
+                    etag,
+                    modified_utc,
                     path: normalized,
-                });
-            }
+                    size_bytes,
+                },
+            }));
         }
 
-        let header_etag = extract_response_etag(&response);
-        let modified_utc = response
-            .headers()
-            .get("last-modified")
-            .and_then(|val| val.to_str().ok())
-            .and_then(parse_http_or_iso_timestamp);
-        let max_read = u64::try_from(MAX_REMOTE_OBJECT_BYTES).unwrap_or(u64::MAX);
-        let bytes = response
-            .into_body()
-            .into_with_config()
-            .limit(max_read)
-            .read_to_vec()
-            .map_err(|error| self.map_ureq_error(&error, &normalized))?;
-        if bytes.len() > MAX_REMOTE_OBJECT_BYTES {
-            return Err(RemoteError::LimitExceeded {
-                limit: MAX_REMOTE_OBJECT_BYTES,
-                path: normalized,
+        // `GET` omitted `ETag`: drop the unvalidated stream, probe `ETag` via `HEAD`/`PROPFIND`,
+        // and re-issue one bounded `GET` guarded by `If-Match` so bytes match the validator.
+        drop(response);
+        let fallback_etag = match self.fetch_etag_fallback(&url, &normalized) {
+            Ok(found) => found,
+            Err(RemoteError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let matched_response = self.send_with_retry(
+            "GET",
+            &url,
+            &[("If-Match", fallback_etag.as_str())],
+            &[],
+            true,
+        )?;
+        let matched_status = matched_response.status().as_u16();
+        if matched_status == 404 {
+            return Ok(None);
+        }
+        if matched_status == 412 {
+            return Err(RemoteError::Unavailable {
+                message: format!(
+                    "WebDAV object '{normalized}' changed concurrently while validating missing GET ETag (HTTP 412)."
+                ),
             });
         }
-        let etag = match header_etag {
-            Some(found) => found,
-            None => self.fetch_etag_fallback(&url, &normalized)?,
-        };
+        if matched_status != 200 {
+            return Err(self.map_http_error_status(matched_status, &normalized));
+        }
+        let etag = extract_response_etag(&matched_response).unwrap_or(fallback_etag);
+        let (bytes, modified_utc) = self.read_bounded_get_body(matched_response, &normalized)?;
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         Ok(Some(RemoteObject {
             bytes,
@@ -1138,10 +1294,10 @@ fn is_transient_ureq_error(error: &UreqError) -> bool {
     }
 }
 
-/// Reads a bounded `PROPFIND` `207 Multi-Status` XML body and parses it into [`crate::sync::webdav_xml::DavPropfindEntry`] records.
+/// Reads a bounded `PROPFIND` `207 Multi-Status` XML body and parses it into [`DavPropfindEntry`] records.
 fn read_and_validate_propfind_xml(
     response: UreqResponse<Body>,
-) -> Result<Vec<crate::sync::webdav_xml::DavPropfindEntry>, RemoteError> {
+) -> Result<Vec<DavPropfindEntry>, RemoteError> {
     let limit = u64::try_from(MAX_PROPFIND_XML_BYTES).unwrap_or(u64::MAX);
     let xml = response
         .into_body()
@@ -1166,8 +1322,8 @@ mod tests {
     use std::fmt::Write as _;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
 
     use crate::sync::credentials::{SecretString, MAX_WEBDAV_SECRET_BYTES};
@@ -1625,17 +1781,27 @@ mod tests {
             Err(RemoteError::Unauthorized { .. })
         ));
 
-        // 2. HEAD 404 maps directly to NotFound.
+        // 2. HEAD 404 on get_object maps concurrent delete to Ok(None); put_object ETag fallback
+        // still maps HEAD 404 directly to NotFound.
         let server_404 = ScriptedHttpServer::start(vec![
             http_response("200 OK", &[], "ok"),
+            http_response("404 Not Found", &[], ""),
+            http_response("201 Created", &[], ""),
             http_response("404 Not Found", &[], ""),
         ]);
         let mut config_404 = WebDavConfig::new(server_404.endpoint_url());
         config_404.allow_insecure_local_http = true;
         config_404.max_retries = 0;
         let remote_404 = WebDavRemote::new(config_404, WebDavAuth::None).expect("valid config");
+        assert!(
+            remote_404
+                .get_object("Note.nom")
+                .expect("HEAD 404 during get_object fallback must return Ok(None)")
+                .is_none(),
+            "concurrent delete during get_object ETag fallback must return None"
+        );
         assert!(matches!(
-            remote_404.get_object("Note.nom"),
+            remote_404.put_object("Note.nom", b"ok", PutCondition::IfNoneMatch),
             Err(RemoteError::NotFound { .. })
         ));
 
@@ -1751,6 +1917,7 @@ mod tests {
             http_response("200 OK", &[], "payload"),
             http_response("405 Method Not Allowed", &[], ""),
             http_response("207 Multi-Status", &[], multi_xml),
+            http_response("200 OK", &[], "payload"),
         ]);
         let mut config = WebDavConfig::new(server.endpoint_url());
         config.allow_insecure_local_http = true;
@@ -1761,6 +1928,16 @@ mod tests {
             .expect("get_object")
             .expect("object exists");
         assert_eq!(fetched.meta.etag.as_str(), "\"target-etag\"");
+        assert_eq!(fetched.bytes, b"payload");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[3]
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("if-match: \"target-etag\"")),
+            "conditional re-GET must send If-Match validator: {:?}",
+            requests[3]
+        );
 
         // 2. Escaping or cross-origin href in PROPFIND fallback must be rejected with InvalidPath.
         let escape_xml = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>https://evil.example.com/dav/Notes/Target.nom</d:href><d:propstat><d:prop><d:getetag>\"evil\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
@@ -1891,5 +2068,354 @@ mod tests {
         );
         assert!(!fallback_result.base_collection_exists);
         assert_eq!(fallback_result.dav_header.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn get_object_missing_etag_reissues_if_match_get_and_maps_412_to_unavailable() {
+        // 1. Missing ETag on GET probes HEAD and re-issues bounded GET with If-Match so returned
+        // bytes match the validator rather than the initial unvalidated body.
+        let server_matched = ScriptedHttpServer::start(vec![
+            http_response("200 OK", &[], "stale-v1-bytes"),
+            http_response("200 OK", &[("ETag", "\"v2-etag\"")], ""),
+            http_response("200 OK", &[], "fresh-v2-bytes"),
+        ]);
+        let mut config_matched = WebDavConfig::new(server_matched.endpoint_url());
+        config_matched.allow_insecure_local_http = true;
+        config_matched.max_retries = 0;
+        let remote_matched =
+            WebDavRemote::new(config_matched, WebDavAuth::None).expect("valid config");
+
+        let fetched = remote_matched
+            .get_object("Note.nom")
+            .expect("matched re-GET succeeds")
+            .expect("object present");
+        assert_eq!(fetched.meta.etag.as_str(), "\"v2-etag\"");
+        assert_eq!(fetched.bytes, b"fresh-v2-bytes");
+        assert_eq!(fetched.meta.size_bytes, 14);
+        let matched_requests = server_matched.requests();
+        assert_eq!(matched_requests.len(), 3);
+        assert!(matched_requests[0].starts_with("GET /dav/Note.nom "));
+        assert!(matched_requests[1].starts_with("HEAD /dav/Note.nom "));
+        assert!(matched_requests[2].starts_with("GET /dav/Note.nom "));
+        assert!(
+            matched_requests[2]
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("if-match: \"v2-etag\"")),
+            "second GET must include If-Match header: {:?}",
+            matched_requests[2]
+        );
+
+        // 2. Concurrent update between HEAD and conditional GET returns 412 -> Unavailable.
+        let server_412 = ScriptedHttpServer::start(vec![
+            http_response("200 OK", &[], "v1-bytes"),
+            http_response("200 OK", &[("ETag", "\"v2-etag\"")], ""),
+            http_response("412 Precondition Failed", &[], ""),
+        ]);
+        let mut config_412 = WebDavConfig::new(server_412.endpoint_url());
+        config_412.allow_insecure_local_http = true;
+        config_412.max_retries = 0;
+        let remote_412 = WebDavRemote::new(config_412, WebDavAuth::None).expect("valid config");
+
+        let result_412 = remote_412.get_object("Note.nom");
+        assert!(
+            matches!(result_412, Err(RemoteError::Unavailable { .. })),
+            "412 on conditional re-GET must map to RemoteError::Unavailable, got {result_412:?}"
+        );
+        let requests_412 = server_412.requests();
+        assert_eq!(requests_412.len(), 3);
+        assert!(
+            requests_412[2]
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("if-match: \"v2-etag\"")),
+            "412 re-GET must carry If-Match header: {:?}",
+            requests_412[2]
+        );
+    }
+
+    #[test]
+    fn get_object_missing_etag_maps_concurrent_delete_404_to_none() {
+        // 1. Concurrent delete observed during HEAD fallback -> Ok(None).
+        let server_head_404 = ScriptedHttpServer::start(vec![
+            http_response("200 OK", &[], "stale"),
+            http_response("404 Not Found", &[], ""),
+        ]);
+        let mut config_head = WebDavConfig::new(server_head_404.endpoint_url());
+        config_head.allow_insecure_local_http = true;
+        config_head.max_retries = 0;
+        let remote_head = WebDavRemote::new(config_head, WebDavAuth::None).expect("valid config");
+        assert!(
+            remote_head
+                .get_object("Note.nom")
+                .expect("HEAD 404 returns Ok(None)")
+                .is_none(),
+            "HEAD 404 during missing-ETag fallback must return Ok(None)"
+        );
+
+        // 2. Concurrent delete observed during PROPFIND fallback -> Ok(None).
+        let server_propfind_404 = ScriptedHttpServer::start(vec![
+            http_response("200 OK", &[], "stale"),
+            http_response("405 Method Not Allowed", &[], ""),
+            http_response("404 Not Found", &[], ""),
+        ]);
+        let mut config_propfind = WebDavConfig::new(server_propfind_404.endpoint_url());
+        config_propfind.allow_insecure_local_http = true;
+        config_propfind.max_retries = 0;
+        let remote_propfind =
+            WebDavRemote::new(config_propfind, WebDavAuth::None).expect("valid config");
+        assert!(
+            remote_propfind
+                .get_object("Note.nom")
+                .expect("PROPFIND 404 returns Ok(None)")
+                .is_none(),
+            "PROPFIND 404 during missing-ETag fallback must return Ok(None)"
+        );
+
+        // 3. Concurrent delete observed during conditional If-Match re-GET -> Ok(None).
+        let server_reget_404 = ScriptedHttpServer::start(vec![
+            http_response("200 OK", &[], "stale"),
+            http_response("200 OK", &[("ETag", "\"v2-etag\"")], ""),
+            http_response("404 Not Found", &[], ""),
+        ]);
+        let mut config_reget = WebDavConfig::new(server_reget_404.endpoint_url());
+        config_reget.allow_insecure_local_http = true;
+        config_reget.max_retries = 0;
+        let remote_reget = WebDavRemote::new(config_reget, WebDavAuth::None).expect("valid config");
+        assert!(
+            remote_reget
+                .get_object("Note.nom")
+                .expect("conditional GET 404 returns Ok(None)")
+                .is_none(),
+            "404 on conditional If-Match re-GET must return Ok(None)"
+        );
+    }
+
+    struct ConcurrentPropfindServer {
+        handle: Option<JoinHandle<()>>,
+        peak_concurrency: Arc<AtomicUsize>,
+        port: u16,
+        request_count: Arc<AtomicUsize>,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    impl ConcurrentPropfindServer {
+        fn start(
+            responses_by_path: BTreeMap<String, String>,
+            inject_first_drift_404_path: Option<String>,
+            hold_first_wave_target: usize,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind concurrent listener");
+            let port = listener.local_addr().expect("listener addr").port();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_clone = Arc::clone(&shutdown);
+            let active_requests = Arc::new(AtomicUsize::new(0));
+            let peak_concurrency = Arc::new(AtomicUsize::new(0));
+            let peak_clone = Arc::clone(&peak_concurrency);
+            let request_count = Arc::new(AtomicUsize::new(0));
+            let count_clone = Arc::clone(&request_count);
+            let drift_fired = Arc::new(AtomicBool::new(false));
+            let drift_target = Arc::new(inject_first_drift_404_path);
+            let wave_gate = Arc::new((Mutex::new((0_usize, false)), Condvar::new()));
+            let responses = Arc::new(responses_by_path);
+
+            let handle = thread::spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
+                while !shutdown_clone.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if shutdown_clone.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let active_ref = Arc::clone(&active_requests);
+                    let peak_ref = Arc::clone(&peak_clone);
+                    let count_ref = Arc::clone(&count_clone);
+                    let drift_ref = Arc::clone(&drift_fired);
+                    let drift_path = Arc::clone(&drift_target);
+                    let gate_ref = Arc::clone(&wave_gate);
+                    let responses_ref = Arc::clone(&responses);
+
+                    workers.push(thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let request_head = read_http_request(&mut stream);
+                        let request_path = request_head
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_ascii_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_owned();
+                        if request_path.is_empty() {
+                            return;
+                        }
+                        count_ref.fetch_add(1, Ordering::Relaxed);
+                        let is_child_collection = request_path != "/dav/" && request_path != "/dav";
+                        if is_child_collection {
+                            let current = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_ref.fetch_max(current, Ordering::SeqCst);
+                            if hold_first_wave_target > 1 {
+                                let (lock, cvar) = &*gate_ref;
+                                if let Ok(mut guard) = lock.lock() {
+                                    if !guard.1 {
+                                        guard.0 += 1;
+                                        if guard.0 >= hold_first_wave_target {
+                                            // Hold briefly so any excess (>4) worker would enter too.
+                                            drop(guard);
+                                            thread::sleep(Duration::from_millis(20));
+                                            if let Ok(mut release_guard) = lock.lock() {
+                                                release_guard.1 = true;
+                                                cvar.notify_all();
+                                            }
+                                        } else {
+                                            let _ = cvar.wait_timeout_while(
+                                                guard,
+                                                Duration::from_millis(500),
+                                                |state| !state.1,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let response_text = if drift_path.as_deref() == Some(request_path.as_str())
+                            && !drift_ref.swap(true, Ordering::SeqCst)
+                        {
+                            http_response("404 Not Found", &[], "")
+                        } else if let Some(xml) = responses_ref.get(&request_path) {
+                            http_response("207 Multi-Status", &[], xml)
+                        } else {
+                            http_response("404 Not Found", &[], "")
+                        };
+                        let _ = stream.write_all(response_text.as_bytes());
+                        let _ = stream.flush();
+                        if is_child_collection {
+                            active_ref.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self {
+                handle: Some(handle),
+                peak_concurrency,
+                port,
+                request_count,
+                shutdown,
+            }
+        }
+
+        fn endpoint_url(&self) -> String {
+            format!("http://127.0.0.1:{}/dav", self.port)
+        }
+
+        fn peak_concurrency(&self) -> usize {
+            self.peak_concurrency.load(Ordering::SeqCst)
+        }
+
+        fn request_count(&self) -> usize {
+            self.request_count.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for ConcurrentPropfindServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn list_objects_parallelizes_bfs_levels_bounded_to_four_concurrent_requests_and_cancels_on_drift_404(
+    ) {
+        let mut responses = BTreeMap::new();
+        let mut expected_paths = Vec::new();
+        let mut root_xml = String::from("<d:multistatus xmlns:d=\"DAV:\">");
+        for folder_index in 0..8usize {
+            let folder_name = format!("dir_{folder_index:02}");
+            let _ = write!(
+                root_xml,
+                "<d:response><d:href>/dav/{folder_name}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            );
+            let mut folder_xml = String::from("<d:multistatus xmlns:d=\"DAV:\">");
+            let file_path = format!("{folder_name}/index.nom");
+            expected_paths.push(file_path.clone());
+            let _ = write!(
+                folder_xml,
+                "<d:response><d:href>/dav/{file_path}</d:href><d:propstat><d:prop><d:getetag>\"etag-{folder_index}-root\"</d:getetag><d:getcontentlength>32</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            );
+            for sub_name in ["sub_a", "sub_b"] {
+                let sub_path = format!("{folder_name}/{sub_name}");
+                let _ = write!(
+                    folder_xml,
+                    "<d:response><d:href>/dav/{sub_path}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                );
+                let leaf_path = format!("{sub_path}/leaf.nom");
+                expected_paths.push(leaf_path.clone());
+                let leaf_xml = format!(
+                    "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/{leaf_path}</d:href><d:propstat><d:prop><d:getetag>\"etag-{folder_index}-{sub_name}\"</d:getetag><d:getcontentlength>64</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                );
+                responses.insert(format!("/dav/{sub_path}/"), leaf_xml);
+            }
+            folder_xml.push_str("</d:multistatus>");
+            responses.insert(format!("/dav/{folder_name}/"), folder_xml);
+        }
+        root_xml.push_str("</d:multistatus>");
+        responses.insert("/dav/".to_owned(), root_xml);
+        expected_paths.sort();
+
+        // 1. Multi-folder BFS executes in parallel with peak concurrency in [2, 4] and exact sorted output.
+        let parallel_server =
+            ConcurrentPropfindServer::start(responses.clone(), None, MAX_CONCURRENT_LIST_REQUESTS);
+        let mut config = WebDavConfig::new(parallel_server.endpoint_url());
+        config.allow_insecure_local_http = true;
+        config.max_retries = 0;
+        let remote = WebDavRemote::new(config, WebDavAuth::None).expect("valid parallel config");
+
+        let objects = remote
+            .list_objects()
+            .expect("parallel multi-folder list_objects succeeds");
+        let actual_paths: Vec<String> = objects.iter().map(|meta| meta.path.clone()).collect();
+        assert_eq!(
+            actual_paths, expected_paths,
+            "parallel BFS must produce identical deterministic BTreeMap output"
+        );
+        let peak = parallel_server.peak_concurrency();
+        assert!(
+            peak >= 2,
+            "multi-folder BFS level must execute concurrently across workers, observed peak={peak}"
+        );
+        assert!(
+            peak <= MAX_CONCURRENT_LIST_REQUESTS,
+            "multi-folder BFS peak concurrency {peak} must stay bounded <= {MAX_CONCURRENT_LIST_REQUESTS}"
+        );
+        assert_eq!(parallel_server.request_count(), 25);
+
+        // 2. Single-shot child 404 triggers atomic level cancellation and full deterministic restart.
+        let drift_server =
+            ConcurrentPropfindServer::start(responses, Some("/dav/dir_00/".to_owned()), 1);
+        let mut drift_config = WebDavConfig::new(drift_server.endpoint_url());
+        drift_config.allow_insecure_local_http = true;
+        drift_config.max_retries = 0;
+        let drift_remote =
+            WebDavRemote::new(drift_config, WebDavAuth::None).expect("valid drift config");
+
+        let drift_objects = drift_remote
+            .list_objects()
+            .expect("drift-404 restart must converge to complete listing");
+        let drift_paths: Vec<String> = drift_objects.into_iter().map(|meta| meta.path).collect();
+        assert_eq!(drift_paths, expected_paths);
+        let retries = drift_remote.take_retry_diagnostics();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].reason, "tree_drift_404");
+        assert_eq!(retries[0].status, Some(404));
+        assert!(
+            drift_server.peak_concurrency() <= MAX_CONCURRENT_LIST_REQUESTS,
+            "drift restart must preserve <= {MAX_CONCURRENT_LIST_REQUESTS} concurrency cap"
+        );
     }
 }

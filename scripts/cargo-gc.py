@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Iterator
+import contextlib
 import json
 import os
 import pathlib
@@ -26,11 +28,19 @@ HASH_DIR_RE = re.compile(r"^(.+)-([0-9a-zA-Z]{8,})$")
 HEX_HASH_ONLY_RE = re.compile(r"^[0-9a-f]{16}$")
 WORKSPACE_CRATE_DIR_PREFIX = "stratomicon-"
 WORKSPACE_DEP_FILE_RE = re.compile(
-    r"^((?:lib)?stratomicon(?:_[a-z0-9_]+)?|integration|scale_benchmarks|lock_contention_benchmarks|build_script_build)"
+    r"^((?:lib)?stratomicon(?:_[a-z0-9_]+)?|(?:lib)?strat_plugin|cli_integration|integration|scale_benchmarks|lock_contention_benchmarks|build_script_build)"
     r"-([0-9a-f]{16})(\..+)?$"
 )
 PROFILE_NAMES = frozenset({"debug", "release", "dist"})
 CARGO_TARGET_MARKERS = ("CACHEDIR.TAG", ".rustc_info.json")
+
+
+def configure_utf8_stdio() -> None:
+    """Configures UTF-8 stdout/stderr encoding with replacement fallback on Windows/POSIX."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
 
 
 def has_cargo_target_marker(target_dir: pathlib.Path) -> bool:
@@ -42,23 +52,39 @@ def has_cargo_target_marker(target_dir: pathlib.Path) -> bool:
     return False
 
 
-def _is_lock_file_held(lock_path: pathlib.Path) -> bool:
-    """Returns True when a single non-symlink `.cargo-lock` file is held by another process."""
-    if not lock_path.is_file() or lock_path.is_symlink():
-        return False
+def _open_lock_handle(lock_path: pathlib.Path, create: bool) -> object | None:
+    """Opens a non-symlink `.cargo-lock` handle; returns None if missing and `create` is False."""
+    if lock_path.is_symlink():
+        raise PermissionError(f"Refusing symlinked lock file: {lock_path}")
+    if os.name == "posix":
+        flags = os.O_RDWR | (os.O_CREAT if create else 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        flags |= nofollow
+        try:
+            fd = os.open(str(lock_path), flags, 0o644)
+        except FileNotFoundError:
+            return None
+        return os.fdopen(fd, "rb+")
+    try:
+        if create and not lock_path.exists():
+            return lock_path.open("wb+")
+        return lock_path.open("rb+")
+    except FileNotFoundError:
+        return None
+
+
+def _try_acquire_handle_lock(handle: object) -> bool:
+    """Attempts a non-blocking exclusive lock on an open file handle."""
     if os.name == "posix":
         try:
             import fcntl
         except ImportError:
             return False
         try:
-            with lock_path.open("rb+") as handle:
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return True
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                return False
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
+            return True
+        except BlockingIOError:
+            return False
         except OSError:
             return False
     if os.name == "nt":
@@ -67,16 +93,97 @@ def _is_lock_file_held(lock_path: pathlib.Path) -> bool:
         except ImportError:
             return False
         try:
-            with lock_path.open("rb+") as handle:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    return True
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                return False
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            return True
         except OSError:
             return False
     return False
+
+
+def _release_handle_lock(handle: object) -> None:
+    """Releases an exclusive lock and closes the file handle safely."""
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+        elif os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+    except OSError:
+        pass
+    finally:
+        try:
+            handle.close()  # type: ignore[attr-defined]
+        except OSError:
+            pass
+
+
+def _is_lock_file_held(lock_path: pathlib.Path) -> bool:
+    """Returns True when a `.cargo-lock` file is held or inaccessible (fail-closed)."""
+    if lock_path.is_symlink():
+        return True
+    try:
+        handle = _open_lock_handle(lock_path, create=False)
+    except OSError:
+        return True
+    if handle is None:
+        return False
+    try:
+        if not _try_acquire_handle_lock(handle):
+            try:
+                handle.close()  # type: ignore[attr-defined]
+            except OSError:
+                pass
+            return True
+        _release_handle_lock(handle)
+        return False
+    except OSError:
+        try:
+            handle.close()  # type: ignore[attr-defined]
+        except OSError:
+            pass
+        return True
+
+
+@contextlib.contextmanager
+def hold_cargo_target_locks(
+    target_dir: pathlib.Path,
+    profile_dirs: list[pathlib.Path],
+    dry_run: bool = False,
+) -> Iterator[bool]:
+    """Holds non-blocking exclusive locks across root and profile `.cargo-lock` files during GC."""
+    root_lock = target_dir / ".cargo-lock"
+    lock_candidates: list[tuple[pathlib.Path, bool]] = [(root_lock, not dry_run)]
+    for profile_dir in profile_dirs:
+        lock_candidates.append((profile_dir / ".cargo-lock", False))
+
+    acquired: list[object] = []
+    try:
+        for lock_path, allow_create in lock_candidates:
+            if lock_path.is_symlink():
+                yield False
+                return
+            try:
+                handle = _open_lock_handle(lock_path, create=allow_create)
+            except OSError:
+                yield False
+                return
+            if handle is None:
+                continue
+            if not _try_acquire_handle_lock(handle):
+                try:
+                    handle.close()  # type: ignore[attr-defined]
+                except OSError:
+                    pass
+                yield False
+                return
+            acquired.append(handle)
+        yield True
+    finally:
+        for handle in reversed(acquired):
+            _release_handle_lock(handle)
 
 
 def is_cargo_target_locked(
@@ -323,26 +430,27 @@ def run_gc(
             skipped_unmarked.append(str(target_dir))
             continue
         profile_dirs = discover_profile_dirs(target_dir)
-        if is_cargo_target_locked(target_dir, profile_dirs):
-            skipped_locked.append(str(target_dir))
-            continue
+        with hold_cargo_target_locks(target_dir, profile_dirs, dry_run=dry_run) as lock_acquired:
+            if not lock_acquired:
+                skipped_locked.append(str(target_dir))
+                continue
 
-        scanned_dirs.append(str(target_dir))
-        for profile_dir in profile_dirs:
-            stale_entries = collect_profile_stale_entries(
-                profile_dir=profile_dir,
-                keep_incremental=keep_incremental,
-                keep_build=keep_build,
-                keep_deps=keep_deps,
-                cutoff_timestamp=cutoff_timestamp,
-            )
-            for entry_path, byte_size in stale_entries:
-                if dry_run:
-                    reclaimed_bytes += byte_size
-                    removed_entries += 1
-                elif remove_entry_safely(entry_path):
-                    reclaimed_bytes += byte_size
-                    removed_entries += 1
+            scanned_dirs.append(str(target_dir))
+            for profile_dir in profile_dirs:
+                stale_entries = collect_profile_stale_entries(
+                    profile_dir=profile_dir,
+                    keep_incremental=keep_incremental,
+                    keep_build=keep_build,
+                    keep_deps=keep_deps,
+                    cutoff_timestamp=cutoff_timestamp,
+                )
+                for entry_path, byte_size in stale_entries:
+                    if dry_run:
+                        reclaimed_bytes += byte_size
+                        removed_entries += 1
+                    elif remove_entry_safely(entry_path):
+                        reclaimed_bytes += byte_size
+                        removed_entries += 1
 
     return {
         "dry_run": dry_run,
@@ -396,8 +504,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def default_target_dirs(repo_root: pathlib.Path) -> list[pathlib.Path]:
+    """Discovers default Cargo and worktree target caches including `-wasm` sibling dirs."""
+    candidates: list[pathlib.Path] = [
+        repo_root / "build" / "cargo",
+        repo_root / "build" / "wasm",
+    ]
+    wt_bases: list[pathlib.Path] = [repo_root.parent / f"{repo_root.name}-wt"]
+    if repo_root.parent.name.endswith("-wt"):
+        wt_bases.append(repo_root.parent)
+
+    seen: set[pathlib.Path] = set(candidates)
+    for wt_base in wt_bases:
+        for fixed in (wt_base / ".target", wt_base / ".target-wasm"):
+            if fixed not in seen:
+                seen.add(fixed)
+                candidates.append(fixed)
+        if wt_base.is_dir() and not wt_base.is_symlink():
+            try:
+                children = sorted(wt_base.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if (
+                    child.name.endswith("-wasm")
+                    and child.is_dir()
+                    and not child.is_symlink()
+                    and child not in seen
+                ):
+                    seen.add(child)
+                    candidates.append(child)
+    return candidates
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for scripts/cargo-gc.py."""
+    configure_utf8_stdio()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.keep < 1:
@@ -407,11 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     target_dirs = [pathlib.Path(item) for item in args.target_dir if item.strip()]
     if not target_dirs:
         repo_root = pathlib.Path(__file__).resolve().parents[1]
-        target_dirs = [
-            repo_root / "build" / "cargo",
-            repo_root / "build" / "wasm",
-            repo_root.parent / f"{repo_root.name}-wt" / ".target",
-        ]
+        target_dirs = default_target_dirs(repo_root)
 
     keep_inc = args.keep
     keep_build = max(2, args.keep)

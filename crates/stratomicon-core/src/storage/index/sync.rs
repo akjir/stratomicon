@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::mpsc::sync_channel;
+use std::thread;
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -24,8 +26,51 @@ use super::query::collect_rows;
 use super::schema::{
     discover_vault_entries, run_bounded_parallel, wrap_sqlite_error, DiscoveredNomFile,
     InsertStatements, PreparedEntityRows, EXCLUSION_FINGERPRINT_META_KEY, INDEX_BATCH_SIZE,
-    INDEX_SECONDARY_INDEXES_SQL, RULESET_FINGERPRINT_META_KEY,
+    INDEX_DELETE_TRIGGER_SQL, INDEX_DROP_SECONDARY_INDEXES_SQL, INDEX_SECONDARY_INDEXES_SQL,
+    RULESET_FINGERPRINT_META_KEY,
 };
+
+/// `RAII` guard suspending `SQLite` `PRAGMA foreign_keys` outside a bulk rebuild transaction and
+/// unconditionally restoring `PRAGMA foreign_keys = ON` on drop or explicit completion.
+struct ForeignKeysOffGuard<'conn> {
+    active: bool,
+    connection: &'conn mut Connection,
+}
+
+impl<'conn> ForeignKeysOffGuard<'conn> {
+    /// Disables `PRAGMA foreign_keys` on `connection` (must be invoked outside any transaction).
+    fn new(connection: &'conn mut Connection) -> Result<Self, CoreError> {
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .map_err(wrap_sqlite_error)?;
+        Ok(Self {
+            active: true,
+            connection,
+        })
+    }
+
+    /// Borrows the wrapped `SQLite` connection mutably while foreign-key checks are suspended.
+    fn connection_mut(&mut self) -> &mut Connection {
+        self.connection
+    }
+
+    /// Explicitly restores `PRAGMA foreign_keys = ON` and disarms the `Drop` fallback.
+    fn restore(mut self) -> Result<(), CoreError> {
+        self.active = false;
+        self.connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(wrap_sqlite_error)
+    }
+}
+
+impl Drop for ForeignKeysOffGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.connection.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+    }
+}
 
 /// Existing `SQLite` stat state loaded for one relative `.nom` path during incremental sync.
 struct IndexedPathState {
@@ -43,7 +88,8 @@ struct IncrementalPartition<'a> {
 }
 
 /// Bulk-populates a fresh staging `SQLite` database (opened with tables only, zero secondary
-/// indexes) in one transaction, then creates all 30 secondary B-tree indexes and runs `ANALYZE`.
+/// indexes) in one transaction with `PRAGMA foreign_keys = OFF` and pipelined `rayon` chunk
+/// parsing, then builds all 31 secondary B-tree indexes and runs `ANALYZE`.
 pub(super) fn rebuild_staging_bulk_from_vault_directory(
     connection: &mut Connection,
     vault_root: &Path,
@@ -53,45 +99,36 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
     let discovered = discover_vault_entries(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
 
-    let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
+    let mut fk_guard = ForeignKeysOffGuard::new(connection)?;
     {
-        let mut statements = InsertStatements::prepare(&transaction)?;
-        let mut seen_ids = HashSet::with_capacity(discovered.nom_files.len());
-        let mut seen_paths = HashSet::with_capacity(discovered.nom_files.len());
-        for chunk in discovered.nom_files.chunks(INDEX_BATCH_SIZE) {
-            let batch = parse_chunk_in_parallel(chunk, registry);
-            insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
+        let transaction = fk_guard
+            .connection_mut()
+            .transaction()
+            .map_err(wrap_sqlite_error)?;
+        {
+            let mut statements = InsertStatements::prepare(&transaction)?;
+            insert_discovered_nom_pipelined(&mut statements, &discovered.nom_files, registry)?;
         }
+        rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
+        write_rebuild_meta_in_tx(&transaction, &fingerprint, exclusions)?;
+        // Build all 31 secondary B-tree indexes in optimal bulk-sorted passes inside the same
+        // transaction to avoid 31 separate WAL commits and sqlite_master rewrites.
+        transaction
+            .execute_batch(INDEX_SECONDARY_INDEXES_SQL)
+            .map_err(wrap_sqlite_error)?;
+        transaction.commit().map_err(wrap_sqlite_error)?;
     }
-    rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
-    {
-        let mut meta_statement = transaction
-            .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
-            .map_err(wrap_sqlite_error)?;
-        meta_statement
-            .execute(params![RULESET_FINGERPRINT_META_KEY, fingerprint])
-            .map_err(wrap_sqlite_error)?;
-        meta_statement
-            .execute(params![
-                EXCLUSION_FINGERPRINT_META_KEY,
-                exclusions.fingerprint()
-            ])
-            .map_err(wrap_sqlite_error)?;
-    }
-    transaction.commit().map_err(wrap_sqlite_error)?;
-
-    // Build all 30 secondary B-tree indexes in optimal bulk-sorted passes after rows are loaded.
-    connection
-        .execute_batch(INDEX_SECONDARY_INDEXES_SQL)
-        .map_err(wrap_sqlite_error)?;
-    connection
+    fk_guard
+        .connection_mut()
         .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;")
         .map_err(wrap_sqlite_error)?;
+    fk_guard.restore()?;
     Ok(())
 }
 
 /// Rebuilds the disposable `SQLite` cache completely from all `.nom` files under `vault_root`
-/// using chunked `rayon` parallel parsing so peak heap usage stays bounded at `O(INDEX_BATCH_SIZE)`.
+/// with `PRAGMA foreign_keys = OFF`, dropped secondary indexes during bulk insert, and pipelined
+/// `rayon` chunk parsing so peak heap stays bounded to at most 2 chunks in flight.
 pub(super) fn rebuild_connection_from_vault_directory(
     connection: &mut Connection,
     vault_root: &Path,
@@ -101,47 +138,49 @@ pub(super) fn rebuild_connection_from_vault_directory(
     let discovered = discover_vault_entries(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
 
-    let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
-    transaction
-        .execute_batch(
-            "DELETE FROM entity_diagnostics;
-             DELETE FROM links;
-             DELETE FROM block_fields;
-             DELETE FROM blocks;
-             DELETE FROM entity_fields;
-             DELETE FROM entities;
-             DELETE FROM entity_search_fts;",
-        )
-        .map_err(wrap_sqlite_error)?;
+    let mut fk_guard = ForeignKeysOffGuard::new(connection)?;
     {
-        let mut statements = InsertStatements::prepare(&transaction)?;
-        let mut seen_ids = HashSet::with_capacity(discovered.nom_files.len());
-        let mut seen_paths = HashSet::with_capacity(discovered.nom_files.len());
-        for chunk in discovered.nom_files.chunks(INDEX_BATCH_SIZE) {
-            let batch = parse_chunk_in_parallel(chunk, registry);
-            insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
+        let transaction = fk_guard
+            .connection_mut()
+            .transaction()
+            .map_err(wrap_sqlite_error)?;
+        transaction
+            .execute_batch(INDEX_DROP_SECONDARY_INDEXES_SQL)
+            .map_err(wrap_sqlite_error)?;
+        transaction
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS trg_entities_after_delete;
+                 DELETE FROM entity_diagnostics;
+                 DELETE FROM links;
+                 DELETE FROM block_fields;
+                 DELETE FROM blocks;
+                 DELETE FROM entity_fields;
+                 DELETE FROM entities;
+                 DELETE FROM entity_search_fts;",
+            )
+            .map_err(wrap_sqlite_error)?;
+        transaction
+            .execute_batch(INDEX_DELETE_TRIGGER_SQL)
+            .map_err(wrap_sqlite_error)?;
+        {
+            let mut statements = InsertStatements::prepare(&transaction)?;
+            insert_discovered_nom_pipelined(&mut statements, &discovered.nom_files, registry)?;
         }
+        rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
+        write_rebuild_meta_in_tx(&transaction, &fingerprint, exclusions)?;
+        // Build all 31 secondary B-tree indexes in bulk-sorted passes inside the same atomic
+        // transaction so concurrent WAL readers never observe unindexed tables.
+        transaction
+            .execute_batch(INDEX_SECONDARY_INDEXES_SQL)
+            .map_err(wrap_sqlite_error)?;
+        transaction.commit().map_err(wrap_sqlite_error)?;
     }
-    rebuild_vault_file_tags_from_discovered_in_tx(&transaction, &discovered.images)?;
-    {
-        let mut meta_statement = transaction
-            .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
-            .map_err(wrap_sqlite_error)?;
-        meta_statement
-            .execute(params![RULESET_FINGERPRINT_META_KEY, fingerprint])
-            .map_err(wrap_sqlite_error)?;
-        meta_statement
-            .execute(params![
-                EXCLUSION_FINGERPRINT_META_KEY,
-                exclusions.fingerprint()
-            ])
-            .map_err(wrap_sqlite_error)?;
-    }
-    transaction.commit().map_err(wrap_sqlite_error)?;
     // Bounded query-planner statistics allow SQLite to pick selective covering indexes over table scans.
-    connection
+    fk_guard
+        .connection_mut()
         .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;")
         .map_err(wrap_sqlite_error)?;
+    fk_guard.restore()?;
     Ok(())
 }
 
@@ -170,8 +209,17 @@ pub(super) fn sync_connection_from_vault_directory(
         None => !exclusions.is_empty(),
     };
 
-    let discovered = discover_vault_entries(vault_root, exclusions)?;
-    let indexed_by_path = load_indexed_path_states(connection)?;
+    let (discovered_result, indexed_result) = thread::scope(|scope| {
+        let discover_handle = scope.spawn(move || discover_vault_entries(vault_root, exclusions));
+        let indexed_res = load_indexed_path_states(connection);
+        let discovered_res = match discover_handle.join() {
+            Ok(result) => result,
+            Err(_) => discover_vault_entries(vault_root, exclusions),
+        };
+        (discovered_res, indexed_res)
+    });
+    let discovered = discovered_result?;
+    let indexed_by_path = indexed_result?;
     let partition = partition_incremental_changes(&discovered.nom_files, &indexed_by_path);
 
     let nom_changed = !partition.to_parse.is_empty()
@@ -185,21 +233,13 @@ pub(super) fn sync_connection_from_vault_directory(
         // Pass 2: parse changed/added files in bounded parallel chunks and insert non-colliding entities.
         {
             let mut statements = InsertStatements::prepare(&transaction)?;
-            let mut inserted_ids: HashSet<String> =
-                HashSet::with_capacity(partition.to_parse.len());
-            let mut inserted_paths: HashSet<String> =
-                HashSet::with_capacity(partition.to_parse.len());
-            for chunk in partition.to_parse.chunks(INDEX_BATCH_SIZE) {
-                let batch = parse_incremental_chunk_in_parallel(chunk, registry);
-                insert_incremental_batch(
-                    &mut statements,
-                    &partition.unchanged_ids,
-                    &partition.unchanged_paths,
-                    &mut inserted_ids,
-                    &mut inserted_paths,
-                    &batch,
-                )?;
-            }
+            insert_incremental_nom_pipelined(
+                &mut statements,
+                &partition.to_parse,
+                &partition.unchanged_ids,
+                &partition.unchanged_paths,
+                registry,
+            )?;
         }
         if exclusion_fingerprint_changed || stored_exclusion_fingerprint.is_none() {
             let mut meta_statement = transaction
@@ -242,6 +282,47 @@ fn delete_entity_ids_in_tx(
     Ok(())
 }
 
+/// Pipelines `rayon` chunk parsing with `SQLite` insertion over a bounded `sync_channel(1)` so
+/// chunk `k+1` parses across CPU cores while `SQLite` inserts chunk `k`.
+fn insert_discovered_nom_pipelined(
+    statements: &mut InsertStatements<'_>,
+    nom_files: &[DiscoveredNomFile],
+    registry: &CompiledRegistry,
+) -> Result<(), CoreError> {
+    if nom_files.is_empty() {
+        return Ok(());
+    }
+    let mut seen_ids = HashSet::with_capacity(nom_files.len());
+    let mut seen_paths = HashSet::with_capacity(nom_files.len());
+    if nom_files.len() <= INDEX_BATCH_SIZE {
+        let batch = parse_chunk_in_parallel(nom_files, registry);
+        return insert_rebuild_batch(statements, &mut seen_ids, &mut seen_paths, &batch);
+    }
+
+    let (sender, receiver) = sync_channel::<Vec<Option<PreparedEntityRows>>>(1);
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for chunk in nom_files.chunks(INDEX_BATCH_SIZE) {
+                let batch = parse_chunk_in_parallel(chunk, registry);
+                if sender.send(batch).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut insert_result = Ok(());
+        for batch in receiver {
+            if let Err(error) =
+                insert_rebuild_batch(statements, &mut seen_ids, &mut seen_paths, &batch)
+            {
+                insert_result = Err(error);
+                break;
+            }
+        }
+        insert_result
+    })
+}
+
 /// Inserts one incremental parallel-parsed batch into the active transaction without retaining
 /// earlier batches in memory, deduplicating both entity IDs and relative paths.
 fn insert_incremental_batch(
@@ -268,6 +349,61 @@ fn insert_incremental_batch(
         statements.insert_prepared(prepared)?;
     }
     Ok(())
+}
+
+/// Pipelines incremental `rayon` chunk parsing with `SQLite` insertion over a bounded
+/// `sync_channel(1)` whenever more than one batch requires re-parsing.
+fn insert_incremental_nom_pipelined(
+    statements: &mut InsertStatements<'_>,
+    to_parse: &[&DiscoveredNomFile],
+    unchanged_ids: &HashSet<String>,
+    unchanged_paths: &HashSet<String>,
+    registry: &CompiledRegistry,
+) -> Result<(), CoreError> {
+    if to_parse.is_empty() {
+        return Ok(());
+    }
+    let mut inserted_ids: HashSet<String> = HashSet::with_capacity(to_parse.len());
+    let mut inserted_paths: HashSet<String> = HashSet::with_capacity(to_parse.len());
+    if to_parse.len() <= INDEX_BATCH_SIZE {
+        let batch = parse_incremental_chunk_in_parallel(to_parse, registry);
+        return insert_incremental_batch(
+            statements,
+            unchanged_ids,
+            unchanged_paths,
+            &mut inserted_ids,
+            &mut inserted_paths,
+            &batch,
+        );
+    }
+
+    let (sender, receiver) = sync_channel::<Vec<Option<PreparedEntityRows>>>(1);
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for chunk in to_parse.chunks(INDEX_BATCH_SIZE) {
+                let batch = parse_incremental_chunk_in_parallel(chunk, registry);
+                if sender.send(batch).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut insert_result = Ok(());
+        for batch in receiver {
+            if let Err(error) = insert_incremental_batch(
+                statements,
+                unchanged_ids,
+                unchanged_paths,
+                &mut inserted_ids,
+                &mut inserted_paths,
+                &batch,
+            ) {
+                insert_result = Err(error);
+                break;
+            }
+        }
+        insert_result
+    })
 }
 
 /// Inserts one full-rebuild parallel-parsed batch into the active transaction, deduplicating both
@@ -401,6 +537,27 @@ fn read_meta(connection: &Connection, key: &str) -> Result<Option<String>, CoreE
         .query_row(params![key], |row| row.get(0))
         .optional()
         .map_err(wrap_sqlite_error)
+}
+
+/// Persists ruleset and exclusion fingerprints inside an active rebuild transaction.
+fn write_rebuild_meta_in_tx(
+    transaction: &Transaction<'_>,
+    ruleset_fingerprint: &str,
+    exclusions: &PathExclusionSet,
+) -> Result<(), CoreError> {
+    let mut meta_statement = transaction
+        .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
+        .map_err(wrap_sqlite_error)?;
+    meta_statement
+        .execute(params![RULESET_FINGERPRINT_META_KEY, ruleset_fingerprint])
+        .map_err(wrap_sqlite_error)?;
+    meta_statement
+        .execute(params![
+            EXCLUSION_FINGERPRINT_META_KEY,
+            exclusions.fingerprint()
+        ])
+        .map_err(wrap_sqlite_error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -589,5 +746,195 @@ mod tests {
 
         drop(index);
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn foreign_keys_off_guard_restores_pragma_on_early_drop_and_explicit_restore() {
+        let mut connection = Connection::open_in_memory().expect("open in-memory sqlite");
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign_keys");
+
+        // Early drop (simulating `?` error exit) must unconditionally restore foreign_keys = ON.
+        {
+            let mut guard = ForeignKeysOffGuard::new(&mut connection).expect("disable fk");
+            let during: i64 = guard
+                .connection_mut()
+                .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+                .expect("query fk during guard");
+            assert_eq!(during, 0, "foreign_keys must be OFF while guard is held");
+        }
+        let after_drop: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("query fk after drop");
+        assert_eq!(
+            after_drop, 1,
+            "ForeignKeysOffGuard Drop must restore PRAGMA foreign_keys = ON"
+        );
+
+        // Explicit restore() must also restore foreign_keys = ON.
+        let guard = ForeignKeysOffGuard::new(&mut connection).expect("disable fk again");
+        guard.restore().expect("explicit restore");
+        let after_restore: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("query fk after restore");
+        assert_eq!(after_restore, 1);
+    }
+
+    #[test]
+    fn rebuild_connection_and_staging_restore_foreign_keys_and_match_all_secondary_indexes() {
+        let vault_root = unique_vault_directory("rebuild-fk-and-indexes");
+        let folder_count = 4usize;
+        let doc_count = INDEX_BATCH_SIZE + 48;
+        for folder_index in 0..folder_count {
+            fs::create_dir_all(vault_root.join(format!("sub_{folder_index:02}")))
+                .expect("create subfolder");
+        }
+        for index in 0..doc_count {
+            let folder_index = index % folder_count;
+            let next_index = (index + 1) % doc_count;
+            let content = format!(
+                concat!(
+                    "NOM 1.0.0\n\n",
+                    "record 4rEbLd{index:04} 2026-12-30T09:00:00Z {{\n",
+                    "    tags \"rebuild\" \"bucket-{folder_index:02}\"\n",
+                    "    note n1 2026-12-30T09:00:00Z {{\n",
+                    "        body \"Pipelined rebuild needle-{index:04} linking [[4rEbLd{next_index:04}]]\"\n",
+                    "    }}\n",
+                    "}}\n"
+                ),
+                index = index,
+                folder_index = folder_index,
+                next_index = next_index,
+            );
+            fs::write(
+                vault_root
+                    .join(format!("sub_{folder_index:02}"))
+                    .join(format!("Doc {index:04}.nom")),
+                content,
+            )
+            .expect("write nom file");
+        }
+
+        let registry = CompiledRegistry::empty();
+        let exclusions = PathExclusionSet::empty();
+
+        // Baseline fresh index for exact secondary index inventory comparison.
+        let baseline_db = vault_root.join(".stratomicon").join("baseline.sqlite3");
+        let baseline_index = VaultIndex::open(&baseline_db).expect("open baseline index");
+        let expected_indexes = list_secondary_index_names(baseline_index.connection_for_test());
+        assert_eq!(
+            expected_indexes.len(),
+            31,
+            "baseline schema must define all 31 secondary indexes"
+        );
+        drop(baseline_index);
+
+        // 1. Live connection rebuild (drop indexes -> bulk pipelined insert -> rebuild indexes -> FK ON).
+        let live_db = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
+        let mut live_index = VaultIndex::open(&live_db).expect("open live index");
+        let live_stats = live_index
+            .rebuild_from_vault_directory_with_exclusions(&vault_root, &registry, &exclusions)
+            .expect("rebuild live index");
+        assert_eq!(live_stats.entity_count, doc_count);
+        assert_eq!(live_stats.block_count, doc_count);
+        assert_eq!(live_stats.link_count, doc_count);
+
+        let live_fk: i64 = live_index
+            .connection_for_test()
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("query live foreign_keys");
+        assert_eq!(
+            live_fk, 1,
+            "rebuild_connection_from_vault_directory must restore PRAGMA foreign_keys = ON"
+        );
+        let live_indexes = list_secondary_index_names(live_index.connection_for_test());
+        assert_eq!(
+            live_indexes, expected_indexes,
+            "rebuilt live index must preserve exact parity for all 31 secondary indexes"
+        );
+        let trigger_count: i64 = live_index
+            .connection_for_test()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_entities_after_delete'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query delete trigger");
+        assert_eq!(
+            trigger_count, 1,
+            "trg_entities_after_delete must be restored after rebuild"
+        );
+
+        // Verify FTS5 search and ON DELETE CASCADE still work after rebuild.
+        let search_target = format!("needle-{:04}", doc_count - 1);
+        let hits = live_index
+            .list_entities(&EntityFilter {
+                search_query: Some(search_target.clone()),
+                ..EntityFilter::default()
+            })
+            .expect("FTS search after rebuild");
+        assert_eq!(hits.len(), 1);
+        live_index
+            .delete_entity(&hits[0].id)
+            .expect("delete entity with active foreign_keys cascade");
+        let after_delete_hits = live_index
+            .list_entities(&EntityFilter {
+                search_query: Some(search_target),
+                ..EntityFilter::default()
+            })
+            .expect("FTS search after delete");
+        assert!(
+            after_delete_hits.is_empty(),
+            "deleting rebuilt entity must remove its FTS5 row via trigger"
+        );
+        let orphaned_blocks: i64 = live_index
+            .connection_for_test()
+            .query_row(
+                "SELECT COUNT(*) FROM blocks WHERE entity_id = ?1",
+                params![hits[0].id],
+                |row| row.get(0),
+            )
+            .expect("check cascaded blocks");
+        assert_eq!(
+            orphaned_blocks, 0,
+            "deleting rebuilt entity must cascade delete blocks via foreign_keys = ON"
+        );
+        drop(live_index);
+
+        // 2. Staging bulk rebuild (tables only -> pipelined insert -> bulk indexes -> FK ON).
+        let staging_db = vault_root.join(".stratomicon").join("staging.sqlite3");
+        let mut staging_index = VaultIndex::open_staging_bulk(&staging_db).expect("open staging");
+        let staging_stats = staging_index
+            .rebuild_staging_bulk_from_vault_directory(&vault_root, &registry, &exclusions)
+            .expect("rebuild staging index");
+        assert_eq!(staging_stats.entity_count, doc_count);
+        assert_eq!(staging_stats.block_count, doc_count);
+        let staging_fk: i64 = staging_index
+            .connection_for_test()
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("query staging foreign_keys");
+        assert_eq!(
+            staging_fk, 1,
+            "rebuild_staging_bulk_from_vault_directory must restore PRAGMA foreign_keys = ON"
+        );
+        assert_eq!(
+            list_secondary_index_names(staging_index.connection_for_test()),
+            expected_indexes,
+            "staging bulk rebuild must create all 31 secondary indexes"
+        );
+        drop(staging_index);
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    fn list_secondary_index_names(connection: &Connection) -> Vec<String> {
+        let mut stmt = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name ASC")
+            .expect("prepare index list");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("query index list")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect index list")
     }
 }

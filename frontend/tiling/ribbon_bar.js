@@ -21,18 +21,30 @@ import {
 
 /**
  * Creates the Region A Ribbon launcher bar controller bound to static skeleton containers.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: (anchor?: HTMLElement | null) => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onError?: ((topic: string, error: unknown) => void) | null, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: (anchor?: HTMLElement | null) => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
  */
 export function createRibbonBar(options) {
     const {
         container,
         documentObject,
         globalObject = /** @type {StratomiconGlobalObject} */ (globalThis),
+        onError = null,
         onLaunchPlugin,
         onOpenFastSwitcher,
         onReorderItems = null,
         store,
     } = options;
+
+    const reportError = (topic, error) => {
+        if (typeof onError !== "function") {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from ribbon execution.
+        }
+    };
 
     const actionsHost =
         container.querySelector("#tile-ribbon-actions") ??
@@ -153,8 +165,11 @@ export function createRibbonBar(options) {
             }
             try {
                 entry.spec.onClick();
-            } catch {
-                // Isolate plugin ribbon action failures so shell chrome stays responsive.
+            } catch (error) {
+                reportError(
+                    `ribbon.action:${entry.spec?.pluginId ?? ""}:${entry.spec?.id ?? ""}`,
+                    error
+                );
             }
         };
 
@@ -286,7 +301,7 @@ export function createRibbonBar(options) {
         const key = buildRibbonActionKey(action, placementFallback);
         const entry = getOrCreateButtonEntry(key, "action", action);
         const button = entry.element;
-        const pressed = evaluateActionActive(action);
+        const pressed = evaluateActionActive(action, reportError);
         const nextTitle = action.tooltip || action.title;
         const nextLabel = String(action.title ?? "").split(" ")[0];
 
@@ -366,7 +381,7 @@ export function createRibbonBar(options) {
         const bottomItems = [];
 
         for (const typeSpec of allWindowTypes) {
-            if (!isWindowTypeVisibleOnRibbon(typeSpec)) {
+            if (!isWindowTypeVisibleOnRibbon(typeSpec, reportError)) {
                 continue;
             }
             const orderKey = buildRibbonWindowOrderKey(typeSpec.pluginId, typeSpec.typeId);
@@ -509,25 +524,27 @@ function createContainer(documentObject, tagName, className) {
     return node;
 }
 
-function evaluateActionActive(action) {
+function evaluateActionActive(action, reportError) {
     if (typeof action?.isActive !== "function") {
         return false;
     }
     try {
         return Boolean(action.isActive());
-    } catch {
+    } catch (error) {
+        reportError(`ribbon.is_active:${action?.pluginId ?? ""}:${action?.id ?? ""}`, error);
         return false;
     }
 }
 
-function isWindowTypeVisibleOnRibbon(typeSpec) {
+function isWindowTypeVisibleOnRibbon(typeSpec, reportError) {
     if (typeSpec.placement === "none") {
         return false;
     }
     if (typeof typeSpec.ribbonVisible === "function") {
         try {
             return Boolean(typeSpec.ribbonVisible());
-        } catch {
+        } catch (error) {
+            reportError(`ribbon.visible:${typeSpec?.pluginId ?? ""}:${typeSpec?.typeId ?? ""}`, error);
             return false;
         }
     }

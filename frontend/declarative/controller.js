@@ -325,33 +325,63 @@ export function mountDeclarativeView(container, viewSpec, options) {
         }
     };
 
+    const syncEntityMutatingDomState = (entityId, isMutating) => {
+        const entityElements = bodyHost.querySelectorAll?.("[data-entity-id]") ?? [];
+        for (const element of entityElements) {
+            if (element.getAttribute("data-entity-id") !== entityId) {
+                continue;
+            }
+            if (isMutating) {
+                element.setAttribute("data-mutating", "true");
+            } else {
+                element.removeAttribute("data-mutating");
+            }
+            const actionButtons =
+                element.querySelectorAll?.('[data-action="dview-set-field"]') ?? [];
+            for (const rawButton of actionButtons) {
+                const button = /** @type {HTMLButtonElement} */ (rawButton);
+                if (isMutating) {
+                    if (!button.disabled) {
+                        button.disabled = true;
+                        button.setAttribute("data-mutating-disabled", "true");
+                    }
+                } else if (button.getAttribute("data-mutating-disabled") === "true") {
+                    button.disabled = false;
+                    button.removeAttribute("data-mutating-disabled");
+                }
+            }
+        }
+    };
+
     const executeOccFieldMutation = async (entityId, fieldName, performMutation) => {
         if (state.disposed || state.mutatingEntityIds.has(entityId)) {
             return;
         }
         const vaultEpochBefore = readVaultEpoch();
         state.mutatingEntityIds.add(entityId);
-        state.conflictMessage = null;
-        renderNotices();
-        renderBody();
-        let needsBodyRefresh = true;
+        if (state.conflictMessage !== null) {
+            state.conflictMessage = null;
+            renderNotices();
+        }
+        syncEntityMutatingDomState(entityId, true);
+        let needsMutatingReset = true;
         try {
             const mutated = await performMutation(() => state.disposed || isVaultEpochChanged(vaultEpochBefore));
             state.mutatingEntityIds.delete(entityId);
             if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
-                needsBodyRefresh = false;
+                needsMutatingReset = false;
                 return;
             }
             if (!mutated) {
                 return;
             }
             options.onNotify?.(`Updated ${fieldName}.`, "success");
-            needsBodyRefresh = false;
+            needsMutatingReset = false;
             await loadCurrentPage();
         } catch (error) {
             state.mutatingEntityIds.delete(entityId);
             if (state.disposed || isVaultEpochChanged(vaultEpochBefore)) {
-                needsBodyRefresh = false;
+                needsMutatingReset = false;
                 return;
             }
             if (isRevisionConflictError(error)) {
@@ -368,7 +398,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 state.conflictMessage =
                     "This entity changed before your update completed. The view was refreshed without overwriting.";
                 options.onNotify?.("Revision conflict detected. View refreshed.", "warn");
-                needsBodyRefresh = false;
+                needsMutatingReset = false;
                 await loadCurrentPage();
             } else {
                 emitViewDiagnostic(
@@ -387,8 +417,12 @@ export function mountDeclarativeView(container, viewSpec, options) {
             }
         } finally {
             const wasMutating = state.mutatingEntityIds.delete(entityId);
-            if ((wasMutating || needsBodyRefresh) && !state.disposed && !isVaultEpochChanged(vaultEpochBefore)) {
-                renderBody();
+            if (
+                (wasMutating || needsMutatingReset) &&
+                !state.disposed &&
+                !isVaultEpochChanged(vaultEpochBefore)
+            ) {
+                syncEntityMutatingDomState(entityId, false);
             }
         }
     };
@@ -450,6 +484,30 @@ export function mountDeclarativeView(container, viewSpec, options) {
         }
         /** @type {HTMLElement | null} */
         let highlightedColumn = null;
+        /** @type {Array<{ column: HTMLElement, groupValue: string, rect: UiBoundingRect }> | null} */
+        let cachedColumnRects = null;
+        let capturedScrollLeft = 0;
+        let capturedScrollTop = 0;
+
+        const captureBoardColumnRects = () => {
+            /** @type {Array<{ column: HTMLElement, groupValue: string, rect: UiBoundingRect }>} */
+            const measured = [];
+            for (const column of boardColumns) {
+                const rect = STRATOMICON_UI.dom.readBoundingRect(column);
+                if (rect === null || rect.width <= 0 || rect.height <= 0) {
+                    continue;
+                }
+                measured.push({
+                    column,
+                    groupValue: column.getAttribute("data-group-value") ?? "",
+                    rect,
+                });
+            }
+            capturedScrollLeft = Number(boardElement.scrollLeft) || 0;
+            capturedScrollTop = Number(boardElement.scrollTop) || 0;
+            cachedColumnRects = measured;
+        };
+
         const setHighlightedColumn = (nextColumn) => {
             if (highlightedColumn === nextColumn) {
                 return;
@@ -463,11 +521,17 @@ export function mountDeclarativeView(container, viewSpec, options) {
             documentObject,
             globalObject,
             onDragStateChange: (active) => {
-                if (!active) {
+                if (active) {
+                    if (cachedColumnRects === null) {
+                        captureBoardColumnRects();
+                    }
+                } else {
+                    cachedColumnRects = null;
                     setHighlightedColumn(null);
                 }
             },
             onDrop: (payload) => {
+                cachedColumnRects = null;
                 setHighlightedColumn(null);
                 const entityId = payload.items?.[0] ?? "";
                 const targetGroupValue = payload.target?.groupValue ?? "";
@@ -477,20 +541,23 @@ export function mountDeclarativeView(container, viewSpec, options) {
                 }
             },
             resolveDropTarget: (clientX, clientY, dragSnapshot) => {
-                for (const column of boardColumns) {
-                    const rect = STRATOMICON_UI.dom.readBoundingRect(column);
+                if (cachedColumnRects === null) {
+                    captureBoardColumnRects();
+                }
+                const currentScrollLeft = Number(boardElement.scrollLeft) || 0;
+                const currentScrollTop = Number(boardElement.scrollTop) || 0;
+                const adjustedX = clientX + (currentScrollLeft - capturedScrollLeft);
+                const adjustedY = clientY + (currentScrollTop - capturedScrollTop);
+                for (const entry of cachedColumnRects ?? []) {
+                    const { column, groupValue: targetGroupValue, rect } = entry;
                     if (
-                        rect === null ||
-                        rect.width <= 0 ||
-                        rect.height <= 0 ||
-                        clientX < rect.left ||
-                        clientX > rect.right ||
-                        clientY < rect.top ||
-                        clientY > rect.bottom
+                        adjustedX < rect.left ||
+                        adjustedX > rect.right ||
+                        adjustedY < rect.top ||
+                        adjustedY > rect.bottom
                     ) {
                         continue;
                     }
-                    const targetGroupValue = column.getAttribute("data-group-value") ?? "";
                     if (
                         !targetGroupValue ||
                         targetGroupValue === FALLBACK_BOARD_GROUP_KEY ||
@@ -499,7 +566,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
                         setHighlightedColumn(null);
                         return null;
                     }
-                    setHighlightedColumn(/** @type {HTMLElement} */ (column));
+                    setHighlightedColumn(column);
                     return {
                         element: column,
                         label: targetGroupValue,
@@ -530,6 +597,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
             }
             const titleText =
                 card.querySelector(".dview-board-card-title")?.textContent?.trim() || entityId;
+            captureBoardColumnRects();
             dragController.beginDrag(event, {
                 items: [entityId],
                 label: titleText,
@@ -541,6 +609,7 @@ export function mountDeclarativeView(container, viewSpec, options) {
         boardElement.addEventListener("pointerdown", handlePointerDown);
         disposeBoardDrag = () => {
             boardElement.removeEventListener("pointerdown", handlePointerDown);
+            cachedColumnRects = null;
             setHighlightedColumn(null);
             dragController.dispose();
         };

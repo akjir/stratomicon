@@ -365,6 +365,11 @@ async fn http_vault_thumbnails_support_etag_304_strict_errors_exclusions_and_cac
             .and_then(|value| value.to_str().ok()),
         Some("thumbnail_os_backend_failed")
     );
+    assert_eq!(
+        failed_head.into_body().collect().await?.to_bytes().as_ref(),
+        b"",
+        "HEAD thumbnail error responses must emit an empty body"
+    );
 
     // 7. Unsupported MIME type maps to 422 on raw GET and clean status=unsupported on POST RPC.
     {
@@ -596,6 +601,16 @@ async fn http_thumbnail_cors_preserves_error_code_and_all_thumbnail_expose_heade
             "error thumbnail Access-Control-Expose-Headers `{error_expose}` missing `{expected_header}`"
         );
     }
+    assert_eq!(
+        unsupported_head
+            .into_body()
+            .collect()
+            .await?
+            .to_bytes()
+            .as_ref(),
+        b"",
+        "HEAD unsupported thumbnail response must emit an empty body"
+    );
 
     // 4. Non-thumbnail route still receives the default expose headers from middleware.
     let stats_response = router
@@ -760,6 +775,81 @@ async fn http_head_vault_thumbnail_returns_exact_metadata_headers_empty_body_and
     assert_eq!(
         head_304.into_body().collect().await?.to_bytes().as_ref(),
         b""
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_clear_thumbnail_cache_validates_bounded_optional_empty_json_body(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cache_guard = TempDirGuard::create("clear-body-validation")?;
+    let state = ServerState::new(RuntimeMode::LocalVault);
+    {
+        let core = state.core().lock_core()?;
+        core.set_thumbnail_cache_dir(cache_guard.path().join("thumbs"));
+    }
+    let router = build_router(state);
+
+    // 1. Empty body succeeds with 200 OK.
+    let empty_response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/thumbnails/clear")
+                .header(header::HOST, "127.0.0.1:3847")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(empty_response.status(), StatusCode::OK);
+
+    // 2. Canonical empty JSON object `{}` succeeds with 200 OK.
+    let empty_object_response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/thumbnails/clear")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))?,
+        )
+        .await?;
+    assert_eq!(empty_object_response.status(), StatusCode::OK);
+
+    // 3. Unknown JSON fields fail closed with 400 invalid_json_payload.
+    let unknown_field_response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/thumbnails/clear")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"unexpected":true}"#))?,
+        )
+        .await?;
+    assert_eq!(unknown_field_response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json_body(unknown_field_response).await?["code"],
+        "invalid_json_payload"
+    );
+
+    // 4. Malformed JSON fails closed with 400 invalid_json_payload.
+    let malformed_response = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/thumbnails/clear")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("not-json"))?,
+        )
+        .await?;
+    assert_eq!(malformed_response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json_body(malformed_response).await?["code"],
+        "invalid_json_payload"
     );
     Ok(())
 }

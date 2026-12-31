@@ -802,10 +802,15 @@ export function createShellHostActions(context) {
                   if (!clipboardController || !contextMenu || state.disposed || isModalOpen()) {
                       return;
                   }
+                  const capturedVaultEpoch = state.activeVaultEpoch;
                   const pasteActions = await clipboardController.resolvePasteMenu({
                       surface: "global",
                   });
-                  if (state.disposed || isModalOpen()) {
+                  if (
+                      state.disposed ||
+                      isModalOpen() ||
+                      state.activeVaultEpoch !== capturedVaultEpoch
+                  ) {
                       return;
                   }
                   if (pasteActions.length === 0) {
@@ -846,6 +851,12 @@ export function createShellHostActions(context) {
                           icon: action.icon ?? undefined,
                           label: action.label,
                           onSelect: () => {
+                              if (
+                                  state.disposed ||
+                                  state.activeVaultEpoch !== capturedVaultEpoch
+                              ) {
+                                  return;
+                              }
                               void action.run();
                           },
                       })),

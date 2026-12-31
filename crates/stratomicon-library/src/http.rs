@@ -11,6 +11,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::base64::decode_base64_strict;
+use crate::time::{civil_from_days, SECONDS_PER_DAY};
 
 /// Default maximum byte length served in a single `206 Partial Content` response slice (2 MiB).
 pub const MAX_HTTP_RANGE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -21,8 +22,19 @@ const BASE64_SENTINEL_PREFIX: &str = "=?base64?";
 /// Exact closing delimiter terminating an RFC 4648 Base64-encoded HTTP header sentinel.
 const BASE64_SENTINEL_SUFFIX: &str = "?=";
 
+/// Three-letter English month abbreviations defined by RFC 9110 Section 5.6.7 `IMF-fixdate`.
+const IMF_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Three-letter English weekday abbreviations defined by RFC 9110 Section 5.6.7 `IMF-fixdate`.
+const IMF_WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
 /// Maximum integer quality weight (`1.000` scaled by `1000`) for RFC 9110 `Accept` matching.
 const MAX_ACCEPT_QUALITY_MILLIS: u16 = 1000;
+
+/// Maximum Unix timestamp representable as a 4-digit RFC 9110 `IMF-fixdate` (`9999-12-31 23:59:59 GMT`).
+const MAX_IMF_FIXDATE_UNIX_SECS: i64 = 253_402_300_799;
 
 /// Parsed outcome of a single RFC 9110 HTTP `Range: bytes=...` header against a resource of `total_size` bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,6 +151,32 @@ pub fn decode_base64_header_sentinel(
     Ok(Cow::Owned(decoded_text))
 }
 
+/// Formats signed Unix epoch seconds as an RFC 9110 Section 5.6.7 `IMF-fixdate`
+/// (`Day, DD Mon YYYY HH:MM:SS GMT`), clamping negative timestamps to the Unix epoch
+/// (`1970-01-01 00:00:00 GMT`) and out-of-range timestamps to `9999-12-31 23:59:59 GMT`.
+#[must_use]
+pub fn format_http_imf_fixdate(unix_secs: i64) -> String {
+    let clamped = unix_secs.clamp(0, MAX_IMF_FIXDATE_UNIX_SECS);
+    let days = clamped / SECONDS_PER_DAY;
+    let seconds_in_day = clamped % SECONDS_PER_DAY;
+    let (year, month, day) = civil_from_days(days);
+    let weekday_index = usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0);
+    let month_index = usize::from(month).saturating_sub(1);
+    let weekday = IMF_WEEKDAYS.get(weekday_index).copied().unwrap_or("Thu");
+    let month_name = IMF_MONTHS.get(month_index).copied().unwrap_or("Jan");
+    let hour = seconds_in_day / 3_600;
+    let minute = (seconds_in_day % 3_600) / 60;
+    let second = seconds_in_day % 60;
+    format!("{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+}
+
+/// Formats a lightweight RFC 9110 weak entity-tag validator (`W/"<mtime_ns_hex>-<size_hex>"`)
+/// from Unix modification timestamp nanoseconds and file byte length.
+#[must_use]
+pub fn format_weak_mtime_etag(mtime_ns: u128, size_bytes: u64) -> String {
+    format!("W/\"{mtime_ns:x}-{size_bytes:x}\"")
+}
+
 /// Evaluates an RFC 9110 `If-None-Match` header against `current_etag` using weak comparison
 /// (stripping optional `W/` prefixes from both sides and honoring standalone `*`).
 #[must_use]
@@ -191,6 +229,38 @@ pub fn if_range_matches_strong(raw_header: &str, current_etag: &str) -> bool {
     is_valid_opaque_etag(header_trimmed)
         && is_valid_opaque_etag(current_trimmed)
         && header_trimmed == current_trimmed
+}
+
+/// Returns true when `mime` identifies an active HTML, XHTML, SVG, or XML document media type
+/// (`text/html`, `application/xhtml+xml`, `image/svg+xml`, `text/xml`, `application/xml`, or
+/// any valid `type/subtype` with a `+xml` or `+html` structured syntax suffix), matching ASCII
+/// case-insensitively while ignoring optional `;` parameters and surrounding whitespace.
+///
+/// Executable JavaScript and `ECMAScript` script assets are classified separately by
+/// [`is_executable_javascript_mime`] so verified plugin ES modules are preserved without
+/// document sandboxing while untrusted routes downgrade them via [`safe_untrusted_file_mime`].
+#[must_use]
+pub fn is_active_document_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().map_or("", str::trim);
+    let Some((media_type, media_subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    if !is_rfc9110_token(media_type) || !is_rfc9110_token(media_subtype) {
+        return false;
+    }
+    if essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+        || essence.eq_ignore_ascii_case("image/svg+xml")
+        || essence.eq_ignore_ascii_case("text/xml")
+        || essence.eq_ignore_ascii_case("application/xml")
+    {
+        return true;
+    }
+    if let Some((prefix, suffix)) = media_subtype.rsplit_once('+') {
+        return !prefix.is_empty()
+            && (suffix.eq_ignore_ascii_case("xml") || suffix.eq_ignore_ascii_case("html"));
+    }
+    false
 }
 
 /// Returns true when `mime_type` identifies an executable JavaScript or `ECMAScript` media type
@@ -1192,6 +1262,120 @@ mod tests {
                 safe_untrusted_file_mime(non_js_mime),
                 non_js_mime,
                 "expected pass-through for `{non_js_mime}`"
+            );
+        }
+    }
+
+    #[test]
+    fn format_http_imf_fixdate_formats_epoch_known_dates_and_clamps_extremes() {
+        assert_eq!(
+            format_http_imf_fixdate(0),
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "Unix epoch must format as RFC 9110 IMF-fixdate"
+        );
+        assert_eq!(
+            format_http_imf_fixdate(1_700_000_000),
+            "Tue, 14 Nov 2023 22:13:20 GMT"
+        );
+        let oct_2026 =
+            crate::time::days_from_civil(2026, 10, 21) * SECONDS_PER_DAY + 7 * 3_600 + 28 * 60;
+        assert_eq!(
+            format_http_imf_fixdate(oct_2026),
+            "Wed, 21 Oct 2026 07:28:00 GMT"
+        );
+        let leap_day =
+            crate::time::days_from_civil(2024, 2, 29) * SECONDS_PER_DAY + 23 * 3_600 + 59 * 60 + 59;
+        assert_eq!(
+            format_http_imf_fixdate(leap_day),
+            "Thu, 29 Feb 2024 23:59:59 GMT"
+        );
+
+        // Negative values clamp to Unix epoch without panicking or emitting pre-1970 dates.
+        for negative in [-1, -SECONDS_PER_DAY, i64::MIN] {
+            assert_eq!(
+                format_http_imf_fixdate(negative),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "negative unix_secs `{negative}` must clamp to Unix epoch"
+            );
+        }
+
+        // Exact 9999-12-31 23:59:59 GMT boundary and overflow clamping.
+        assert_eq!(
+            format_http_imf_fixdate(MAX_IMF_FIXDATE_UNIX_SECS),
+            "Fri, 31 Dec 9999 23:59:59 GMT"
+        );
+        for overflow in [MAX_IMF_FIXDATE_UNIX_SECS + 1, i64::MAX] {
+            assert_eq!(
+                format_http_imf_fixdate(overflow),
+                "Fri, 31 Dec 9999 23:59:59 GMT",
+                "overflow unix_secs `{overflow}` must clamp to 9999-12-31 23:59:59 GMT"
+            );
+        }
+    }
+
+    #[test]
+    fn format_weak_mtime_etag_encodes_lowercase_hex_and_validates_with_rfc9110_helpers() {
+        assert_eq!(format_weak_mtime_etag(0, 0), "W/\"0-0\"");
+        let sample = format_weak_mtime_etag(0x1a2b_3c4d, 0x00ff);
+        assert_eq!(sample, "W/\"1a2b3c4d-ff\"");
+        assert!(if_none_match_matches(Some(&sample), &sample));
+        assert!(!is_valid_strong_etag(&sample));
+        assert_eq!(
+            format_weak_mtime_etag(u128::from(u64::MAX), u64::MAX),
+            "W/\"ffffffffffffffff-ffffffffffffffff\""
+        );
+    }
+
+    #[test]
+    fn is_active_document_mime_classifies_html_svg_xhtml_xml_and_excludes_safe_or_script_types() {
+        for active_mime in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "TEXT/HTML; charset=UTF-8",
+            " \ttext/html ; charset=utf-8 ",
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            "application/xhtml+xml",
+            "Application/XHTML+XML; charset=utf-8",
+            "text/xml",
+            "text/xml; charset=utf-8",
+            "application/xml",
+            "application/xml; charset=utf-8",
+            "application/rdf+xml",
+            "application/atom+xml; charset=utf-8",
+            "application/vnd.example+html",
+            "text/vnd.doc+HTML; version=1",
+        ] {
+            assert!(
+                is_active_document_mime(active_mime),
+                "expected active document MIME match for `{active_mime}`"
+            );
+        }
+
+        for non_active_mime in [
+            "",
+            "   ",
+            "; text/html",
+            "text/+xml",
+            "text/+html",
+            "+xml",
+            "/+xml",
+            "text/html/extra",
+            "text/html5",
+            "text/xml-ish",
+            "application/pdf",
+            "application/json",
+            "application/octet-stream",
+            "text/plain; charset=utf-8",
+            "text/css; charset=utf-8",
+            "text/javascript; charset=utf-8",
+            "application/javascript",
+            "image/png",
+            "video/mp4",
+        ] {
+            assert!(
+                !is_active_document_mime(non_active_mime),
+                "expected non-active MIME for `{non_active_mime}`"
             );
         }
     }

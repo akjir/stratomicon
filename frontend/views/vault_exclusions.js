@@ -35,6 +35,7 @@ const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
  *     hasActiveVault: boolean,
  *     isSaving?: boolean,
  *     patterns: Array<string>,
+ *     vaultContextRevision?: number | null,
  *     vaultKey?: string | null,
  *   }) => void,
  * }}
@@ -137,6 +138,8 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
         saveError: null,
         /** @type {Array<string>} */
         savedPatterns: [],
+        /** @type {number | null} */
+        vaultContextRevision: null,
         /** @type {string | null} */
         vaultKey: null,
     };
@@ -222,16 +225,24 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
             nextHasVault && typeof snapshot?.vaultKey === "string" && snapshot.vaultKey.length > 0
                 ? snapshot.vaultKey
                 : null;
+        const nextVaultRevision =
+            typeof snapshot?.vaultContextRevision === "number" &&
+            Number.isFinite(snapshot.vaultContextRevision)
+                ? snapshot.vaultContextRevision
+                : null;
         const vaultContextChanged =
             !localState.initialized ||
             nextHasVault !== localState.hasActiveVault ||
-            nextVaultKey !== localState.vaultKey;
+            nextVaultKey !== localState.vaultKey ||
+            (nextVaultRevision !== null &&
+                nextVaultRevision !== localState.vaultContextRevision);
 
         localState.initialized = true;
         localState.hasActiveVault = nextHasVault;
         localState.savedPatterns = nextPatterns;
         localState.isSaving = nextSaving;
         localState.saveError = nextError;
+        localState.vaultContextRevision = nextVaultRevision;
         localState.vaultKey = nextVaultKey;
 
         const draftMatchesNext = arePatternListsEqual(
@@ -240,7 +251,8 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
         );
         const shouldResetDraft =
             vaultContextChanged ||
-            (documentObject.activeElement !== textarea && (draftMatchesNext || !localState.isDirty));
+            !localState.isDirty ||
+            (documentObject.activeElement !== textarea && draftMatchesNext);
         if (shouldResetDraft) {
             localState.draftText = nextHasVault ? nextPatterns.join("\n") : "";
             textarea.value = localState.draftText;

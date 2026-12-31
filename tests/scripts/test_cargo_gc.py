@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -14,11 +15,25 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CARGO_GC_SCRIPT = REPO_ROOT / "scripts" / "cargo-gc.py"
+
+
+def load_cargo_gc_module():
+    """Loads scripts/cargo-gc.py directly for lock and discovery unit tests."""
+    spec = importlib.util.spec_from_file_location("stratomicon_cargo_gc_unit", CARGO_GC_SCRIPT)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {CARGO_GC_SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CARGO_GC = load_cargo_gc_module()
 
 
 def set_mtime_hours_ago(path: pathlib.Path, hours_ago: float) -> None:
@@ -253,6 +268,63 @@ class CargoGcTests(unittest.TestCase):
                 self.assertEqual(len(list(inc_dir.iterdir())), 3)
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def test_is_lock_file_held_fails_closed_on_permission_and_os_errors(self) -> None:
+        missing = self.target_dir / "missing.cargo-lock"
+        self.assertFalse(CARGO_GC._is_lock_file_held(missing))
+
+        lock_file = self.target_dir / ".cargo-lock"
+        lock_file.write_bytes(b"")
+        with mock.patch.object(CARGO_GC, "_open_lock_handle", side_effect=PermissionError("denied")):
+            self.assertTrue(CARGO_GC._is_lock_file_held(lock_file))
+        with mock.patch.object(CARGO_GC, "_open_lock_handle", side_effect=OSError("io error")):
+            self.assertTrue(CARGO_GC._is_lock_file_held(lock_file))
+
+        if os.name != "nt":
+            symlink_lock = self.target_dir / "sym.cargo-lock"
+            symlink_lock.symlink_to(lock_file)
+            self.assertTrue(CARGO_GC._is_lock_file_held(symlink_lock))
+
+    @unittest.skipIf(os.name != "posix", "POSIX flock hold test")
+    def test_hold_cargo_target_locks_holds_exclusive_lock_until_exit(self) -> None:
+        debug_dir = self.target_dir / "debug"
+        debug_dir.mkdir(parents=True)
+        with CARGO_GC.hold_cargo_target_locks(self.target_dir, [debug_dir], dry_run=False) as acquired:
+            self.assertTrue(acquired)
+            # While GC holds the context manager, another non-blocking probe sees the target as locked.
+            self.assertTrue(CARGO_GC._is_lock_file_held(self.target_dir / ".cargo-lock"))
+        self.assertFalse(CARGO_GC._is_lock_file_held(self.target_dir / ".cargo-lock"))
+
+    def test_prunes_strat_plugin_and_cli_integration_deps_and_discovers_wasm_siblings(self) -> None:
+        deps_dir = self.target_dir / "debug" / "deps"
+        deps_dir.mkdir(parents=True)
+        for prefix in ("strat_plugin", "cli_integration"):
+            for idx, hours in enumerate((48.0, 24.0, 0.2, 0.05)):
+                dep_file = deps_dir / f"{prefix}-0123456789abcde{idx}"
+                dep_file.write_bytes(b"p" * 1024)
+                set_mtime_hours_ago(dep_file, hours)
+
+        rc, out, err = self._run_gc("--min-age-hours", "1")
+        self.assertEqual(rc, 0, err)
+        assert isinstance(out, dict)
+        self.assertEqual(out["removed_entries"], 4)
+        self.assertFalse((deps_dir / "strat_plugin-0123456789abcde0").exists())
+        self.assertTrue((deps_dir / "strat_plugin-0123456789abcde3").exists())
+        self.assertFalse((deps_dir / "cli_integration-0123456789abcde0").exists())
+        self.assertTrue((deps_dir / "cli_integration-0123456789abcde3").exists())
+
+        with tempfile.TemporaryDirectory(prefix="stratomicon-wt-disc-") as tmp:
+            base = pathlib.Path(tmp)
+            fake_repo = base / "stratomicon"
+            fake_repo.mkdir()
+            wt_dir = base / "stratomicon-wt"
+            (wt_dir / ".target").mkdir(parents=True)
+            (wt_dir / ".target-wasm").mkdir(parents=True)
+            (wt_dir / "extra-wasm").mkdir(parents=True)
+            discovered = CARGO_GC.default_target_dirs(fake_repo)
+            self.assertIn(wt_dir / ".target", discovered)
+            self.assertIn(wt_dir / ".target-wasm", discovered)
+            self.assertIn(wt_dir / "extra-wasm", discovered)
 
 
 if __name__ == "__main__":

@@ -415,14 +415,14 @@ export function createProgressBar(documentObject, options = {}) {
         }
         if (typeof nextValue === "number" && Number.isFinite(nextValue)) {
             const clamped = clampNumber(nextValue, 0, currentMax);
-            const percent = Math.round((clamped / currentMax) * 10_000) / 100;
+            const ratio = Math.round((clamped / currentMax) * 10_000) / 10_000;
             track.setAttribute("aria-valuenow", String(clamped));
             fill.classList.remove("skit-progress-indeterminate");
-            fill.style.width = `${percent}%`;
+            fill.style.transform = `scaleX(${ratio})`;
             return;
         }
         track.removeAttribute("aria-valuenow");
-        fill.style.width = "";
+        fill.style.transform = "";
         fill.classList.add("skit-progress-indeterminate");
     };
 

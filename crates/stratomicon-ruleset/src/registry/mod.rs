@@ -113,19 +113,8 @@ impl CompiledRegistry {
         block_directive: &str,
         allow_wildcard: bool,
     ) -> Option<&BlockRule> {
-        if let Some(&rule_index) = self
-            .block_explicit_index
-            .get(entity_directive)
-            .and_then(|by_block| by_block.get(block_directive))
-        {
-            return self.block_rules.get(rule_index);
-        }
-        if allow_wildcard {
-            if let Some(&rule_index) = self.block_wildcard_index.get(block_directive) {
-                return self.block_rules.get(rule_index);
-            }
-        }
-        None
+        self.block_rule_lookup(entity_directive)
+            .resolve(block_directive, allow_wildcard)
     }
 
     /// Resolves the active [`SubBlockRule`] for `(parent_owner_ns, parent_directive, child_directive)` with zero allocations.
@@ -139,27 +128,8 @@ impl CompiledRegistry {
         child_directive: &str,
         allow_wildcard: bool,
     ) -> Option<&SubBlockRule> {
-        if let Some(&rule_index) = self
-            .sub_block_private_explicit
-            .get(parent_owner_namespace)
-            .and_then(|by_parent| by_parent.get(parent_directive))
-            .and_then(|by_child| by_child.get(child_directive))
-        {
-            return self.sub_block_rules.get(rule_index);
-        }
-        if let Some(&rule_index) = self
-            .sub_block_global_explicit
-            .get(parent_directive)
-            .and_then(|by_child| by_child.get(child_directive))
-        {
-            return self.sub_block_rules.get(rule_index);
-        }
-        if allow_wildcard {
-            if let Some(&rule_index) = self.sub_block_global_wildcard.get(child_directive) {
-                return self.sub_block_rules.get(rule_index);
-            }
-        }
-        None
+        self.sub_block_rule_lookup(parent_owner_namespace, parent_directive)
+            .resolve(child_directive, allow_wildcard)
     }
 
     /// Returns metadata for every active ruleset compiled into this registry.
@@ -204,6 +174,16 @@ impl CompiledRegistry {
             }
         }
         by_directive.into_values().collect()
+    }
+
+    /// Returns a reusable per-Entity block-rule lookup handle hoisting outer table lookups out of
+    /// Top-Level Block validation loops.
+    #[must_use]
+    pub(crate) fn block_rule_lookup(&self, entity_directive: &str) -> EntityBlockRuleLookup<'_> {
+        EntityBlockRuleLookup {
+            explicit: self.block_explicit_index.get(entity_directive),
+            registry: self,
+        }
     }
 
     /// Constructs a [`CompiledRegistry`] from validated, conflict-free compiled tables.
@@ -255,6 +235,92 @@ impl CompiledRegistry {
             sub_block_private_explicit,
             sub_block_rules,
         }
+    }
+
+    /// Returns a reusable per-parent Sub-Block lookup handle hoisting outer namespace and parent
+    /// table lookups out of child Sub-Block validation loops.
+    #[must_use]
+    pub(crate) fn sub_block_rule_lookup(
+        &self,
+        parent_owner_namespace: &str,
+        parent_directive: &str,
+    ) -> ParentSubBlockRuleLookup<'_> {
+        ParentSubBlockRuleLookup {
+            global_explicit: self.sub_block_global_explicit.get(parent_directive),
+            private_explicit: self
+                .sub_block_private_explicit
+                .get(parent_owner_namespace)
+                .and_then(|by_parent| by_parent.get(parent_directive)),
+            registry: self,
+        }
+    }
+}
+
+/// Pre-resolved Entity-scoped Top-Level Block lookup handle avoiding repeated outer map lookups.
+#[derive(Clone, Copy)]
+pub(crate) struct EntityBlockRuleLookup<'a> {
+    explicit: Option<&'a BTreeMap<String, usize>>,
+    registry: &'a CompiledRegistry,
+}
+
+impl<'a> EntityBlockRuleLookup<'a> {
+    /// Resolves the active [`BlockRule`] for `block_directive` with a single inner map probe.
+    #[must_use]
+    pub(crate) fn resolve(
+        self,
+        block_directive: &str,
+        allow_wildcard: bool,
+    ) -> Option<&'a BlockRule> {
+        if let Some(&rule_index) = self
+            .explicit
+            .and_then(|by_block| by_block.get(block_directive))
+        {
+            return self.registry.block_rules.get(rule_index);
+        }
+        if allow_wildcard {
+            if let Some(&rule_index) = self.registry.block_wildcard_index.get(block_directive) {
+                return self.registry.block_rules.get(rule_index);
+            }
+        }
+        None
+    }
+}
+
+/// Pre-resolved parent-scoped Sub-Block lookup handle avoiding repeated namespace and parent probes.
+#[derive(Clone, Copy)]
+pub(crate) struct ParentSubBlockRuleLookup<'a> {
+    global_explicit: Option<&'a BTreeMap<String, usize>>,
+    private_explicit: Option<&'a BTreeMap<String, usize>>,
+    registry: &'a CompiledRegistry,
+}
+
+impl<'a> ParentSubBlockRuleLookup<'a> {
+    /// Resolves the active [`SubBlockRule`] for `child_directive` honoring priority precedence.
+    #[must_use]
+    pub(crate) fn resolve(
+        self,
+        child_directive: &str,
+        allow_wildcard: bool,
+    ) -> Option<&'a SubBlockRule> {
+        if let Some(&rule_index) = self
+            .private_explicit
+            .and_then(|by_child| by_child.get(child_directive))
+        {
+            return self.registry.sub_block_rules.get(rule_index);
+        }
+        if let Some(&rule_index) = self
+            .global_explicit
+            .and_then(|by_child| by_child.get(child_directive))
+        {
+            return self.registry.sub_block_rules.get(rule_index);
+        }
+        if allow_wildcard {
+            if let Some(&rule_index) = self.registry.sub_block_global_wildcard.get(child_directive)
+            {
+                return self.registry.sub_block_rules.get(rule_index);
+            }
+        }
+        None
     }
 }
 

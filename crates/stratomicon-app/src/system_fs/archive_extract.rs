@@ -5,6 +5,7 @@
 //! for `context.systemFs.extractArchive` (`system_fs:write`).
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -21,8 +22,9 @@ use super::jobs::JobProgress;
 use super::shared::{
     build_system_fs_entry, build_unique_collision_path, check_not_cancelled,
     generate_temp_entropy_token, map_io_error, open_verified_directory, open_verified_regular_file,
-    path_exists_no_follow, validate_single_segment, validate_system_path, ConflictPolicy,
-    MapSystemFsIo, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_EXTRACT_BYTES, MAX_EXTRACT_RESULT_ENTRIES,
+    path_exists_no_follow, publish_file_no_overwrite, validate_single_segment,
+    validate_system_path, ConflictPolicy, MapSystemFsIo, VerifiedDirectory, MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_EXTRACT_BYTES, MAX_EXTRACT_RESULT_ENTRIES,
 };
 use super::write_ops::remove_entry_no_follow;
 
@@ -230,7 +232,7 @@ fn extract_archive_with_limits(
     let destination_path = if use_subfolder {
         publish_into_subfolder(
             &mut staging_guard,
-            &validated_target_dir,
+            &verified_target,
             &subfolder_stem,
             conflict_policy,
             &summary.top_level_names,
@@ -252,15 +254,18 @@ fn extract_archive_with_limits(
     Ok(build_extract_result(&destination_path, &stats))
 }
 
-/// Allocates a non-colliding sibling temporary path inside `directory`.
-fn allocate_sibling_temp_path(directory: &Path, role: &str) -> Result<PathBuf, IpcError> {
+/// Allocates a non-colliding sibling temporary path inside `verified_directory`.
+fn allocate_sibling_temp_path(
+    verified_directory: &VerifiedDirectory,
+    role: &str,
+) -> Result<PathBuf, IpcError> {
     let process_id = std::process::id();
     for _ in 0..MAX_TEMP_EXTRACT_ATTEMPTS {
         let sequence = TEMP_EXTRACT_COUNTER.fetch_add(1, Ordering::Relaxed);
         let entropy = generate_temp_entropy_token(sequence);
-        let candidate = directory.join(format!(
-            "{TEMP_EXTRACT_PREFIX}{role}-{process_id}-{entropy:016x}-{sequence}.tmp"
-        ));
+        let file_name =
+            format!("{TEMP_EXTRACT_PREFIX}{role}-{process_id}-{entropy:016x}-{sequence}.tmp");
+        let candidate = verified_directory.child_io_path(OsStr::new(&file_name));
         if !path_exists_no_follow(&candidate) {
             return Ok(candidate);
         }
@@ -392,20 +397,22 @@ fn preflight_check_fail_conflicts(
     let mut stack = vec![(staging_root.to_path_buf(), destination_root.to_path_buf())];
     while let Some((staged_dir, dest_dir)) = stack.pop() {
         check_not_cancelled(cancel_flag)?;
-        let _verified = open_verified_directory(&dest_dir)?;
+        let verified_dest = open_verified_directory(&dest_dir)?;
         for (child_name, staged_child) in list_sorted_staged_children(&staged_dir)? {
             check_not_cancelled(cancel_flag)?;
-            let dest_child = dest_dir.join(&child_name);
-            if !path_exists_no_follow(&dest_child) {
+            verified_dest.verify_path_unchanged()?;
+            let child_os = OsStr::new(&child_name);
+            let dest_child_io = verified_dest.child_io_path(child_os);
+            if !path_exists_no_follow(&dest_child_io) {
                 continue;
             }
             let staged_meta = fs::symlink_metadata(&staged_child).map_sysfs_io()?;
-            let dest_meta = fs::symlink_metadata(&dest_child).map_sysfs_io()?;
+            let dest_meta = fs::symlink_metadata(&dest_child_io).map_sysfs_io()?;
             if staged_meta.is_dir()
                 && !is_symlink_or_reparse_point(&dest_meta)
                 && dest_meta.is_dir()
             {
-                stack.push((staged_child, dest_child));
+                stack.push((staged_child, verified_dest.child_logical_path(child_os)));
             } else {
                 return Err(IpcError::SystemFsConflict);
             }
@@ -414,99 +421,87 @@ fn preflight_check_fail_conflicts(
     Ok(())
 }
 
-/// Publishes a staged regular file atomically without overwriting an existing destination.
-fn publish_file_no_overwrite(staged_path: &Path, destination_path: &Path) -> Result<(), IpcError> {
-    #[cfg(unix)]
-    {
-        match fs::hard_link(staged_path, destination_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(staged_path);
-                return Ok(());
-            }
-            Err(io_error) if io_error.kind() == ErrorKind::AlreadyExists => {
-                return Err(IpcError::SystemFsConflict);
-            }
-            Err(io_error)
-                if matches!(
-                    io_error.kind(),
-                    ErrorKind::CrossesDevices | ErrorKind::Unsupported
-                ) => {}
-            Err(io_error) => return Err(map_io_error(&io_error)),
-        }
-    }
-    if path_exists_no_follow(destination_path) {
-        return Err(IpcError::SystemFsConflict);
-    }
-    fs::rename(staged_path, destination_path).map_sysfs_io()
-}
-
-/// Publishes the staged archive into a `<subfolder_stem>` subfolder under `target_dir`.
+/// Publishes the staged archive into a `<subfolder_stem>` subfolder under `verified_target`.
 fn publish_into_subfolder(
     staging_guard: &mut StagingDirGuard,
-    target_dir: &Path,
+    verified_target: &VerifiedDirectory,
     subfolder_stem: &str,
     conflict_policy: ConflictPolicy,
     staged_top_level: &BTreeSet<String>,
     stats: &mut PublishStats,
     cancel_flag: &AtomicBool,
 ) -> Result<PathBuf, IpcError> {
-    let direct_subfolder = target_dir.join(subfolder_stem);
-    if !path_exists_no_follow(&direct_subfolder) {
-        fs::rename(staging_guard.path(), &direct_subfolder).map_sysfs_io()?;
+    verified_target.verify_path_unchanged()?;
+    let subfolder_os = OsStr::new(subfolder_stem);
+    let direct_subfolder_io = verified_target.child_io_path(subfolder_os);
+    let direct_subfolder_logical = verified_target.child_logical_path(subfolder_os);
+    if !path_exists_no_follow(&direct_subfolder_io) {
+        fs::rename(staging_guard.path(), &direct_subfolder_io).map_sysfs_io()?;
         staging_guard.disarm();
         stats.extracted_dirs = stats.extracted_dirs.saturating_add(1);
         stats
             .published_top_level
             .extend(staged_top_level.iter().cloned());
-        return Ok(direct_subfolder);
+        return Ok(direct_subfolder_logical);
     }
 
     match conflict_policy {
         ConflictPolicy::Fail => Err(IpcError::SystemFsConflict),
         ConflictPolicy::Rename => {
-            let unique_subfolder = build_unique_collision_path(target_dir, subfolder_stem)?;
-            fs::rename(staging_guard.path(), &unique_subfolder).map_sysfs_io()?;
+            let unique_logical =
+                build_unique_collision_path(verified_target.path(), subfolder_stem)?;
+            let unique_name = unique_logical
+                .file_name()
+                .ok_or(IpcError::SystemFsInvalidPath)?;
+            let unique_io = verified_target.child_io_path(unique_name);
+            verified_target.verify_path_unchanged()?;
+            if path_exists_no_follow(&unique_io) {
+                return Err(IpcError::SystemFsConflict);
+            }
+            fs::rename(staging_guard.path(), &unique_io).map_sysfs_io()?;
             staging_guard.disarm();
             stats.extracted_dirs = stats.extracted_dirs.saturating_add(1);
             stats
                 .published_top_level
                 .extend(staged_top_level.iter().cloned());
-            Ok(unique_subfolder)
+            Ok(verified_target.child_logical_path(unique_name))
         }
         ConflictPolicy::Overwrite | ConflictPolicy::Skip => {
-            let existing_meta = fs::symlink_metadata(&direct_subfolder).map_sysfs_io()?;
+            let existing_meta = fs::symlink_metadata(&direct_subfolder_io).map_sysfs_io()?;
             if is_symlink_or_reparse_point(&existing_meta) || !existing_meta.is_dir() {
                 return Err(IpcError::SystemFsConflict);
             }
             publish_staged_children(
                 staging_guard.path(),
-                &direct_subfolder,
+                &direct_subfolder_logical,
                 conflict_policy,
                 stats,
                 cancel_flag,
             )?;
-            Ok(direct_subfolder)
+            Ok(direct_subfolder_logical)
         }
     }
 }
 
-/// Publishes one staged entry into `dest_dir`, applying `conflict_policy` on collisions.
+/// Publishes one staged entry into `verified_dest`, applying `conflict_policy` on collisions.
 fn publish_one_staged_entry(
     staged_child: &Path,
-    dest_dir: &Path,
+    verified_dest: &VerifiedDirectory,
     child_name: &str,
     is_root_level: bool,
     conflict_policy: ConflictPolicy,
     stats: &mut PublishStats,
     merge_stack: &mut Vec<(PathBuf, PathBuf, bool)>,
 ) -> Result<(), IpcError> {
-    let dest_child = dest_dir.join(child_name);
+    let child_os = OsStr::new(child_name);
+    let dest_child_io = verified_dest.child_io_path(child_os);
+    let dest_child_logical = verified_dest.child_logical_path(child_os);
     let staged_meta = fs::symlink_metadata(staged_child).map_sysfs_io()?;
-    if !path_exists_no_follow(&dest_child) {
+    if !path_exists_no_follow(&dest_child_io) {
         if staged_meta.is_dir() {
-            fs::rename(staged_child, &dest_child).map_sysfs_io()?;
+            fs::rename(staged_child, &dest_child_io).map_sysfs_io()?;
         } else {
-            publish_file_no_overwrite(staged_child, &dest_child)?;
+            publish_file_no_overwrite(staged_child, &dest_child_io)?;
         }
         if is_root_level {
             stats.published_top_level.insert(child_name.to_owned());
@@ -514,7 +509,7 @@ fn publish_one_staged_entry(
         return Ok(());
     }
 
-    let existing_meta = fs::symlink_metadata(&dest_child).map_sysfs_io()?;
+    let existing_meta = fs::symlink_metadata(&dest_child_io).map_sysfs_io()?;
     let existing_is_real_dir =
         !is_symlink_or_reparse_point(&existing_meta) && existing_meta.is_dir();
 
@@ -524,20 +519,26 @@ fn publish_one_staged_entry(
             if is_root_level {
                 stats.published_top_level.insert(child_name.to_owned());
             }
-            merge_stack.push((staged_child.to_path_buf(), dest_child, false));
+            merge_stack.push((staged_child.to_path_buf(), dest_child_logical, false));
             return Ok(());
         }
         return match conflict_policy {
             ConflictPolicy::Fail | ConflictPolicy::Overwrite => Err(IpcError::SystemFsConflict),
             ConflictPolicy::Rename => {
-                let unique_dir = build_unique_collision_path(dest_dir, child_name)?;
-                fs::rename(staged_child, &unique_dir).map_sysfs_io()?;
+                let unique_logical = build_unique_collision_path(verified_dest.path(), child_name)?;
+                let unique_name = unique_logical
+                    .file_name()
+                    .ok_or(IpcError::SystemFsInvalidPath)?;
+                let unique_io = verified_dest.child_io_path(unique_name);
+                verified_dest.verify_path_unchanged()?;
+                if path_exists_no_follow(&unique_io) {
+                    return Err(IpcError::SystemFsConflict);
+                }
+                fs::rename(staged_child, &unique_io).map_sysfs_io()?;
                 if is_root_level {
-                    if let Some(unique_name) = unique_dir.file_name() {
-                        stats
-                            .published_top_level
-                            .insert(unique_name.to_string_lossy().into_owned());
-                    }
+                    stats
+                        .published_top_level
+                        .insert(unique_name.to_string_lossy().into_owned());
                 }
                 Ok(())
             }
@@ -564,14 +565,17 @@ fn publish_one_staged_entry(
             Ok(())
         }
         ConflictPolicy::Rename => {
-            let unique_file = build_unique_collision_path(dest_dir, child_name)?;
-            publish_file_no_overwrite(staged_child, &unique_file)?;
+            let unique_logical = build_unique_collision_path(verified_dest.path(), child_name)?;
+            let unique_name = unique_logical
+                .file_name()
+                .ok_or(IpcError::SystemFsInvalidPath)?;
+            let unique_io = verified_dest.child_io_path(unique_name);
+            verified_dest.verify_path_unchanged()?;
+            publish_file_no_overwrite(staged_child, &unique_io)?;
             if is_root_level {
-                if let Some(unique_name) = unique_file.file_name() {
-                    stats
-                        .published_top_level
-                        .insert(unique_name.to_string_lossy().into_owned());
-                }
+                stats
+                    .published_top_level
+                    .insert(unique_name.to_string_lossy().into_owned());
             }
             Ok(())
         }
@@ -579,7 +583,7 @@ fn publish_one_staged_entry(
             if existing_is_real_dir {
                 return Err(IpcError::SystemFsConflict);
             }
-            swap_staged_over_existing(staged_child, &dest_child, dest_dir)?;
+            swap_staged_over_existing(staged_child, verified_dest, child_os)?;
             if is_root_level {
                 stats.published_top_level.insert(child_name.to_owned());
             }
@@ -613,7 +617,7 @@ fn publish_staged_children(
             verified_dest.verify_path_unchanged()?;
             publish_one_staged_entry(
                 &staged_child,
-                &dest_dir,
+                &verified_dest,
                 &child_name,
                 is_root_level,
                 conflict_policy,
@@ -687,28 +691,42 @@ fn resolve_extract_format(
     Err(IpcError::SystemFsUnsupported)
 }
 
-/// Atomically swaps `staged_path` onto existing `destination`, restoring `destination` on failure.
+/// Atomically swaps `staged_path` onto an existing non-directory child of `verified_parent`,
+/// restoring the original entry if a directory raced into place or final rename fails.
 fn swap_staged_over_existing(
     staged_path: &Path,
-    destination: &Path,
-    destination_parent: &Path,
+    verified_parent: &VerifiedDirectory,
+    child_name: &OsStr,
 ) -> Result<(), IpcError> {
-    let backup_path = allocate_sibling_temp_path(destination_parent, "backup")?;
-    let backed_up = match fs::rename(destination, &backup_path) {
+    verified_parent.verify_path_unchanged()?;
+    let destination_io = verified_parent.child_io_path(child_name);
+    let backup_path = allocate_sibling_temp_path(verified_parent, "backup")?;
+    let backed_up = match fs::rename(&destination_io, &backup_path) {
         Ok(()) => true,
         Err(error) if error.kind() == ErrorKind::NotFound => false,
         Err(error) => return Err(map_io_error(&error)),
     };
-    match fs::rename(staged_path, destination) {
+    if backed_up {
+        let backup_meta = fs::symlink_metadata(&backup_path).map_sysfs_io()?;
+        if !is_symlink_or_reparse_point(&backup_meta) && backup_meta.is_dir() {
+            let _ = fs::rename(&backup_path, &destination_io);
+            return Err(IpcError::SystemFsConflict);
+        }
+    }
+    match fs::rename(staged_path, &destination_io) {
         Ok(()) => {
             if backed_up {
-                remove_path_best_effort(&backup_path);
+                if let Ok(backup_meta) = fs::symlink_metadata(&backup_path) {
+                    if is_symlink_or_reparse_point(&backup_meta) || !backup_meta.is_dir() {
+                        remove_path_best_effort(&backup_path);
+                    }
+                }
             }
             Ok(())
         }
         Err(error) => {
             if backed_up {
-                let _ = fs::rename(&backup_path, destination);
+                let _ = fs::rename(&backup_path, &destination_io);
             }
             Err(map_io_error(&error))
         }
@@ -933,6 +951,69 @@ mod tests {
             resolve_extract_format(&unknown, None, &mut unknown_file),
             Err(IpcError::SystemFsUnsupported)
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_staged_over_existing_restores_raced_directory_and_replaces_regular_files() {
+        let root = unique_extract_temp_dir("swap-dir-guard");
+        let destination_directory = root.join("dest");
+        fs::create_dir_all(&destination_directory).expect("create dest");
+        let verified_parent =
+            open_verified_directory(&destination_directory).expect("verify dest dir");
+
+        // 1. Existing regular file is atomically replaced and backup removed.
+        let staged_file = root.join("staged-file.tmp");
+        fs::write(&staged_file, "new-content").expect("write staged file");
+        let existing_file = destination_directory.join("note.txt");
+        fs::write(&existing_file, "old-content").expect("write existing file");
+        swap_staged_over_existing(&staged_file, &verified_parent, OsStr::new("note.txt"))
+            .expect("swap over regular file must succeed");
+        assert_eq!(
+            fs::read_to_string(&existing_file).expect("read replaced file"),
+            "new-content"
+        );
+        assert!(!path_exists_no_follow(&staged_file));
+
+        // 2. If a real directory raced into place at destination, restore it without deleting contents.
+        let raced_directory = destination_directory.join("collision");
+        fs::create_dir(&raced_directory).expect("create raced directory");
+        let precious_file = raced_directory.join("precious.txt");
+        fs::write(&precious_file, "must-survive").expect("write precious file");
+        let staged_replacement = root.join("staged-collision.tmp");
+        fs::write(&staged_replacement, "incoming-file").expect("write staged replacement");
+
+        let outcome = swap_staged_over_existing(
+            &staged_replacement,
+            &verified_parent,
+            OsStr::new("collision"),
+        );
+        assert!(
+            matches!(outcome, Err(IpcError::SystemFsConflict)),
+            "swapping a staged file over a raced directory must fail with SystemFsConflict, got {outcome:?}"
+        );
+        assert!(raced_directory.is_dir(), "raced directory must be restored");
+        assert_eq!(
+            fs::read_to_string(&precious_file).expect("read restored precious file"),
+            "must-survive"
+        );
+        assert!(
+            staged_replacement.is_file(),
+            "staged source must remain untouched after conflict"
+        );
+        let leftover_backups: Vec<String> = fs::read_dir(&destination_directory)
+            .expect("list dest")
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                name.starts_with(TEMP_EXTRACT_PREFIX).then_some(name)
+            })
+            .collect();
+        assert_eq!(
+            leftover_backups,
+            Vec::<String>::new(),
+            "failed directory swap must not leave backup temp entries"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

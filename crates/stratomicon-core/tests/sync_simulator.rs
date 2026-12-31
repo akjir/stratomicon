@@ -27,9 +27,10 @@ mod tests {
         NomBaseErrorCode, NomSyncHandler, NomUtcTimestamp, PutCondition, ReadFailureMode,
         ReconcileInput, ReconcileResult, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta,
         RemoteOperationKind, RemoteOperationRecord, ResolveSyncConflictRequest, RuntimeMode,
-        SimulatorError, SyncConflictBuilder, SyncConflictReport, SyncConflictResolutionStrategy,
-        SyncCoreAccess, SyncEngine, SyncEngineConfig, SyncError, SyncHandler, SyncRemote,
-        SyncSimulator, WasmEngine, WriteFailureMode, LOCAL_SETTINGS_FILE_NAME, MAX_PUBLISH_RETRIES,
+        SimulatedRemote, SimulatorError, SyncConflictBuilder, SyncConflictReport,
+        SyncConflictResolutionStrategy, SyncCoreAccess, SyncEngine, SyncEngineConfig, SyncError,
+        SyncHandler, SyncRemote, SyncSimulator, WasmEngine, WriteFailureMode,
+        LOCAL_SETTINGS_FILE_NAME, MAX_PUBLISH_RETRIES,
     };
     use stratomicon_library::nom_base::parse_nom_base_str;
     use stratomicon_library::sha256_hex;
@@ -6829,6 +6830,547 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
         assert!(
             remote_entity_ids.contains(&entity_id_2),
             "E2 must remain durably preserved via remote staging after mid-swap interruption"
+        );
+    }
+
+    struct MutateBeforePutCallRemote<R> {
+        inner: R,
+        payload: Vec<u8>,
+        put_calls: AtomicU64,
+        remote: SimulatedRemote,
+        target_path: String,
+        trigger_call: u64,
+    }
+
+    impl<R: SyncRemote> SyncRemote for MutateBeforePutCallRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            let call_index = self.put_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_index == self.trigger_call {
+                let _ = self
+                    .remote
+                    .corrupt_remote_object(&self.target_path, self.payload.clone())?;
+            }
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    struct FailPut412ThenGetUnavailableRemote<R> {
+        fail_put_call: u64,
+        failed_put_triggered: AtomicBool,
+        inner: R,
+        put_calls: AtomicU64,
+    }
+
+    impl<R: SyncRemote> SyncRemote for FailPut412ThenGetUnavailableRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            if self.failed_put_triggered.load(Ordering::Acquire) {
+                return Err(RemoteError::Unavailable {
+                    message: format!("injected fetch failure during 412 retry for {path}"),
+                });
+            }
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            let call_index = self.put_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_index == self.fail_put_call {
+                self.failed_put_triggered.store(true, Ordering::Release);
+                let expected = match condition {
+                    PutCondition::IfMatch(etag) => Some(etag),
+                    PutCondition::IfNoneMatch => None,
+                };
+                return Err(RemoteError::PreconditionFailed {
+                    actual: None,
+                    expected,
+                    path: path.to_owned(),
+                });
+            }
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    #[test]
+    fn local_three_file_swap_mid_cycle_conflict_and_rollback_preserve_all_entities_without_corruption(
+    ) {
+        // Part A: Mid-cycle BlockConflict on the 2nd swap destination PUT (`overwritten_count == 1`)
+        // must mark all cycle paths handled so Step 4 does not corrupt/clobber already-swapped files.
+        {
+            let (_temp, mut simulator) = two_device_simulator(
+                "local-three-swap-mid-cycle-conflict",
+                "2026-06-01T10:00:00Z",
+            );
+            let entity_id_a = simulator
+                .device_mut("vault-a")
+                .expect("vault-a")
+                .create_entity(&document_create_request(
+                    "a.nom",
+                    vec![text_block("b1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create a.nom")
+                .file
+                .entity
+                .id;
+            let entity_id_b = simulator
+                .device_mut("vault-a")
+                .expect("vault-a")
+                .create_entity(&document_create_request(
+                    "b.nom",
+                    vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create b.nom")
+                .file
+                .entity
+                .id;
+            let entity_id_c = simulator
+                .device_mut("vault-a")
+                .expect("vault-a")
+                .create_entity(&document_create_request(
+                    "c.nom",
+                    vec![text_block("b1", "Entity C", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create c.nom")
+                .file
+                .entity
+                .id;
+            let _ = simulator.sync_device("vault-a").expect("push init");
+            let _ = simulator.sync_device("vault-b").expect("pull init");
+
+            // Prepare conflicting edit for Entity B on vault-b (without syncing vault-b).
+            let _ = simulator.advance_all_clocks(Duration::from_mins(2));
+            let _ = simulator
+                .device_mut("vault-b")
+                .expect("vault-b")
+                .update_block(&entity_id_b, "b1", body_update_patch("Remote conflict B"))
+                .expect("edit B on vault-b");
+            let conflicting_remote_b = simulator
+                .device("vault-b")
+                .expect("vault-b")
+                .read_vault_file_bytes("b.nom")
+                .expect("read remote conflicting B bytes");
+
+            // On vault-a, edit Entity B locally and rotate a.nom -> b.nom -> c.nom -> a.nom.
+            let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+            {
+                let device_a = simulator.device_mut("vault-a").expect("vault-a");
+                let _ = device_a
+                    .update_block(&entity_id_b, "b1", body_update_patch("Local conflict B"))
+                    .expect("edit B on vault-a");
+                let _ = device_a
+                    .move_entity(&entity_id_a, "tmp_swap.nom")
+                    .expect("a->tmp");
+                let _ = device_a.move_entity(&entity_id_c, "a.nom").expect("c->a");
+                let _ = device_a.move_entity(&entity_id_b, "c.nom").expect("b->c");
+                let _ = device_a.move_entity(&entity_id_a, "b.nom").expect("tmp->b");
+            }
+
+            // PUT #1 stages E1 (`sync-swap-*`); PUT #2 commits E3 to `a.nom` (`overwritten_count == 1`);
+            // before PUT #3 (`c.nom`), inject conflicting E2 bytes at `c.nom` so PUT #3 hits 412 -> BlockConflict.
+            let conflict_remote = MutateBeforePutCallRemote {
+                inner: simulator.remote().device_client("vault-a"),
+                payload: conflicting_remote_b,
+                put_calls: AtomicU64::new(0),
+                remote: simulator.remote().clone(),
+                target_path: "c.nom".to_owned(),
+                trigger_call: 3,
+            };
+            let summary = SyncEngine::with_config(SyncEngineConfig {
+                escalate_concurrent_block_edits: true,
+                ..SyncEngineConfig::default()
+            })
+            .sync_once(
+                simulator.device_mut("vault-a").expect("vault-a").core_mut(),
+                &conflict_remote,
+            )
+            .expect("mid-cycle conflict must abort swap cleanly without error");
+
+            assert_eq!(
+                summary.conflicts.len(),
+                1,
+                "expected exactly one BlockConflict with zero phantom Step-4 conflicts: {summary:?}"
+            );
+            assert_eq!(
+                summary.conflicts[0].kind,
+                ConflictKind::BlockContentConflict
+            );
+            assert!(
+                summary.pushed.is_empty() && summary.pulled.is_empty(),
+                "handled cycle paths must not be re-processed in Step 4: {summary:?}"
+            );
+            assert_integrity(&simulator, "vault-a");
+            assert_eq!(
+                simulator
+                    .device("vault-a")
+                    .expect("vault-a")
+                    .get_entity(&entity_id_a)
+                    .expect("E1 on vault-a")
+                    .relative_path,
+                "b.nom"
+            );
+            assert_eq!(
+                simulator
+                    .device("vault-a")
+                    .expect("vault-a")
+                    .get_entity(&entity_id_b)
+                    .expect("E2 on vault-a")
+                    .relative_path,
+                "c.nom"
+            );
+            assert_eq!(
+                simulator
+                    .device("vault-a")
+                    .expect("vault-a")
+                    .get_entity(&entity_id_c)
+                    .expect("E3 on vault-a")
+                    .relative_path,
+                "a.nom"
+            );
+
+            // Because `a.nom` was overwritten by E3, staging must remain on remote to keep E1 durable.
+            let remote_objects = simulator
+                .remote()
+                .list_objects()
+                .expect("list remote after mid-cycle conflict");
+            assert!(
+                remote_objects
+                    .iter()
+                    .any(|meta| meta.path.contains("sync-swap-")),
+                "staging copy must remain on remote when overwritten_count > 0: {remote_objects:?}"
+            );
+            let mut remote_entity_ids = BTreeSet::new();
+            for meta in &remote_objects {
+                let object = simulator
+                    .remote()
+                    .get_object(&meta.path)
+                    .expect("fetch remote object")
+                    .expect("remote object exists");
+                let text = String::from_utf8(object.bytes).expect("utf8 .nom");
+                let parsed = parse_nom_base_str(&text).expect("valid .nom");
+                remote_entity_ids.insert(parsed.entity.id);
+            }
+            assert_eq!(
+                remote_entity_ids,
+                BTreeSet::from([entity_id_a, entity_id_b, entity_id_c]),
+                "all 3 entities must stay durably preserved on remote after mid-cycle conflict"
+            );
+        }
+
+        // Part B: Mid-cycle rollback on the 2nd swap destination PUT (`overwritten_count == 1`)
+        // must mark all cycle paths handled and preserve every entity without corruption.
+        {
+            let (_temp, mut simulator) = two_device_simulator(
+                "local-three-swap-mid-cycle-rollback",
+                "2026-06-01T10:00:00Z",
+            );
+            let entity_id_a = simulator
+                .device_mut("vault-a")
+                .expect("vault-a")
+                .create_entity(&document_create_request(
+                    "a.nom",
+                    vec![text_block("b1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create a.nom")
+                .file
+                .entity
+                .id;
+            let entity_id_b = simulator
+                .device_mut("vault-a")
+                .expect("vault-a")
+                .create_entity(&document_create_request(
+                    "b.nom",
+                    vec![text_block("b1", "Entity B V1", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create b.nom")
+                .file
+                .entity
+                .id;
+            let entity_id_c = simulator
+                .device_mut("vault-a")
+                .expect("vault-a")
+                .create_entity(&document_create_request(
+                    "c.nom",
+                    vec![text_block("b1", "Entity C", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create c.nom")
+                .file
+                .entity
+                .id;
+            let _ = simulator.sync_device("vault-a").expect("push V1");
+            let _ = simulator.sync_device("vault-b").expect("pull V1");
+            let regressed_b_v1_bytes = simulator
+                .remote()
+                .get_object("b.nom")
+                .expect("fetch V1 B")
+                .expect("V1 B exists")
+                .bytes;
+
+            // Advance Entity B to V2 and sync cleanly so V1 timestamp is strictly older than baseline.
+            let _ = simulator.advance_all_clocks(Duration::from_mins(5));
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("vault-a")
+                .update_block(&entity_id_b, "b1", body_update_patch("Entity B V2"))
+                .expect("update B to V2");
+            let _ = simulator.sync_device("vault-a").expect("push V2");
+            let _ = simulator.sync_device("vault-b").expect("pull V2");
+
+            // Rotate a.nom -> b.nom -> c.nom -> a.nom on vault-a.
+            {
+                let device_a = simulator.device_mut("vault-a").expect("vault-a");
+                let _ = device_a
+                    .move_entity(&entity_id_a, "tmp_swap.nom")
+                    .expect("a->tmp");
+                let _ = device_a.move_entity(&entity_id_c, "a.nom").expect("c->a");
+                let _ = device_a.move_entity(&entity_id_b, "c.nom").expect("b->c");
+                let _ = device_a.move_entity(&entity_id_a, "b.nom").expect("tmp->b");
+            }
+
+            let rollback_remote = MutateBeforePutCallRemote {
+                inner: simulator.remote().device_client("vault-a"),
+                payload: regressed_b_v1_bytes,
+                put_calls: AtomicU64::new(0),
+                remote: simulator.remote().clone(),
+                target_path: "c.nom".to_owned(),
+                trigger_call: 3,
+            };
+            let summary = SyncEngine::new()
+                .sync_once(
+                    simulator.device_mut("vault-a").expect("vault-a").core_mut(),
+                    &rollback_remote,
+                )
+                .expect("mid-cycle rollback must record conflict and abort swap cleanly");
+
+            assert_eq!(
+                summary.conflicts.len(),
+                1,
+                "expected exactly one SyncGenerationRollback conflict: {summary:?}"
+            );
+            assert_eq!(
+                summary.conflicts[0].kind,
+                ConflictKind::SyncGenerationRollback
+            );
+            assert!(
+                summary.pushed.is_empty() && summary.pulled.is_empty(),
+                "handled cycle paths must not trigger extra Step-4 mutations: {summary:?}"
+            );
+            assert_integrity(&simulator, "vault-a");
+            assert_eq!(
+                simulator
+                    .device("vault-a")
+                    .expect("vault-a")
+                    .get_entity(&entity_id_b)
+                    .expect("E2 preserved at c.nom")
+                    .relative_path,
+                "c.nom"
+            );
+
+            let remote_objects = simulator
+                .remote()
+                .list_objects()
+                .expect("list remote after mid-cycle rollback");
+            let mut remote_entity_ids = BTreeSet::new();
+            for meta in &remote_objects {
+                let object = simulator
+                    .remote()
+                    .get_object(&meta.path)
+                    .expect("fetch remote object")
+                    .expect("remote object exists");
+                let text = String::from_utf8(object.bytes).expect("utf8 .nom");
+                let parsed = parse_nom_base_str(&text).expect("valid .nom");
+                remote_entity_ids.insert(parsed.entity.id);
+            }
+            assert_eq!(
+                remote_entity_ids,
+                BTreeSet::from([entity_id_a, entity_id_b, entity_id_c]),
+                "all 3 entities must stay durably present on remote after mid-cycle rollback"
+            );
+        }
+    }
+
+    #[test]
+    fn local_three_file_swap_initial_member_transport_error_cleans_staging_without_leak() {
+        let (_temp, mut simulator) = two_device_simulator(
+            "local-three-swap-initial-transport-error",
+            "2026-06-01T10:00:00Z",
+        );
+        let entity_id_a = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("b1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom")
+            .file
+            .entity
+            .id;
+        let entity_id_b = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom")
+            .file
+            .entity
+            .id;
+        let entity_id_c = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .create_entity(&document_create_request(
+                "c.nom",
+                vec![text_block("b1", "Entity C", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create c.nom")
+            .file
+            .entity
+            .id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Rotate a.nom -> b.nom -> c.nom -> a.nom on vault-a.
+        {
+            let device_a = simulator.device_mut("vault-a").expect("vault-a");
+            let _ = device_a
+                .move_entity(&entity_id_a, "tmp_swap.nom")
+                .expect("a->tmp");
+            let _ = device_a.move_entity(&entity_id_c, "a.nom").expect("c->a");
+            let _ = device_a.move_entity(&entity_id_b, "c.nom").expect("b->c");
+            let _ = device_a.move_entity(&entity_id_a, "b.nom").expect("tmp->b");
+        }
+
+        // Part A: Direct transport error on PUT #2 (initial cycle member, overwritten_count == 0)
+        // MUST delete the temporary `sync-swap-*` staging object before returning Err.
+        let put_fail_remote = FailOnPutCallRemote {
+            fail_call: 2,
+            inner: simulator.remote().device_client("vault-a"),
+            mode: InjectedPutError::Interrupted,
+            put_calls: AtomicU64::new(0),
+        };
+        let put_error = SyncEngine::new().sync_once(
+            simulator.device_mut("vault-a").expect("vault-a").core_mut(),
+            &put_fail_remote,
+        );
+        assert!(
+            matches!(
+                put_error,
+                Err(SyncError::Remote(RemoteError::InterruptedWrite { .. }))
+            ),
+            "expected InterruptedWrite on initial member PUT #2, got {put_error:?}"
+        );
+        let remote_paths_after_put_error: Vec<String> = simulator
+            .remote()
+            .list_objects()
+            .expect("list remote after PUT #2 error")
+            .into_iter()
+            .map(|meta| meta.path)
+            .collect();
+        assert_eq!(
+            remote_paths_after_put_error,
+            vec!["a.nom".to_owned(), "b.nom".to_owned(), "c.nom".to_owned()],
+            "zero sync-swap-* staging files may leak after initial-member PUT transport error"
+        );
+
+        // Part B: 412 on PUT #2 followed by transport error on `fetch_remote` (`overwritten_count == 0`)
+        // MUST also delete `sync-swap-*` before returning Err.
+        let fetch_fail_remote = FailPut412ThenGetUnavailableRemote {
+            fail_put_call: 2,
+            failed_put_triggered: AtomicBool::new(false),
+            inner: simulator.remote().device_client("vault-a"),
+            put_calls: AtomicU64::new(0),
+        };
+        let fetch_error = SyncEngine::new().sync_once(
+            simulator.device_mut("vault-a").expect("vault-a").core_mut(),
+            &fetch_fail_remote,
+        );
+        assert!(
+            matches!(
+                fetch_error,
+                Err(SyncError::Remote(RemoteError::Unavailable { .. }))
+            ),
+            "expected Unavailable from 412-retry fetch_remote, got {fetch_error:?}"
+        );
+        let remote_paths_after_fetch_error: Vec<String> = simulator
+            .remote()
+            .list_objects()
+            .expect("list remote after 412-retry fetch error")
+            .into_iter()
+            .map(|meta| meta.path)
+            .collect();
+        assert_eq!(
+            remote_paths_after_fetch_error,
+            vec!["a.nom".to_owned(), "b.nom".to_owned(), "c.nom".to_owned()],
+            "zero sync-swap-* staging files may leak after initial-member 412-retry fetch error"
+        );
+
+        // Follow-up clean sync must execute the 3-file swap cleanly and converge both vaults.
+        let converged = simulator
+            .sync_device("vault-a")
+            .expect("follow-up clean 3-file swap");
+        assert_eq!(converged.conflicts, Vec::new());
+        let _ = simulator
+            .sync_device("vault-b")
+            .expect("vault-b pulls converged 3-file swap");
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+        assert_integrity(&simulator, "vault-a");
+        assert_integrity(&simulator, "vault-b");
+        let final_remote_paths: Vec<String> = simulator
+            .remote()
+            .list_objects()
+            .expect("final remote listing")
+            .into_iter()
+            .map(|meta| meta.path)
+            .collect();
+        assert_eq!(
+            final_remote_paths,
+            vec!["a.nom".to_owned(), "b.nom".to_owned(), "c.nom".to_owned()],
+            "final remote listing must contain zero leaked staging files"
         );
     }
 

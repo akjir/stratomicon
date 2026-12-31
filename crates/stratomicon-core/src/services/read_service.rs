@@ -8,7 +8,9 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use stratomicon_library::is_valid_entity_id;
@@ -42,6 +44,7 @@ use crate::storage::index::{
 use crate::storage::vault::VaultSnapshot;
 
 use super::document::ResolvedVaultFileHandle;
+use super::query::{attach_entity_metadata_to_files, attach_sorted_entity_path_metadata_to_files};
 
 /// Shared lock-free-on-I/O handle enabling parallel vault reads alongside the single-writer
 /// [`crate::CoreApi`].
@@ -62,6 +65,7 @@ impl CoreReadHandle {
             state: Arc::new(CoreReadState {
                 active_vault: RwLock::new(None),
                 rulesets: RwLock::new(Arc::new(CompiledRegistry::empty())),
+                vault_epoch: AtomicU64::new(0),
             }),
         }
     }
@@ -74,6 +78,12 @@ impl CoreReadHandle {
             handle: self.clone(),
             sync_wait_ns: Cell::new(0),
         }
+    }
+
+    /// Returns the latest monotonic vault lifecycle epoch atomically without acquiring any lock.
+    #[must_use]
+    pub fn current_vault_epoch(&self) -> u64 {
+        self.state.vault_epoch.load(Ordering::Acquire)
     }
 
     /// Loads one `.nom` entity together with live backlinks, outgoing links, Layer 2 validation,
@@ -280,12 +290,19 @@ impl CoreReadHandle {
         });
         let mut guard = write_unpoisoned(&self.state.active_vault);
         *guard = Some(snapshot);
+        drop(guard);
+        self.state.vault_epoch.store(vault_epoch, Ordering::Release);
     }
 
     /// Atomically swaps the active compiled `STRAT-RULESET 0.5.0` registry pointer for readers.
     pub(crate) fn publish_rulesets(&self, rulesets: Arc<CompiledRegistry>) {
         let mut guard = write_unpoisoned(&self.state.rulesets);
         *guard = rulesets;
+    }
+
+    /// Atomically publishes the latest monotonic vault lifecycle epoch for lock-free readers.
+    pub(crate) fn publish_vault_epoch(&self, vault_epoch: u64) {
+        self.state.vault_epoch.store(vault_epoch, Ordering::Release);
     }
 }
 
@@ -417,28 +434,35 @@ impl CoreReadSession {
         let snapshot = self.active_vault_snapshot()?;
         let (checkout, wait) = snapshot.read_pool.acquire_for_vault_snapshot()?;
         self.record_wait(wait);
-        let (entities, mut stats, index_health) = match checkout {
+        let (entities, mut stats, index_health, mut files, folders) = match checkout {
             VaultReadCheckout::Degraded(index_health) => {
                 return build_degraded_vault_snapshot(&snapshot.files, index_health);
             }
             VaultReadCheckout::Healthy(connection, index_health) => {
-                let (entities, stats) = connection.index()?.list_all_entities_with_stats()?;
-                // `connection` drops at the end of this match arm before filesystem traversal.
-                (entities, stats, index_health)
+                let empty_meta: HashMap<&str, (&str, &str)> = HashMap::new();
+                let (index_result, fs_result) = thread::scope(|scope| {
+                    let files_store = snapshot.files.as_ref();
+                    let empty_meta_ref = &empty_meta;
+                    let fs_handle =
+                        scope.spawn(move || files_store.discover_files_and_folders(empty_meta_ref));
+                    let index_res = connection
+                        .index()
+                        .and_then(ReadOnlyVaultIndex::list_all_entities_with_stats);
+                    // Return the pooled WAL read connection immediately before waiting on disk I/O.
+                    drop(connection);
+                    let fs_res = match fs_handle.join() {
+                        Ok(result) => result,
+                        Err(_) => files_store.discover_files_and_folders(empty_meta_ref),
+                    };
+                    (index_res, fs_res)
+                });
+                let (entities, stats) = index_result?;
+                let (files, folders) = fs_result?;
+                (entities, stats, index_health, files, folders)
             }
         };
         stats.index_status = index_health.status;
-
-        let mut entity_meta_by_path = HashMap::with_capacity(entities.len());
-        for summary in &entities {
-            entity_meta_by_path.insert(
-                summary.relative_path.as_str(),
-                (summary.id.as_str(), summary.directive.as_str()),
-            );
-        }
-        let (files, folders) = snapshot
-            .files
-            .discover_files_and_folders(&entity_meta_by_path)?;
+        attach_entity_metadata_to_files(&mut files, &entities);
         Ok(VaultSnapshot {
             entities,
             files,
@@ -492,26 +516,37 @@ impl CoreReadSession {
     /// Returns [`CoreError`] when no vault is open or directory traversal fails.
     pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
         let snapshot = self.active_vault_snapshot()?;
-        let metadata = match snapshot.read_pool.acquire() {
-            Ok((connection, wait)) => {
-                self.record_wait(wait);
-                match connection.index()?.list_entity_path_metadata() {
-                    Ok(entries) => entries,
-                    Err(CoreError::IndexDegraded) => Vec::new(),
-                    Err(error) => return Err(error),
+        let empty_meta: HashMap<&str, (&str, &str)> = HashMap::new();
+        let (metadata_result, files_result) = thread::scope(|scope| {
+            let files_store = snapshot.files.as_ref();
+            let empty_meta_ref = &empty_meta;
+            let fs_handle = scope.spawn(move || files_store.discover_files(empty_meta_ref));
+            let meta_res = match snapshot.read_pool.acquire() {
+                Ok((connection, wait)) => {
+                    self.record_wait(wait);
+                    let queried = connection
+                        .index()
+                        .and_then(ReadOnlyVaultIndex::list_entity_path_metadata);
+                    drop(connection);
+                    match queried {
+                        Ok(entries) => Ok(entries),
+                        Err(CoreError::IndexDegraded) => Ok(Vec::new()),
+                        Err(error) => Err(error),
+                    }
                 }
-            }
-            Err(CoreError::IndexDegraded) => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let mut entity_meta_by_path = HashMap::with_capacity(metadata.len());
-        for entry in &metadata {
-            entity_meta_by_path.insert(
-                entry.relative_path.as_str(),
-                (entry.id.as_str(), entry.directive.as_str()),
-            );
-        }
-        snapshot.files.discover_files(&entity_meta_by_path)
+                Err(CoreError::IndexDegraded) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            };
+            let fs_res = match fs_handle.join() {
+                Ok(result) => result,
+                Err(_) => files_store.discover_files(empty_meta_ref),
+            };
+            (meta_res, fs_res)
+        });
+        let metadata = metadata_result?;
+        let mut files = files_result?;
+        attach_sorted_entity_path_metadata_to_files(&mut files, metadata);
+        Ok(files)
     }
 
     /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files.
@@ -561,18 +596,12 @@ impl CoreReadSession {
             Err(CoreError::IndexDegraded) => Vec::new(),
             Err(error) => return Err(error),
         };
-        let mut entity_meta_by_path = HashMap::with_capacity(metadata.len());
-        for entry in &metadata {
-            entity_meta_by_path.insert(
-                entry.relative_path.as_str(),
-                (entry.id.as_str(), entry.directive.as_str()),
-            );
-        }
 
+        let empty_meta = HashMap::new();
         let mut all_entries = snapshot.files.discover_files_scoped(
             validated_prefix.as_ref().map(RelativeFolderPath::as_str),
             recursive,
-            &entity_meta_by_path,
+            &empty_meta,
         )?;
         let total_count = all_entries.len();
         if effective_offset >= total_count {
@@ -589,7 +618,9 @@ impl CoreReadSession {
         let end_offset = effective_offset
             .saturating_add(effective_limit)
             .min(total_count);
-        let items: Vec<VaultFileEntry> = all_entries.drain(effective_offset..end_offset).collect();
+        let mut items: Vec<VaultFileEntry> =
+            all_entries.drain(effective_offset..end_offset).collect();
+        attach_sorted_entity_path_metadata_to_files(&mut items, metadata);
         let has_more = end_offset < total_count;
         let next_offset = has_more.then_some(end_offset);
         let next_cursor = next_offset.map(encode_offset_cursor);
@@ -893,6 +924,7 @@ impl CoreReadSession {
 struct CoreReadState {
     active_vault: RwLock<Option<Arc<VaultReadSnapshot>>>,
     rulesets: RwLock<Arc<CompiledRegistry>>,
+    vault_epoch: AtomicU64,
 }
 
 /// Immutable per-open-vault read snapshot cloned by parallel readers without acquiring `CoreApi`.
@@ -1081,5 +1113,16 @@ mod tests {
             handle.get_entity("bad-id"),
             Err(CoreError::InvalidIdentifier)
         ));
+        assert_eq!(handle.current_vault_epoch(), 0);
+        assert_eq!(handle.vault_epoch(), None);
+
+        handle.publish_vault_epoch(3);
+        assert_eq!(handle.current_vault_epoch(), 3);
+        handle.clear_active_vault();
+        assert_eq!(
+            handle.current_vault_epoch(),
+            3,
+            "clear_active_vault must preserve monotonic vault_epoch"
+        );
     }
 }

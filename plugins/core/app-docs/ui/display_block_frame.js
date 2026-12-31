@@ -56,8 +56,10 @@ const EMPTY_DIAGNOSTICS = Object.freeze([]);
  *   fixedPolicy?: FixedBlockPolicy | null,
  *   getCurrentTheme: () => string,
  *   headingNumberMap: Map<string, string | null>,
+ *   highlightedBlockId?: string | null,
  *   isRenderStale: () => boolean,
  *   mountedHandles: Array<{ handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext }>,
+ *   onMountHandle?: (entry: { handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext }) => void,
  *   readOnly: boolean,
  *   registerEditingBlockRerender?: (handler: (nextFocusHint: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }) => void,
  *   registerFocusTarget: (element: HTMLElement | null) => void,
@@ -84,8 +86,10 @@ export async function mountDisplayBlockCard(parameters) {
         fixedPolicy = null,
         getCurrentTheme,
         headingNumberMap,
+        highlightedBlockId = undefined,
         isRenderStale,
         mountedHandles,
+        onMountHandle = null,
         readOnly,
         registerEditingBlockRerender = null,
         registerFocusTarget,
@@ -125,7 +129,9 @@ export async function mountDisplayBlockCard(parameters) {
         canInsertOnAnySide &&
         resolvedAllowedBlockRules.length > 0 &&
         typeof callbacks.onOpenInlineBlockPicker === "function";
-    const isHighlighted = viewState.highlightedBlockId === block.id;
+    const effectiveHighlightedBlockId =
+        highlightedBlockId !== undefined ? highlightedBlockId : viewState.highlightedBlockId;
+    const isHighlighted = effectiveHighlightedBlockId === block.id;
     let currentReadOnly = readOnly;
     const card = createBlockCardShell(
         documentObject,
@@ -338,6 +344,7 @@ export async function mountDisplayBlockCard(parameters) {
         if (handle !== null) {
             const entry = { handle, nomContext: blockNomContext };
             mountedHandles.push(entry);
+            onMountHandle?.(entry);
             const latestTheme = getCurrentTheme();
             if (latestTheme !== blockNomContext.theme) {
                 entry.nomContext = { ...entry.nomContext, theme: latestTheme };

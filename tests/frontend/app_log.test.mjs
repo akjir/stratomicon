@@ -12,7 +12,12 @@ import {
     parseSearchQuery,
 } from "../../plugins/core/app-log/ui/log_filter_model.js";
 import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
-import { renderConsoleLines } from "../../plugins/core/app-log/ui/log_virtual_console.js";
+import {
+    getWrappedPrefixOffsets,
+    handleConsoleScroll,
+    invalidateConsoleVerticalPaddingCache,
+    renderConsoleLines,
+} from "../../plugins/core/app-log/ui/log_virtual_console.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
@@ -3229,4 +3234,250 @@ test("app-log removes config.nom copy, adopts stratomicon-ui components, streaml
         renderedBridgeRows.length < 40,
         `virtualized 400-event bridge stream must bound DOM rows (<40, got ${renderedBridgeRows.length})`
     );
+});
+
+test("app-log coalesces scroll/ResizeObserver via rAF, caches vertical padding, memoizes wrapped prefix offsets, and toggles clicked row selection in place", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(doc);
+
+    let nextRafId = 1;
+    /** @type {Map<number, () => void>} */
+    const scheduledRafs = new Map();
+    const canceledRafIds = [];
+    let computedStyleCalls = 0;
+    let resizeObserverCallback = null;
+    let themeChangeHandler = null;
+
+    class FakeResizeObserver {
+        constructor(callback) {
+            resizeObserverCallback = callback;
+        }
+        disconnect() {
+            resizeObserverCallback = null;
+        }
+        observe() {}
+    }
+
+    const globalStub = /** @type {any} */ ({
+        ResizeObserver: FakeResizeObserver,
+        cancelAnimationFrame(id) {
+            canceledRafIds.push(id);
+            scheduledRafs.delete(id);
+        },
+        getComputedStyle() {
+            computedStyleCalls += 1;
+            return { paddingBottom: "8px", paddingTop: "8px" };
+        },
+        requestAnimationFrame(callback) {
+            const id = nextRafId;
+            nextRafId += 1;
+            scheduledRafs.set(id, callback);
+            return id;
+        },
+    });
+
+    const flushRafs = () => {
+        const pending = [...scheduledRafs.entries()];
+        scheduledRafs.clear();
+        for (const [, callback] of pending) {
+            callback();
+        }
+    };
+
+    const lines = [];
+    for (let index = 0; index < 400; index += 1) {
+        lines.push({
+            isHeader: false,
+            level: "info",
+            seq: index + 1,
+            sourceLabel: "CORE",
+            text: `2026-12-31T07:00:00.000Z [INFO] [CORE] perf.entry seq=${index} payload=${"a".repeat(120)}`,
+        });
+    }
+    const snapshot = {
+        activeFileName: "stratomicon.log",
+        activeFilePath: null,
+        enabled: true,
+        errorCount: 0,
+        headerSummary: "Logs ready",
+        includePlugins: true,
+        lines,
+        pluginSources: [],
+        revision: 1,
+        totalEntries: lines.length,
+        warningCount: 0,
+    };
+
+    const viewer = createLogViewerController({
+        documentObject: doc,
+        getSnapshot: () => snapshot,
+        getViewerPreferences: () => ({
+            confirmClear: false,
+            timestampMode: "utc",
+            wrapLines: true,
+        }),
+        globalObject: globalStub,
+        onClearLogs() {},
+        onMounted() {},
+        onRefresh() {},
+        onUnmounted() {},
+        shell: /** @type {any} */ ({
+            createIcon: () => doc.createElement("span"),
+            notify() {},
+            on(topic, handler) {
+                if (topic === "theme:changed") {
+                    themeChangeHandler = handler;
+                }
+                return () => {
+                    if (topic === "theme:changed" && themeChangeHandler === handler) {
+                        themeChangeHandler = null;
+                    }
+                };
+            },
+        }),
+    });
+
+    const unmount = viewer.mount({
+        container,
+        signal: new AbortController().signal,
+        windowId: "win-log-perf",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
+
+    try {
+        const consoleNode = container.querySelector("#log-viewer-console");
+        assert.equal(consoleNode !== null, true);
+        consoleNode.clientHeight = 360;
+        consoleNode.clientWidth = 720;
+
+        // 1. Memoized wrapped prefix-sum Float64Array reuses exact typed array for same (lines, charsPerLine).
+        const offsetsA = getWrappedPrefixOffsets(lines, 92);
+        const offsetsB = getWrappedPrefixOffsets(lines, 92);
+        const offsetsNarrow = getWrappedPrefixOffsets(lines, 48);
+        assert.equal(
+            offsetsA === offsetsB,
+            true,
+            "wrapped prefix offsets must return memoized Float64Array for unchanged (lines, charsPerLine)"
+        );
+        assert.equal(
+            offsetsA !== offsetsNarrow,
+            true,
+            "changing charsPerLine must recompute wrapped prefix offsets"
+        );
+        assert.equal(offsetsA.length, lines.length + 1);
+        assert.equal(offsetsNarrow[lines.length] > offsetsA[lines.length], true);
+
+        // 2. Rapid scroll events coalesce into a single rAF and reuse cached vertical padding (0 extra getComputedStyle calls).
+        const computedBeforeScroll = computedStyleCalls;
+        for (let step = 0; step < 5; step += 1) {
+            consoleNode.scrollTop = step * 10;
+            consoleNode.dispatchEvent({ type: "scroll" });
+        }
+        assert.equal(
+            scheduledRafs.size,
+            1,
+            "5 burst scroll events must coalesce into a single requestAnimationFrame"
+        );
+        flushRafs();
+        assert.equal(
+            computedStyleCalls,
+            computedBeforeScroll,
+            "cached vertical padding must avoid getComputedStyle on scroll events"
+        );
+        assert.equal(
+            consoleNode.textContent.includes("seq=0"),
+            true,
+            "flushing coalesced scroll rAF must render top slice"
+        );
+
+        // 3. Row click toggles .log-line-selected and aria-selected in place without replaceChildren.
+        let replaceChildrenCalls = 0;
+        const origReplaceChildren = consoleNode.replaceChildren.bind(consoleNode);
+        consoleNode.replaceChildren = (...nodes) => {
+            replaceChildrenCalls += 1;
+            return origReplaceChildren(...nodes);
+        };
+        const visibleRows = consoleNode.querySelectorAll(".log-line-row");
+        assert.equal(visibleRows.length >= 2, true);
+        const firstRow = visibleRows[0];
+        const secondRow = visibleRows[1];
+
+        consoleNode.dispatchEvent({ target: firstRow, type: "click" });
+        assert.equal(
+            replaceChildrenCalls,
+            0,
+            "clicking a log row must not rebuild visible slice via replaceChildren"
+        );
+        assert.equal(firstRow.classList.contains("log-line-selected"), true);
+        assert.equal(firstRow.getAttribute("aria-selected"), "true");
+
+        consoleNode.dispatchEvent({ target: secondRow, type: "click" });
+        assert.equal(
+            replaceChildrenCalls,
+            0,
+            "switching selected log row must toggle the 2 affected rows in place without replaceChildren"
+        );
+        assert.equal(firstRow.classList.contains("log-line-selected"), false);
+        assert.equal(firstRow.getAttribute("aria-selected"), "false");
+        assert.equal(secondRow.classList.contains("log-line-selected"), true);
+        assert.equal(secondRow.getAttribute("aria-selected"), "true");
+
+        // 4. ResizeObserver coalesces bursts via rAF and invalidates cached vertical padding once.
+        assert.equal(typeof resizeObserverCallback, "function");
+        const computedBeforeResize = computedStyleCalls;
+        resizeObserverCallback();
+        resizeObserverCallback();
+        resizeObserverCallback();
+        assert.equal(
+            scheduledRafs.size,
+            1,
+            "multiple ResizeObserver callbacks must coalesce into a single rAF"
+        );
+        flushRafs();
+        assert.equal(
+            computedStyleCalls,
+            computedBeforeResize + 1,
+            "ResizeObserver must invalidate cached vertical padding and re-measure once"
+        );
+
+        // 5. Theme change invalidates cached vertical padding once on next scroll.
+        const computedBeforeTheme = computedStyleCalls;
+        themeChangeHandler?.();
+        handleConsoleScroll(
+            doc,
+            consoleNode,
+            {
+                autoFollow: false,
+                filteredLines: lines,
+                lastVirtualRange: null,
+                wrapLines: true,
+            },
+            () => {},
+            globalStub
+        );
+        assert.equal(
+            computedStyleCalls,
+            computedBeforeTheme + 1,
+            "theme change must invalidate vertical padding cache and measure only once across handleConsoleScroll + render"
+        );
+        invalidateConsoleVerticalPaddingCache(consoleNode);
+
+        // 6. Pending scroll & resize rAF handles are canceled cleanly on unmount/dispose.
+        consoleNode.scrollTop = 200;
+        consoleNode.dispatchEvent({ type: "scroll" });
+        resizeObserverCallback();
+        assert.equal(scheduledRafs.size, 2);
+        const pendingIds = [...scheduledRafs.keys()];
+        unmount();
+        assert.deepEqual(
+            canceledRafIds,
+            pendingIds,
+            "unmount must cancel all pending scroll and resize requestAnimationFrame handles"
+        );
+    } finally {
+        unmount();
+    }
 });

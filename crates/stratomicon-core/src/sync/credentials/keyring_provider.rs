@@ -44,6 +44,22 @@ struct KeyringProviderState {
     session_override_vaults: BTreeSet<String>,
     suppressed_env_vaults: BTreeSet<String>,
     vault_fallback_reasons: BTreeMap<String, String>,
+    vault_generations: BTreeMap<String, u64>,
+    wipe_generation: u64,
+}
+
+impl KeyringProviderState {
+    /// Increments and returns the per-vault mutation generation for `vault_key`.
+    fn bump_vault_generation(&mut self, vault_key: &str) -> u64 {
+        let next = self.vault_generation(vault_key).wrapping_add(1);
+        self.vault_generations.insert(vault_key.to_owned(), next);
+        next
+    }
+
+    /// Returns the current per-vault mutation generation (`0` if never mutated).
+    fn vault_generation(&self, vault_key: &str) -> u64 {
+        self.vault_generations.get(vault_key).copied().unwrap_or(0)
+    }
 }
 
 /// [`SyncCredentialProvider`] backed by a platform [`HostSecretStore`] with explicit zero-disk
@@ -107,14 +123,16 @@ impl OsKeyringCredentialProvider {
         vault_key: &str,
         allow_probe: bool,
     ) -> Result<Option<WebDavAuth>, SyncError> {
-        let (is_pending_delete, should_probe) = {
+        let (observed_vault_gen, observed_wipe_gen, is_pending_delete, should_probe) = {
             let guard = self.state.read().map_err(|_| lock_unavailable_error())?;
+            let vault_gen = guard.vault_generation(vault_key);
+            let wipe_gen = guard.wipe_generation;
             if guard.pending_delete_vaults.contains(vault_key) {
                 let can_retry = allow_probe
                     && guard.last_unavailable.as_ref().is_none_or(|(at, _)| {
                         self.retry_cooldown.is_zero() || at.elapsed() >= self.retry_cooldown
                     });
-                (true, can_retry)
+                (vault_gen, wipe_gen, true, can_retry)
             } else {
                 match guard.keyring_cache.get(vault_key) {
                     Some(CachedKeyringEntry::Present(auth)) => return Ok(Some(auth.clone())),
@@ -126,7 +144,7 @@ impl OsKeyringCredentialProvider {
                         let can_probe = guard.last_unavailable.as_ref().is_none_or(|(at, _)| {
                             self.retry_cooldown.is_zero() || at.elapsed() >= self.retry_cooldown
                         });
-                        (false, can_probe)
+                        (vault_gen, wipe_gen, false, can_probe)
                     }
                 }
             }
@@ -144,27 +162,35 @@ impl OsKeyringCredentialProvider {
             {
                 Ok(_) | Err(HostSecretStoreError::NotFound) => {
                     let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                    guard.pending_delete_vaults.remove(vault_key);
-                    guard
-                        .keyring_cache
-                        .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
-                    guard.vault_fallback_reasons.remove(vault_key);
-                    guard.last_unavailable = None;
+                    if guard.vault_generation(vault_key) == observed_vault_gen {
+                        guard.pending_delete_vaults.remove(vault_key);
+                        if guard.wipe_generation == observed_wipe_gen {
+                            guard
+                                .keyring_cache
+                                .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
+                        }
+                        guard.vault_fallback_reasons.remove(vault_key);
+                        guard.last_unavailable = None;
+                    }
                 }
                 Err(HostSecretStoreError::Unavailable { detail }) => {
                     let reason = format_clear_unavailable_reason(&detail);
                     let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                    guard
-                        .vault_fallback_reasons
-                        .insert(vault_key.to_owned(), reason.clone());
-                    guard.last_unavailable = Some((Instant::now(), reason));
+                    if guard.vault_generation(vault_key) == observed_vault_gen {
+                        guard
+                            .vault_fallback_reasons
+                            .insert(vault_key.to_owned(), reason.clone());
+                        guard.last_unavailable = Some((Instant::now(), reason));
+                    }
                 }
                 Err(HostSecretStoreError::InvalidInput { detail }) => {
                     let reason = format_invalid_input_reason(&detail);
                     let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                    guard
-                        .vault_fallback_reasons
-                        .insert(vault_key.to_owned(), reason);
+                    if guard.vault_generation(vault_key) == observed_vault_gen {
+                        guard
+                            .vault_fallback_reasons
+                            .insert(vault_key.to_owned(), reason);
+                    }
                 }
             }
             return Ok(None);
@@ -177,49 +203,76 @@ impl OsKeyringCredentialProvider {
             Ok(Some(record)) => match decode_webdav_record(&record) {
                 Ok(auth) => {
                     let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                    guard.keyring_cache.insert(
-                        vault_key.to_owned(),
-                        CachedKeyringEntry::Present(auth.clone()),
-                    );
+                    if guard.pending_delete_vaults.contains(vault_key) {
+                        return Ok(None);
+                    }
+                    if guard.vault_generation(vault_key) != observed_vault_gen {
+                        return Ok(match guard.keyring_cache.get(vault_key) {
+                            Some(CachedKeyringEntry::Present(current)) => Some(current.clone()),
+                            Some(CachedKeyringEntry::Absent) | None => None,
+                        });
+                    }
+                    if guard.wipe_generation == observed_wipe_gen {
+                        guard.keyring_cache.insert(
+                            vault_key.to_owned(),
+                            CachedKeyringEntry::Present(auth.clone()),
+                        );
+                    }
                     guard.vault_fallback_reasons.remove(vault_key);
                     guard.last_unavailable = None;
                     Ok(Some(auth))
                 }
                 Err(reason) => {
                     let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                    guard
-                        .keyring_cache
-                        .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
-                    guard
-                        .vault_fallback_reasons
-                        .insert(vault_key.to_owned(), reason);
+                    if guard.vault_generation(vault_key) == observed_vault_gen
+                        && !guard.pending_delete_vaults.contains(vault_key)
+                    {
+                        if guard.wipe_generation == observed_wipe_gen {
+                            guard
+                                .keyring_cache
+                                .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
+                        }
+                        guard
+                            .vault_fallback_reasons
+                            .insert(vault_key.to_owned(), reason);
+                    }
                     Ok(None)
                 }
             },
             Ok(None) | Err(HostSecretStoreError::NotFound) => {
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                guard
-                    .keyring_cache
-                    .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
-                guard.vault_fallback_reasons.remove(vault_key);
-                guard.last_unavailable = None;
+                if guard.vault_generation(vault_key) == observed_vault_gen
+                    && !guard.pending_delete_vaults.contains(vault_key)
+                {
+                    if guard.wipe_generation == observed_wipe_gen {
+                        guard
+                            .keyring_cache
+                            .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
+                    }
+                    guard.vault_fallback_reasons.remove(vault_key);
+                    guard.last_unavailable = None;
+                }
                 Ok(None)
             }
             Err(HostSecretStoreError::Unavailable { detail }) => {
                 let reason = format_unavailable_reason(&detail);
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                guard
-                    .vault_fallback_reasons
-                    .insert(vault_key.to_owned(), reason.clone());
-                guard.last_unavailable = Some((Instant::now(), reason));
+                if guard.vault_generation(vault_key) == observed_vault_gen {
+                    guard
+                        .vault_fallback_reasons
+                        .insert(vault_key.to_owned(), reason.clone());
+                    guard.last_unavailable = Some((Instant::now(), reason));
+                }
                 Ok(None)
             }
             Err(HostSecretStoreError::InvalidInput { detail }) => {
                 let reason = format_invalid_input_reason(&detail);
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                guard
-                    .vault_fallback_reasons
-                    .insert(vault_key.to_owned(), reason);
+                if guard.vault_generation(vault_key) == observed_vault_gen {
+                    guard
+                        .vault_fallback_reasons
+                        .insert(vault_key.to_owned(), reason);
+                }
                 Ok(None)
             }
         }
@@ -269,11 +322,18 @@ impl Debug for OsKeyringCredentialProvider {
 impl SyncCredentialProvider for OsKeyringCredentialProvider {
     fn clear(&self, vault_key: &str) -> Result<bool, SyncError> {
         let cleared_session = self.session_fallback.clear(vault_key)?;
-        let newly_suppressed = {
+        let (newly_suppressed, clear_generation, clear_wipe_gen) = {
             let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
+            let generation = guard.bump_vault_generation(vault_key);
+            let wipe_gen = guard.wipe_generation;
+            guard.pending_delete_vaults.insert(vault_key.to_owned());
             guard.session_override_vaults.remove(vault_key);
             guard.keyring_cache.remove(vault_key);
-            guard.suppressed_env_vaults.insert(vault_key.to_owned())
+            (
+                guard.suppressed_env_vaults.insert(vault_key.to_owned()),
+                generation,
+                wipe_gen,
+            )
         };
         let cleared_env = newly_suppressed && self.resolve_env_fallback(None).is_some();
 
@@ -284,40 +344,53 @@ impl SyncCredentialProvider for OsKeyringCredentialProvider {
         {
             Ok(deleted) => {
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                guard.pending_delete_vaults.remove(vault_key);
-                guard
-                    .keyring_cache
-                    .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
-                guard.vault_fallback_reasons.remove(vault_key);
-                guard.last_unavailable = None;
+                if guard.vault_generation(vault_key) == clear_generation {
+                    guard.pending_delete_vaults.remove(vault_key);
+                    if guard.wipe_generation == clear_wipe_gen {
+                        guard
+                            .keyring_cache
+                            .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
+                    }
+                    guard.vault_fallback_reasons.remove(vault_key);
+                    guard.last_unavailable = None;
+                }
                 deleted
             }
             Err(HostSecretStoreError::NotFound) => {
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                guard.pending_delete_vaults.remove(vault_key);
-                guard
-                    .keyring_cache
-                    .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
-                guard.vault_fallback_reasons.remove(vault_key);
-                guard.last_unavailable = None;
+                if guard.vault_generation(vault_key) == clear_generation {
+                    guard.pending_delete_vaults.remove(vault_key);
+                    if guard.wipe_generation == clear_wipe_gen {
+                        guard
+                            .keyring_cache
+                            .insert(vault_key.to_owned(), CachedKeyringEntry::Absent);
+                    }
+                    guard.vault_fallback_reasons.remove(vault_key);
+                    guard.last_unavailable = None;
+                }
                 false
             }
             Err(HostSecretStoreError::Unavailable { detail }) => {
                 let reason = format_clear_unavailable_reason(&detail);
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                guard.pending_delete_vaults.insert(vault_key.to_owned());
-                guard
-                    .vault_fallback_reasons
-                    .insert(vault_key.to_owned(), reason.clone());
-                guard.last_unavailable = Some((Instant::now(), reason));
+                if guard.vault_generation(vault_key) == clear_generation {
+                    guard.pending_delete_vaults.insert(vault_key.to_owned());
+                    guard
+                        .vault_fallback_reasons
+                        .insert(vault_key.to_owned(), reason.clone());
+                    guard.last_unavailable = Some((Instant::now(), reason));
+                }
                 false
             }
             Err(HostSecretStoreError::InvalidInput { detail }) => {
                 let reason = format_invalid_input_reason(&detail);
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
-                guard
-                    .vault_fallback_reasons
-                    .insert(vault_key.to_owned(), reason);
+                if guard.vault_generation(vault_key) == clear_generation {
+                    guard.pending_delete_vaults.remove(vault_key);
+                    guard
+                        .vault_fallback_reasons
+                        .insert(vault_key.to_owned(), reason);
+                }
                 false
             }
         };
@@ -442,6 +515,7 @@ impl SyncCredentialProvider for OsKeyringCredentialProvider {
             Ok(()) => {
                 let _ = self.session_fallback.clear(vault_key)?;
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
+                let _ = guard.bump_vault_generation(vault_key);
                 guard.pending_delete_vaults.remove(vault_key);
                 guard
                     .keyring_cache
@@ -456,6 +530,7 @@ impl SyncCredentialProvider for OsKeyringCredentialProvider {
                 let reason = format_invalid_input_reason(&detail);
                 self.session_fallback.store(vault_key, auth)?;
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
+                let _ = guard.bump_vault_generation(vault_key);
                 guard.pending_delete_vaults.remove(vault_key);
                 guard.keyring_cache.remove(vault_key);
                 guard.session_override_vaults.insert(vault_key.to_owned());
@@ -469,6 +544,7 @@ impl SyncCredentialProvider for OsKeyringCredentialProvider {
                 let reason = format_unavailable_reason(&detail);
                 self.session_fallback.store(vault_key, auth)?;
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
+                let _ = guard.bump_vault_generation(vault_key);
                 guard.pending_delete_vaults.remove(vault_key);
                 guard.keyring_cache.remove(vault_key);
                 guard.session_override_vaults.insert(vault_key.to_owned());
@@ -483,6 +559,7 @@ impl SyncCredentialProvider for OsKeyringCredentialProvider {
                 let reason = format_unavailable_reason("keyring collection was not found");
                 self.session_fallback.store(vault_key, auth)?;
                 let mut guard = self.state.write().map_err(|_| lock_unavailable_error())?;
+                let _ = guard.bump_vault_generation(vault_key);
                 guard.pending_delete_vaults.remove(vault_key);
                 guard.keyring_cache.remove(vault_key);
                 guard.session_override_vaults.insert(vault_key.to_owned());
@@ -499,6 +576,7 @@ impl SyncCredentialProvider for OsKeyringCredentialProvider {
     fn wipe_in_memory_cache(&self) {
         self.session_fallback.clear_all();
         if let Ok(mut guard) = self.state.write() {
+            guard.wipe_generation = guard.wipe_generation.wrapping_add(1);
             guard.keyring_cache.clear();
             guard.session_override_vaults.clear();
         }
@@ -704,11 +782,13 @@ fn lock_unavailable_error() -> SyncError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
+    use std::thread;
+
+    use crate::sync::credentials::CredentialStorageBackend;
 
     use super::*;
-    use crate::sync::credentials::CredentialStorageBackend;
 
     #[derive(Clone)]
     enum FaultMode {
@@ -1112,5 +1192,135 @@ mod tests {
             .has_credentials("8pQr2mK4nV")
             .expect("second probe"));
         assert_eq!(store.get_calls.load(Ordering::Relaxed), 1);
+    }
+
+    struct BarrierHostSecretStore {
+        armed: AtomicBool,
+        delete_unavailable: AtomicBool,
+        entered_barrier: Arc<Barrier>,
+        entries: Mutex<BTreeMap<(String, String), SecretString>>,
+        release_barrier: Arc<Barrier>,
+    }
+
+    impl HostSecretStore for BarrierHostSecretStore {
+        fn backend_name(&self) -> &'static str {
+            "test:barrier_keyring"
+        }
+
+        fn delete_secret(
+            &self,
+            namespace: &str,
+            account_key: &str,
+        ) -> Result<bool, HostSecretStoreError> {
+            if self.delete_unavailable.load(Ordering::Acquire) {
+                return Err(HostSecretStoreError::Unavailable {
+                    detail: "keyring locked during concurrent clear".to_owned(),
+                });
+            }
+            Ok(self
+                .entries
+                .lock()
+                .expect("lock entries")
+                .remove(&(namespace.to_owned(), account_key.to_owned()))
+                .is_some())
+        }
+
+        fn get_secret(
+            &self,
+            namespace: &str,
+            account_key: &str,
+        ) -> Result<Option<SecretString>, HostSecretStoreError> {
+            let snapshot = self
+                .entries
+                .lock()
+                .expect("lock entries")
+                .get(&(namespace.to_owned(), account_key.to_owned()))
+                .cloned();
+            if self.armed.swap(false, Ordering::AcqRel) {
+                self.entered_barrier.wait();
+                self.release_barrier.wait();
+            }
+            Ok(snapshot)
+        }
+
+        fn set_secret(
+            &self,
+            namespace: &str,
+            account_key: &str,
+            secret: &SecretString,
+        ) -> Result<(), HostSecretStoreError> {
+            self.entries.lock().expect("lock entries").insert(
+                (namespace.to_owned(), account_key.to_owned()),
+                secret.clone(),
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn os_keyring_provider_does_not_cache_stale_read_when_clear_races_in_flight_get_secret() {
+        for delete_unavailable in [false, true] {
+            let entered_barrier = Arc::new(Barrier::new(2));
+            let release_barrier = Arc::new(Barrier::new(2));
+            let store = Arc::new(BarrierHostSecretStore {
+                armed: AtomicBool::new(true),
+                delete_unavailable: AtomicBool::new(delete_unavailable),
+                entered_barrier: Arc::clone(&entered_barrier),
+                entries: Mutex::new(BTreeMap::new()),
+                release_barrier: Arc::clone(&release_barrier),
+            });
+            let vault_key = "8pQr2mK4nV";
+            let account_key = webdav_account_key(vault_key);
+            let encoded = encode_webdav_record(&WebDavAuth::Bearer {
+                token: SecretString::new("stale-token-before-clear").expect("token"),
+            })
+            .expect("encode record");
+            store
+                .set_secret(WEBDAV_SECRET_NAMESPACE, &account_key, &encoded)
+                .expect("seed keyring");
+
+            let provider = Arc::new(OsKeyringCredentialProvider::with_test_options(
+                Arc::clone(&store) as Arc<dyn HostSecretStore>,
+                Duration::from_secs(60),
+                None,
+            ));
+
+            let reader_provider = Arc::clone(&provider);
+            let reader_handle = thread::spawn(move || reader_provider.resolve(vault_key, None));
+
+            // Wait until the reader has loaded the old secret and is paused off-lock in get_secret().
+            entered_barrier.wait();
+
+            // Run clear() while get_secret() is still in flight.
+            let _ = provider
+                .clear(vault_key)
+                .expect("clear while get_secret in flight");
+
+            // Allow the stale get_secret() call to finish and attempt cache population.
+            release_barrier.wait();
+            let in_flight_result = reader_handle
+                .join()
+                .expect("reader thread must not panic")
+                .expect("in-flight resolve returns Ok");
+            assert_eq!(
+                in_flight_result, None,
+                "stale in-flight get_secret must not resurrect cleared secret (delete_unavailable={delete_unavailable})"
+            );
+
+            // Subsequent resolve() MUST return None (stale read was never cached).
+            let post_clear = provider
+                .resolve(vault_key, None)
+                .expect("post-clear resolve");
+            assert_eq!(
+                post_clear, None,
+                "subsequent resolve() after racing clear() must return None (delete_unavailable={delete_unavailable})"
+            );
+            assert!(
+                !provider
+                    .has_credentials(vault_key)
+                    .expect("post-clear has_credentials"),
+                "has_credentials() must remain false after racing clear()"
+            );
+        }
     }
 }

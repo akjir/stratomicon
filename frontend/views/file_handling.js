@@ -7,12 +7,11 @@
  * re-renders.
  */
 
-import { createShellIcon } from "../shared/icons.js";
 import {
     createBadge,
     createCard,
     createEmptyState,
-    createInput,
+    createSearchInput,
     createSelect,
 } from "../stratomicon-ui/components.js";
 import {
@@ -103,6 +102,8 @@ export function createSettingsFileHandlingController(context) {
             thumbnailMaxSourceFileMb: state.thumbnailMaxSourceFileMb,
             thumbnailStats: state.thumbnailStats ?? null,
             vaultContextKey: state.vaultContextKey ?? null,
+            vaultContextRevision:
+                typeof state.vaultContextRevision === "number" ? state.vaultContextRevision : null,
             vaultExcludedPaths: Array.isArray(state.vaultExcludedPaths)
                 ? state.vaultExcludedPaths
                 : [],
@@ -305,6 +306,7 @@ export function createSettingsFileHandlingController(context) {
             return;
         }
         const savedVaultKey = state.vaultContextKey ?? null;
+        const savedVaultRevision = state.vaultContextRevision ?? 0;
         state.vaultExcludedPathsSaving = true;
         state.vaultExcludedPathsError = null;
         renderFileHandlers();
@@ -319,7 +321,8 @@ export function createSettingsFileHandlingController(context) {
             if (
                 state.disposed ||
                 !state.hasActiveVault ||
-                (state.vaultContextKey ?? null) !== savedVaultKey
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
             ) {
                 return;
             }
@@ -343,7 +346,8 @@ export function createSettingsFileHandlingController(context) {
             if (
                 state.disposed ||
                 !state.hasActiveVault ||
-                (state.vaultContextKey ?? null) !== savedVaultKey
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
             ) {
                 return;
             }
@@ -368,6 +372,7 @@ export function createSettingsFileHandlingController(context) {
         const previousMode = normalizeImageTagStorageMode(state.imageTagStorageMode);
         const targetMode = normalizeImageTagStorageMode(nextMode);
         const savedVaultKey = state.vaultContextKey ?? null;
+        const savedVaultRevision = state.vaultContextRevision ?? 0;
         state.imageTagStorageMode = targetMode;
         state.imageTagStorageSaving = true;
         state.imageTagStorageError = null;
@@ -383,7 +388,8 @@ export function createSettingsFileHandlingController(context) {
             if (
                 state.disposed ||
                 !state.hasActiveVault ||
-                (state.vaultContextKey ?? null) !== savedVaultKey
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
             ) {
                 return;
             }
@@ -406,7 +412,8 @@ export function createSettingsFileHandlingController(context) {
             if (
                 state.disposed ||
                 !state.hasActiveVault ||
-                (state.vaultContextKey ?? null) !== savedVaultKey
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
             ) {
                 return;
             }
@@ -491,6 +498,7 @@ export function createSettingsFileHandlingController(context) {
         const previousEnabled = state.vaultWatchEnabled !== false;
         const targetEnabled = Boolean(nextEnabled);
         const savedVaultKey = state.vaultContextKey ?? null;
+        const savedVaultRevision = state.vaultContextRevision ?? 0;
         const savedHasActiveVault = Boolean(state.hasActiveVault);
         state.vaultWatchEnabled = targetEnabled;
         state.vaultWatchSaving = true;
@@ -510,7 +518,8 @@ export function createSettingsFileHandlingController(context) {
             if (
                 state.disposed ||
                 Boolean(state.hasActiveVault) !== savedHasActiveVault ||
-                (state.vaultContextKey ?? null) !== savedVaultKey
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
             ) {
                 return;
             }
@@ -531,7 +540,8 @@ export function createSettingsFileHandlingController(context) {
             if (
                 state.disposed ||
                 Boolean(state.hasActiveVault) !== savedHasActiveVault ||
-                (state.vaultContextKey ?? null) !== savedVaultKey
+                (state.vaultContextKey ?? null) !== savedVaultKey ||
+                (state.vaultContextRevision ?? 0) !== savedVaultRevision
             ) {
                 return;
             }
@@ -574,6 +584,7 @@ export function createSettingsFileHandlingController(context) {
  *   thumbnailMaxSourceFileMb?: number,
  *   thumbnailStats?: ThumbnailCacheStats | null,
  *   vaultContextKey?: string | null,
+ *   vaultContextRevision?: number | null,
  *   vaultExcludedPaths?: Array<string>,
  *   vaultExcludedPathsError?: string | null,
  *   vaultExcludedPathsSaving?: boolean,
@@ -594,6 +605,8 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         hasActiveVault: Boolean(options.hasActiveVault),
         isSaving: Boolean(options.vaultExcludedPathsSaving),
         patterns: normalizeVaultExclusionList(options.vaultExcludedPaths),
+        vaultContextRevision:
+            typeof options.vaultContextRevision === "number" ? options.vaultContextRevision : null,
         vaultKey: options.vaultContextKey ?? null,
     };
     const showExclusionsSection =
@@ -638,7 +651,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
             existing.currentQuery = String(existing.searchInput.value ?? "");
         } else {
             existing.currentQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
-            existing.searchInput.value = existing.currentQuery;
+            existing.searchControl.setValue(existing.currentQuery);
         }
         syncLinkHandlingSection(
             existing.linkSection,
@@ -764,26 +777,28 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
 
     const searchRow = documentObject.createElement("div");
     searchRow.className = "settings-search-row file-handling-search-row";
-    searchRow.appendChild(
-        createShellIcon(
-            documentObject,
-            "search",
-            "ui-icon-xs settings-search-icon file-handling-search-icon"
-        )
-    );
-
-    const searchInput = createInput(documentObject, {
-        ariaLabel: "Search file extensions",
-        attrs: { "data-action": "search-file-handlers" },
-        className: "settings-search-input file-handling-search-input",
-        placeholder: "Search file extensions...",
-        type: "search",
-        value: initialQuery,
-    });
-    searchRow.appendChild(searchInput);
-
     const rowList = documentObject.createElement("div");
     rowList.className = "file-handling-row-list";
+    const searchControl = createSearchInput(documentObject, {
+        ariaLabel: "Search file extensions",
+        className: "settings-search-control file-handling-search-control",
+        onInput: (nextQuery) => {
+            mountState.currentQuery = String(nextQuery ?? "");
+            const onSearchChange = mountState.currentOptions?.onSearchChange;
+            if (typeof onSearchChange === "function") {
+                onSearchChange(mountState.currentQuery);
+            }
+            renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
+        },
+        placeholder: "Search file extensions...",
+        size: "sm",
+        value: initialQuery,
+    });
+    const searchInput = searchControl.input;
+    searchInput.setAttribute("data-action", "search-file-handlers");
+    searchInput.classList.add("settings-search-input", "file-handling-search-input");
+    searchRow.appendChild(searchControl.root);
+
     const panel = createCard(documentObject, {
         children: [searchRow, rowList],
         className: "file-handling-panel",
@@ -804,6 +819,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         linkSection,
         panel,
         rowList,
+        searchControl,
         searchInput,
         thumbnailsSection,
         vaultWatcherSection,
@@ -844,15 +860,6 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         ) {
             onSelectHandler(extension, String(selectElement.value ?? HANDLER_NONE));
         }
-    });
-
-    searchInput.addEventListener("input", () => {
-        mountState.currentQuery = String(searchInput.value ?? "");
-        const onSearchChange = mountState.currentOptions?.onSearchChange;
-        if (typeof onSearchChange === "function") {
-            onSearchChange(mountState.currentQuery);
-        }
-        renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
     });
 
     syncLinkHandlingSection(linkSection, linkRowList, mountState.currentLinkEntries);

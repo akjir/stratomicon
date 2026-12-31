@@ -313,7 +313,7 @@ export async function handleOpenInlineBlockPicker(
         pane.inlineTarget = null;
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
-        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
         return;
     }
 
@@ -365,7 +365,10 @@ export async function handleOpenInlineBlockPicker(
         insertPosition: effectivePosition,
         kind: "insert_block",
     };
-    controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
+    controllers.renderer.renderActiveWorkspace(pane.paneId, {
+        focusInlineTarget: true,
+        inlineTransitionOnly: true,
+    });
 }
 
 /**

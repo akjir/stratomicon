@@ -28,8 +28,11 @@ from shell_helpers import CommandExecutionError, resolve_bash_executable, run_cm
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.sh"
+VERIFY_HELPERS_SCRIPT = REPO_ROOT / "scripts" / "_verify_helpers.py"
+SHELL_COMMON_SCRIPT = REPO_ROOT / "scripts" / "_shell_common.sh"
 IMPACT_SCRIPT = REPO_ROOT / "scripts" / "impact-scope.py"
 REPORTER_SCRIPT = REPO_ROOT / "scripts" / "node-test-reporter.mjs"
+ANDROID_BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-android-apk.sh"
 BASH_EXECUTABLE = resolve_bash_executable()
 
 
@@ -53,6 +56,8 @@ class VerifySinceScopedTests(unittest.TestCase):
         scripts_dir = template_repo / "scripts"
         scripts_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(VERIFY_SCRIPT, scripts_dir / "verify.sh")
+        shutil.copy2(VERIFY_HELPERS_SCRIPT, scripts_dir / "_verify_helpers.py")
+        shutil.copy2(SHELL_COMMON_SCRIPT, scripts_dir / "_shell_common.sh")
         shutil.copy2(IMPACT_SCRIPT, scripts_dir / "impact-scope.py")
         shutil.copy2(REPORTER_SCRIPT, scripts_dir / "node-test-reporter.mjs")
         (scripts_dir / "check-rules.py").write_text(
@@ -683,10 +688,12 @@ class VerifySinceScopedTests(unittest.TestCase):
         )
         self.assertFalse(stamp_file.exists(), "empty PRE_VERIFY_STAMP_HASH must not write a stamp")
 
-        # 6. compute_workspace_stamp fails closed when git ls-files returns non-zero.
+        # 6. compute_workspace_stamp fails closed when git status returns non-zero.
         non_git_dir = pathlib.Path(tempfile.mkdtemp(prefix="stratomicon-nogit-"))
         self.addCleanup(shutil.rmtree, non_git_dir, True)
+        (non_git_dir / "scripts").mkdir(parents=True, exist_ok=True)
         shutil.copy2(VERIFY_SCRIPT, non_git_dir / "verify.sh")
+        shutil.copy2(VERIFY_HELPERS_SCRIPT, non_git_dir / "scripts" / "_verify_helpers.py")
         bad_stamp = run_cmd(
             [
                 BASH_EXECUTABLE,
@@ -1007,7 +1014,7 @@ class VerifySinceScopedTests(unittest.TestCase):
                     proc.wait(timeout=5)
 
     def test_node_test_reporter_marks_cancelled_failed_and_emits_diagnostics_on_failure(self) -> None:
-        """node-test-reporter.mjs marks cancelled-only runs FAILED and prints diagnostics only on failure."""
+        """node-test-reporter.mjs marks cancelled-only runs FAILED, inspects causes, truncates diagnostics, and forwards verbose stdout."""
         probe = (
             'import reporter from "./scripts/node-test-reporter.mjs";\n'
             "async function collect(events) {\n"
@@ -1017,22 +1024,344 @@ class VerifySinceScopedTests(unittest.TestCase):
             "  }\n"
             "  return out;\n"
             "}\n"
+            "const manyDiags = Array.from({ length: 70 }, (_, idx) => ({\n"
+            '  type: "test:diagnostic",\n'
+            '  data: { message: `DIAG_${idx}` },\n'
+            "}));\n"
             "const cancelledOut = await collect([\n"
             '  { type: "test:diagnostic", data: { message: "WORKER_DIAG_MARKER" } },\n'
             '  { type: "test:fail", data: { file: "tests/frontend/a.test.mjs", name: "x", details: { error: { failureType: "cancelledByParent" } } } },\n'
             "]);\n"
+            "const inspectOut = await collect([\n"
+            "  ...manyDiags,\n"
+            '  { type: "test:fail", data: { file: "tests/frontend/b.test.mjs", name: "worker-oom", details: { error: { failureType: "testCodeFailure", code: "ERR_TEST_FAILURE", cause: { signal: "SIGKILL", exitCode: 137 } } } } },\n'
+            "]);\n"
             "const passOut = await collect([\n"
             '  { type: "test:diagnostic", data: { message: "QUIET_PASS_DIAG" } },\n'
+            '  { type: "test:stdout", data: { message: "VERBOSE_STDOUT_MARKER\\n" } },\n'
             '  { type: "test:pass", data: { file: "tests/frontend/a.test.mjs", name: "ok", details: {} } },\n'
             "]);\n"
-            'console.log(JSON.stringify({ cancelledOut, passOut }));\n'
+            'console.log(JSON.stringify({ cancelledOut, inspectOut, passOut }));\n'
         )
-        res = run_cmd(["node", "--input-type=module", "-e", probe], cwd=self.repo_dir)
+        res = run_cmd(
+            ["node", "--input-type=module", "-e", probe],
+            cwd=self.repo_dir,
+            env={"STRATOMICON_VERBOSE_TESTS": "0"},
+        )
         payload = json.loads(res.stdout)
         self.assertIn("Frontend tests FAILED:", payload["cancelledOut"])
         self.assertIn("WORKER_DIAG_MARKER", payload["cancelledOut"])
+        self.assertIn("failureType=testCodeFailure", payload["inspectOut"])
+        self.assertIn("code=ERR_TEST_FAILURE", payload["inspectOut"])
+        self.assertIn("SIGKILL", payload["inspectOut"])
+        self.assertNotIn("[object Object]", payload["inspectOut"])
+        self.assertIn("6 additional diagnostic(s) omitted", payload["inspectOut"])
         self.assertIn("Frontend tests PASSED:", payload["passOut"])
         self.assertNotIn("QUIET_PASS_DIAG", payload["passOut"])
+        self.assertNotIn("VERBOSE_STDOUT_MARKER", payload["passOut"])
+
+        verbose_res = run_cmd(
+            ["node", "--input-type=module", "-e", probe],
+            cwd=self.repo_dir,
+            env={"STRATOMICON_VERBOSE_TESTS": "1"},
+        )
+        verbose_payload = json.loads(verbose_res.stdout)
+        self.assertIn("STDOUT:\nVERBOSE_STDOUT_MARKER", verbose_payload["passOut"])
+
+    def test_verify_agent_flags_v3_stamp_invalidation_fail_fast_and_wasm_target_dir(self) -> None:
+        """Verifies --paths, --print-commands, --summary-json, --fail-fast, --memory-cap, v3 toolchain invalidation, and WASM target isolation."""
+        # 1. --paths and --print-commands pass through to impact-scope.py.
+        paths_scope = run_cmd(
+            [
+                BASH_EXECUTABLE,
+                "scripts/verify.sh",
+                "--paths",
+                "tests/frontend/sample_branch.test.mjs",
+                "--explain-scope",
+            ],
+            cwd=self.repo_dir,
+        )
+        self.assertIn("js-tests:     1 file(s)", paths_scope.stdout)
+
+        printed_cmds = run_cmd(
+            [
+                BASH_EXECUTABLE,
+                "scripts/verify.sh",
+                "--paths",
+                "tests/frontend/sample_branch.test.mjs",
+                "--print-commands",
+            ],
+            cwd=self.repo_dir,
+        )
+        self.assertIn("sample_branch.test.mjs", printed_cmds.stdout)
+
+        # 2. --memory-cap validation rejects malformed limits.
+        bad_mem = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--fast", "--memory-cap", "not-a-limit"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertEqual(bad_mem.returncode, 2)
+
+        # 3. --summary-json and Rerun targeted hint on pass and fail.
+        summary_file = self.repo_dir / "build" / "verify-summary.json"
+        pass_res = run_cmd(
+            [
+                BASH_EXECUTABLE,
+                "scripts/verify.sh",
+                "--paths",
+                "tests/frontend/sample_branch.test.mjs",
+                "--summary-json",
+                str(summary_file),
+            ],
+            cwd=self.repo_dir,
+        )
+        self.assertEqual(pass_res.returncode, 0)
+        summary_data = json.loads(summary_file.read_text(encoding="utf-8"))
+        self.assertEqual(summary_data["status"], "passed")
+        self.assertEqual(summary_data["exit_code"], 0)
+        self.assertGreaterEqual(len(summary_data["tracks"]), 1)
+
+        failing = self.repo_dir / "tests" / "frontend" / "fail_hint.test.mjs"
+        failing.write_text(
+            'import test from "node:test";\n'
+            'import assert from "node:assert/strict";\n'
+            'test("fail hint check", () => { assert.equal(1, 2); });\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        fail_res = run_cmd(
+            [
+                BASH_EXECUTABLE,
+                "scripts/verify.sh",
+                "--paths",
+                "tests/frontend/fail_hint.test.mjs",
+                "--summary-json",
+                str(summary_file),
+            ],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertIn("Rerun targeted:", fail_res.stderr)
+        fail_summary = json.loads(summary_file.read_text(encoding="utf-8"))
+        self.assertEqual(fail_summary["status"], "failed")
+        failing.unlink()
+
+        # 4. --fail-fast cancels slow sibling track immediately when a fast track fails.
+        (self.repo_dir / "scripts" / "check-rules.py").write_text(
+            "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('FAST_FAIL_MARKER\\n')\nraise SystemExit(1)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        slow_test = self.repo_dir / "tests" / "scripts" / "test_slow.py"
+        slow_test.write_text(
+            "import time, unittest\n"
+            "class SlowTest(unittest.TestCase):\n"
+            "    def test_sleep(self):\n"
+            "        time.sleep(20)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        stub_bin = self._make_stub_bin(
+            {
+                "cargo": "#!/usr/bin/env bash\nexit 0\n",
+                "rustc": "#!/usr/bin/env bash\necho 'rustc 1.101.0 (stub)'\n",
+                "tsc": (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "--version" ]]; then echo "Version 7.1.2"; exit 0; fi\n'
+                    "exit 0\n"
+                ),
+            }
+        )
+        stub_path = f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        t0 = time.monotonic()
+        ff_res = run_cmd(
+            [
+                BASH_EXECUTABLE,
+                "scripts/verify.sh",
+                "--fast",
+                "--fail-fast",
+                "--summary-json",
+                str(summary_file),
+            ],
+            cwd=self.repo_dir,
+            env={"CI": "", "PATH": stub_path},
+            check=False,
+        )
+        ff_elapsed = time.monotonic() - t0
+        self.assertNotEqual(ff_res.returncode, 0)
+        self.assertLess(ff_elapsed, 10.0, f"--fail-fast must cancel 20s sibling quickly (took {ff_elapsed:.2f}s)")
+        self.assertIn("CANCELLED TRACK (--fail-fast)", ff_res.stderr)
+        ff_summary = json.loads(summary_file.read_text(encoding="utf-8"))
+        self.assertTrue(ff_summary["fail_fast"])
+        self.assertTrue(
+            any(track["status"] == "cancelled" for track in ff_summary["tracks"]),
+            f"expected cancelled sibling track in summary: {ff_summary}",
+        )
+        slow_test.unlink()
+        (self.repo_dir / "scripts" / "check-rules.py").write_text(
+            "#!/usr/bin/env python3\nimport sys\nprint('STUB_RULES_ARGS:' + ' '.join(sys.argv[1:]))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        # 5. v3 stamp invalidates when rustc version changes.
+        (self.repo_dir / ".gitignore").write_text("/build\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
+        run_cmd(["git", "commit", "-m", "Commit for v3 stamp test"], cwd=self.repo_dir)
+        stub_bin_v3 = self._make_stub_bin(
+            {
+                "cargo": "#!/usr/bin/env bash\nexit 0\n",
+                "rustc": '#!/usr/bin/env bash\necho "rustc ${STUB_RUSTC_VER:-1.101.0} (stub)"\n',
+                "rustup": "#!/usr/bin/env bash\necho 'wasm32-unknown-unknown'\n",
+                "tsc": (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "--version" ]]; then echo "Version ${STUB_TSC_VER:-7.1.2}"; exit 0; fi\n'
+                    "exit 0\n"
+                ),
+            }
+        )
+        stub_v3_path = f"{stub_bin_v3}{os.pathsep}{os.environ.get('PATH', '')}"
+        run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--serial"],
+            cwd=self.repo_dir,
+            env={"CI": "", "PATH": stub_v3_path, "STUB_RUSTC_VER": "1.101.0"},
+        )
+        stamp_line = (self.repo_dir / "build" / ".verify-stamp").read_text(encoding="utf-8").strip()
+        self.assertTrue(stamp_line.startswith("v3:"), f"expected v3 stamp, got: {stamp_line}")
+        self.assertIn(":rustc=1.101.0:", stamp_line)
+
+        same_ver = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--if-dirty", "--serial"],
+            cwd=self.repo_dir,
+            env={"CI": "", "PATH": stub_v3_path, "STUB_RUSTC_VER": "1.101.0"},
+        )
+        self.assertIn("Skipping full verify", same_ver.stdout)
+
+        bumped_rustc = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--if-dirty", "--serial"],
+            cwd=self.repo_dir,
+            env={"CI": "", "PATH": stub_v3_path, "STUB_RUSTC_VER": "1.102.0"},
+        )
+        self.assertNotIn("Skipping full verify", bumped_rustc.stdout)
+
+        # 6. WASM_TARGET_DIR uses ${CARGO_TARGET_DIR}-wasm when CARGO_TARGET_DIR is set.
+        wasm_dir_probe = run_cmd(
+            [
+                BASH_EXECUTABLE,
+                "-c",
+                'eval "$(grep -E "^WASM_TARGET_DIR=" scripts/verify.sh)"; printf "%s" "$WASM_TARGET_DIR"',
+            ],
+            cwd=self.repo_dir,
+            env={"CARGO_TARGET_DIR": "/tmp/demo-wt/.target", "STRATOMICON_WASM_TARGET_DIR": ""},
+        )
+        self.assertEqual(wasm_dir_probe.stdout, "/tmp/demo-wt/.target-wasm")
+
+        wasm_fallback_probe = run_cmd(
+            [
+                BASH_EXECUTABLE,
+                "-c",
+                'eval "$(grep -E "^WASM_TARGET_DIR=" scripts/verify.sh)"; printf "%s" "$WASM_TARGET_DIR"',
+            ],
+            cwd=self.repo_dir,
+            env={"CARGO_TARGET_DIR": "", "STRATOMICON_WASM_TARGET_DIR": ""},
+        )
+        self.assertEqual(wasm_fallback_probe.stdout, "build/wasm")
+
+    def test_android_build_script_zipalign_16kb_alignment_and_java_version_under_pipefail(self) -> None:
+        """build-android-apk.sh selects zipalign -P 16 4 and parses multi-line java -version under set -euo pipefail."""
+        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="stratomicon-android-test-"))
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        tools_16k = tmp_dir / "tools-16k"
+        tools_legacy = tmp_dir / "tools-legacy"
+        tools_16k.mkdir()
+        tools_legacy.mkdir()
+        log_16k = tmp_dir / "zipalign-16k.log"
+        log_legacy = tmp_dir / "zipalign-legacy.log"
+        keystore = tmp_dir / "release.jks"
+        keystore.write_bytes(b"stub-keystore")
+        unsigned_apk = tmp_dir / "unsigned.apk"
+        unsigned_apk.write_bytes(b"PK\x03\x04stub")
+        signed_16k = tmp_dir / "signed-16k.apk"
+        signed_legacy = tmp_dir / "signed-legacy.apk"
+
+        def make_exec(path_obj: pathlib.Path, content: str) -> None:
+            path_obj.write_text(content, encoding="utf-8", newline="\n")
+            path_obj.chmod(path_obj.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        # Real Android build-tools zipalign prints usage to stderr and exits 2 when called with no args.
+        make_exec(
+            tools_16k / "zipalign",
+            "#!/usr/bin/env bash\n"
+            "if (($# == 0)); then\n"
+            "    echo 'Zip alignment utility' >&2\n"
+            "    echo '  -P <pagesize_kb>  aligns embedded .so files to specified page size' >&2\n"
+            "    exit 2\n"
+            "fi\n"
+            f'echo "$*" >> "{log_16k}"\n'
+            'cp "${@: -2:1}" "${@: -1}"\n',
+        )
+        make_exec(
+            tools_16k / "apksigner",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "sign" ]]; then\n'
+            '    out=""\n'
+            '    while (($# > 0)); do\n'
+            '        if [[ "$1" == "--out" ]]; then out="$2"; shift 2; continue; fi\n'
+            '        shift\n'
+            "    done\n"
+            '    printf "signed" > "$out"\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        make_exec(
+            tools_legacy / "zipalign",
+            "#!/usr/bin/env bash\n"
+            "if (($# == 0)); then\n"
+            "    echo 'Zip alignment utility (legacy)' >&2\n"
+            "    echo '  -p  memory page alignment for stored shared object files' >&2\n"
+            "    exit 2\n"
+            "fi\n"
+            f'echo "$*" >> "{log_legacy}"\n'
+            'cp "${@: -2:1}" "${@: -1}"\n',
+        )
+        shutil.copy2(tools_16k / "apksigner", tools_legacy / "apksigner")
+
+        mock_java = tmp_dir / "java"
+        make_exec(
+            mock_java,
+            "#!/usr/bin/env bash\n"
+            'echo \'openjdk version "21.0.5" 2024-10-15\' >&2\n'
+            "for i in $(seq 1 200); do echo 'OpenJDK Runtime Environment extra line' >&2; done\n",
+        )
+
+        probe_script = (
+            "set -euo pipefail\n"
+            "TEMP_FILES=()\n"
+            f'KEYSTORE_PATH="{keystore}"\n'
+            'KEY_ALIAS="release"\n'
+            f'source <(sed -n \'/^die()/,/^}}/p;/^java_major_version()/,/^}}/p;/^align_and_sign_apk()/,/^}}/p\' "{ANDROID_BUILD_SCRIPT}")\n'
+            f'major="$(java_major_version "{mock_java}")"\n'
+            'echo "JAVA_MAJOR=${major}"\n'
+            f'align_and_sign_apk "{unsigned_apk}" "{signed_16k}" "{tools_16k}"\n'
+            f'align_and_sign_apk "{unsigned_apk}" "{signed_legacy}" "{tools_legacy}"\n'
+            'for f in "${TEMP_FILES[@]}"; do rm -rf -- "$f"; done\n'
+        )
+        res = run_cmd([BASH_EXECUTABLE, "-c", probe_script], cwd=tmp_dir)
+        self.assertIn("JAVA_MAJOR=21", res.stdout)
+        self.assertTrue(signed_16k.is_file())
+        self.assertTrue(signed_legacy.is_file())
+        args_16k = log_16k.read_text(encoding="utf-8").strip()
+        args_legacy = log_legacy.read_text(encoding="utf-8").strip()
+        self.assertTrue(
+            args_16k.startswith("-f -P 16 4 "),
+            f"expected zipalign -f -P 16 4 under pipefail, got: {args_16k!r}",
+        )
+        self.assertTrue(
+            args_legacy.startswith("-f -p 4 "),
+            f"expected fallback zipalign -f -p 4, got: {args_legacy!r}",
+        )
 
 
 class ResolveBashExecutableTests(unittest.TestCase):

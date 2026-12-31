@@ -13,9 +13,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base};
 use stratomicon_library::{
@@ -28,8 +29,8 @@ use crate::error::CoreError;
 use crate::fs_util::{
     ensure_non_symlink_directory, hash_regular_file_bounded_revision, is_symlink_file_type,
     is_symlink_or_reparse_point, read_regular_file_bounded_utf8, rename_with_retry,
-    verify_expected_file_revision, write_bytes_atomically_new, write_utf8_atomically_checked,
-    FileStatSignature,
+    run_bounded_parallel, verify_expected_file_revision, write_bytes_atomically_new,
+    write_utf8_atomically_checked, FileStatSignature,
 };
 use crate::nom::CreateEntityRequest;
 use crate::revision::Revision;
@@ -1786,26 +1787,132 @@ fn directory_has_nom_files_bounded(
     Ok(false)
 }
 
-/// Discovers all non-hidden directories inside `vault_root` sorted lexicographically.
+/// Discovers all non-hidden directories inside `vault_root` sorted lexicographically,
+/// parallelizing across top-level subdirectories when `>= 2` subdirectories exist.
 fn discover_vault_folders(
     canonical_root: &Path,
     vault_root: &Path,
     exclusions: &PathExclusionSet,
 ) -> Result<Vec<String>, CoreError> {
-    let mut pending = vec![vault_root.to_path_buf()];
+    let mut top_subdirs = Vec::new();
     let mut discovered = Vec::new();
-    while let Some(directory) = pending.pop() {
-        scan_dir_for_folders(
-            canonical_root,
-            vault_root,
-            exclusions,
-            &directory,
-            &mut pending,
-            &mut discovered,
-        )?;
+    scan_dir_for_folders(
+        canonical_root,
+        vault_root,
+        exclusions,
+        vault_root,
+        &mut top_subdirs,
+        &mut discovered,
+    )?;
+
+    if top_subdirs.len() == 1 {
+        while let Some(directory) = top_subdirs.pop() {
+            scan_dir_for_folders(
+                canonical_root,
+                vault_root,
+                exclusions,
+                &directory,
+                &mut top_subdirs,
+                &mut discovered,
+            )?;
+        }
+    } else if top_subdirs.len() >= 2 {
+        top_subdirs.sort_unstable();
+        let total_folders = AtomicUsize::new(discovered.len());
+        let results: Vec<Result<Vec<String>, CoreError>> = run_bounded_parallel(|| {
+            top_subdirs
+                .par_iter()
+                .map(|subdir| {
+                    scan_subtree_for_folders(
+                        canonical_root,
+                        vault_root,
+                        exclusions,
+                        subdir,
+                        &total_folders,
+                    )
+                })
+                .collect()
+        });
+        let mut chunks = Vec::with_capacity(results.len());
+        let mut extra_count: usize = 0;
+        for result in results {
+            let chunk = result?;
+            extra_count = extra_count.saturating_add(chunk.len());
+            chunks.push(chunk);
+        }
+        discovered.reserve(extra_count);
+        for chunk in chunks {
+            discovered.extend(chunk);
+        }
     }
+
     discovered.sort_unstable();
     Ok(discovered)
+}
+
+/// Scans one top-level subdirectory subtree for nested folders enforcing [`MAX_VAULT_FOLDERS`].
+fn scan_subtree_for_folders(
+    canonical_root: &Path,
+    vault_root: &Path,
+    exclusions: &PathExclusionSet,
+    root_subdir: &Path,
+    total_folders: &AtomicUsize,
+) -> Result<Vec<String>, CoreError> {
+    let mut pending = vec![root_subdir.to_path_buf()];
+    let mut local_folders = Vec::new();
+    while let Some(directory) = pending.pop() {
+        if !is_safe_contained_subdirectory(canonical_root, vault_root, &directory)? {
+            continue;
+        }
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        for entry_result in entries {
+            let entry = match entry_result {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if is_symlink_file_type(file_type) || !file_type.is_dir() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !is_valid_relative_path_segment(name_str) {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(relative) = entry_path.strip_prefix(vault_root) else {
+                continue;
+            };
+            let Some(relative_str) = relative.to_str() else {
+                continue;
+            };
+            let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
+                continue;
+            };
+            if exclusions.is_dir_excluded(validated.as_str()) {
+                continue;
+            }
+            if total_folders.fetch_add(1, Ordering::Relaxed) >= MAX_VAULT_FOLDERS {
+                return Err(CoreError::VaultFileLimitExceeded {
+                    max_files: MAX_VAULT_FOLDERS,
+                });
+            }
+            local_folders.push(validated.as_str().to_owned());
+            pending.push(entry_path);
+        }
+    }
+    Ok(local_folders)
 }
 
 /// Discovers readable non-hidden directories inside `vault_root` best-effort, skipping unreadable,
@@ -2601,5 +2708,122 @@ mod tests {
 
         let _ = fs::remove_dir_all(&boundary_vault);
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn discover_files_and_folders_matches_separate_walks_across_parallel_subtrees_and_exclusions() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static PARITY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = PARITY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-single-pass-parity-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let vault_root = workspace.join("vault");
+
+        for subdir in [
+            "alpha/nested",
+            "beta",
+            "gamma/deep/leaf",
+            "ignored_dir/sub",
+            "media",
+        ] {
+            fs::create_dir_all(vault_root.join(subdir)).expect("create vault subdir");
+        }
+        fs::write(vault_root.join("Root.nom"), "NOM 1.0.0\n").expect("write root nom");
+        fs::write(vault_root.join("alpha").join("One.nom"), "NOM 1.0.0\n").expect("write One.nom");
+        fs::write(
+            vault_root.join("alpha").join("nested").join("note.txt"),
+            "text",
+        )
+        .expect("write note.txt");
+        fs::write(vault_root.join("beta").join("Two.nom"), "NOM 1.0.0\n").expect("write Two.nom");
+        fs::write(
+            vault_root
+                .join("gamma")
+                .join("deep")
+                .join("leaf")
+                .join("doc.md"),
+            "# md",
+        )
+        .expect("write doc.md");
+        fs::write(
+            vault_root.join("ignored_dir").join("sub").join("skip.nom"),
+            "NOM 1.0.0\n",
+        )
+        .expect("write excluded nom");
+        fs::write(vault_root.join("media").join("photo.jpg"), b"jpeg").expect("write photo.jpg");
+        fs::write(
+            vault_root.join("media").join("photo.jpg.xmp"),
+            b"<x:xmpmeta/>",
+        )
+        .expect("write photo.jpg.xmp");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_dir = workspace.join("outside");
+            fs::create_dir_all(&outside_dir).expect("create outside dir");
+            fs::write(outside_dir.join("secret.txt"), "outside").expect("write outside secret");
+            symlink(&outside_dir, vault_root.join("linked_dir")).expect("symlink outside dir");
+            symlink(
+                outside_dir.join("secret.txt"),
+                vault_root.join("beta").join("linked_file.txt"),
+            )
+            .expect("symlink outside file");
+        }
+
+        let exclusions = Arc::new(PathExclusionSet::new(&["ignored_dir".to_owned()]));
+        let store = FileStore::open_with_exclusions(
+            vault_root.to_str().expect("utf8 path"),
+            &[],
+            exclusions,
+        )
+        .expect("open file store");
+
+        let mut entity_meta: HashMap<&str, (&str, &str)> = HashMap::new();
+        entity_meta.insert("Root.nom", ("4rOoT00001", "document"));
+        entity_meta.insert("alpha/One.nom", ("5oNe000002", "document"));
+        entity_meta.insert("beta/Two.nom", ("6tWo000003", "record"));
+
+        let (combined_files, combined_folders) = store
+            .discover_files_and_folders(&entity_meta)
+            .expect("single-pass discover_files_and_folders");
+        let separate_files = store.discover_files(&entity_meta).expect("discover_files");
+        let separate_folders = store.discover_folders().expect("discover_folders");
+
+        assert_eq!(
+            combined_files, separate_files,
+            "single-pass files must match discover_files identically"
+        );
+        assert_eq!(
+            combined_folders, separate_folders,
+            "single-pass folders must match discover_folders identically"
+        );
+        assert!(
+            !combined_folders
+                .iter()
+                .any(|folder| folder.starts_with("ignored_dir")),
+            "excluded folder subtree must be omitted: {combined_folders:?}"
+        );
+        assert!(
+            !combined_files
+                .iter()
+                .any(|entry| entry.relative_path.contains("linked_")
+                    || entry.relative_path.contains("ignored_dir")),
+            "symlinks and excluded files must be omitted: {combined_files:?}"
+        );
+        let sidecar = combined_files
+            .iter()
+            .find(|entry| entry.relative_path == "media/photo.jpg.xmp")
+            .expect("paired xmp sidecar present");
+        assert!(sidecar.is_sidecar, "paired .xmp sidecar must be flagged");
+
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

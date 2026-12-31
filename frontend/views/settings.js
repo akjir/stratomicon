@@ -119,6 +119,7 @@ export function createShellSettingsController(options) {
         transport: null,
         /** @type {string | null} */
         vaultContextKey: null,
+        vaultContextRevision: 0,
         /** @type {Array<string>} */
         vaultExcludedPaths: [],
         /** @type {string | null} */
@@ -246,6 +247,33 @@ export function createShellSettingsController(options) {
         setActiveSettingsTab,
         state,
     });
+
+    const applyVaultContextTransition = (hasActiveVault, vaultKey) => {
+        const previousHasVault = state.hasActiveVault;
+        const previousVaultKey = state.vaultContextKey;
+        if (typeof hasActiveVault === "boolean") {
+            state.hasActiveVault = hasActiveVault;
+        }
+        if (!state.hasActiveVault) {
+            state.vaultContextKey = null;
+        } else if (vaultKey !== undefined) {
+            state.vaultContextKey =
+                typeof vaultKey === "string" && vaultKey.length > 0 ? vaultKey : null;
+        }
+        const vaultTransitioned =
+            state.hasActiveVault !== previousHasVault ||
+            state.vaultContextKey !== previousVaultKey;
+        if (vaultTransitioned) {
+            state.vaultContextRevision += 1;
+            state.imageTagStorageSaving = false;
+            state.imageTagStorageError = null;
+            state.vaultExcludedPathsSaving = false;
+            state.vaultExcludedPathsError = null;
+            state.vaultWatchSaving = false;
+            state.vaultWatchError = null;
+        }
+        return vaultTransitioned;
+    };
 
     const closeSettingsInternal = (restoreFocus) => {
         pluginsActions.closeExternalPluginsWarning(false);
@@ -453,17 +481,14 @@ export function createShellSettingsController(options) {
                 elements.settingsReducedMotionSelect.value = normalizeReducedMotionOption(mode);
             }
         },
-        setRestoreWorkspaceState(enabled, hasActiveVault) {
+        setRestoreWorkspaceState(enabled, hasActiveVault, vaultKey) {
             if (state.disposed) {
                 return;
             }
-            const previousHasVault = state.hasActiveVault;
             state.restoreWorkspaceState = Boolean(enabled);
-            if (typeof hasActiveVault === "boolean") {
-                state.hasActiveVault = hasActiveVault;
-            }
+            const transitioned = applyVaultContextTransition(hasActiveVault, vaultKey);
             syncRestoreWorkspaceStateControls(elements, state);
-            if (state.hasActiveVault !== previousHasVault) {
+            if (transitioned) {
                 fileHandlingPane.renderFileHandlers();
             }
         },
@@ -471,28 +496,10 @@ export function createShellSettingsController(options) {
             if (state.disposed) {
                 return;
             }
-            const previousVaultKey = state.vaultContextKey;
-            const previousHasVault = state.hasActiveVault;
+            applyVaultContextTransition(hasActiveVault, vaultKey);
             state.vaultExcludedPaths = Array.isArray(patterns)
                 ? patterns.filter((item) => typeof item === "string")
                 : [];
-            if (typeof hasActiveVault === "boolean") {
-                state.hasActiveVault = hasActiveVault;
-            }
-            if (!state.hasActiveVault) {
-                state.vaultContextKey = null;
-            } else if (vaultKey !== undefined) {
-                state.vaultContextKey =
-                    typeof vaultKey === "string" && vaultKey.length > 0 ? vaultKey : null;
-            }
-            if (
-                state.hasActiveVault !== previousHasVault ||
-                state.vaultContextKey !== previousVaultKey
-            ) {
-                state.imageTagStorageSaving = false;
-                state.vaultExcludedPathsSaving = false;
-                state.vaultWatchSaving = false;
-            }
             state.vaultExcludedPathsError = null;
             fileHandlingPane.renderFileHandlers();
         },
@@ -500,31 +507,21 @@ export function createShellSettingsController(options) {
             if (state.disposed) {
                 return;
             }
+            applyVaultContextTransition(hasActiveVault, vaultKey);
             state.imageTagStorageMode =
                 typeof mode === "string" && mode.trim().toLowerCase() === "embedded"
                     ? "embedded"
                     : "sidecar";
-            if (typeof hasActiveVault === "boolean") {
-                state.hasActiveVault = hasActiveVault;
-            }
-            if (!state.hasActiveVault) {
-                state.vaultContextKey = null;
-            } else if (vaultKey !== undefined) {
-                state.vaultContextKey =
-                    typeof vaultKey === "string" && vaultKey.length > 0 ? vaultKey : null;
-            }
             state.imageTagStorageSaving = false;
             state.imageTagStorageError = null;
             fileHandlingPane.renderFileHandlers();
         },
-        setVaultWatchEnabled(enabled, hasActiveVault) {
+        setVaultWatchEnabled(enabled, hasActiveVault, vaultKey) {
             if (state.disposed) {
                 return;
             }
+            applyVaultContextTransition(hasActiveVault, vaultKey);
             state.vaultWatchEnabled = Boolean(enabled);
-            if (typeof hasActiveVault === "boolean") {
-                state.hasActiveVault = hasActiveVault;
-            }
             state.vaultWatchSaving = false;
             state.vaultWatchError = null;
             fileHandlingPane.renderFileHandlers();

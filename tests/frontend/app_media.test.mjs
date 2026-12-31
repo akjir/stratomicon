@@ -3370,3 +3370,315 @@ test("video_block_element restores trimmed video and poster loaders when tile vi
         "show after hide/trim must restore active video loader"
     );
 });
+
+test("image_viewport copyCurrentImage guards sourceKey/vaultEpoch across awaits and zeroes canvas in finally", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    /** @type {Array<any>} */
+    const createdCanvases = [];
+    /** @type {((blob: any) => void) | null} */
+    let pendingToBlob = null;
+    /** @type {(() => void) | null} */
+    let pendingClipboardResolve = null;
+    let shouldThrowInDraw = false;
+    let nativeClipboardWrites = 0;
+    let shellClipboardWrites = 0;
+    const notifications = [];
+    const loggedWarnings = [];
+    let currentEpoch = 1;
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tag) => {
+        const element = origCreateElement(tag);
+        if (tag === "canvas") {
+            createdCanvases.push(element);
+            element.getContext = () => ({
+                drawImage() {
+                    if (shouldThrowInDraw) {
+                        throw Object.assign(new Error("tainted canvas"), { name: "SecurityError" });
+                    }
+                },
+            });
+            element.toBlob = (callback) => {
+                pendingToBlob = callback;
+            };
+        }
+        return element;
+    };
+
+    class FakeClipboardItem {
+        constructor(items) {
+            this.items = items;
+        }
+    }
+
+    const globalStub = /** @type {any} */ ({
+        Blob,
+        ClipboardItem: FakeClipboardItem,
+        URL,
+        document: doc,
+        navigator: {
+            clipboard: {
+                write() {
+                    nativeClipboardWrites += 1;
+                    return new Promise((resolve) => {
+                        pendingClipboardResolve = resolve;
+                    });
+                },
+            },
+        },
+    });
+
+    const controller = createImageViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "first.png",
+            mimeType: "image/png",
+            relativePath: "photos/first.png",
+            sizeBytes: 2048,
+        },
+        globalObject: globalStub,
+        log: /** @type {any} */ ({
+            warn(event, fields) {
+                loggedWarnings.push({ event, fields });
+            },
+        }),
+        shell: /** @type {any} */ ({
+            clipboard: {
+                async write() {
+                    shellClipboardWrites += 1;
+                },
+            },
+            getVaultEpoch: () => currentEpoch,
+            notify(message, tone) {
+                notifications.push({ message, tone });
+            },
+        }),
+        transport: /** @type {any} */ ({
+            resolveVaultFileUrl: (relativePath) =>
+                `stratomicon-plugin://localhost/vault/${relativePath}`,
+        }),
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    const imgEl = controller.elements.image;
+    imgEl.naturalWidth = 1600;
+    imgEl.naturalHeight = 900;
+
+    // 1. Navigating to another image while canvas.toBlob is pending aborts cleanly and zeroes canvas.
+    controller.elements.copyImageButton.dispatchEvent({ type: "click" });
+    assert.equal(typeof pendingToBlob, "function");
+    const firstCanvas = createdCanvases.at(-1);
+    assert.equal(firstCanvas.width, 1600);
+    assert.equal(firstCanvas.height, 900);
+
+    controller.loadFile({
+        fileName: "second.png",
+        mimeType: "image/png",
+        relativePath: "photos/second.png",
+        sizeBytes: 1024,
+    });
+    pendingToBlob(new Blob([PNG_HEADER_BYTES], { type: "image/png" }));
+    pendingToBlob = null;
+    await flushMicrotasks();
+
+    assert.equal(firstCanvas.width, 0, "canvas width must be zeroed in finally after stale toBlob");
+    assert.equal(firstCanvas.height, 0, "canvas height must be zeroed in finally after stale toBlob");
+    assert.equal(nativeClipboardWrites, 0, "stale file-switch copy must not write PNG to clipboard");
+    assert.equal(shellClipboardWrites, 0, "stale file-switch copy must not fall back to shell clipboard");
+    assert.equal(notifications.length, 0, "stale file-switch copy must not notify");
+
+    // 2. Vault epoch change during canvas.toBlob aborts cleanly and zeroes canvas.
+    imgEl.naturalWidth = 1200;
+    imgEl.naturalHeight = 800;
+    controller.elements.copyImageButton.dispatchEvent({ type: "click" });
+    assert.equal(typeof pendingToBlob, "function");
+    const secondCanvas = createdCanvases.at(-1);
+    currentEpoch = 2;
+    pendingToBlob(new Blob([PNG_HEADER_BYTES], { type: "image/png" }));
+    pendingToBlob = null;
+    await flushMicrotasks();
+
+    assert.equal(secondCanvas.width, 0, "canvas width must be zeroed after epoch mismatch");
+    assert.equal(secondCanvas.height, 0, "canvas height must be zeroed after epoch mismatch");
+    assert.equal(nativeClipboardWrites, 0, "stale vault-epoch copy must not write to clipboard");
+    assert.equal(shellClipboardWrites, 0);
+    assert.equal(notifications.length, 0);
+
+    // 3. drawImage error still zeroes canvas in finally before falling back to shell clipboard.
+    shouldThrowInDraw = true;
+    controller.elements.copyImageButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const errorCanvas = createdCanvases.at(-1);
+    assert.equal(errorCanvas.width, 0, "canvas width must be zeroed in finally on drawImage failure");
+    assert.equal(errorCanvas.height, 0, "canvas height must be zeroed in finally on drawImage failure");
+    assert.equal(shellClipboardWrites, 1, "active image must fall back to shell clipboard on PNG error");
+    assert.equal(loggedWarnings.length, 1);
+    shouldThrowInDraw = false;
+    notifications.length = 0;
+
+    // 4. Disposing while navigator.clipboard.write is pending zeroes canvas promptly and suppresses notify.
+    controller.elements.copyImageButton.dispatchEvent({ type: "click" });
+    assert.equal(typeof pendingToBlob, "function");
+    const fourthCanvas = createdCanvases.at(-1);
+    pendingToBlob(new Blob([PNG_HEADER_BYTES], { type: "image/png" }));
+    pendingToBlob = null;
+    await flushMicrotasks();
+    assert.equal(fourthCanvas.width, 0, "canvas width must be zeroed promptly after toBlob");
+    assert.equal(fourthCanvas.height, 0, "canvas height must be zeroed promptly after toBlob");
+    assert.equal(nativeClipboardWrites, 1);
+    assert.equal(typeof pendingClipboardResolve, "function");
+
+    controller.dispose();
+    pendingClipboardResolve();
+    pendingClipboardResolve = null;
+    await flushMicrotasks();
+    assert.equal(notifications.length, 0, "disposed copy must not emit completion toast");
+});
+
+test("video_block_element disposes active player on error and gates autoplay behind single-shot user-click flag across trim/restore", async (t) => {
+    const harness = createFakeMediaShellHarness([]);
+    const handle = await activateAppMedia(harness.context);
+    t.after(() => handle.dispose());
+
+    const VideoBlockCtor = harness.context.globalObject.customElements.get("stratomicon-video-block");
+    const makeBlockAst = (id, src) => ({
+        children: [{ arguments: [{ kind: "quoted", value: src }], kind: "field", name: "src" }],
+        directive: "app-media::video",
+        id,
+        kind: "block",
+    });
+
+    // 1. onError disposes active video element, loader, and play-coordination subscription cleanly.
+    const erroredBlock = new VideoBlockCtor();
+    const siblingBlock = new VideoBlockCtor();
+    erroredBlock.ownerDocument = harness.doc;
+    siblingBlock.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(erroredBlock);
+    harness.doc.body.appendChild(siblingBlock);
+
+    erroredBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("vidErr0001", "clips/corrupt.mp4"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    siblingBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("vidSib0002", "clips/good.mp4"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    t.after(() => {
+        erroredBlock.disconnectedCallback();
+        siblingBlock.disconnectedCallback();
+    });
+
+    erroredBlock.querySelector('[data-action="play-video-block"]').click();
+    const erroredVideo = erroredBlock.querySelector("video.video-block-video");
+    assert.equal(erroredVideo !== null, true);
+    let erroredPauseCallsAfterError = 0;
+    erroredVideo.error = { code: 3 };
+    erroredVideo.dispatchEvent({ type: "error" });
+
+    assert.equal(
+        erroredBlock.querySelector(".media-block-missing") !== null,
+        true,
+        "video block must render missing/error notice on playback error"
+    );
+    assert.equal(
+        erroredVideo.getAttribute("src"),
+        null,
+        "onError must dispose active video loader and clear src"
+    );
+    erroredVideo.pause = () => {
+        erroredPauseCallsAfterError += 1;
+    };
+    siblingBlock.querySelector('[data-action="play-video-block"]').click();
+    const siblingVideo = siblingBlock.querySelector("video.video-block-video");
+    siblingVideo.dispatchEvent({ type: "play" });
+    assert.equal(
+        erroredPauseCallsAfterError,
+        0,
+        "onError must detach play-coordination listener so disposed video never receives pause callbacks"
+    );
+
+    // 2. User click triggers single-shot play on load; trimMemory + restore must NOT auto-play paused video.
+    const autoplayBlock = new VideoBlockCtor();
+    autoplayBlock.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(autoplayBlock);
+    autoplayBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("vidAuto003", "clips/demo.mp4"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    t.after(() => autoplayBlock.disconnectedCallback());
+
+    autoplayBlock.querySelector('[data-action="play-video-block"]').click();
+    const autoVideo = autoplayBlock.querySelector("video.video-block-video");
+    assert.equal(autoVideo !== null, true);
+    let playCallCount = 0;
+    autoVideo.play = () => {
+        playCallCount += 1;
+        return Promise.resolve();
+    };
+    autoVideo.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(playCallCount, 1, "initial user-clicked load must call video.play() once");
+
+    // Simulate user pausing, tile hidden/trimmed, then restored -> loadedmetadata must NOT call play().
+    autoVideo.paused = true;
+    autoplayBlock.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    autoplayBlock.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    autoVideo.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(
+        playCallCount,
+        1,
+        "restoring a trimmed/paused video block must not auto-play on loadedmetadata"
+    );
+
+    // 3. trimMemory before initial loadedmetadata clears shouldAutoPlayOnLoad so restore stays paused.
+    const earlyTrimBlock = new VideoBlockCtor();
+    earlyTrimBlock.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(earlyTrimBlock);
+    earlyTrimBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("vidTrim004", "clips/early.mp4"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    t.after(() => earlyTrimBlock.disconnectedCallback());
+
+    earlyTrimBlock.querySelector('[data-action="play-video-block"]').click();
+    const earlyVideo = earlyTrimBlock.querySelector("video.video-block-video");
+    let earlyPlayCalls = 0;
+    earlyVideo.play = () => {
+        earlyPlayCalls += 1;
+        return Promise.resolve();
+    };
+    earlyTrimBlock.trimMemory();
+    earlyTrimBlock.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    earlyTrimBlock.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    earlyVideo.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(
+        earlyPlayCalls,
+        0,
+        "trimMemory before loadedmetadata must clear shouldAutoPlayOnLoad so restore does not auto-play"
+    );
+});

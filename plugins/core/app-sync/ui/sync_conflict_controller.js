@@ -221,6 +221,7 @@ export function createSyncConflictController(options) {
             return;
         }
 
+        let resolving = false;
         openManagedDialog(`Resolve sync conflict: ${detail.report.relativePath}`, (bodyHost) =>
             renderSyncConflictDetail(documentObject, ui, bodyHost, detail, {
                 fromOverview: Boolean(openOptions.fromOverview),
@@ -230,65 +231,81 @@ export function createSyncConflictController(options) {
                     await openConflictById(conflictId, openOptions);
                 },
                 onResolve: async (choice) => {
+                    if (
+                        resolving ||
+                        isDisposed() ||
+                        getVaultEpoch() !== capturedEpoch ||
+                        capturedDialogGeneration !== dialogGeneration
+                    ) {
+                        return;
+                    }
                     if (typeof transport.resolveSyncConflict !== "function") {
                         throw new Error("Sync conflict resolution is unavailable.");
                     }
-                    /** @type {ResolveSyncConflictRequest} */
-                    const request = {
-                        conflictId: detail.report.conflictId,
-                        expectedRevision: detail.currentLocalRevision,
-                        strategy: choice.strategy,
-                    };
-                    if (choice.mergedContent !== undefined && choice.mergedContent !== null) {
-                        request.mergedContent = choice.mergedContent;
-                    }
-                    if (choice.blockResolutions !== undefined && choice.blockResolutions !== null) {
-                        request.blockResolutions = choice.blockResolutions;
-                    }
-                    let result;
+                    resolving = true;
                     try {
-                        result = await transport.resolveSyncConflict(request);
-                    } catch (error) {
-                        if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
-                            emitSyncLog(log, "error", "sync.conflict_resolve_failed", {
-                                code: extractSafeSyncErrorCode(error),
-                                strategy: choice.strategy,
-                            });
+                        /** @type {ResolveSyncConflictRequest} */
+                        const request = {
+                            conflictId: detail.report.conflictId,
+                            expectedRevision: detail.currentLocalRevision,
+                            strategy: choice.strategy,
+                        };
+                        if (choice.mergedContent !== undefined && choice.mergedContent !== null) {
+                            request.mergedContent = choice.mergedContent;
                         }
-                        throw error;
-                    }
-                    if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
-                        return;
-                    }
-                    emitSyncLog(log, "info", "sync.conflict_resolved", {
-                        remainingConflictCount: result.remainingConflictCount,
-                        strategy: result.strategy,
-                    });
-                    conflictsGeneration += 1;
-                    cachedConflicts = cachedConflicts.filter(
-                        (entry) => entry.conflictId !== conflictId
-                    );
-                    notifyConflictsChanged();
-                    shell.emit("app-sync:conflict-resolved", {
-                        conflictId,
-                        entityId: result.entityId ?? detail.report.entityId ?? null,
-                        localPath: detail.report.localPath ?? null,
-                        relativePath: result.relativePath,
-                        remainingConflictCount: result.remainingConflictCount,
-                        remotePath: detail.report.remotePath ?? null,
-                        revision: result.revision ?? null,
-                        sourcePath: detail.report.relativePath,
-                        strategy: result.strategy,
-                    });
-                    shell.notify(`Resolved sync conflict for ${result.relativePath}.`, "success");
-                    if (capturedDialogGeneration === dialogGeneration) {
-                        if (openOptions.fromOverview && result.remainingConflictCount > 0) {
-                            await openConflictOverview();
-                        } else {
-                            closeActiveDialog();
+                        if (
+                            choice.blockResolutions !== undefined &&
+                            choice.blockResolutions !== null
+                        ) {
+                            request.blockResolutions = choice.blockResolutions;
                         }
+                        let result;
+                        try {
+                            result = await transport.resolveSyncConflict(request);
+                        } catch (error) {
+                            if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
+                                emitSyncLog(log, "error", "sync.conflict_resolve_failed", {
+                                    code: extractSafeSyncErrorCode(error),
+                                    strategy: choice.strategy,
+                                });
+                            }
+                            throw error;
+                        }
+                        if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
+                            return;
+                        }
+                        emitSyncLog(log, "info", "sync.conflict_resolved", {
+                            remainingConflictCount: result.remainingConflictCount,
+                            strategy: result.strategy,
+                        });
+                        conflictsGeneration += 1;
+                        cachedConflicts = cachedConflicts.filter(
+                            (entry) => entry.conflictId !== conflictId
+                        );
+                        notifyConflictsChanged();
+                        shell.emit("app-sync:conflict-resolved", {
+                            conflictId,
+                            entityId: result.entityId ?? detail.report.entityId ?? null,
+                            localPath: detail.report.localPath ?? null,
+                            relativePath: result.relativePath,
+                            remainingConflictCount: result.remainingConflictCount,
+                            remotePath: detail.report.remotePath ?? null,
+                            revision: result.revision ?? null,
+                            sourcePath: detail.report.relativePath,
+                            strategy: result.strategy,
+                        });
+                        shell.notify(`Resolved sync conflict for ${result.relativePath}.`, "success");
+                        if (capturedDialogGeneration === dialogGeneration) {
+                            if (openOptions.fromOverview && result.remainingConflictCount > 0) {
+                                await openConflictOverview();
+                            } else {
+                                closeActiveDialog();
+                            }
+                        }
+                        void refreshConflicts();
+                    } finally {
+                        resolving = false;
                     }
-                    void refreshConflicts();
                 },
             })
         );

@@ -23,6 +23,8 @@ const POPOVER_MARGIN_PX = 8;
 export function createAndroidBackHandler(deps) {
     const {
         contextMenu,
+        dataTransferController,
+        dragController,
         elements,
         fastSwitcher,
         overlayController,
@@ -40,6 +42,14 @@ export function createAndroidBackHandler(deps) {
         }
         if (elements.startupErrorScreen && !elements.startupErrorScreen.hidden) {
             return false;
+        }
+        if (dataTransferController?.isDragging?.()) {
+            dataTransferController.cancel?.();
+            return true;
+        }
+        if (dragController?.isDragging?.()) {
+            dragController.cancel?.();
+            return true;
         }
         if (contextMenu.isOpen()) {
             contextMenu.close();
@@ -95,8 +105,33 @@ export function createAndroidBackHandler(deps) {
             }
             return false;
         }
-        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
-        return Boolean(focusedId && tilingStage?.getWindowShell(focusedId)?.closeOverlayDrawers?.());
+        const activeWorkspace = workspaceStore.getActiveWorkspace();
+        const focusedId = activeWorkspace?.focusedWindowId ?? null;
+        if (focusedId && tilingStage?.getWindowShell(focusedId)?.closeOverlayDrawers?.()) {
+            return true;
+        }
+        const activeWorkspaceId =
+            activeWorkspace?.id ?? workspaceStore.getActiveWorkspaceId?.() ?? null;
+        if (
+            activeWorkspaceId !== null &&
+            typeof workspaceStore.getWorkspaceWindows === "function"
+        ) {
+            for (const record of workspaceStore.getWorkspaceWindows(activeWorkspaceId)) {
+                if (record.windowId === focusedId) {
+                    continue;
+                }
+                const shell = tilingStage?.getWindowShell?.(record.windowId) ?? null;
+                if (
+                    shell &&
+                    !shell.root?.hidden &&
+                    !shell.root?.classList?.contains?.("is-hidden-tile") &&
+                    shell.closeOverlayDrawers?.()
+                ) {
+                    return true;
+                }
+            }
+        }
+        return false;
     };
 }
 
@@ -442,6 +477,15 @@ export function createShellOverlayController(options) {
         let closed = false;
         /** @type {(() => void) | null} */
         let mountCleanup = null;
+        /** @type {number | null} */
+        let scrollRafId = null;
+
+        const cancelScrollFrame = () => {
+            if (scrollRafId !== null && typeof globalObject.cancelAnimationFrame === "function") {
+                globalObject.cancelAnimationFrame(scrollRafId);
+            }
+            scrollRafId = null;
+        };
 
         const handleOutsideMouseDown = (event) => {
             const target = event.target;
@@ -462,6 +506,32 @@ export function createShellOverlayController(options) {
         };
         const handleWindowDismiss = () => {
             close();
+        };
+        const syncPopoverForScroll = () => {
+            scrollRafId = null;
+            if (closed) {
+                return;
+            }
+            if (spec.anchor.isConnected === false || !spec.anchor.parentNode) {
+                close();
+                return;
+            }
+            const anchorRect =
+                typeof spec.anchor.getBoundingClientRect === "function"
+                    ? spec.anchor.getBoundingClientRect()
+                    : null;
+            if (isPopoverAnchorRectOutsideViewport(anchorRect, globalObject)) {
+                close();
+                return;
+            }
+            positionShellPopover(
+                popover,
+                spec.anchor,
+                preferredPlacement,
+                preferredAlign,
+                globalObject,
+                anchorRect
+            );
         };
         const handleCaptureScroll = (event) => {
             if (closed) {
@@ -485,17 +555,13 @@ export function createShellOverlayController(options) {
             if (!isDocumentOrAncestor) {
                 return;
             }
-            if (isPopoverAnchorOutsideViewport(spec.anchor, globalObject)) {
-                close();
+            if (typeof globalObject.requestAnimationFrame === "function") {
+                if (scrollRafId === null) {
+                    scrollRafId = globalObject.requestAnimationFrame(syncPopoverForScroll);
+                }
                 return;
             }
-            positionShellPopover(
-                popover,
-                spec.anchor,
-                preferredPlacement,
-                preferredAlign,
-                globalObject
-            );
+            syncPopoverForScroll();
         };
 
         const closeInternal = (restoreFocus = true) => {
@@ -503,6 +569,7 @@ export function createShellOverlayController(options) {
                 return;
             }
             closed = true;
+            cancelScrollFrame();
             try {
                 if (typeof mountCleanup === "function") {
                     const cleanup = mountCleanup;
@@ -780,16 +847,12 @@ function focusModalDialog(dialogElement) {
 }
 
 /**
- * Returns true when `anchor` has scrolled completely outside the visible viewport.
- * @param {HTMLElement} anchor Trigger element.
+ * Returns true when `rect` has scrolled completely outside the visible viewport.
+ * @param {DOMRect | null | undefined} rect Measured anchor bounding rect.
  * @param {StratomiconGlobalObject} globalObject Window or global scope.
  * @returns {boolean}
  */
-function isPopoverAnchorOutsideViewport(anchor, globalObject) {
-    if (typeof anchor.getBoundingClientRect !== "function") {
-        return false;
-    }
-    const rect = anchor.getBoundingClientRect();
+function isPopoverAnchorRectOutsideViewport(rect, globalObject) {
     if (
         !rect ||
         !Number.isFinite(rect.top) ||
@@ -820,12 +883,21 @@ function isPopoverAnchorOutsideViewport(anchor, globalObject) {
  * @param {"top" | "bottom"} placement Preferred vertical placement.
  * @param {"start" | "end"} align Horizontal alignment relative to `anchor`.
  * @param {StratomiconGlobalObject} globalObject Window or global scope.
+ * @param {DOMRect | null} [precomputedAnchorRect] Optional pre-read anchor rect to avoid double layout read.
  */
-function positionShellPopover(popover, anchor, placement, align, globalObject) {
+function positionShellPopover(
+    popover,
+    anchor,
+    placement,
+    align,
+    globalObject,
+    precomputedAnchorRect = null
+) {
     const anchorRect =
-        typeof anchor.getBoundingClientRect === "function"
+        precomputedAnchorRect ??
+        (typeof anchor.getBoundingClientRect === "function"
             ? anchor.getBoundingClientRect()
-            : { bottom: 40, left: 16, right: 46, top: 10 };
+            : { bottom: 40, left: 16, right: 46, top: 10 });
     const popoverRect =
         typeof popover.getBoundingClientRect === "function"
             ? popover.getBoundingClientRect()

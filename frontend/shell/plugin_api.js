@@ -37,6 +37,50 @@ import {
     createWindowSlotMounter,
 } from "./plugin_registrars.js";
 
+const CORE_EVENT_TYPE_PERMISSION_MAP = new Map([
+    ["change_group_updated", "file:read"],
+    ["entity_created", "file:read"],
+    ["entity_deleted", "file:read"],
+    ["entity_moved", "file:read"],
+    ["entity_updated", "file:read"],
+    ["folder_created", "file:read"],
+    ["folder_deleted", "file:read"],
+    ["folder_renamed", "file:read"],
+    ["logs_cleared", "log:read"],
+    ["logs_updated", "log:read"],
+    ["sync_completed", "sync:manage"],
+    ["sync_conflicts_changed", "sync:manage"],
+    ["sync_conflicts_detected", "sync:manage"],
+    ["sync_failed", "sync:manage"],
+    ["sync_started", "sync:manage"],
+    ["vault_file_changed", "file:read"],
+    ["vault_file_moved", "file:read"],
+    ["vault_file_tags_updated", "file:read"],
+    ["vault_registry_changed", "file:read"],
+]);
+const CORE_TOPIC_PERMISSION_MAP = new Map([
+    ["core:change_group:updated", "file:read"],
+    ["core:entity:created", "file:read"],
+    ["core:entity:deleted", "file:read"],
+    ["core:entity:moved", "file:read"],
+    ["core:entity:updated", "file:read"],
+    ["core:file-tags:updated", "file:read"],
+    ["core:file:changed", "file:read"],
+    ["core:file:moved", "file:read"],
+    ["core:folder:created", "file:read"],
+    ["core:folder:deleted", "file:read"],
+    ["core:folder:renamed", "file:read"],
+    ["core:logs:cleared", "log:read"],
+    ["core:logs:updated", "log:read"],
+    ["core:sync:completed", "sync:manage"],
+    ["core:sync:conflicts_changed", "sync:manage"],
+    ["core:sync:conflicts_detected", "sync:manage"],
+    ["core:sync:failed", "sync:manage"],
+    ["core:sync:started", "sync:manage"],
+    ["core:vault:registry_changed", "file:read"],
+]);
+/** @type {WeakMap<object, Readonly<VaultSnapshot>>} */
+const FROZEN_VAULT_SNAPSHOT_CACHE = new WeakMap();
 const MAX_VAULT_SNAPSHOT_FREEZE_DEPTH = 8;
 const MAX_WINDOWS_PER_EXTERNAL_PLUGIN = 8;
 
@@ -110,6 +154,17 @@ export function createShellApiForPlugin(
     const mountWindowSlot = createWindowSlotMounter(context, plugin);
     const registerRibbonAction = createRibbonActionRegistrar(context, plugin);
     const registerTopBarStatusItem = createTopBarStatusItemRegistrar(context, pluginId);
+
+    const hasLiveDeclaredPermission = (permission) => {
+        const latestDescriptor =
+            state.pluginDescriptors instanceof Map
+                ? (state.pluginDescriptors.get(pluginId) ?? plugin)
+                : plugin;
+        const declared = Array.isArray(latestDescriptor?.permissions)
+            ? latestDescriptor.permissions
+            : [];
+        return declared.includes(permission);
+    };
 
     const hasLiveHostPermission = (permission) => {
         const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
@@ -198,7 +253,7 @@ export function createShellApiForPlugin(
         callerPluginId: pluginId,
     });
     const scopedClipboardController =
-        /** @type {(Omit<ShellClipboardController, "dispatchPasteToFocusedWindow" | "executeAction" | "resolvePasteMenu" | "resolvePasteMenuSync"> & { dispatchPasteToFocusedWindow: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<Readonly<ClipboardPasteResult>>, executeAction: (actionId: string, surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<Readonly<ClipboardPasteResult>>, resolvePasteMenu: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<ReadonlyArray<Readonly<ClipboardPasteMenuItem>>>, resolvePasteMenuSync: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => ReadonlyArray<Readonly<ClipboardPasteMenuItem>> }) | null} */ (
+        /** @type {(Omit<ShellClipboardController, "consumeCut" | "dispatchPasteToFocusedWindow" | "executeAction" | "resolvePasteMenu" | "resolvePasteMenuSync"> & { consumeCut: (consumedByPluginId?: string | null, expectedItemId?: string | null, consumeOptions?: { requireExpectedItemId?: boolean } | null) => boolean, dispatchPasteToFocusedWindow: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<Readonly<ClipboardPasteResult>>, executeAction: (actionId: string, surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<Readonly<ClipboardPasteResult>>, resolvePasteMenu: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<ReadonlyArray<Readonly<ClipboardPasteMenuItem>>>, resolvePasteMenuSync: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => ReadonlyArray<Readonly<ClipboardPasteMenuItem>> }) | null} */ (
             clipboardController ?? null
         );
 
@@ -221,16 +276,26 @@ export function createShellApiForPlugin(
             if (!isAlive() || !scopedClipboardController) {
                 return false;
             }
+            const hasWrite = hasClipboardPermission("clipboard:write");
+            const hasNonEmptyExpectedId =
+                typeof expectedItemId === "string" && expectedItemId.trim().length > 0;
             if (
                 !requirePermissionCheck(
                     hasClipboardPermission("clipboard:read"),
                     "shell.clipboard.consumeCut"
                 ) ||
-                !requireInteractive("shell.clipboard.consumeCut")
+                !requireInteractive("shell.clipboard.consumeCut") ||
+                !requireExternalActivation("shell.clipboard.consumeCut")
             ) {
                 return false;
             }
-            return scopedClipboardController.consumeCut(pluginId, expectedItemId);
+            if (!isCore && !hasWrite && !hasNonEmptyExpectedId) {
+                recordBridgeDenial("shell.clipboard.consumeCut", "permission_denied");
+                return false;
+            }
+            return scopedClipboardController.consumeCut(pluginId, expectedItemId, {
+                requireExpectedItemId: !isCore && !hasWrite,
+            });
         },
         executeAction(actionId, surfaceContext = {}) {
             if (
@@ -768,6 +833,9 @@ export function createShellApiForPlugin(
             if (eventName === "core:event") {
                 return trackDisposer(
                     on(eventName, (envelope) => {
+                        if (!isAlive()) {
+                            return;
+                        }
                         const eventType = envelope?.event?.type;
                         if (eventType === "settings_changed") {
                             const latestDescriptor =
@@ -806,9 +874,45 @@ export function createShellApiForPlugin(
                             }
                             return;
                         }
+                        if (!isCore) {
+                            const requiredCorePermission =
+                                typeof eventType === "string"
+                                    ? (CORE_EVENT_TYPE_PERMISSION_MAP.get(eventType) ?? null)
+                                    : null;
+                            if (
+                                requiredCorePermission !== null &&
+                                !hasLiveDeclaredPermission(requiredCorePermission)
+                            ) {
+                                return;
+                            }
+                        }
                         handler(envelope);
                     })
                 );
+            }
+            if (!isCore) {
+                const requiredTopicPermission =
+                    typeof eventName === "string"
+                        ? (CORE_TOPIC_PERMISSION_MAP.get(eventName) ?? null)
+                        : null;
+                if (requiredTopicPermission !== null) {
+                    if (
+                        !requirePermissionCheck(
+                            hasLiveDeclaredPermission(requiredTopicPermission),
+                            `shell.on:${eventName}`
+                        )
+                    ) {
+                        return () => {};
+                    }
+                    return trackDisposer(
+                        on(eventName, (envelope) => {
+                            if (!isAlive() || !hasLiveDeclaredPermission(requiredTopicPermission)) {
+                                return;
+                            }
+                            handler(envelope);
+                        })
+                    );
+                }
             }
             return trackDisposer(on(eventName, handler));
         },
@@ -1134,13 +1238,28 @@ export function createShellApiForPlugin(
             if (!isAlive()) {
                 return () => {};
             }
+            if (
+                !isCore &&
+                !requirePermissionCheck(hasLiveDeclaredPermission("file:read"), "shell.watchVault")
+            ) {
+                return () => {};
+            }
+            const guardedOnShellEvent = isCore
+                ? on
+                : (topic, listener) =>
+                      on(topic, (envelope) => {
+                          if (!isAlive() || !hasLiveDeclaredPermission("file:read")) {
+                              return;
+                          }
+                          listener(envelope);
+                      });
             const disposeWatch = createPluginVaultWatcher({
                 getVaultEpoch: () =>
                     Number.isFinite(state.activeVaultEpoch) ? state.activeVaultEpoch : 0,
                 isDisposed: () => !isAlive(),
                 lifecycleSignal: signal,
                 maybeCallback,
-                onShellEvent: on,
+                onShellEvent: guardedOnShellEvent,
                 optionsOrCallback,
             });
             return trackDisposer(disposeWatch);
@@ -1709,12 +1828,24 @@ function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
 
 /**
  * Deeply clones and freezes a `VaultSnapshot` so plugins cannot mutate host `state.vaultSnapshot`
- * or its nested `entities`, `files`, `folders`, and `stats` collections.
+ * or its nested `entities`, `files`, `folders`, and `stats` collections, caching the frozen
+ * projection per snapshot reference in a module-level `WeakMap`.
  * @param {VaultSnapshot} snapshot Active shell vault snapshot.
- * @returns {VaultSnapshot}
+ * @returns {Readonly<VaultSnapshot>}
  */
 function cloneFrozenVaultSnapshot(snapshot) {
-    return /** @type {VaultSnapshot} */ (deepCloneAndFreezeValue(snapshot, 0));
+    if (!snapshot || typeof snapshot !== "object") {
+        return snapshot;
+    }
+    const cached = FROZEN_VAULT_SNAPSHOT_CACHE.get(snapshot);
+    if (cached !== undefined) {
+        return cached;
+    }
+    const frozen = /** @type {Readonly<VaultSnapshot>} */ (
+        deepCloneAndFreezeValue(snapshot, 0)
+    );
+    FROZEN_VAULT_SNAPSHOT_CACHE.set(snapshot, frozen);
+    return frozen;
 }
 
 function collectDeclaredWindowTypeIds(plugin) {

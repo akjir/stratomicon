@@ -145,7 +145,7 @@
   <text x="480" y="190" class="label-md">Authoritative Subsystems:</text>
   <text x="480" y="207" class="label-muted">• api/ + 5-stage MutationCoordinator</text>
   <text x="480" y="223" class="label-muted">• FileStore (atomic disk I/O)</text>
-  <text x="480" y="239" class="label-muted">• IndexService (SQLite v8 FTS5)</text>
+  <text x="480" y="239" class="label-muted">• IndexService (SQLite v9 FTS5)</text>
   <text x="480" y="255" class="label-muted">• query_engine/ (VaultQuery)</text>
   <text x="480" y="271" class="label-muted">• HistoryStore + workspace_state</text>
   <text x="480" y="287" class="label-muted">• SyncEngine + WebDavRemote</text>

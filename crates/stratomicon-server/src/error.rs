@@ -68,6 +68,8 @@ pub enum ServerError {
     NotAcceptable,
     /// Request payload exceeded configured server byte limit (`413`).
     PayloadTooLarge,
+    /// Modifying plugin trust or host-permission policy via HTTP is disabled while embedded in the desktop app (`409`).
+    PluginPolicyLockedByApp,
     /// Reading the incoming HTTP request body exceeded the server timeout (`408`).
     RequestTimeout,
     /// Concurrent Server-Sent Events subscriber limit has been reached (`503`).
@@ -100,6 +102,7 @@ impl ServerError {
             Self::Io(_) => "server_io_error",
             Self::NotAcceptable => "not_acceptable",
             Self::PayloadTooLarge => "payload_too_large",
+            Self::PluginPolicyLockedByApp => "plugin_policy_locked_by_app",
             Self::RequestTimeout => "request_timeout",
             Self::SseConnectionLimitExceeded => "sse_connection_limit_exceeded",
             Self::StateUnavailable => "state_unavailable",
@@ -127,6 +130,9 @@ impl ServerError {
             Self::Io(_) => "Server I/O operation failed.",
             Self::NotAcceptable => "Request Accept header must permit application/json.",
             Self::PayloadTooLarge => "Request payload exceeds the maximum permitted byte limit.",
+            Self::PluginPolicyLockedByApp => {
+                "Modifying plugin trust or host-permission policy via HTTP is disabled while the desktop app is running."
+            }
             Self::RequestTimeout => "Timed out while reading HTTP request body.",
             Self::SseConnectionLimitExceeded => {
                 "Maximum concurrent event stream connections reached."
@@ -160,6 +166,7 @@ impl ServerError {
             | Self::Io(_)
             | Self::NotAcceptable
             | Self::PayloadTooLarge
+            | Self::PluginPolicyLockedByApp
             | Self::RequestTimeout
             | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
@@ -189,7 +196,9 @@ impl ServerError {
             Self::SseConnectionLimitExceeded => StatusCode::SERVICE_UNAVAILABLE,
             Self::StaticAssetNotFound => StatusCode::NOT_FOUND,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Self::VaultExclusionsLockedByApp | Self::VaultSwitchLockedByApp => StatusCode::CONFLICT,
+            Self::PluginPolicyLockedByApp
+            | Self::VaultExclusionsLockedByApp
+            | Self::VaultSwitchLockedByApp => StatusCode::CONFLICT,
         }
     }
 }
@@ -214,6 +223,7 @@ impl Error for ServerError {
             | Self::InvalidPathSegment
             | Self::NotAcceptable
             | Self::PayloadTooLarge
+            | Self::PluginPolicyLockedByApp
             | Self::RequestTimeout
             | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
@@ -772,6 +782,11 @@ mod tests {
                 ServerError::PayloadTooLarge,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
+            ),
+            (
+                ServerError::PluginPolicyLockedByApp,
+                StatusCode::CONFLICT,
+                "plugin_policy_locked_by_app",
             ),
             (
                 ServerError::RequestTimeout,

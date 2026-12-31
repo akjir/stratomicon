@@ -53,7 +53,7 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
         pane.inlineTarget = null;
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
-        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
         return;
     }
     const wasTitleEdit = pane.inlineTarget?.kind === "title";
@@ -72,7 +72,7 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
             pane.document.clearAutoSaveTimer();
         }
         pane.draftFile = cloneNomFile(originFile);
-        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
         void revertInlineEditToOrigin(runtime, controllers, pane, originFile);
         return;
     }
@@ -99,7 +99,7 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
             });
         }
     }
-    controllers.renderer.renderActiveWorkspace(pane.paneId);
+    controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
     controllers.save.setNotice("Canceled inline edit.", "info");
 }
 
@@ -155,7 +155,7 @@ export async function commitInlineAliases(
             pane.inlineTarget = null;
             pane.inlineOriginFile = null;
             pane.inlineAutoSaved = false;
-            controllers.renderer.renderActiveWorkspace(pane.paneId);
+            controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
         } else {
             cancelInlineEdit(runtime, controllers, pane.paneId);
         }
@@ -186,7 +186,7 @@ export async function commitInlineAliases(
             pane.inlineTarget = null;
             pane.inlineOriginFile = null;
             pane.inlineAutoSaved = false;
-            controllers.renderer.renderActiveWorkspace(pane.paneId);
+            controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
             controllers.save.setNotice("Alias already exists.", "info");
             return true;
         }
@@ -235,7 +235,7 @@ export async function commitInlineEdit(runtime, controllers, paneId) {
         pane.inlineTarget = null;
         pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
-        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
         return true;
     }
     const capturedGeneration = state.vaultGeneration;
@@ -260,7 +260,7 @@ export async function commitInlineEdit(runtime, controllers, paneId) {
             pane.draftTitle = null;
             pane.inlineOriginFile = null;
             pane.inlineAutoSaved = false;
-            controllers.renderer.renderActiveWorkspace(pane.paneId);
+            controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
             return true;
         }
         const commitFile = resolveMergedDraftForCommit(pane);
@@ -280,19 +280,19 @@ export async function commitInlineEdit(runtime, controllers, paneId) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} rawTags Raw comma or space-separated tag input.
- * @param {boolean} fromBlur Whether triggered by focus loss instead of explicit submit.
+ * @param {boolean} [fromBlur] Whether triggered by focus loss instead of explicit submit.
  * @param {string} [paneId] Target window ID (defaults to focused window).
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 export async function commitInlineTags(runtime, controllers, rawTags, fromBlur = false, paneId) {
     const pane = runtime.getPane(paneId);
     if (pane === null || pane.isCommittingInline) {
-        return;
+        return false;
     }
     controllers.save.clearAutoSaveTimer(pane.paneId);
     clearPendingInlineBlur(runtime, pane.paneId);
     if (pane.activeDetail === null) {
-        return;
+        return false;
     }
     const addedTags = parseTagsInput(rawTags);
     if (addedTags.length === 0) {
@@ -300,11 +300,11 @@ export async function commitInlineTags(runtime, controllers, rawTags, fromBlur =
             pane.inlineTarget = null;
             pane.inlineOriginFile = null;
             pane.inlineAutoSaved = false;
-            controllers.renderer.renderActiveWorkspace(pane.paneId);
+            controllers.renderer.renderActiveWorkspace(pane.paneId, { inlineTransitionOnly: true });
         } else {
             cancelInlineEdit(runtime, controllers, pane.paneId);
         }
-        return;
+        return true;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
@@ -314,7 +314,7 @@ export async function commitInlineTags(runtime, controllers, rawTags, fromBlur =
             await controllers.save.waitForInFlightSave();
         }
         if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
-            return;
+            return false;
         }
         const nextFile = cloneNomFile(pane.activeDetail.file);
         const mergedTags = getEntityTags(nextFile.entity.fields);
@@ -326,7 +326,7 @@ export async function commitInlineTags(runtime, controllers, rawTags, fromBlur =
             }
         }
         setEntityTags(nextFile.entity, mergedTags);
-        await controllers.save.saveStructuredEntity(
+        return await controllers.save.saveStructuredEntity(
             nextFile,
             "Updated entity tags.",
             null,
@@ -389,8 +389,11 @@ export async function ensureInlineCommitted(runtime, controllers, pane) {
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
             pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
-        await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
-        return isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId);
+        const committed = await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
+        return (
+            committed &&
+            isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+        );
     }
     if (pane.inlineTarget !== null && controllers.save.isStructuredDirty(pane.paneId)) {
         const committed = await commitInlineEdit(runtime, controllers, pane.paneId);
@@ -561,7 +564,7 @@ export function handleInputBlock(
     });
     controllers.save.scheduleAutoSave(pane.paneId);
     controllers.navigation.syncWindowShellMeta(pane.paneId);
-    controllers.renderer?.syncWordCount?.(pane.paneId);
+    controllers.renderer?.syncWordCount?.(pane.paneId, { debounced: true });
 }
 
 /**
@@ -590,7 +593,7 @@ export function handleInputFile(runtime, controllers, updatedFile, paneId) {
     });
     controllers.save.scheduleAutoSave(pane.paneId);
     controllers.navigation?.syncWindowShellMeta?.(pane.paneId);
-    controllers.renderer?.syncWordCount?.(pane.paneId);
+    controllers.renderer?.syncWordCount?.(pane.paneId, { debounced: true });
 }
 
 /**
@@ -668,7 +671,10 @@ export async function startInlineEdit(runtime, controllers, nextTarget, paneId) 
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
     pane.inlineTarget = nextTarget;
-    controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
+    controllers.renderer.renderActiveWorkspace(pane.paneId, {
+        focusInlineTarget: true,
+        inlineTransitionOnly: true,
+    });
 }
 
 /**
@@ -751,8 +757,11 @@ async function commitPriorInlineTarget(runtime, controllers, pane) {
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
             pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
-        await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
-        return isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId);
+        const committed = await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
+        return (
+            committed &&
+            isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+        );
     }
     if (pane.inlineTarget !== null && controllers.save.isStructuredDirty(pane.paneId)) {
         const committed = await commitInlineEdit(runtime, controllers, pane.paneId);

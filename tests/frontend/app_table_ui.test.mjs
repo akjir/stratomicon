@@ -1667,3 +1667,803 @@ test("StratomiconQueryTableBlock renders stratomicon-ui components and emits san
         }
     );
 });
+
+test("StratomiconTableBlock syncExternalModel reconciles non-active cells, caption visibility, and unfocused inputs while preserving active focus and guarding caption focus swaps", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+    const harness = createBlockCardFocusHarness(documentObject);
+
+    const TableCtor = globalObject.customElements.get(TABLE_BLOCK_TAG_NAME);
+    const element = new TableCtor();
+    element.ownerDocument = documentObject;
+    harness.bodySlot.appendChild(element);
+    t.after(() => disposePluginRuntime());
+
+    const makeBlock = (header, rows, options = {}) => {
+        const children = [];
+        if (options.caption) {
+            children.push({
+                arguments: [{ kind: "quoted", value: options.caption }],
+                kind: "field",
+                name: "caption",
+            });
+        }
+        if (header !== null) {
+            children.push({
+                arguments: header.map((value) => ({ kind: "quoted", value })),
+                kind: "field",
+                name: "header",
+            });
+        }
+        if (Array.isArray(options.align)) {
+            children.push({
+                arguments: options.align.map((value) => ({ kind: "bare", value })),
+                kind: "field",
+                name: "align",
+            });
+        }
+        for (const row of rows) {
+            children.push({
+                arguments: row.map((value) => ({ kind: "quoted", value })),
+                kind: "field",
+                name: "row",
+            });
+        }
+        return {
+            children,
+            directive: APP_TABLE_BLOCK_DIRECTIVE,
+            id: "tblSync",
+            modified: "2026-12-30T00:00:00Z",
+        };
+    };
+
+    const initialBlock = makeBlock(
+        ["Name", "Score"],
+        [
+            ["Alpha", "10"],
+            ["Beta", "20"],
+        ]
+    );
+    const bundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: initialBlock,
+            focusHint: { col: 0, row: 0, section: "body" },
+            isEditing: true,
+        },
+    });
+    element.setPluginContext(bundle.context);
+
+    const initialTextarea = element.querySelector("textarea[data-table-cell-input]");
+    assert.ok(initialTextarea !== null, "active textarea must mount for body (0,0)");
+    assert.equal(documentObject.activeElement === initialTextarea, true);
+    initialTextarea.selectionStart = 2;
+    initialTextarea.selectionEnd = 4;
+
+    // External update while (0,0) textarea is focused: updates non-active cells, alignment, and caption without losing caret/focus.
+    const externalBlock = makeBlock(
+        ["Name", "Points"],
+        [
+            ["Alpha", "99"],
+            ["Gamma", "20"],
+        ],
+        { align: ["left", "right"], caption: "External caption" }
+    );
+    element.updateNomContext({ ...bundle.context.nom, block: externalBlock });
+
+    assert.equal(
+        element.querySelector("textarea[data-table-cell-input]") === initialTextarea,
+        true,
+        "syncExternalModel must keep active textarea DOM node identity"
+    );
+    assert.equal(
+        documentObject.activeElement === initialTextarea,
+        true,
+        "syncExternalModel must preserve active textarea focus"
+    );
+    assert.equal(initialTextarea.selectionStart, 2, "syncExternalModel must preserve caret start");
+    assert.equal(initialTextarea.selectionEnd, 4, "syncExternalModel must preserve caret end");
+    assert.equal(
+        element.querySelector('th[data-cell-section="header"][data-cell-col="1"]')?.textContent,
+        "Points",
+        "syncExternalModel must reconcile changed non-active header cell preview"
+    );
+    assert.equal(
+        element.querySelector('td[data-cell-row="0"][data-cell-col="1"]')?.textContent,
+        "99",
+        "syncExternalModel must reconcile changed non-active body cell preview"
+    );
+    assert.equal(
+        element.querySelector('td[data-cell-row="1"][data-cell-col="0"]')?.textContent,
+        "Gamma",
+        "syncExternalModel must reconcile changed second-row body cell preview"
+    );
+    const alignedCell = element.querySelector('td[data-cell-row="0"][data-cell-col="1"]');
+    assert.equal(alignedCell?.getAttribute("data-align"), "right");
+    assert.equal(alignedCell?.classList.contains("skit-tabular"), true);
+
+    const captionInput = element.querySelector(".table-editor-caption-input");
+    assert.ok(captionInput !== null, "syncExternalModel must reveal caption input when external caption is added");
+    assert.equal(captionInput.value, "External caption");
+    assert.equal(
+        element.querySelector('button[data-table-action="toggle-caption"]')?.getAttribute("aria-pressed"),
+        "true"
+    );
+    assert.equal(harness.getCommitCount(), 0, "syncExternalModel must not trigger premature commit");
+
+    // Caption focus DOM swap must be wrapped in runWithFocusGuard so detach-induced focusout cannot commit the block.
+    const activeCellNode = element.querySelector('td[data-cell-row="0"][data-cell-col="0"]');
+    assert.ok(activeCellNode !== null);
+    const originalCellReplaceChildren = activeCellNode.replaceChildren.bind(activeCellNode);
+    activeCellNode.replaceChildren = (...nodes) => {
+        const previousActive = documentObject.activeElement;
+        documentObject.activeElement = documentObject.body;
+        initialTextarea.dispatchEvent({ bubbles: true, relatedTarget: null, type: "focusout" });
+        documentObject.activeElement = previousActive;
+        return originalCellReplaceChildren(...nodes);
+    };
+    captionInput.focus();
+    assert.equal(
+        harness.getCommitCount(),
+        0,
+        "caption focus DOM swap must guard detach-triggered focusout inside runWithFocusGuard"
+    );
+
+    // Return focus to cell (0,0), then blur (unfocused split-view pane) and apply external updates.
+    activeCellNode.click();
+    const refocusedTextarea = element.querySelector("textarea[data-table-cell-input]");
+    assert.ok(refocusedTextarea !== null);
+    refocusedTextarea.blur();
+    assert.equal(documentObject.activeElement === null, true);
+
+    const splitPaneBlock = makeBlock(
+        ["Name", "Points"],
+        [
+            ["Alpha External", "99"],
+            ["Gamma", "20"],
+        ],
+        { align: ["left", "right"], caption: "Split caption" }
+    );
+    element.updateNomContext({ ...bundle.context.nom, block: splitPaneBlock });
+    assert.equal(
+        refocusedTextarea.value,
+        "Alpha External",
+        "syncExternalModel must reconcile unfocused active cell textarea value"
+    );
+    assert.equal(
+        captionInput.value,
+        "Split caption",
+        "syncExternalModel must reconcile unfocused caption input value"
+    );
+    assert.equal(
+        documentObject.activeElement === null,
+        true,
+        "syncExternalModel must not steal focus when editor is unfocused"
+    );
+
+    // Clearing caption externally while unfocused hides the caption row cleanly.
+    const noCaptionBlock = makeBlock(
+        ["Name", "Points"],
+        [
+            ["Alpha External", "99"],
+            ["Gamma", "20"],
+        ],
+        { align: ["left", "right"], caption: "" }
+    );
+    element.updateNomContext({ ...bundle.context.nom, block: noCaptionBlock });
+    assert.equal(
+        element.querySelector(".table-editor-caption-input") === null,
+        true,
+        "syncExternalModel must hide unfocused caption input when external caption is cleared"
+    );
+    assert.equal(
+        element.querySelector('button[data-table-action="toggle-caption"]')?.getAttribute("aria-pressed"),
+        "false"
+    );
+
+    // Structural row addition via syncExternalModel while unfocused renders new row without stealing focus.
+    const expandedBlock = makeBlock(
+        ["Name", "Points"],
+        [
+            ["Alpha External", "99"],
+            ["Gamma", "20"],
+            ["Delta", "30"],
+        ],
+        { align: ["left", "right"] }
+    );
+    element.updateNomContext({ ...bundle.context.nom, block: expandedBlock });
+    assert.equal(element.querySelectorAll("tbody tr.table-editor-body-row").length, 3);
+    assert.equal(
+        element.querySelector('td[data-cell-row="2"][data-cell-col="0"]')?.textContent,
+        "Delta"
+    );
+    assert.equal(
+        documentObject.activeElement === null,
+        true,
+        "structural syncExternalModel must not steal focus when editor is unfocused"
+    );
+});
+
+test("StratomiconTableBlock updates alignment in place, delegates table cell listeners, and patches inserted/deleted rows incrementally", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ innerHeight: 600, innerWidth: 800 });
+    registerNomComponents(globalObject);
+    const harness = createBlockCardFocusHarness(documentObject);
+
+    const TableCtor = globalObject.customElements.get(TABLE_BLOCK_TAG_NAME);
+    const element = new TableCtor();
+    element.ownerDocument = documentObject;
+    harness.bodySlot.appendChild(element);
+    t.after(() => disposePluginRuntime());
+
+    const tableBlock = {
+        children: [
+            {
+                arguments: [
+                    { kind: "quoted", value: "Col A" },
+                    { kind: "quoted", value: "Col B" },
+                    { kind: "quoted", value: "Col C" },
+                ],
+                kind: "field",
+                name: "header",
+            },
+            {
+                arguments: [
+                    { kind: "quoted", value: "r0c0" },
+                    { kind: "quoted", value: "r0c1" },
+                    { kind: "quoted", value: "r0c2" },
+                ],
+                kind: "field",
+                name: "row",
+            },
+            {
+                arguments: [
+                    { kind: "quoted", value: "r1c0" },
+                    { kind: "quoted", value: "r1c1" },
+                    { kind: "quoted", value: "r1c2" },
+                ],
+                kind: "field",
+                name: "row",
+            },
+            {
+                arguments: [
+                    { kind: "quoted", value: "r2c0" },
+                    { kind: "quoted", value: "r2c1" },
+                    { kind: "quoted", value: "r2c2" },
+                ],
+                kind: "field",
+                name: "row",
+            },
+        ],
+        directive: APP_TABLE_BLOCK_DIRECTIVE,
+        id: "tblPerf",
+        modified: "2026-12-30T00:00:00Z",
+    };
+
+    const bundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: tableBlock,
+            focusHint: { col: 1, row: 0, section: "body" },
+            isEditing: true,
+        },
+    });
+    element.setPluginContext(bundle.context);
+
+    const root = element.querySelector(".table-editor-root");
+    assert.ok(root !== null);
+    harness.installDetachFocusOutHook(root);
+
+    // 1. Delegated table listeners: individual cells must hold 0 per-cell click/mousedown closures.
+    const allCells = element.querySelectorAll("th.table-editor-cell, td.table-editor-cell");
+    assert.equal(allCells.length, 12, "3x(1+3) grid must have 12 cells");
+    for (const cell of allCells) {
+        assert.equal(
+            cell.listenerCount(),
+            0,
+            "table cells must rely on delegated table listeners with 0 per-cell listeners"
+        );
+    }
+
+    // Delegated mousedown prevents default on non-active cell and preserves default on active cell.
+    const nonActiveCell = element.querySelector('td[data-cell-row="1"][data-cell-col="2"]');
+    const activeCellEl = element.querySelector('td[data-cell-row="0"][data-cell-col="1"]');
+    assert.ok(nonActiveCell !== null && activeCellEl !== null);
+    const nonActiveDown = nonActiveCell.dispatchEvent({ cancelable: true, type: "mousedown" });
+    assert.equal(nonActiveDown.defaultPrevented, true, "delegated mousedown on non-active cell must preventDefault");
+    const activeDown = activeCellEl.dispatchEvent({ cancelable: true, type: "mousedown" });
+    assert.equal(activeDown.defaultPrevented, false, "delegated mousedown on active cell must allow caret placement");
+
+    // 2. Column alignment updates in place without tearing down table, toolbar, or active textarea.
+    const initialTable = element.querySelector("table.table-editor-table");
+    const initialToolbar = element.querySelector(".table-editor-toolbar");
+    const initialTextarea = element.querySelector("textarea[data-table-cell-input]");
+    const headerCol1 = element.querySelector('th[data-cell-section="header"][data-cell-col="1"]');
+    const row2Col1 = element.querySelector('td[data-cell-row="2"][data-cell-col="1"]');
+    assert.ok(
+        initialTable !== null &&
+            initialToolbar !== null &&
+            initialTextarea !== null &&
+            headerCol1 !== null &&
+            row2Col1 !== null
+    );
+
+    const alignRightBtn = element.querySelector('button[data-table-align="right"]');
+    assert.ok(alignRightBtn !== null);
+    alignRightBtn.click();
+
+    assert.equal(
+        element.querySelector("table.table-editor-table") === initialTable,
+        true,
+        "toolbar alignment change must not tear down table DOM"
+    );
+    assert.equal(
+        element.querySelector(".table-editor-toolbar") === initialToolbar,
+        true,
+        "toolbar alignment change must not tear down toolbar DOM"
+    );
+    assert.equal(
+        element.querySelector("textarea[data-table-cell-input]") === initialTextarea,
+        true,
+        "toolbar alignment change must preserve active textarea DOM node"
+    );
+    assert.equal(headerCol1.getAttribute("data-align"), "right");
+    assert.equal(headerCol1.classList.contains("skit-tabular"), true);
+    assert.equal(row2Col1.getAttribute("data-align"), "right");
+    assert.equal(row2Col1.classList.contains("skit-tabular"), true);
+    assert.equal(initialTextarea.getAttribute("data-align"), "right");
+    assert.equal(alignRightBtn.classList.contains("is-active"), true);
+
+    // Column grip menu alignment also updates in place without teardown and restores focus.
+    const col2Grip = element.querySelector('button[data-col-grip="2"]');
+    assert.ok(col2Grip !== null);
+    col2Grip.click();
+    const col2Menu = element.querySelector('[data-table-menu="col-2"]');
+    assert.ok(col2Menu !== null);
+    const alignCenterItem = Array.from(col2Menu.querySelectorAll(".table-grip-menu-item")).find(
+        (btn) => btn.textContent === "Align center"
+    );
+    assert.ok(alignCenterItem !== undefined);
+    alignCenterItem.click();
+    assert.equal(
+        element.querySelector("table.table-editor-table") === initialTable,
+        true,
+        "column grip menu alignment must update in place without table teardown"
+    );
+    assert.equal(
+        element.querySelector('td[data-cell-row="1"][data-cell-col="2"]')?.getAttribute("data-align"),
+        "center"
+    );
+    assert.equal(
+        harness.card.contains(documentObject.activeElement),
+        true,
+        "column grip menu alignment must keep focus inside .block-card"
+    );
+
+    // 3. Incremental row append via + Add row preserves untouched row DOM nodes.
+    const initialBodyRows = element.querySelectorAll("tbody tr.table-editor-body-row");
+    const row0El = initialBodyRows[0];
+    const row1El = initialBodyRows[1];
+    const row2El = initialBodyRows[2];
+    const addRowBtn = element.querySelector('button[data-table-action="add-row"]');
+    assert.ok(addRowBtn !== null);
+    addRowBtn.click();
+
+    const afterAppendRows = element.querySelectorAll("tbody tr.table-editor-body-row");
+    assert.equal(afterAppendRows.length, 4);
+    assert.equal(
+        element.querySelector("table.table-editor-table") === initialTable,
+        true,
+        "appending a row must not tear down table DOM"
+    );
+    assert.equal(afterAppendRows[0] === row0El, true, "row 0 tr must stay identical after append");
+    assert.equal(afterAppendRows[1] === row1El, true, "row 1 tr must stay identical after append");
+    assert.equal(afterAppendRows[2] === row2El, true, "row 2 tr must stay identical after append");
+    assert.equal(
+        afterAppendRows[3].contains(documentObject.activeElement),
+        true,
+        "appended row cell must receive active focus"
+    );
+
+    // 4. Incremental middle row insert via row grip menu ("Insert row above" on row 1) reindexes shifted rows.
+    const row1Grip = element.querySelector('button[data-row-grip="1"]');
+    assert.ok(row1Grip !== null);
+    row1Grip.click();
+    const row1Menu = element.querySelector('[data-table-menu="row-1"]');
+    assert.ok(row1Menu !== null);
+    const insertAboveItem = Array.from(row1Menu.querySelectorAll(".table-grip-menu-item")).find(
+        (btn) => btn.textContent === "Insert row above"
+    );
+    assert.ok(insertAboveItem !== undefined);
+    insertAboveItem.click();
+
+    const afterInsertRows = element.querySelectorAll("tbody tr.table-editor-body-row");
+    assert.equal(afterInsertRows.length, 5);
+    assert.equal(
+        element.querySelector("table.table-editor-table") === initialTable,
+        true,
+        "middle row insert must not tear down table DOM"
+    );
+    assert.equal(afterInsertRows[0] === row0El, true, "row 0 tr must stay identical after middle insert");
+    assert.equal(afterInsertRows[2] === row1El, true, "shifted row 1 tr must stay identical at index 2");
+    assert.equal(afterInsertRows[3] === row2El, true, "shifted row 2 tr must stay identical at index 3");
+    assert.equal(
+        afterInsertRows[2].querySelector("td.table-editor-cell")?.getAttribute("data-cell-row"),
+        "2",
+        "shifted row cells must reindex data-cell-row"
+    );
+    assert.equal(
+        afterInsertRows[2].querySelector(".table-grip-btn")?.getAttribute("data-row-grip"),
+        "2",
+        "shifted row grip button must reindex data-row-grip"
+    );
+
+    // Clicking a cell in shifted row 2 activates row 2 (r1c1) via delegated listener.
+    const shiftedCell = afterInsertRows[2].querySelector('td[data-cell-col="1"]');
+    assert.ok(shiftedCell !== null);
+    shiftedCell.click();
+    assert.equal(
+        element.querySelector("textarea[data-table-cell-input]")?.value,
+        "r1c1",
+        "delegated click on reindexed row must activate exact shifted cell value"
+    );
+
+    // 5. Incremental row delete via row grip menu removes only the target row and reindexes trailing rows.
+    const insertedRowGrip = element.querySelector('button[data-row-grip="1"]');
+    assert.ok(insertedRowGrip !== null);
+    insertedRowGrip.click();
+    const deleteMenu = element.querySelector('[data-table-menu="row-1"]');
+    assert.ok(deleteMenu !== null);
+    const deleteRowItem = Array.from(deleteMenu.querySelectorAll(".table-grip-menu-item")).find(
+        (btn) => btn.textContent === "Delete row"
+    );
+    assert.ok(deleteRowItem !== undefined);
+    deleteRowItem.click();
+
+    const afterDeleteRows = element.querySelectorAll("tbody tr.table-editor-body-row");
+    assert.equal(afterDeleteRows.length, 4);
+    assert.equal(
+        element.querySelector("table.table-editor-table") === initialTable,
+        true,
+        "deleting a row must not tear down table DOM"
+    );
+    assert.equal(afterDeleteRows[0] === row0El, true, "row 0 tr must stay identical after delete");
+    assert.equal(afterDeleteRows[1] === row1El, true, "row 1 tr must stay identical after delete");
+    assert.equal(afterDeleteRows[2] === row2El, true, "row 2 tr must stay identical after delete");
+    assert.equal(
+        afterDeleteRows[1].querySelector("td.table-editor-cell")?.getAttribute("data-cell-row"),
+        "1",
+        "surviving row cells must reindex data-cell-row after delete"
+    );
+    assert.equal(
+        harness.card.contains(documentObject.activeElement),
+        true,
+        "deleting row must keep focus inside .block-card"
+    );
+
+    // 6. Tab at last cell appends a new row incrementally without tearing down the table.
+    const lastCellBeforeTab = element.querySelector('td[data-cell-row="3"][data-cell-col="2"]');
+    assert.ok(lastCellBeforeTab !== null);
+    lastCellBeforeTab.click();
+    const lastCellTextarea = element.querySelector("textarea[data-table-cell-input]");
+    assert.ok(lastCellTextarea !== null);
+    lastCellTextarea.dispatchEvent({ key: "Tab", type: "keydown" });
+    const afterTabAppendRows = element.querySelectorAll("tbody tr.table-editor-body-row");
+    assert.equal(afterTabAppendRows.length, 5);
+    assert.equal(
+        element.querySelector("table.table-editor-table") === initialTable,
+        true,
+        "Tab row append must patch incrementally without tearing down table DOM"
+    );
+    assert.equal(afterTabAppendRows[0] === row0El, true);
+    assert.equal(afterTabAppendRows[4].contains(documentObject.activeElement), true);
+    assert.equal(harness.getCommitCount(), 0, "incremental row operations must not commit prematurely");
+});
+
+test("StratomiconQueryTableBlock shares listPlugins cache across blocks, filters all entity events by resolved viewRef entityType, and patches tbody only on quick-filter", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+    const safeTimers = createSafeTestTimers(t);
+    globalObject.setTimeout = safeTimers.setTimeout;
+    globalObject.clearTimeout = safeTimers.clearTimeout;
+    t.after(() => disposePluginRuntime());
+
+    const QueryCtor = globalObject.customElements.get(QUERY_TABLE_TAG_NAME);
+
+    let transportAListCalls = 0;
+    let transportBListCalls = 0;
+    /** @type {Array<VaultQuery>} */
+    const executedQueries = [];
+    /** @type {Map<string, Set<Function>>} */
+    const eventHandlers = new Map();
+
+    const taskPluginsResponse = [
+        {
+            active: true,
+            declarativeViews: [
+                {
+                    actions: [],
+                    columns: [{ field: "title", label: "Task", renderer: "text", sortable: true }],
+                    description: "",
+                    entityId: "7vIwTsk002",
+                    groupBy: null,
+                    groupOrder: [],
+                    icon: "grid",
+                    id: "open-tasks",
+                    order: 10,
+                    pageSize: 50,
+                    source: {
+                        blockType: null,
+                        entityType: "task",
+                        filters: [],
+                        pathPrefix: "",
+                        sorts: [],
+                        target: "entities",
+                    },
+                    title: "Open tasks",
+                    viewSpec: "0.1.0",
+                    viewType: "table",
+                },
+            ],
+            id: "task-tracker",
+            name: "Task tracker",
+        },
+    ];
+
+    const makeItemsResponse = () => ({
+        hasMore: false,
+        indexStatus: "current",
+        items: [
+            {
+                blockCount: 1,
+                blockFields: [],
+                directive: "task",
+                fields: [],
+                id: "4tSk000001",
+                incomingLinkCount: 0,
+                kind: "entity",
+                modified: "2026-12-30T00:00:00Z",
+                outgoingLinkCount: 0,
+                relativePath: "Tasks/Alkara.nom",
+                revision: "sha256:aa",
+                titlePlain: "Alkara Survey",
+                validationErrorCount: 0,
+                validationStatus: "matched",
+                validationWarningCount: 0,
+            },
+            {
+                blockCount: 1,
+                blockFields: [],
+                directive: "task",
+                fields: [],
+                id: "4tSk000002",
+                incomingLinkCount: 0,
+                kind: "entity",
+                modified: "2026-12-30T00:00:00Z",
+                outgoingLinkCount: 0,
+                relativePath: "Tasks/Boreal.nom",
+                revision: "sha256:bb",
+                titlePlain: "Boreal Outpost",
+                validationErrorCount: 0,
+                validationStatus: "matched",
+                validationWarningCount: 0,
+            },
+        ],
+        limit: 50,
+        nextCursor: null,
+        nextOffset: null,
+        offset: 0,
+        target: "entities",
+        totalCount: 2,
+    });
+
+    const transportA = {
+        async listPlugins() {
+            transportAListCalls += 1;
+            return taskPluginsResponse;
+        },
+        async queryVault(query) {
+            executedQueries.push(query);
+            return makeItemsResponse();
+        },
+    };
+    const transportB = {
+        async listPlugins() {
+            transportBListCalls += 1;
+            return taskPluginsResponse;
+        },
+        async queryVault(query) {
+            executedQueries.push(query);
+            return makeItemsResponse();
+        },
+    };
+
+    const onEvent = (topic, handler) => {
+        if (!eventHandlers.has(topic)) {
+            eventHandlers.set(topic, new Set());
+        }
+        eventHandlers.get(topic).add(handler);
+        return () => eventHandlers.get(topic)?.delete(handler);
+    };
+    const emitEvent = (topic, payload) => {
+        for (const handler of eventHandlers.get(topic) ?? []) {
+            handler(payload);
+        }
+    };
+
+    // Note: block intentionally omits entity_type so effective entityType ("task") comes from view_ref!
+    const makeViewRefBlock = (id) => ({
+        children: [
+            { arguments: [{ kind: "quoted", value: "task-tracker:open-tasks" }], kind: "field", name: "view_ref" },
+        ],
+        directive: APP_TABLE_QUERY_BLOCK_DIRECTIVE,
+        id,
+        modified: "2026-12-30T00:00:00Z",
+    });
+
+    const blocks = [0, 1, 2].map((index) => {
+        const el = new QueryCtor();
+        el.ownerDocument = documentObject;
+        const bundle = makeTableBlockContext(documentObject, globalObject, {
+            nom: {
+                block: makeViewRefBlock(`qryShared${index}`),
+                isEditing: false,
+                reactiveRefreshDebounceMs: 5,
+                vaultEpoch: 1,
+            },
+            onEvent,
+            transport: transportA,
+        });
+        return { bundle, el };
+    });
+
+    // 1. Mounting 3 view_ref blocks concurrently must share 1 listPlugins() call.
+    for (const entry of blocks) {
+        entry.el.setPluginContext(entry.bundle.context);
+    }
+    await flushMicrotasks();
+    assert.equal(transportAListCalls, 1, "3 concurrent view_ref blocks must share 1 listPlugins() call");
+    assert.equal(executedQueries.length, 3, "all 3 blocks must execute their queryVault calls");
+
+    // 2. Reactive entity events (created/updated/deleted/moved) with unrelated directive are ignored via view_ref entityType.
+    const queryCountBeforeUnrelated = executedQueries.length;
+    for (const topic of [
+        "core:entity:created",
+        "core:entity:updated",
+        "core:entity:deleted",
+        "core:entity:moved",
+    ]) {
+        emitEvent(topic, { event: { entityDirective: "document" } });
+    }
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 20));
+    await flushMicrotasks();
+    assert.equal(
+        executedQueries.length,
+        queryCountBeforeUnrelated,
+        "unrelated entityDirective on created/updated/deleted/moved must be ignored via resolved view_ref entityType"
+    );
+
+    // Matching entityDirective ("task") triggers refresh on all 3 blocks.
+    emitEvent("core:entity:deleted", { event: { entityDirective: "task" } });
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 20));
+    await flushMicrotasks();
+    assert.equal(
+        executedQueries.length,
+        queryCountBeforeUnrelated + 3,
+        "matching entityDirective on core:entity:deleted must refresh blocks"
+    );
+
+    // 3. Quick-filter keystrokes patch ONLY tbody rows while preserving thead and sort button DOM nodes.
+    const primaryEl = blocks[0].el;
+    const initialThead = primaryEl.querySelector("thead");
+    const initialSortBtn = primaryEl.querySelector('button[data-query-sort="title"]');
+    const initialTbody = primaryEl.querySelector("tbody");
+    const filterInput = primaryEl.querySelector(".query-table-filter-input");
+    assert.ok(
+        initialThead !== null &&
+            initialSortBtn !== null &&
+            initialTbody !== null &&
+            filterInput !== null
+    );
+
+    filterInput.value = "alkara";
+    filterInput.dispatchEvent({ type: "input" });
+    assert.equal(primaryEl.querySelectorAll(".query-table-row").length, 1);
+    assert.equal(
+        primaryEl.querySelector("thead") === initialThead,
+        true,
+        "quick-filter must preserve exact thead DOM node"
+    );
+    assert.equal(
+        primaryEl.querySelector('button[data-query-sort="title"]') === initialSortBtn,
+        true,
+        "quick-filter must preserve exact sort button DOM node and listeners"
+    );
+    assert.equal(
+        primaryEl.querySelector("tbody") === initialTbody,
+        true,
+        "quick-filter must patch tbody rows in place"
+    );
+
+    // Empty filter state and recovery also preserve thead DOM identity and sort listeners.
+    filterInput.value = "no-such-task";
+    filterInput.dispatchEvent({ type: "input" });
+    assert.equal(primaryEl.querySelectorAll(".query-table-row").length, 0);
+    filterInput.value = "boreal";
+    filterInput.dispatchEvent({ type: "input" });
+    assert.equal(primaryEl.querySelectorAll(".query-table-row").length, 1);
+    assert.equal(
+        primaryEl.querySelector("thead") === initialThead,
+        true,
+        "recovering from empty quick-filter must preserve exact thead DOM node"
+    );
+
+    const queryCountBeforeSort = executedQueries.length;
+    initialSortBtn.click();
+    await flushMicrotasks();
+    assert.equal(
+        executedQueries.length,
+        queryCountBeforeSort + 1,
+        "preserved sort button listener must remain functional after quick-filter"
+    );
+
+    // 4. plugins:changed, transport switch, and vaultEpoch each invalidate shared plugin cache cleanly.
+    emitEvent("plugins:changed", {});
+    blocks[0].el.querySelector('button[data-query-action="refresh"]')?.click();
+    blocks[1].el.querySelector('button[data-query-action="refresh"]')?.click();
+    await flushMicrotasks();
+    assert.equal(
+        transportAListCalls,
+        2,
+        "concurrent refreshes after plugins:changed must share 1 fresh listPlugins() call"
+    );
+
+    const switchedBundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: makeViewRefBlock("qrySwitched"),
+            isEditing: false,
+            reactiveRefreshDebounceMs: 5,
+            vaultEpoch: 1,
+        },
+        onEvent,
+        transport: transportB,
+    });
+    blocks[2].el.setPluginContext(switchedBundle.context);
+    await flushMicrotasks();
+    assert.equal(
+        transportBListCalls,
+        1,
+        "switching transport must fetch plugins from the new transport instead of reusing old transport cache"
+    );
+
+    blocks[0].el.updateNomContext({ ...blocks[0].bundle.context.nom, vaultEpoch: 2 });
+    blocks[1].el.updateNomContext({ ...blocks[1].bundle.context.nom, vaultEpoch: 2 });
+    await flushMicrotasks();
+    assert.equal(
+        transportAListCalls,
+        3,
+        "concurrent vaultEpoch transitions must share 1 fresh listPlugins() call"
+    );
+
+    // 5. Plugin runtime reload (disposePluginRuntime) invalidates the shared module-level cache.
+    disposePluginRuntime();
+    const reloadedEl = new QueryCtor();
+    reloadedEl.ownerDocument = documentObject;
+    const reloadedBundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: makeViewRefBlock("qryReloaded"),
+            isEditing: false,
+            reactiveRefreshDebounceMs: 5,
+            vaultEpoch: 2,
+        },
+        onEvent,
+        transport: transportA,
+    });
+    reloadedEl.setPluginContext(reloadedBundle.context);
+    await flushMicrotasks();
+    assert.equal(
+        transportAListCalls,
+        4,
+        "disposePluginRuntime must invalidate shared listPlugins cache for reloaded components"
+    );
+});

@@ -34,6 +34,7 @@ export const DEFAULT_HISTORY_CONFIG = Object.freeze({
     maxEntriesPerDocument: 50,
     maxTotalBytes: 64 * 1024 * 1024,
 });
+export const DEFAULT_WORD_COUNT_DEBOUNCE_MS = 150;
 const DIAGNOSTIC_CONTROL_CHARS_PATTERN = /[\r\n\u0000-\u001f\u007f]+/g;
 const DIAGNOSTIC_SECRET_PATTERN =
     /\b(?:authorization\s*[:=]\s*\S+(?:\s+\S+)?|bearer\s+\S+|password\s*[:=]\s*\S+|token\s*[:=]\s*\S+)/gi;
@@ -83,6 +84,12 @@ export function createWorkspaceRuntime(context) {
         Number.isFinite(context.autoSaveDebounceMs) && context.autoSaveDebounceMs >= 0
             ? context.autoSaveDebounceMs
             : DEFAULT_AUTO_SAVE_DEBOUNCE_MS;
+    const rawWordCountDebounceMs = /** @type {{ wordCountDebounceMs?: number }} */ (context)
+        .wordCountDebounceMs;
+    const wordCountDebounceMs =
+        Number.isFinite(rawWordCountDebounceMs) && rawWordCountDebounceMs >= 0
+            ? rawWordCountDebounceMs
+            : DEFAULT_WORD_COUNT_DEBOUNCE_MS;
 
     const state = /** @type {AppBaseState} */ (
         /** @type {unknown} */ ({
@@ -323,6 +330,7 @@ export function createWorkspaceRuntime(context) {
         transport: context.transport,
         ui: context.ui ?? null,
         windows,
+        wordCountDebounceMs,
     };
     return runtime;
 }
@@ -358,6 +366,11 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
             cancelRuntimeTimer(runtime, pane.searchTimerId);
             pane.searchTimerId = null;
         }
+        if (pane.wordCountTimerId !== null && pane.wordCountTimerId !== undefined) {
+            cancelRuntimeTimer(runtime, pane.wordCountTimerId);
+            pane.wordCountTimerId = null;
+        }
+        pane.wordCountPending = false;
         if (pane.documentUnsubscribe !== null) {
             pane.documentUnsubscribe();
             pane.documentUnsubscribe = null;

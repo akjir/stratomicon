@@ -22,6 +22,11 @@ import {
     createGraphCanvasController,
     selectVisibleLabels,
 } from "../../plugins/core/app-graph/ui/graph_canvas.js";
+import {
+    createNodeRenderScratch,
+    drawNodesAndLabels,
+} from "../../plugins/core/app-graph/ui/graph_canvas_render.js";
+import { createLayoutState, syncLayoutWithViewModel } from "../../plugins/core/app-graph/ui/graph_layout.js";
 import { buildGraphViewModel, createDefaultWindowState } from "../../plugins/core/app-graph/ui/graph_model.js";
 import { readGraphThemePalette } from "../../plugins/core/app-graph/ui/graph_theme.js";
 import { createMockDocument, flushMicrotasks } from "./helpers/mock_dom.mjs";
@@ -2799,5 +2804,179 @@ test("app-graph deduplicates Fit/Refresh controls, adopts stratomicon-ui compone
         ),
         true,
         "unavailable SVG export must emit graph.export_failed"
+    );
+});
+
+test("graph_canvas_render uses deterministic ASCII Base62 ID ordering, reuses frame scratch arrays, and caches measureText with theme/font invalidation", () => {
+    // 1. Equal-priority colliding labels resolve by deterministic ASCII code-unit order ("0" < "A" < "Z" < "a"), not ICU localeCompare.
+    const viewport = { height: 600, width: 800 };
+    const collidingEqualPriority = [
+        {
+            alpha: 1,
+            emphasis: false,
+            height: 15,
+            id: "aLower0001",
+            label: "Lowercase a",
+            priority: 10,
+            radiusPx: 5,
+            screenX: 200,
+            screenY: 200,
+            width: 80,
+        },
+        {
+            alpha: 1,
+            emphasis: false,
+            height: 15,
+            id: "ZUpper0001",
+            label: "Uppercase Z",
+            priority: 10,
+            radiusPx: 5,
+            screenX: 202,
+            screenY: 200,
+            width: 80,
+        },
+    ];
+    const winningColliding = selectVisibleLabels(collidingEqualPriority, viewport);
+    assert.deepEqual(
+        winningColliding.map((item) => item.id),
+        ["ZUpper0001"],
+        "ASCII ordering must place uppercase Base62 ID 'ZUpper0001' before lowercase 'aLower0001'"
+    );
+
+    const nonCollidingEqualPriority = [
+        { ...collidingEqualPriority[0], id: "aNode00001", screenX: 100, screenY: 100 },
+        { ...collidingEqualPriority[0], id: "ZNode00002", screenX: 300, screenY: 100 },
+        { ...collidingEqualPriority[0], id: "ANode00003", screenX: 500, screenY: 100 },
+        { ...collidingEqualPriority[0], id: "0Node00004", screenX: 700, screenY: 100 },
+    ];
+    assert.deepEqual(
+        selectVisibleLabels(nonCollidingEqualPriority, viewport).map((item) => item.id),
+        ["0Node00004", "ANode00003", "ZNode00002", "aNode00001"],
+        "selectVisibleLabels must preserve exact ASCII order across Base62 digit/uppercase/lowercase IDs"
+    );
+
+    // 2. drawNodesAndLabels reuses persistent scratch buffers and caches context2d.measureText widths across frames, clearing on theme/font change.
+    const viewModel = buildGraphViewModel(makeFixtureGraph(), createDefaultWindowState());
+    const layout = createLayoutState("global");
+    syncLayoutWithViewModel(layout, viewModel.nodes, viewModel.edges, "global", {
+        preservePositions: false,
+    });
+    for (let index = 0; index < layout.nodes.length; index += 1) {
+        layout.nodes[index].x = (index - 1) * 180;
+        layout.nodes[index].y = 0;
+    }
+
+    let measureTextCalls = 0;
+    const mockContext = /** @type {any} */ ({
+        arc() {},
+        beginPath() {},
+        closePath() {},
+        fill() {},
+        fillRect() {},
+        fillStyle: "",
+        fillText() {},
+        font: "",
+        globalAlpha: 1,
+        lineTo() {},
+        lineWidth: 1,
+        measureText(text) {
+            measureTextCalls += 1;
+            return { width: String(text).length * 7 };
+        },
+        moveTo() {},
+        restore() {},
+        save() {},
+        setLineDash() {},
+        stroke() {},
+        strokeStyle: "",
+        textAlign: "center",
+        textBaseline: "top",
+    });
+
+    const scratch = createNodeRenderScratch();
+    const darkPalette = readGraphThemePalette(null, null, {
+        readThemeSnapshot: () => ({
+            theme: "dark",
+            tokens: { fontSans: "Inter, sans-serif" },
+        }),
+    });
+    const baseDrawParams = {
+        activePath: null,
+        camera: { x: 0, y: 0, zoom: 1.2 },
+        focusNeighbors: null,
+        focusNodeId: null,
+        hoveredNodeId: viewModel.nodes[0].id,
+        labelZoomPct: 62,
+        layout,
+        palette: darkPalette,
+        scratch,
+        searchHighlightActive: false,
+        searchMatchSet: null,
+        selectedNodeId: null,
+        showLabels: true,
+        topHubIds: new Set(),
+        viewModel,
+        viewport,
+    };
+
+    drawNodesAndLabels(mockContext, baseDrawParams);
+    const firstFrameMeasureCalls = measureTextCalls;
+    assert.equal(
+        firstFrameMeasureCalls,
+        viewModel.nodes.length,
+        "first frame must measure each visible label exactly once (including emphasis pills)"
+    );
+    const dimmedArrayRef = scratch.dimmedNodes;
+    const normalArrayRef = scratch.normalNodes;
+    const labelCandidatesRef = scratch.labelCandidates;
+    const firstProjectedSlotRef = scratch.projectedPool[0];
+    const firstLabelSlotRef = scratch.labelPool[0];
+
+    drawNodesAndLabels(mockContext, baseDrawParams);
+    drawNodesAndLabels(mockContext, baseDrawParams);
+    assert.equal(
+        measureTextCalls,
+        firstFrameMeasureCalls,
+        "subsequent frames with unchanged theme/font must reuse cached measureText widths with zero new calls"
+    );
+    assert.equal(scratch.dimmedNodes === dimmedArrayRef, true);
+    assert.equal(scratch.normalNodes === normalArrayRef, true);
+    assert.equal(scratch.labelCandidates === labelCandidatesRef, true);
+    assert.equal(scratch.projectedPool[0] === firstProjectedSlotRef, true);
+    assert.equal(scratch.labelPool[0] === firstLabelSlotRef, true);
+
+    // Changing font invalidates the measureText cache and re-measures once.
+    const altFontPalette = readGraphThemePalette(null, null, {
+        readThemeSnapshot: () => ({
+            theme: "dark",
+            tokens: { fontSans: "IBM Plex Sans, sans-serif" },
+        }),
+    });
+    drawNodesAndLabels(mockContext, { ...baseDrawParams, palette: altFontPalette });
+    const afterFontChangeCalls = measureTextCalls;
+    assert.equal(
+        afterFontChangeCalls,
+        firstFrameMeasureCalls + viewModel.nodes.length,
+        "changing palette font must clear measureText cache and re-measure visible labels"
+    );
+    drawNodesAndLabels(mockContext, { ...baseDrawParams, palette: altFontPalette });
+    assert.equal(
+        measureTextCalls,
+        afterFontChangeCalls,
+        "subsequent frame after font change must reuse newly cached measureText widths"
+    );
+
+    // Changing theme also invalidates the measureText cache.
+    const lightPalette = readGraphThemePalette(null, null, {
+        readThemeSnapshot: () => ({
+            theme: "light",
+            tokens: { fontSans: "IBM Plex Sans, sans-serif" },
+        }),
+    });
+    drawNodesAndLabels(mockContext, { ...baseDrawParams, palette: lightPalette });
+    assert.equal(
+        measureTextCalls,
+        afterFontChangeCalls + viewModel.nodes.length,
+        "changing palette theme must clear measureText cache"
     );
 });

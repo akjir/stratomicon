@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::fs::{File, Metadata};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,14 +23,14 @@ use futures_core::Stream;
 use stratomicon_core::CoreError;
 use stratomicon_library::http;
 use stratomicon_library::{
-    civil_from_days, encode_hex_lower, if_none_match_matches, is_valid_http_field_value,
-    is_valid_strong_etag, parse_single_byte_range, sha256_bytes, trim_http_ows, ByteRangeResult,
-    MAX_HTTP_RANGE_CHUNK_BYTES,
+    if_none_match_matches, is_valid_http_field_value, is_valid_strong_etag,
+    parse_single_byte_range, trim_http_ows, ByteRangeResult, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 use stratomicon_protocol::ConditionalBinaryResponse;
 use tokio::sync::mpsc;
 
 use crate::error::ServerError;
+use crate::security;
 
 /// Strict sandbox CSP applied to untrusted active document MIME types (`text/html`, `image/svg+xml`,
 /// `application/xhtml+xml`) to block script execution and network exfiltration.
@@ -37,9 +38,6 @@ const ACTIVE_DOCUMENT_SANDBOX_CSP: &str = "sandbox; default-src 'none'";
 
 /// Security header applying strict sandbox CSP on active document responses.
 const CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
-
-/// Byte length of the SHA-256 prefix encoded into strong HTTP `ETag` headers (128 bits).
-const ETAG_DIGEST_PREFIX_BYTES: usize = 16;
 
 /// Maximum combined UTF-8 bytes accepted across all `If-None-Match` header lines.
 const MAX_IF_NONE_MATCH_BYTES: usize = 8 * 1024;
@@ -49,6 +47,9 @@ const MAX_IF_NONE_MATCH_HEADER_VALUES: usize = 16;
 
 /// Maximum UTF-8 byte length accepted for a single HTTP `If-Range` header value.
 const MAX_IF_RANGE_HEADER_BYTES: usize = 1024;
+
+/// Maximum Unix timestamp (`9999-12-31T23:59:59Z`) representable as a 4-digit RFC 9110 `IMF-fixdate`.
+const MAX_IMF_FIXDATE_UNIX_SECS: u64 = 253_402_300_799;
 
 /// Maximum UTF-8 byte length accepted for a single HTTP `Range` header value.
 const MAX_RANGE_HEADER_BYTES: usize = 1024;
@@ -194,48 +195,14 @@ struct PartialHeaderMetadata<'a> {
     total_size: u64,
 }
 
-/// Builds a binary HTTP response for static `--frontend-dir` assets with explicit `Content-Type`,
-/// `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`, strong `ETag`, `HEAD`, and `304`
-/// support without applying the untrusted-content sandbox CSP.
+/// Projects a prepared static `--frontend-dir` [`ConditionalBinaryResponse`] into an HTTP response
+/// with explicit `Content-Type`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`,
+/// weak `ETag`, `HEAD`, and `304` support without applying the untrusted-content sandbox CSP.
 #[must_use]
-pub(super) fn build_binary_response(
-    request_headers: &HeaderMap,
-    bytes: Vec<u8>,
-    content_type: &'static str,
-    is_head: bool,
+pub(super) fn build_static_frontend_binary_response(
+    outcome: ConditionalBinaryResponse,
 ) -> Response {
-    let digest = sha256_bytes(&bytes);
-    let prefix = digest.get(..ETAG_DIGEST_PREFIX_BYTES).unwrap_or(&digest);
-    let etag = format!("\"{}\"", encode_hex_lower(prefix));
-    let raw_if_none_match = extract_if_none_match_header(request_headers);
-
-    if if_none_match_matches(raw_if_none_match.as_deref(), &etag) {
-        return build_conditional_binary_response_with_policy(
-            ConditionalBinaryResponse::NotModified { etag },
-            BinaryContentPolicy::StaticFrontendAsset,
-        );
-    }
-    if is_head {
-        let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        return build_conditional_binary_response_with_policy(
-            ConditionalBinaryResponse::Head {
-                content_type,
-                etag,
-                supports_ranges: false,
-                total_size,
-            },
-            BinaryContentPolicy::StaticFrontendAsset,
-        );
-    }
-    build_conditional_binary_response_with_policy(
-        ConditionalBinaryResponse::Full {
-            body: bytes,
-            content_type,
-            etag,
-            supports_ranges: false,
-        },
-        BinaryContentPolicy::StaticFrontendAsset,
-    )
+    build_conditional_binary_response_with_policy(outcome, BinaryContentPolicy::StaticFrontendAsset)
 }
 
 /// Projects an off-lock untrusted vault file [`ConditionalBinaryResponse`] into a `200`, `206`,
@@ -557,27 +524,12 @@ pub(super) fn extract_raw_if_range_header(headers: &HeaderMap) -> RawIfRangeHead
 /// (`Day, DD Mon YYYY HH:MM:SS GMT`), returning `None` for pre-epoch or >9999 timestamps.
 #[must_use]
 pub(super) fn format_http_imf_fixdate(modified: SystemTime) -> Option<String> {
-    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let unix_seconds = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let days = i64::try_from(unix_seconds / 86_400).ok()?;
-    let (year, month, day) = civil_from_days(days);
-    if !(1970..=9999).contains(&year) {
+    if unix_seconds > MAX_IMF_FIXDATE_UNIX_SECS {
         return None;
     }
-    let weekday_index = usize::try_from((days + 4).rem_euclid(7)).ok()?;
-    let month_index = usize::from(month).checked_sub(1)?;
-    let weekday = *WEEKDAYS.get(weekday_index)?;
-    let month_name = *MONTHS.get(month_index)?;
-    let seconds_in_day = unix_seconds % 86_400;
-    let hour = seconds_in_day / 3_600;
-    let minute = (seconds_in_day % 3_600) / 60;
-    let second = seconds_in_day % 60;
-    Some(format!(
-        "{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT"
-    ))
+    let unix_secs = i64::try_from(unix_seconds).ok()?;
+    Some(http::format_http_imf_fixdate(unix_secs))
 }
 
 /// Evaluates an RFC 9110 Section 13.1.5 HTTP-date `If-Range` validator against `modified` and its
@@ -599,6 +551,41 @@ pub(super) fn matches_http_date_if_range(
         return false;
     }
     trim_http_ows(raw_if_range) == expected_date
+}
+
+/// Evaluates conditional static `--frontend-dir` headers (`If-None-Match` -> `304`, `HEAD` -> `200`)
+/// against a metadata-derived weak `ETag` before reading up to 4 MiB body bytes.
+///
+/// # Errors
+///
+/// Returns [`ServerError`] when containment, regular-file validation, size bounds, or reading fails.
+pub(super) fn prepare_static_frontend_response(
+    canonical_root: &Path,
+    relative_path: &str,
+    if_none_match: Option<&str>,
+    is_head: bool,
+) -> Result<ConditionalBinaryResponse, ServerError> {
+    let (file, open_metadata, content_type) =
+        security::open_contained_static_file_from_canonical(canonical_root, relative_path)?;
+    let (etag, total_size) = format_weak_etag_from_metadata(&open_metadata);
+    if if_none_match_matches(if_none_match, &etag) {
+        return Ok(ConditionalBinaryResponse::NotModified { etag });
+    }
+    if is_head {
+        return Ok(ConditionalBinaryResponse::Head {
+            content_type,
+            etag,
+            supports_ranges: false,
+            total_size,
+        });
+    }
+    let body = security::read_bounded_static_file(file, &open_metadata)?;
+    Ok(ConditionalBinaryResponse::Full {
+        body,
+        content_type,
+        etag,
+        supports_ranges: false,
+    })
 }
 
 /// Evaluates `If-None-Match`, HTTP-date `If-Range`, and `Range` against one verified open vault
@@ -880,7 +867,7 @@ fn apply_partial_headers(headers: &mut HeaderMap, meta: &PartialHeaderMetadata<'
     maybe_insert_active_document_csp(headers, meta.content_type, meta.policy);
 }
 
-/// Formats a lightweight weak `ETag` validator matching `stratomicon-core` (`W/"<mtime_hex>-<len_hex>"`).
+/// Formats a lightweight weak `ETag` validator (`W/"<mtime_hex>-<size_hex>"`) from file metadata.
 fn format_weak_etag_from_metadata(metadata: &Metadata) -> (String, u64) {
     let size_bytes = metadata.len();
     let mtime_ns = metadata
@@ -888,7 +875,10 @@ fn format_weak_etag_from_metadata(metadata: &Metadata) -> (String, u64) {
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map_or(0_u128, |duration| duration.as_nanos());
-    (format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes)
+    (
+        http::format_weak_mtime_etag(mtime_ns, size_bytes),
+        size_bytes,
+    )
 }
 
 /// Inserts a `Last-Modified` header when a valid RFC 9110 `IMF-fixdate` is available.
@@ -965,14 +955,6 @@ fn effective_content_type(content_type: &'static str, policy: BinaryContentPolic
     }
 }
 
-/// Returns true when `content_type` carries an active document MIME type prefix before `;`.
-fn is_active_document_mime(content_type: &str) -> bool {
-    let essence = content_type.split(';').next().map_or("", str::trim);
-    essence.eq_ignore_ascii_case("text/html")
-        || essence.eq_ignore_ascii_case("image/svg+xml")
-        || essence.eq_ignore_ascii_case("application/xhtml+xml")
-}
-
 /// Inserts `Content-Security-Policy: sandbox; default-src 'none'` when `policy` sandboxes
 /// active documents and `content_type` is an active document MIME type.
 fn maybe_insert_active_document_csp(
@@ -980,7 +962,9 @@ fn maybe_insert_active_document_csp(
     content_type: &str,
     policy: BinaryContentPolicy,
 ) {
-    if policy != BinaryContentPolicy::StaticFrontendAsset && is_active_document_mime(content_type) {
+    if policy != BinaryContentPolicy::StaticFrontendAsset
+        && http::is_active_document_mime(content_type)
+    {
         headers.insert(
             CSP_HEADER,
             HeaderValue::from_static(ACTIVE_DOCUMENT_SANDBOX_CSP),
@@ -1172,12 +1156,13 @@ mod tests {
             );
         }
 
-        let static_response = build_binary_response(
-            &HeaderMap::new(),
-            b"export const ok = true;".to_vec(),
-            "text/javascript; charset=utf-8",
-            false,
-        );
+        let static_response =
+            build_static_frontend_binary_response(ConditionalBinaryResponse::Full {
+                body: b"export const ok = true;".to_vec(),
+                content_type: "text/javascript; charset=utf-8",
+                etag: "W/\"1-17\"".to_owned(),
+                supports_ranges: false,
+            });
         assert_eq!(
             static_response
                 .headers()

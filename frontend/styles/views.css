@@ -183,6 +183,20 @@
     box-shadow: inset 0 -1px 0 var(--accent);
 }
 
+.skit-search-input.settings-search-control {
+    flex: 1 1 160px;
+    min-width: 0;
+    height: auto;
+    padding: 0;
+    border: none;
+    background: transparent;
+}
+
+.skit-search-input.settings-search-control:focus-within {
+    border-color: transparent;
+    box-shadow: none;
+}
+
 .settings-search-icon,
 .plugins-search-icon,
 .file-handling-search-icon {
@@ -476,6 +490,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    margin: 0;
 }
 
 .plugin-detail-row {

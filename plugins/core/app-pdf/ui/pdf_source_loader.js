@@ -31,6 +31,11 @@ import { PDF_MIME_TYPE, decodeBase64ToBytes } from "./pdf_model.js";
 /** @type {Set<ManagedPdfEntry>} */
 const ACTIVE_MANAGED_LOADERS = new Set();
 
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
+const MAX_PDF_SOURCE_URL_LENGTH = 4096;
+const RAW_FILE_API_PREFIX = "/api/files/raw/";
+const URL_SCHEME_PATTERN = /^([a-z][a-z0-9+.-]{0,31}):/i;
+
 /** @type {Map<Document, { cleanup: () => void, count: number }>} */
 const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
 
@@ -43,6 +48,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  *   documentObject?: Document | null,
  *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
+ *   log?: Readonly<PluginLogApi> | null,
  *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onError?: (message: string) => void,
  *   onSourceReady?: (sourceUrl: string | null) => void,
@@ -127,6 +133,21 @@ export function createManagedPdfLoader(options) {
             ? "Could not load this system PDF."
             : "Could not load this PDF from the vault.";
 
+    const rejectUnsafeSourceUrl = (rawUrl, source) => {
+        emitPdfLoaderLog(
+            options.log,
+            "warn",
+            "pdf.unsafe_source_blocked",
+            {
+                scheme: extractSafePdfUrlScheme(rawUrl),
+                sourceKind: source?.kind ?? "unknown",
+            },
+            "Blocked unsafe PDF preview source URL."
+        );
+        options.onError?.("Blocked unsafe PDF source URL.");
+        options.onSourceReady?.(null);
+    };
+
     const acquireFromMediaPool = async (source, loadGeneration) => {
         if (mediaPool === null) {
             return;
@@ -148,6 +169,11 @@ export function createManagedPdfLoader(options) {
                 handle.release();
                 options.onError?.(loadErrorMessage(source));
                 options.onSourceReady?.(null);
+                return;
+            }
+            if (!isSafePdfSourceUrl(handle.url, globalObject)) {
+                handle.release();
+                rejectUnsafeSourceUrl(handle.url, source);
                 return;
             }
             releaseActiveMediaHandle();
@@ -209,6 +235,13 @@ export function createManagedPdfLoader(options) {
                 }
                 return;
             }
+            if (!isSafePdfSourceUrl(blobUrl, globalObject)) {
+                if (typeof urlBridge?.revokeObjectURL === "function") {
+                    urlBridge.revokeObjectURL(blobUrl);
+                }
+                rejectUnsafeSourceUrl(blobUrl, source);
+                return;
+            }
             activeBlobUrl = blobUrl;
             options.onSourceReady?.(blobUrl);
         } catch (error) {
@@ -257,6 +290,10 @@ export function createManagedPdfLoader(options) {
                       lastCacheBustToken
                   );
         if (directUrl !== null) {
+            if (!isSafePdfSourceUrl(directUrl, globalObject)) {
+                rejectUnsafeSourceUrl(directUrl, currentSource);
+                return;
+            }
             options.onSourceReady?.(directUrl);
             return;
         }
@@ -351,6 +388,109 @@ export function disposeAllPdfLoaders(scopeFilter = null) {
         if (scopeFilter === null || entry.scope === scopeFilter) {
             entry.dispose();
         }
+    }
+}
+
+/**
+ * Extracts a sanitized URL scheme token for security diagnostics without leaking hostnames,
+ * credentials, or local filesystem paths.
+ * @param {unknown} rawUrl Candidate source URL.
+ * @returns {string}
+ */
+export function extractSafePdfUrlScheme(rawUrl) {
+    if (typeof rawUrl !== "string") {
+        return "invalid";
+    }
+    const candidate = rawUrl.trim();
+    if (candidate.length === 0) {
+        return "empty";
+    }
+    if (candidate.startsWith("//")) {
+        return "protocol_relative";
+    }
+    if (candidate.startsWith("/")) {
+        return "relative";
+    }
+    const match = URL_SCHEME_PATTERN.exec(candidate);
+    return match ? match[1].toLowerCase() : "unknown";
+}
+
+/**
+ * Validates that a PDF iframe `src` URL matches the strict allowlist:
+ * `stratomicon-plugin://`, `blob:`, same-origin `/api/files/raw/`, or loopback `/api/files/raw/`.
+ * Rejects control characters, backslashes, protocol-relative hosts, path traversal outside
+ * `/api/files/raw/`, embedded credentials, `javascript:`, `data:`, `file:`, and remote origins.
+ * @param {unknown} rawUrl Candidate iframe source URL.
+ * @param {StratomiconGlobalObject} [globalObject] Optional realm providing `location.origin`.
+ * @returns {rawUrl is string}
+ */
+export function isSafePdfSourceUrl(rawUrl, globalObject = globalThis) {
+    if (typeof rawUrl !== "string") {
+        return false;
+    }
+    const candidate = rawUrl.trim();
+    if (candidate.length === 0 || candidate.length > MAX_PDF_SOURCE_URL_LENGTH) {
+        return false;
+    }
+    for (let index = 0; index < candidate.length; index += 1) {
+        const code = candidate.charCodeAt(index);
+        if (code <= 0x1f || code === 0x7f || code === 0x5c) {
+            return false;
+        }
+    }
+    if (candidate.startsWith("/")) {
+        if (candidate.startsWith("//")) {
+            return false;
+        }
+        try {
+            const parsedRelative = new URL(candidate, "http://127.0.0.1");
+            return (
+                parsedRelative.pathname.startsWith(RAW_FILE_API_PREFIX) &&
+                parsedRelative.pathname.length > RAW_FILE_API_PREFIX.length
+            );
+        } catch {
+            return false;
+        }
+    }
+    try {
+        const parsed = new URL(candidate);
+        if (parsed.username.length > 0 || parsed.password.length > 0) {
+            return false;
+        }
+        if (parsed.protocol === "stratomicon-plugin:") {
+            const normalizedPath = parsed.pathname;
+            return (
+                candidate.slice(0, 21).toLowerCase() === "stratomicon-plugin://" &&
+                parsed.hostname.toLowerCase() === "localhost" &&
+                ((normalizedPath.startsWith("/vault/") && normalizedPath.length > 7) ||
+                    (normalizedPath.startsWith("/system-file/") && normalizedPath.length > 13))
+            );
+        }
+        if (parsed.protocol === "blob:") {
+            return parsed.pathname.length > 0;
+        }
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            const lowerHost = parsed.hostname.toLowerCase();
+            if (lowerHost === "stratomicon-plugin.localhost") {
+                return (
+                    (parsed.pathname.startsWith("/vault/") && parsed.pathname.length > 7) ||
+                    (parsed.pathname.startsWith("/system-file/") && parsed.pathname.length > 13)
+                );
+            }
+            if (
+                !parsed.pathname.startsWith(RAW_FILE_API_PREFIX) ||
+                parsed.pathname.length <= RAW_FILE_API_PREFIX.length
+            ) {
+                return false;
+            }
+            return (
+                LOOPBACK_HOSTNAMES.has(lowerHost) ||
+                isSameOriginHttpUrl(parsed, globalObject)
+            );
+        }
+        return false;
+    } catch {
+        return false;
     }
 }
 
@@ -454,6 +594,50 @@ function buildPdfSafeMediaPoolSource(source) {
         mimeType: PDF_MIME_TYPE,
         relativePath: source.relativePath,
     };
+}
+
+/**
+ * Emits a structured PDF loader diagnostic safely without disrupting preview recovery.
+ * @param {Readonly<PluginLogApi> | null | undefined} log Scoped plugin log API.
+ * @param {"error" | "info" | "warn"} level Severity level.
+ * @param {string} event Event name.
+ * @param {Record<string, unknown>} fields Sanitized scalar metadata.
+ * @param {string} message Human summary.
+ */
+function emitPdfLoaderLog(log, level, event, fields, message) {
+    const emitter = log?.[level];
+    if (typeof emitter !== "function") {
+        return;
+    }
+    try {
+        void Promise.resolve(emitter.call(log, event, fields, message)).catch(() => {});
+    } catch {
+        // Isolate logging errors from PDF preview loading.
+    }
+}
+
+/**
+ * Returns true when `parsed` matches the active HTTP(S) `location.origin` of `globalObject`.
+ * @param {URL} parsed Parsed candidate HTTP(S) URL.
+ * @param {StratomiconGlobalObject} globalObject Realm providing `location.origin`.
+ * @returns {boolean}
+ */
+function isSameOriginHttpUrl(parsed, globalObject) {
+    const rawOrigin = /** @type {{ location?: { origin?: unknown } } | null | undefined} */ (
+        globalObject
+    )?.location?.origin;
+    if (typeof rawOrigin !== "string" || rawOrigin.length === 0 || rawOrigin === "null") {
+        return false;
+    }
+    try {
+        const locationUrl = new URL(rawOrigin);
+        if (locationUrl.protocol !== "http:" && locationUrl.protocol !== "https:") {
+            return false;
+        }
+        return parsed.origin === locationUrl.origin;
+    } catch {
+        return false;
+    }
 }
 
 /**

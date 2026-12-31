@@ -9,7 +9,11 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
     exit 1
 fi
 
-REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/_shell_common.sh
+source "${SCRIPT_DIR}/_shell_common.sh"
+CALLER_PWD="$(pwd)"
 PLUGIN_DIR="$(cd "$1" && pwd)"
 MANIFEST_PATH="${PLUGIN_DIR}/plugin.nom"
 
@@ -19,14 +23,12 @@ if [[ -L "${MANIFEST_PATH}" || ! -f "${MANIFEST_PATH}" ]]; then
 fi
 
 OUTPUT_PATH="${2:-}"
+if [[ -n "${OUTPUT_PATH}" && "${OUTPUT_PATH}" != /* && ! "${OUTPUT_PATH}" =~ ^[A-Za-z]:[/\\] ]]; then
+    OUTPUT_PATH="${CALLER_PWD}/${OUTPUT_PATH#./}"
+fi
 
 to_host_path() {
-    local raw_path="$1"
-    if [[ -n "${raw_path}" ]] && command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "${raw_path}"
-    else
-        printf '%s\n' "${raw_path}"
-    fi
+    to_native_path "$1"
 }
 
 BIN_EXT=""
@@ -35,6 +37,29 @@ case "$(uname -s)" in
         BIN_EXT=".exe"
         ;;
 esac
+
+is_prebuilt_bin_fresh() {
+    local candidate="$1"
+    local search_roots=()
+    local root_candidate
+    for root_candidate in \
+        "${REPOSITORY_ROOT}/Cargo.toml" \
+        "${REPOSITORY_ROOT}/crates/stratomicon-library" \
+        "${REPOSITORY_ROOT}/crates/stratomicon-ruleset" \
+        "${REPOSITORY_ROOT}/crates/stratomicon-plugin" \
+        "${REPOSITORY_ROOT}/crates/stratomicon-plugin-cli"
+    do
+        if [[ -e "$root_candidate" ]]; then
+            search_roots+=("$root_candidate")
+        fi
+    done
+    if ((${#search_roots[@]} == 0)); then
+        return 0
+    fi
+    local newer_source=""
+    newer_source="$(find "${search_roots[@]}" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "$candidate" -print -quit 2>/dev/null || true)"
+    [[ -z "$newer_source" ]]
+}
 
 resolve_strat_plugin_bin() {
     local candidates=()
@@ -53,7 +78,7 @@ resolve_strat_plugin_bin() {
 
     local candidate
     for candidate in "${candidates[@]}"; do
-        if [[ -x "${candidate}" && ! -d "${candidate}" ]]; then
+        if [[ -x "${candidate}" && ! -d "${candidate}" ]] && is_prebuilt_bin_fresh "${candidate}"; then
             printf '%s\n' "${candidate}"
             return 0
         fi

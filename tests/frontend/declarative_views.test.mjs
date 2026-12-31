@@ -2653,3 +2653,95 @@ test("declarative view emits diagnostic events on failed query, OCC revision con
         "failed createEntity must emit declarative_view.create_entity_failed error"
     );
 });
+
+test("declarative board caches column rects on drag start and toggles data-mutating in-place without tearing down renderBody", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    let resolvePatch = null;
+    const transport = {
+        patchEntityField() {
+            return new Promise((resolve) => {
+                resolvePatch = resolve;
+            });
+        },
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [makeTaskHit("TaskCard1", "Card One", { status: "todo" })],
+                limit: 20,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 1,
+            };
+        },
+    };
+
+    const viewSpec = {
+        actions: [
+            {
+                field: "status",
+                kind: "set_entity_field",
+                label: "Mark done",
+                value: { kind: "text", value: "done" },
+            },
+        ],
+        columns: [{ field: "title", label: "Title", renderer: "text" }],
+        groupBy: "status",
+        groupOrder: ["todo", "done"],
+        id: "tasks-board",
+        query: { target: "entities" },
+        title: "Tasks Board",
+        viewType: "board",
+    };
+
+    const handle = mountDeclarativeView(container, /** @type {any} */ (viewSpec), {
+        documentObject,
+        globalObject,
+        transport,
+    });
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    const columns = container.querySelectorAll(".dview-board-column[data-group-value]");
+    assert.equal(columns.length, 2);
+    let rectReads = 0;
+    columns[0].getBoundingClientRect = () => {
+        rectReads += 1;
+        return /** @type {any} */ ({ bottom: 400, height: 400, left: 0, right: 200, top: 0, width: 200 });
+    };
+    columns[1].getBoundingClientRect = () => {
+        rectReads += 1;
+        return /** @type {any} */ ({ bottom: 400, height: 400, left: 220, right: 420, top: 0, width: 200 });
+    };
+
+    const cardBefore = container.querySelector('.dview-board-card[data-entity-id="TaskCard1"]');
+    assert.ok(cardBefore !== null);
+
+    // Drag across columns: rects captured once on drag start (2 reads), zero extra reads per pointermove.
+    cardBefore.dispatchEvent({ bubbles: true, button: 0, clientX: 50, clientY: 50, pointerId: 1, type: "pointerdown" });
+    const readsAfterStart = rectReads;
+    assert.equal(readsAfterStart, 2);
+    documentObject.dispatchEvent({ clientX: 250, clientY: 80, pointerId: 1, type: "pointermove" });
+    documentObject.dispatchEvent({ clientX: 300, clientY: 120, pointerId: 1, type: "pointermove" });
+    assert.equal(rectReads, readsAfterStart, "board drag must reuse cached column rects across pointermove");
+
+    // Drop onto 'done' -> triggers patchEntityField; card DOM node must stay intact with data-mutating="true"!
+    documentObject.dispatchEvent({ clientX: 300, clientY: 120, pointerId: 1, type: "pointerup" });
+    await flushMicrotasks();
+    const cardDuringRpc = container.querySelector('.dview-board-card[data-entity-id="TaskCard1"]');
+    assert.equal(
+        cardDuringRpc === cardBefore,
+        true,
+        "pre-RPC mutation must toggle data-mutating in place without tearing down renderBody"
+    );
+    assert.equal(cardDuringRpc?.getAttribute("data-mutating"), "true");
+
+    resolvePatch?.({ affectedField: "status", revision: "sha256:r2" });
+    await flushMicrotasks();
+});

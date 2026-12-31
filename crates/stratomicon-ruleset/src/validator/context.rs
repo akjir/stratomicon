@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use stratomicon_library::nom_base::model::SourceSpan;
+use stratomicon_library::nom_base::model::{SourceSpan, MAX_NESTING_DEPTH};
 
 use crate::diagnostics::{
     DiagnosticCode, DiagnosticSeverity, EntityValidationStatus, ValidationDiagnostic,
@@ -21,6 +21,64 @@ use crate::registry::{BlockRule, EntityRule, SubBlockRule};
 /// Inline stack capacity for per-container child block and named field occurrence counts.
 const INLINE_COUNT_CAPACITY: usize = 16;
 
+/// Maximum canonical address segments tracked on the stack (`entity_id` plus up to `MAX_NESTING_DEPTH` blocks).
+const MAX_ADDRESS_SEGMENTS: usize = MAX_NESTING_DEPTH + 1;
+
+/// Stack-allocated canonical `NOM Base` address segments (`entity_id[:block_id]*`), deferring
+/// string formatting and heap allocation until a diagnostic is actually emitted.
+pub(super) struct AddressPath<'a> {
+    len: usize,
+    segments: [&'a str; MAX_ADDRESS_SEGMENTS],
+}
+
+impl<'a> AddressPath<'a> {
+    /// Initializes an address path rooted at `entity_id` without heap allocation.
+    #[must_use]
+    pub(super) const fn from_entity_id(entity_id: &'a str) -> Self {
+        let mut segments = [""; MAX_ADDRESS_SEGMENTS];
+        segments[0] = entity_id;
+        Self { len: 1, segments }
+    }
+
+    /// Appends one child block ID segment and returns the previous length for [`Self::truncate`].
+    pub(super) fn push(&mut self, segment: &'a str) -> usize {
+        let previous_len = self.len;
+        if let Some(slot) = self.segments.get_mut(self.len) {
+            *slot = segment;
+            self.len += 1;
+        }
+        previous_len
+    }
+
+    /// Materializes the canonical `:`-delimited `NOM Base` address string on demand.
+    #[must_use]
+    pub(super) fn to_address_string(&self) -> String {
+        let active = self.segments.get(..self.len).unwrap_or(&[]);
+        let Some((&first, rest)) = active.split_first() else {
+            return String::new();
+        };
+        if rest.is_empty() {
+            return first.to_owned();
+        }
+        let mut total_bytes = first.len();
+        for segment in rest {
+            total_bytes = total_bytes.saturating_add(1).saturating_add(segment.len());
+        }
+        let mut output = String::with_capacity(total_bytes);
+        output.push_str(first);
+        for segment in rest {
+            output.push(':');
+            output.push_str(segment);
+        }
+        output
+    }
+
+    /// Restores the address path back to `previous_len` after descending into a child block.
+    pub(super) fn truncate(&mut self, previous_len: usize) {
+        self.len = self.len.min(previous_len);
+    }
+}
+
 /// Unified read-only view of a [`BlockRule`] or [`SubBlockRule`] during recursive tree validation.
 #[derive(Clone, Copy)]
 pub(super) enum BlockNodeRuleRef<'a> {
@@ -31,14 +89,6 @@ pub(super) enum BlockNodeRuleRef<'a> {
 }
 
 impl<'a> BlockNodeRuleRef<'a> {
-    /// Returns true when `child_directive` is explicitly listed in `sub_block`.
-    pub(super) fn allows_sub_block(self, child_directive: &str) -> bool {
-        match self {
-            Self::Block(rule) => rule.allows_sub_block(child_directive),
-            Self::SubBlock(rule) => rule.allows_sub_block(child_directive),
-        }
-    }
-
     /// Returns the [`FieldRuleScope`] for validating direct Fields of this Block/Sub-Block.
     pub(super) const fn field_scope(self) -> FieldRuleScope<'a> {
         match self {
@@ -110,11 +160,11 @@ pub(super) struct ChildBlockCodes {
     pub(super) too_many: DiagnosticCode,
 }
 
-/// Canonical address, source span, and originating rule anchor for emitted diagnostics.
+/// Canonical address path, source span, and originating rule anchor for emitted diagnostics.
 #[derive(Clone, Copy)]
 pub(super) struct DiagnosticAnchor<'a> {
-    /// Canonical `NOM Base` Entity or Block address string.
-    pub(super) address: &'a str,
+    /// Canonical `NOM Base` Entity or Block address segments.
+    pub(super) address: &'a AddressPath<'a>,
     /// Originating `(ruleset_id, rule_id)` metadata.
     pub(super) meta: RuleOriginMeta<'a>,
     /// One-based source span of the offending AST node.
@@ -347,7 +397,7 @@ pub(super) fn build_diagnostic(
     message: String,
 ) -> ValidationDiagnostic {
     ValidationDiagnostic {
-        address: anchor.address.to_owned(),
+        address: anchor.address.to_address_string(),
         arg_index: target.arg_index,
         code,
         column: anchor.span.column,
@@ -390,5 +440,23 @@ mod tests {
         spilled.increment(spilled_len);
         assert_eq!(spilled.get(spilled_len - 1), 2);
         assert_eq!(spilled.get(spilled_len), 0);
+    }
+
+    #[test]
+    fn address_path_formats_single_nested_and_truncated_addresses_without_extra_allocs() {
+        let mut path = AddressPath::from_entity_id("8jKaCdOkD2");
+        assert_eq!(path.to_address_string(), "8jKaCdOkD2");
+
+        let depth_1 = path.push("intro");
+        assert_eq!(path.to_address_string(), "8jKaCdOkD2:intro");
+
+        let depth_2 = path.push("c1");
+        assert_eq!(path.to_address_string(), "8jKaCdOkD2:intro:c1");
+
+        path.truncate(depth_2);
+        assert_eq!(path.to_address_string(), "8jKaCdOkD2:intro");
+
+        path.truncate(depth_1);
+        assert_eq!(path.to_address_string(), "8jKaCdOkD2");
     }
 }

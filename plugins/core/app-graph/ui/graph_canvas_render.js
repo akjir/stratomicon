@@ -68,6 +68,41 @@ import { withResolvedAlpha } from "./graph_theme.js";
 
 /**
  * @typedef {{
+ *   bottom: number,
+ *   left: number,
+ *   right: number,
+ *   top: number,
+ * }} LabelBoundingBox
+ */
+
+/**
+ * @typedef {{
+ *   fontSignature: string,
+ *   widths: Map<string, number>,
+ * }} LabelWidthCache
+ */
+
+/**
+ * @typedef {{
+ *   boxPool: Array<LabelBoundingBox>,
+ *   bucketArrayPool: Array<Array<LabelBoundingBox>>,
+ *   dimmedNodes: Array<ProjectedNode>,
+ *   focusedNodes: Array<ProjectedNode>,
+ *   labelCandidates: Array<LabelCandidate>,
+ *   labelPool: Array<LabelCandidate>,
+ *   labelWidthCache: LabelWidthCache,
+ *   lastProjectedCount: number,
+ *   neighborNodes: Array<ProjectedNode>,
+ *   normalNodes: Array<ProjectedNode>,
+ *   occupancyBuckets: Map<number, Array<LabelBoundingBox>>,
+ *   projectedPool: Array<ProjectedNode>,
+ *   sortedLabels: Array<LabelCandidate>,
+ *   visibleLabels: Array<LabelCandidate>,
+ * }} NodeRenderScratch
+ */
+
+/**
+ * @typedef {{
  *   isDimmed: boolean,
  *   isFocused: boolean,
  *   isHovered: boolean,
@@ -75,17 +110,19 @@ import { withResolvedAlpha } from "./graph_theme.js";
  *   isPathNode: boolean,
  *   isSearchMatch: boolean,
  *   isSelected: boolean,
- *   layoutNode: LayoutNode,
+ *   layoutNode: LayoutNode | null,
  *   radiusPx: number,
  *   screenX: number,
  *   screenY: number,
- *   viewNode: GraphViewNode,
+ *   viewNode: GraphViewNode | null,
  * }} ProjectedNode
  */
 
 const CURVE_OFFSET_MAX_PX = 26;
 const CURVE_OFFSET_MIN_PX = 8;
 const CURVE_OFFSET_RATIO = 0.14;
+/** @type {WeakMap<object, NodeRenderScratch>} */
+const DEFAULT_RENDER_SCRATCH_BY_CONTEXT = new WeakMap();
 const EDGE_WEIGHT_TIER_BOOSTS = Object.freeze([0, 0.55, 1.15]);
 const LABEL_BUCKET_SIZE_PX = 64;
 const LABEL_EXACT_MEASURE_LIMIT = 250;
@@ -94,6 +131,7 @@ const LABEL_MAX_CHARS_COMPACT = 26;
 const LABEL_MAX_CHARS_ZOOMED = 34;
 const LABEL_PAD_X_PX = 5;
 const LABEL_PAD_Y_PX = 3;
+const LABEL_WIDTH_CACHE_MAX_ENTRIES = 2048;
 const LABEL_ZOOM_FULL = 1.08;
 
 /**
@@ -154,6 +192,28 @@ export function clearEdgeDrawBuffers(buffers) {
 }
 
 /**
+ * Releases retained node/label frame scratch pools and clears cached `measureText` widths.
+ * @param {NodeRenderScratch} scratch Persistent node/label render scratch container.
+ */
+export function clearNodeRenderScratch(scratch) {
+    scratch.dimmedNodes.length = 0;
+    scratch.normalNodes.length = 0;
+    scratch.neighborNodes.length = 0;
+    scratch.focusedNodes.length = 0;
+    scratch.labelCandidates.length = 0;
+    scratch.sortedLabels.length = 0;
+    scratch.visibleLabels.length = 0;
+    scratch.projectedPool.length = 0;
+    scratch.labelPool.length = 0;
+    scratch.boxPool.length = 0;
+    scratch.bucketArrayPool.length = 0;
+    scratch.occupancyBuckets.clear();
+    scratch.labelWidthCache.widths.clear();
+    scratch.labelWidthCache.fontSignature = "";
+    scratch.lastProjectedCount = 0;
+}
+
+/**
  * Allocates a reusable bucket container for batched edge and arrowhead drawing.
  * @returns {EdgeDrawBuffers}
  */
@@ -176,6 +236,33 @@ export function createEdgeDrawBuffers() {
         pathArrows: [],
         pathDashed: createGeometryBucket(),
         pathSolid: createGeometryBucket(),
+    };
+}
+
+/**
+ * Allocates persistent per-controller scratch arrays, object pools, and a bounded `(font, label)`
+ * `measureText` LRU width cache reused across 60 FPS frames.
+ * @returns {NodeRenderScratch}
+ */
+export function createNodeRenderScratch() {
+    return {
+        boxPool: [],
+        bucketArrayPool: [],
+        dimmedNodes: [],
+        focusedNodes: [],
+        labelCandidates: [],
+        labelPool: [],
+        labelWidthCache: {
+            fontSignature: "",
+            widths: new Map(),
+        },
+        lastProjectedCount: 0,
+        neighborNodes: [],
+        normalNodes: [],
+        occupancyBuckets: new Map(),
+        projectedPool: [],
+        sortedLabels: [],
+        visibleLabels: [],
     };
 }
 
@@ -440,6 +527,7 @@ export function drawEdges(context2d, params) {
  *   labelZoomPct?: number,
  *   layout: GraphLayoutState,
  *   palette: Readonly<GraphThemePalette>,
+ *   scratch?: NodeRenderScratch | null,
  *   searchHighlightActive?: boolean,
  *   searchMatchSet?: ReadonlySet<string> | null,
  *   selectedNodeId: string | null,
@@ -459,6 +547,7 @@ export function drawNodesAndLabels(context2d, params) {
         labelZoomPct = 62,
         layout,
         palette,
+        scratch: providedScratch = null,
         searchHighlightActive = false,
         searchMatchSet = null,
         selectedNodeId,
@@ -470,17 +559,21 @@ export function drawNodesAndLabels(context2d, params) {
 
     const hasPath = activePath !== null && activePath.nodeSet.size > 0;
     const hasSearchHighlight = searchHighlightActive && searchMatchSet !== null;
+    const scratch = providedScratch ?? resolveNodeRenderScratch(context2d);
 
-    /** @type {Array<ProjectedNode>} */
-    const dimmedNodes = [];
-    /** @type {Array<ProjectedNode>} */
-    const normalNodes = [];
-    /** @type {Array<ProjectedNode>} */
-    const neighborNodes = [];
-    /** @type {Array<ProjectedNode>} */
-    const focusedNodes = [];
-    /** @type {Array<LabelCandidate>} */
-    const labelCandidates = [];
+    const dimmedNodes = scratch.dimmedNodes;
+    const normalNodes = scratch.normalNodes;
+    const neighborNodes = scratch.neighborNodes;
+    const focusedNodes = scratch.focusedNodes;
+    const labelCandidates = scratch.labelCandidates;
+    dimmedNodes.length = 0;
+    normalNodes.length = 0;
+    neighborNodes.length = 0;
+    focusedNodes.length = 0;
+    labelCandidates.length = 0;
+
+    let projectedCount = 0;
+    let labelCount = 0;
 
     const maxLabelChars = camera.zoom >= 1.5 ? LABEL_MAX_CHARS_ZOOMED : LABEL_MAX_CHARS_COMPACT;
     const halfWidth = viewport.width * 0.5;
@@ -527,21 +620,20 @@ export function drawNodesAndLabels(context2d, params) {
             hasSearchHighlight && !isSearchMatch && !isFocused && !isPathNode;
         const isDimmed = isDimmedByFocus || isDimmedByPath || isDimmedBySearch;
 
-        /** @type {ProjectedNode} */
-        const projected = {
-            isDimmed,
-            isFocused,
-            isHovered,
-            isNeighbor,
-            isPathNode,
-            isSearchMatch,
-            isSelected,
-            layoutNode,
-            radiusPx,
-            screenX,
-            screenY,
-            viewNode,
-        };
+        const projected = acquireProjectedNode(scratch.projectedPool, projectedCount);
+        projectedCount += 1;
+        projected.isDimmed = isDimmed;
+        projected.isFocused = isFocused;
+        projected.isHovered = isHovered;
+        projected.isNeighbor = isNeighbor;
+        projected.isPathNode = isPathNode;
+        projected.isSearchMatch = isSearchMatch;
+        projected.isSelected = isSelected;
+        projected.layoutNode = layoutNode;
+        projected.radiusPx = radiusPx;
+        projected.screenX = screenX;
+        projected.screenY = screenY;
+        projected.viewNode = viewNode;
 
         if (isHovered || isSelected || viewNode.isCenter || isPathNode || isSearchMatch) {
             focusedNodes.push(projected);
@@ -581,37 +673,45 @@ export function drawNodesAndLabels(context2d, params) {
         if (labelAlpha > 0.04) {
             const label = truncateLabel(viewNode.displayLabel, maxLabelChars);
             const approxWidth = Math.max(28, label.length * (isEmphasis ? 7.4 : 6.7));
-            labelCandidates.push({
-                alpha: labelAlpha,
-                emphasis: isEmphasis,
-                height: isEmphasis ? 16 : 15,
-                id: viewNode.id,
-                label,
-                priority,
-                radiusPx,
-                screenX,
-                screenY,
-                width: approxWidth,
-            });
+            const candidate = acquireLabelCandidate(scratch.labelPool, labelCount);
+            labelCount += 1;
+            candidate.alpha = labelAlpha;
+            candidate.emphasis = isEmphasis;
+            candidate.height = isEmphasis ? 16 : 15;
+            candidate.id = viewNode.id;
+            candidate.label = label;
+            candidate.priority = priority;
+            candidate.radiusPx = radiusPx;
+            candidate.screenX = screenX;
+            candidate.screenY = screenY;
+            candidate.width = approxWidth;
+            labelCandidates.push(candidate);
         }
     }
 
     context2d.save();
-    for (const node of dimmedNodes) {
-        drawProjectedNode(context2d, node, palette);
+    for (let index = 0; index < dimmedNodes.length; index += 1) {
+        drawProjectedNode(context2d, dimmedNodes[index], palette);
     }
-    for (const node of normalNodes) {
-        drawProjectedNode(context2d, node, palette);
+    for (let index = 0; index < normalNodes.length; index += 1) {
+        drawProjectedNode(context2d, normalNodes[index], palette);
     }
-    for (const node of neighborNodes) {
-        drawProjectedNode(context2d, node, palette);
+    for (let index = 0; index < neighborNodes.length; index += 1) {
+        drawProjectedNode(context2d, neighborNodes[index], palette);
     }
-    for (const node of focusedNodes) {
-        drawProjectedNode(context2d, node, palette);
+    for (let index = 0; index < focusedNodes.length; index += 1) {
+        drawProjectedNode(context2d, focusedNodes[index], palette);
     }
     context2d.restore();
 
-    drawDeclutteredLabels(context2d, labelCandidates, viewport, palette);
+    for (let clearIndex = projectedCount; clearIndex < scratch.lastProjectedCount; clearIndex += 1) {
+        const slot = scratch.projectedPool[clearIndex];
+        slot.layoutNode = null;
+        slot.viewNode = null;
+    }
+    scratch.lastProjectedCount = projectedCount;
+
+    drawDeclutteredLabels(context2d, labelCandidates, viewport, palette, scratch);
 }
 
 /**
@@ -625,87 +725,65 @@ export function selectVisibleLabels(candidates, viewport) {
     if (candidates.length === 0 || viewport.width <= 0 || viewport.height <= 0) {
         return [];
     }
+    const scratch = createNodeRenderScratch();
+    selectVisibleLabelsInto(candidates, viewport, scratch);
+    return [...scratch.visibleLabels];
+}
 
-    const sorted = [...candidates].sort((left, right) => {
-        if (right.priority !== left.priority) {
-            return right.priority - left.priority;
-        }
-        return left.id.localeCompare(right.id);
-    });
-
-    /** @type {Map<number, Array<{ bottom: number, left: number, right: number, top: number }>>} */
-    const buckets = new Map();
-    /** @type {Array<LabelCandidate>} */
-    const accepted = [];
-
-    for (const candidate of sorted) {
-        const halfWidth = candidate.width * 0.5 + LABEL_PAD_X_PX;
-        const labelTop = candidate.screenY + candidate.radiusPx + 4;
-        const box = {
-            bottom: labelTop + candidate.height + LABEL_PAD_Y_PX,
-            left: candidate.screenX - halfWidth,
-            right: candidate.screenX + halfWidth,
-            top: labelTop - LABEL_PAD_Y_PX,
-        };
-
-        if (
-            box.right < 0 ||
-            box.left > viewport.width ||
-            box.bottom < 0 ||
-            box.top > viewport.height
-        ) {
-            continue;
-        }
-
-        const minCellX = Math.floor(box.left / LABEL_BUCKET_SIZE_PX);
-        const maxCellX = Math.floor(box.right / LABEL_BUCKET_SIZE_PX);
-        const minCellY = Math.floor(box.top / LABEL_BUCKET_SIZE_PX);
-        const maxCellY = Math.floor(box.bottom / LABEL_BUCKET_SIZE_PX);
-
-        let collides = false;
-        for (let cellY = minCellY; cellY <= maxCellY && !collides; cellY += 1) {
-            for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
-                const cellKey = ((cellX & 0xffff) << 16) | (cellY & 0xffff);
-                const entries = buckets.get(cellKey);
-                if (!entries) {
-                    continue;
-                }
-                for (const existing of entries) {
-                    if (
-                        box.left < existing.right &&
-                        box.right > existing.left &&
-                        box.top < existing.bottom &&
-                        box.bottom > existing.top
-                    ) {
-                        collides = true;
-                        break;
-                    }
-                }
-                if (collides) {
-                    break;
-                }
-            }
-        }
-
-        if (collides) {
-            continue;
-        }
-
-        accepted.push(candidate);
-        for (let cellY = minCellY; cellY <= maxCellY; cellY += 1) {
-            for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
-                const cellKey = ((cellX & 0xffff) << 16) | (cellY & 0xffff);
-                let entries = buckets.get(cellKey);
-                if (!entries) {
-                    entries = [];
-                    buckets.set(cellKey, entries);
-                }
-                entries.push(box);
-            }
-        }
+/**
+ * Acquires a reusable monomorphic `LabelCandidate` record from `pool`.
+ * @param {Array<LabelCandidate>} pool Reusable label candidate pool.
+ * @param {number} index Target slot index.
+ * @returns {LabelCandidate}
+ */
+function acquireLabelCandidate(pool, index) {
+    if (index < pool.length) {
+        return pool[index];
     }
+    /** @type {LabelCandidate} */
+    const created = {
+        alpha: 0,
+        emphasis: false,
+        height: 15,
+        id: "",
+        label: "",
+        priority: 0,
+        radiusPx: 0,
+        screenX: 0,
+        screenY: 0,
+        width: 0,
+    };
+    pool.push(created);
+    return created;
+}
 
-    return accepted;
+/**
+ * Acquires a reusable monomorphic `ProjectedNode` record from `pool`.
+ * @param {Array<ProjectedNode>} pool Reusable projected node pool.
+ * @param {number} index Target slot index.
+ * @returns {ProjectedNode}
+ */
+function acquireProjectedNode(pool, index) {
+    if (index < pool.length) {
+        return pool[index];
+    }
+    /** @type {ProjectedNode} */
+    const created = {
+        isDimmed: false,
+        isFocused: false,
+        isHovered: false,
+        isNeighbor: false,
+        isPathNode: false,
+        isSearchMatch: false,
+        isSelected: false,
+        layoutNode: null,
+        radiusPx: 0,
+        screenX: 0,
+        screenY: 0,
+        viewNode: null,
+    };
+    pool.push(created);
+    return created;
 }
 
 /**
@@ -752,6 +830,25 @@ function appendArrowheadSubpath(
 function clearGeometryBucket(bucket) {
     bucket.lines.length = 0;
     bucket.curves.length = 0;
+}
+
+/**
+ * Compares two label candidates by descending priority and deterministic ASCII Base62 ID order.
+ * @param {LabelCandidate} left Left label candidate.
+ * @param {LabelCandidate} right Right label candidate.
+ * @returns {number}
+ */
+function compareLabelCandidates(left, right) {
+    if (right.priority !== left.priority) {
+        return right.priority - left.priority;
+    }
+    if (left.id < right.id) {
+        return -1;
+    }
+    if (left.id > right.id) {
+        return 1;
+    }
+    return 0;
 }
 
 /**
@@ -825,38 +922,49 @@ function drawArrowBatch(context2d, coords, fillStyle, arrowLength) {
 }
 
 /**
- * Measures, declutters, and renders priority-sorted node title labels.
+ * Measures, declutters, and renders priority-sorted node title labels using cached text widths
+ * and reusable scratch arrays.
  * @param {CanvasRenderingContext2D} context2d 2D rendering context.
  * @param {Array<LabelCandidate>} labelCandidates Candidate labels.
  * @param {GraphViewport} viewport Viewport dimensions.
  * @param {Readonly<GraphThemePalette>} palette Active theme palette.
+ * @param {NodeRenderScratch} scratch Persistent node/label render scratch container.
  */
-function drawDeclutteredLabels(context2d, labelCandidates, viewport, palette) {
+function drawDeclutteredLabels(context2d, labelCandidates, viewport, palette, scratch) {
     if (labelCandidates.length === 0) {
         return;
     }
 
+    const widthCache = scratch.labelWidthCache;
+    const fontSignature = `${palette.theme}\0${palette.fontSans}`;
+    if (widthCache.fontSignature !== fontSignature) {
+        widthCache.widths.clear();
+        widthCache.fontSignature = fontSignature;
+    }
+
     const normalFont = `500 11.5px ${palette.fontSans}`;
     const emphasisFont = `600 12px ${palette.fontSans}`;
-    if (
-        labelCandidates.length <= LABEL_EXACT_MEASURE_LIMIT &&
-        typeof context2d.measureText === "function"
-    ) {
-        let activeFont = "";
-        for (const candidate of labelCandidates) {
+    const activeFontState = { value: "" };
+    const canMeasure = typeof context2d.measureText === "function";
+
+    if (canMeasure && labelCandidates.length <= LABEL_EXACT_MEASURE_LIMIT) {
+        for (let index = 0; index < labelCandidates.length; index += 1) {
+            const candidate = labelCandidates[index];
             const nextFont = candidate.emphasis ? emphasisFont : normalFont;
-            if (nextFont !== activeFont) {
-                context2d.font = nextFont;
-                activeFont = nextFont;
-            }
-            const measured = context2d.measureText(candidate.label).width;
-            if (Number.isFinite(measured) && measured > 0) {
+            const measured = measureLabelWidthCached(
+                context2d,
+                nextFont,
+                candidate.label,
+                activeFontState,
+                widthCache.widths
+            );
+            if (measured > 0) {
                 candidate.width = candidate.emphasis ? measured + 10 : measured;
             }
         }
     }
 
-    const visibleLabels = selectVisibleLabels(labelCandidates, viewport);
+    const visibleLabels = selectVisibleLabelsInto(labelCandidates, viewport, scratch);
     if (visibleLabels.length === 0) {
         return;
     }
@@ -864,14 +972,31 @@ function drawDeclutteredLabels(context2d, labelCandidates, viewport, palette) {
     context2d.save();
     context2d.textAlign = "center";
     context2d.textBaseline = "top";
+    activeFontState.value = "";
 
     for (let index = visibleLabels.length - 1; index >= 0; index -= 1) {
         const item = visibleLabels[index];
-        context2d.font = item.emphasis ? emphasisFont : normalFont;
+        const nextFont = item.emphasis ? emphasisFont : normalFont;
+        if (activeFontState.value !== nextFont) {
+            context2d.font = nextFont;
+            activeFontState.value = nextFont;
+        }
         const labelY = item.screenY + item.radiusPx + 5;
         context2d.globalAlpha = item.alpha;
         if (item.emphasis) {
-            const pillWidth = Math.max(item.width, context2d.measureText(item.label).width + 10);
+            const measuredTextWidth = canMeasure
+                ? measureLabelWidthCached(
+                      context2d,
+                      nextFont,
+                      item.label,
+                      activeFontState,
+                      widthCache.widths
+                  )
+                : 0;
+            const pillWidth = Math.max(
+                item.width,
+                measuredTextWidth > 0 ? measuredTextWidth + 10 : item.width
+            );
             const pillHeight = 17;
             context2d.fillStyle = palette.labelPillBg;
             context2d.fillRect(item.screenX - pillWidth * 0.5, labelY - 2, pillWidth, pillHeight);
@@ -955,6 +1080,9 @@ function drawProjectedNode(context2d, projected, palette) {
         screenY,
         viewNode,
     } = projected;
+    if (layoutNode === null || viewNode === null) {
+        return;
+    }
 
     const slotColor = palette.slots[viewNode.colorSlot] ?? palette.nodeFill;
     const isNeutralSlot = viewNode.colorSlot === "neutral";
@@ -1051,6 +1179,173 @@ function drawProjectedNode(context2d, projected, palette) {
         context2d.fillStyle = palette.text;
         context2d.fill();
     }
+}
+
+/**
+ * Measures a label width using a bounded `(font, label)` LRU cache to eliminate redundant
+ * `context2d.measureText` calls across 60 FPS frames.
+ * @param {CanvasRenderingContext2D} context2d 2D rendering context.
+ * @param {string} font Active Canvas 2D font string.
+ * @param {string} label Truncated label string.
+ * @param {{ value: string }} activeFontState Mutable tracker of the current `context2d.font`.
+ * @param {Map<string, number>} widths Bounded LRU width cache map.
+ * @returns {number}
+ */
+function measureLabelWidthCached(context2d, font, label, activeFontState, widths) {
+    const cacheKey = `${font}\0${label}`;
+    const cached = widths.get(cacheKey);
+    if (cached !== undefined) {
+        widths.delete(cacheKey);
+        widths.set(cacheKey, cached);
+        return cached;
+    }
+    if (activeFontState.value !== font) {
+        context2d.font = font;
+        activeFontState.value = font;
+    }
+    const measured = context2d.measureText(label).width;
+    if (!Number.isFinite(measured) || measured <= 0) {
+        return 0;
+    }
+    if (widths.size >= LABEL_WIDTH_CACHE_MAX_ENTRIES) {
+        const oldestKey = widths.keys().next().value;
+        if (oldestKey !== undefined) {
+            widths.delete(oldestKey);
+        }
+    }
+    widths.set(cacheKey, measured);
+    return measured;
+}
+
+/**
+ * Returns a persistent default `NodeRenderScratch` bound to `context2d` via `WeakMap` when the
+ * caller does not supply an explicit controller-owned scratch container.
+ * @param {CanvasRenderingContext2D} context2d 2D rendering context.
+ * @returns {NodeRenderScratch}
+ */
+function resolveNodeRenderScratch(context2d) {
+    let scratch = DEFAULT_RENDER_SCRATCH_BY_CONTEXT.get(context2d);
+    if (scratch === undefined) {
+        scratch = createNodeRenderScratch();
+        DEFAULT_RENDER_SCRATCH_BY_CONTEXT.set(context2d, scratch);
+    }
+    return scratch;
+}
+
+/**
+ * Runs priority-ordered AABB decluttering directly into `scratch.visibleLabels` while reusing
+ * `scratch.sortedLabels`, `scratch.occupancyBuckets`, `scratch.boxPool`, and `scratch.bucketArrayPool`.
+ * @param {ReadonlyArray<LabelCandidate>} candidates Candidate labels.
+ * @param {GraphViewport} viewport Viewport dimensions.
+ * @param {NodeRenderScratch} scratch Persistent node/label render scratch container.
+ * @returns {Array<LabelCandidate>}
+ */
+function selectVisibleLabelsInto(candidates, viewport, scratch) {
+    const accepted = scratch.visibleLabels;
+    accepted.length = 0;
+    if (candidates.length === 0 || viewport.width <= 0 || viewport.height <= 0) {
+        return accepted;
+    }
+
+    const sorted = scratch.sortedLabels;
+    sorted.length = candidates.length;
+    for (let index = 0; index < candidates.length; index += 1) {
+        sorted[index] = candidates[index];
+    }
+    sorted.sort(compareLabelCandidates);
+
+    const buckets = scratch.occupancyBuckets;
+    for (const bucketEntries of buckets.values()) {
+        bucketEntries.length = 0;
+        scratch.bucketArrayPool.push(bucketEntries);
+    }
+    buckets.clear();
+
+    const boxPool = scratch.boxPool;
+    let boxCount = 0;
+
+    for (let index = 0; index < sorted.length; index += 1) {
+        const candidate = sorted[index];
+        const halfWidth = candidate.width * 0.5 + LABEL_PAD_X_PX;
+        const labelTop = candidate.screenY + candidate.radiusPx + 4;
+        const boxLeft = candidate.screenX - halfWidth;
+        const boxRight = candidate.screenX + halfWidth;
+        const boxTop = labelTop - LABEL_PAD_Y_PX;
+        const boxBottom = labelTop + candidate.height + LABEL_PAD_Y_PX;
+
+        if (
+            boxRight < 0 ||
+            boxLeft > viewport.width ||
+            boxBottom < 0 ||
+            boxTop > viewport.height
+        ) {
+            continue;
+        }
+
+        const minCellX = Math.floor(boxLeft / LABEL_BUCKET_SIZE_PX);
+        const maxCellX = Math.floor(boxRight / LABEL_BUCKET_SIZE_PX);
+        const minCellY = Math.floor(boxTop / LABEL_BUCKET_SIZE_PX);
+        const maxCellY = Math.floor(boxBottom / LABEL_BUCKET_SIZE_PX);
+
+        let collides = false;
+        for (let cellY = minCellY; cellY <= maxCellY && !collides; cellY += 1) {
+            for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
+                const cellKey = ((cellX & 0xffff) << 16) | (cellY & 0xffff);
+                const entries = buckets.get(cellKey);
+                if (!entries) {
+                    continue;
+                }
+                for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+                    const existing = entries[entryIndex];
+                    if (
+                        boxLeft < existing.right &&
+                        boxRight > existing.left &&
+                        boxTop < existing.bottom &&
+                        boxBottom > existing.top
+                    ) {
+                        collides = true;
+                        break;
+                    }
+                }
+                if (collides) {
+                    break;
+                }
+            }
+        }
+
+        if (collides) {
+            continue;
+        }
+
+        /** @type {LabelBoundingBox} */
+        let box;
+        if (boxCount < boxPool.length) {
+            box = boxPool[boxCount];
+            box.bottom = boxBottom;
+            box.left = boxLeft;
+            box.right = boxRight;
+            box.top = boxTop;
+        } else {
+            box = { bottom: boxBottom, left: boxLeft, right: boxRight, top: boxTop };
+            boxPool.push(box);
+        }
+        boxCount += 1;
+
+        accepted.push(candidate);
+        for (let cellY = minCellY; cellY <= maxCellY; cellY += 1) {
+            for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
+                const cellKey = ((cellX & 0xffff) << 16) | (cellY & 0xffff);
+                let entries = buckets.get(cellKey);
+                if (!entries) {
+                    entries = scratch.bucketArrayPool.pop() ?? [];
+                    buckets.set(cellKey, entries);
+                }
+                entries.push(box);
+            }
+        }
+    }
+
+    return accepted;
 }
 
 /**

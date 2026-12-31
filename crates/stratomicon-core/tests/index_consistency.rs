@@ -16,7 +16,7 @@ use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
     CreateEntityRequest, EntityDetail, EntityFilter, EventReplay, FieldNode, FileNode,
     IndexHealthStatus, IndexRepairAction, OpenedVaultFile, RawNomSaveResult, Revision, RuntimeMode,
-    VaultQuery, INDEX_RECOVERY_LEDGER_FILE_NAME, LOCAL_SETTINGS_FILE_NAME,
+    VaultFileTagFilter, VaultQuery, INDEX_RECOVERY_LEDGER_FILE_NAME, LOCAL_SETTINGS_FILE_NAME,
 };
 
 use crate::common;
@@ -127,6 +127,8 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
     exec_sqlite_batch(
         &vault_dir,
         "CREATE TRIGGER fail_stage4_insert BEFORE INSERT ON entities \
+         BEGIN SELECT RAISE(ABORT, 'injected_stage4_insert_failure'); END; \
+         CREATE TRIGGER fail_stage4_insert_upd BEFORE UPDATE ON entities \
          BEGIN SELECT RAISE(ABORT, 'injected_stage4_insert_failure'); END;",
     )?;
 
@@ -199,7 +201,10 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
     assert!(dirty_health.last_error.is_some());
 
     // Remove injected fault and run targeted single-file repair (no full rebuild).
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_stage4_insert;")?;
+    exec_sqlite_batch(
+        &vault_dir,
+        "DROP TRIGGER fail_stage4_insert; DROP TRIGGER fail_stage4_insert_upd;",
+    )?;
     let report = core.repair_index(false)?;
     assert_eq!(report.action, IndexRepairAction::SingleFileRepair);
     assert_eq!(report.health.status, IndexHealthStatus::Current);
@@ -244,6 +249,8 @@ fn subsequent_successful_save_opportunistically_self_heals_dirty_path(
     exec_sqlite_batch(
         &vault_dir,
         "CREATE TRIGGER fail_once_insert BEFORE INSERT ON entities \
+         BEGIN SELECT RAISE(ABORT, 'transient_stage4_failure'); END; \
+         CREATE TRIGGER fail_once_insert_upd BEFORE UPDATE ON entities \
          BEGIN SELECT RAISE(ABORT, 'transient_stage4_failure'); END;",
     )?;
 
@@ -259,7 +266,10 @@ fn subsequent_successful_save_opportunistically_self_heals_dirty_path(
     clear_events(&events);
 
     // Clear the transient SQLite fault; the next write to the same path must self-heal back to Current.
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_once_insert;")?;
+    exec_sqlite_batch(
+        &vault_dir,
+        "DROP TRIGGER fail_once_insert; DROP TRIGGER fail_once_insert_upd;",
+    )?;
     let mut second_edit = dirty_save.file.clone();
     append_text_block(&mut second_edit, "b2Hea2", "Second edit heals dirty ledger");
     let healed_save = core.save_entity(&second_edit, &dirty_save.revision)?;
@@ -405,6 +415,8 @@ fn failed_single_file_repair_escalates_through_rebuilding_to_current(
     exec_sqlite_batch(
         &vault_dir,
         "CREATE TRIGGER persistent_stage4_fail BEFORE INSERT ON entities \
+         BEGIN SELECT RAISE(ABORT, 'persistent_sqlite_trigger'); END; \
+         CREATE TRIGGER persistent_stage4_fail_upd BEFORE UPDATE ON entities \
          BEGIN SELECT RAISE(ABORT, 'persistent_sqlite_trigger'); END;",
     )?;
 
@@ -889,6 +901,8 @@ fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning
     exec_sqlite_batch(
         &vault_dir_3,
         "CREATE TRIGGER fail_ins BEFORE INSERT ON entities \
+         BEGIN SELECT RAISE(ABORT, 'fail'); END; \
+         CREATE TRIGGER fail_ins_upd BEFORE UPDATE ON entities \
          BEGIN SELECT RAISE(ABORT, 'fail'); END;",
     )?;
     let mut alpha_v2 = alpha.file.clone();
@@ -898,7 +912,10 @@ fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning
     let beta = create_document(&mut core_3, "projects/Beta.nom")?;
     assert_eq!(beta.index_status, IndexHealthStatus::Dirty);
 
-    exec_sqlite_batch(&vault_dir_3, "DROP TRIGGER fail_ins;")?;
+    exec_sqlite_batch(
+        &vault_dir_3,
+        "DROP TRIGGER fail_ins; DROP TRIGGER fail_ins_upd;",
+    )?;
     let renamed_3 = core_3.rename_folder("projects", "archive")?;
     if renamed_3.index_status != IndexHealthStatus::Current {
         let _ = core_3.repair_index(false)?;
@@ -1062,7 +1079,8 @@ fn delete_folder_heals_dirty_descendant_entries_to_current(
 
     exec_sqlite_batch(
         &vault_dir,
-        "CREATE TRIGGER fail_upsert_notes BEFORE INSERT ON entities BEGIN SELECT RAISE(FAIL, 'simulated busy'); END;",
+        "CREATE TRIGGER fail_upsert_notes BEFORE INSERT ON entities BEGIN SELECT RAISE(FAIL, 'simulated busy'); END; \
+         CREATE TRIGGER fail_upsert_notes_upd BEFORE UPDATE ON entities BEGIN SELECT RAISE(FAIL, 'simulated busy'); END;",
     )?;
     let saved = core.save_entity(&created.file, &created.revision)?;
     assert_eq!(saved.index_status, IndexHealthStatus::Dirty);
@@ -1074,7 +1092,10 @@ fn delete_folder_heals_dirty_descendant_entries_to_current(
     );
     assert!(ledger_path(&vault_dir).is_file());
 
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_upsert_notes;")?;
+    exec_sqlite_batch(
+        &vault_dir,
+        "DROP TRIGGER fail_upsert_notes; DROP TRIGGER fail_upsert_notes_upd;",
+    )?;
     let deleted = core.delete_folder("notes", true)?;
     assert_eq!(
         deleted.index_status,
@@ -1310,13 +1331,17 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
 
     exec_sqlite_batch_at(
         &state_sqlite,
-        "CREATE TRIGGER fail_upsert_dirty BEFORE INSERT ON entities BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        "CREATE TRIGGER fail_upsert_dirty BEFORE INSERT ON entities BEGIN SELECT RAISE(ABORT, 'injected'); END; \
+         CREATE TRIGGER fail_upsert_dirty_upd BEFORE UPDATE ON entities BEGIN SELECT RAISE(ABORT, 'injected'); END;",
     )?;
     let saved = core.save_entity(&created.file, &created.revision)?;
     assert_eq!(saved.index_status, IndexHealthStatus::Dirty);
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Dirty);
 
-    exec_sqlite_batch_at(&state_sqlite, "DROP TRIGGER fail_upsert_dirty;")?;
+    exec_sqlite_batch_at(
+        &state_sqlite,
+        "DROP TRIGGER fail_upsert_dirty; DROP TRIGGER fail_upsert_dirty_upd;",
+    )?;
     let cursor = core.current_event_seq();
     let _ = core.set_allow_external_plugins(true)?;
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
@@ -1332,5 +1357,84 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
     );
 
     let _ = fs::remove_dir_all(&workspace);
+    Ok(())
+}
+
+#[test]
+fn dirty_folder_rename_atomically_reconciles_entities_and_media_tags(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (vault_dir, mut core, _events) = open_test_vault("dirty-folder-rename-media-tags")?;
+    let _ = core.create_folder("album")?;
+    let note = create_document(&mut core, "album/Note.nom")?;
+
+    let xmp_sidecar = concat!(
+        "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+        "<rdf:Description xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\">",
+        "<lr:hierarchicalSubject><rdf:Bag><rdf:li>Travel|Alps</rdf:li></rdf:Bag></lr:hierarchicalSubject>",
+        "</rdf:Description></rdf:RDF></x:xmpmeta>",
+        "<?xpacket end=\"w\"?>",
+    );
+    fs::write(vault_dir.join("album/old.jpg"), b"\xFF\xD8\xFF\xD9")?;
+    fs::write(vault_dir.join("album/old.jpg.xmp"), xmp_sidecar)?;
+    let _ = core.rebuild_index()?;
+
+    // Dirty album/Note.nom via injected Stage 4 failure so renaming album -> trips takes the
+    // atomic `reconcile_folder_relocation` path in `folder_ops.rs`.
+    exec_sqlite_batch(
+        &vault_dir,
+        "CREATE TRIGGER fail_album_upsert BEFORE INSERT ON entities \
+         BEGIN SELECT RAISE(ABORT, 'injected_album_dirty'); END; \
+         CREATE TRIGGER fail_album_upsert_upd BEFORE UPDATE ON entities \
+         BEGIN SELECT RAISE(ABORT, 'injected_album_dirty'); END;",
+    )?;
+    let mut edited = note.file.clone();
+    append_text_block(&mut edited, "b1DiRt", "Dirty edit before folder rename");
+    let dirty_save = core.save_entity(&edited, &note.revision)?;
+    assert_eq!(dirty_save.index_status, IndexHealthStatus::Dirty);
+    exec_sqlite_batch(
+        &vault_dir,
+        "DROP TRIGGER fail_album_upsert; DROP TRIGGER fail_album_upsert_upd;",
+    )?;
+
+    // Plant an unindexed media + sidecar pair inside album/ prior to rename.
+    fs::write(vault_dir.join("album/unindexed.jpg"), b"\xFF\xD8\xFF\xD9")?;
+    fs::write(vault_dir.join("album/unindexed.jpg.xmp"), xmp_sidecar)?;
+
+    let renamed = core.rename_folder("album", "trips")?;
+    assert_eq!(renamed.index_status, IndexHealthStatus::Current);
+    assert_eq!(renamed.moved_entity_count, 1);
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
+
+    let reloaded = core.get_entity(&note.file.entity.id)?;
+    assert_eq!(reloaded.relative_path, "trips/Note.nom");
+
+    let old_listing = core.list_vault_file_tags(&VaultFileTagFilter {
+        folder_prefix: Some("album".to_owned()),
+        include_untagged: true,
+        tag_prefix: None,
+    })?;
+    assert!(
+        old_listing.files.is_empty(),
+        "stale source_folder media rows must be purged atomically"
+    );
+
+    let new_listing = core.list_vault_file_tags(&VaultFileTagFilter {
+        folder_prefix: Some("trips".to_owned()),
+        include_untagged: true,
+        tag_prefix: None,
+    })?;
+    let paths: Vec<&str> = new_listing
+        .files
+        .iter()
+        .map(|item| item.relative_path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["trips/old.jpg", "trips/unindexed.jpg"]);
+    for item in &new_listing.files {
+        assert_eq!(item.tags, vec!["Travel/Alps".to_owned()]);
+    }
+
+    let _ = fs::remove_dir_all(&vault_dir);
     Ok(())
 }

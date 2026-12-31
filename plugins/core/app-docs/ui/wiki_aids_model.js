@@ -17,6 +17,7 @@ export const MAX_MENTION_TERM_BYTES = 1024;
 export const MAX_MENTION_TERMS = 16;
 export const MIN_MENTION_TERM_LENGTH = 2;
 
+const BLOCK_WORD_STATS_CACHE = new WeakMap();
 const INLINE_BLOCK_DIRECTIVES = new Set([
     "callout",
     "heading",
@@ -49,6 +50,25 @@ const WORD_TOKEN_PATTERN = /[\p{L}\p{N}]+(?:['’\-][\p{L}\p{N}]+)*/gu;
  *   sourceTitlePlain: string,
  *   startOffset: number,
  * }} UnlinkedMentionOccurrence
+ */
+
+/**
+ * @typedef {{
+ *   charCount: number,
+ *   childRefs: Array<unknown>,
+ *   childrenRef: Array<NomBlockMember> | null,
+ *   directive: string,
+ *   dynamicLinks: Array<{ id: string, title: string }>,
+ *   trackedFields: Array<{
+ *     argIndex: number,
+ *     argListRef: Array<NomArgToken> | null,
+ *     argRef: NomArgToken | null,
+ *     childIndex: number,
+ *     fieldName: string,
+ *     value: string,
+ *   }>,
+ *   wordCount: number,
+ * }} BlockWordCacheEntry
  */
 
 /**
@@ -249,15 +269,9 @@ export function countDocumentWords(file, entityLookup = null) {
         if (block.directive.includes("::") || !PROSE_BLOCK_DIRECTIVES.has(block.directive)) {
             continue;
         }
-        for (const fieldRef of extractBlockInlineFieldRefs(block)) {
-            const visibleText = resolveInlineCountableText(fieldRef.value, entityLookup);
-            const trimmed = visibleText.trim();
-            if (trimmed.length === 0) {
-                continue;
-            }
-            charCount += trimmed.length;
-            wordCount += countWordsInText(trimmed);
-        }
+        const blockStats = getOrComputeBlockWordStats(block, entityLookup);
+        charCount += blockStats.charCount;
+        wordCount += blockStats.wordCount;
     }
 
     const readingMinutes =
@@ -377,13 +391,25 @@ export function formatWordCountTooltip(stats) {
 }
 
 /**
- * Appends countable visible text from one parsed inline span into `parts`.
+ * Invalidates any cached per-block word/character statistics for `block` after an in-place edit.
+ * @param {object | null | undefined} block Mutated building block AST node.
+ */
+export function invalidateBlockWordStats(block) {
+    if (block && typeof block === "object") {
+        BLOCK_WORD_STATS_CACHE.delete(block);
+    }
+}
+
+/**
+ * Appends countable visible text from one parsed inline span into `parts` and records any dynamic
+ * unlabeled interlink targets whose titles depend on `entityLookup`.
  * Missing interlinks contribute only their target ID (1 word) rather than an error suffix.
  * @param {Array<string>} parts Output text chunk array.
  * @param {import("./inline.js").InlineSpan} span Parsed inline span.
  * @param {Map<string, { id: string, titlePlain: string }> | null} entityLookup Entity lookup map.
+ * @param {Array<{ id: string, title: string }> | null} [dynamicLinks] Optional collector for dynamic interlink titles.
  */
-function appendCountableSpanText(parts, span, entityLookup) {
+function appendCountableSpanText(parts, span, entityLookup, dynamicLinks = null) {
     if (
         span.type === "bold" ||
         span.type === "highlight" ||
@@ -392,7 +418,7 @@ function appendCountableSpanText(parts, span, entityLookup) {
     ) {
         if (Array.isArray(span.children)) {
             for (const child of span.children) {
-                appendCountableSpanText(parts, child, entityLookup);
+                appendCountableSpanText(parts, child, entityLookup, dynamicLinks);
             }
         } else if (typeof span.text === "string") {
             parts.push(span.text);
@@ -404,11 +430,16 @@ function appendCountableSpanText(parts, span, entityLookup) {
             parts.push(span.label);
             return;
         }
+        const targetId = typeof span.targetId === "string" ? span.targetId : "";
         const resolved =
-            entityLookup instanceof Map && typeof span.targetId === "string"
-                ? (entityLookup.get(span.targetId) ?? null)
+            entityLookup instanceof Map && targetId.length > 0
+                ? (entityLookup.get(targetId) ?? null)
                 : null;
-        parts.push(resolved?.titlePlain ?? span.targetId ?? "");
+        const resolvedTitle = resolved?.titlePlain ?? targetId;
+        if (dynamicLinks !== null && targetId.length > 0) {
+            dynamicLinks.push({ id: targetId, title: resolvedTitle });
+        }
+        parts.push(resolvedTitle);
         return;
     }
     if (span.type === "external_link") {
@@ -536,6 +567,137 @@ function extractBlockInlineFieldRefs(block) {
         }
     }
     return refs;
+}
+
+/**
+ * Returns cached per-block word and character counts from `BLOCK_WORD_STATS_CACHE` when the
+ * block's children, inline field values, and dynamic link titles are unchanged, recomputing only
+ * mutated blocks in a single pass.
+ * @param {NomBlock} block Prose building block AST node.
+ * @param {Map<string, { id: string, titlePlain: string }> | null} entityLookup Indexed entity lookup.
+ * @returns {BlockWordCacheEntry}
+ */
+function getOrComputeBlockWordStats(block, entityLookup) {
+    const children = Array.isArray(block.children) ? block.children : null;
+    const cached = BLOCK_WORD_STATS_CACHE.get(block);
+    if (cached !== undefined && isBlockWordCacheValid(cached, block, children, entityLookup)) {
+        return cached;
+    }
+
+    /** @type {Array<unknown>} */
+    const childRefs = children !== null ? children.slice() : [];
+    /** @type {BlockWordCacheEntry["trackedFields"]} */
+    const trackedFields = [];
+    /** @type {Array<{ id: string, title: string }>} */
+    const dynamicLinks = [];
+    let charCount = 0;
+    let wordCount = 0;
+
+    for (let childIndex = 0; childIndex < childRefs.length; childIndex += 1) {
+        const child = children[childIndex];
+        if (!child || child.kind !== "field" || typeof child.name !== "string") {
+            continue;
+        }
+        const argList = Array.isArray(child.arguments) ? child.arguments : null;
+        const targetArgIndex = resolveInlineFieldArgIndex(
+            block.directive,
+            child.name,
+            argList !== null ? argList.length : 0
+        );
+        if (targetArgIndex === -1) {
+            continue;
+        }
+        const arg = argList !== null ? (argList[targetArgIndex] ?? null) : null;
+        const isStringToken =
+            (arg?.kind === "quoted" || arg?.kind === "bare") && typeof arg.value === "string";
+        const value = isStringToken ? arg.value : "";
+        trackedFields.push({
+            argIndex: targetArgIndex,
+            argListRef: argList,
+            argRef: arg,
+            childIndex,
+            fieldName: child.name,
+            value,
+        });
+        if (value.length === 0) {
+            continue;
+        }
+        const visibleText = resolveInlineCountableText(value, entityLookup, dynamicLinks);
+        const trimmed = visibleText.trim();
+        if (trimmed.length === 0) {
+            continue;
+        }
+        charCount += trimmed.length;
+        wordCount += countWordsInText(trimmed);
+    }
+
+    /** @type {BlockWordCacheEntry} */
+    const nextEntry = {
+        charCount,
+        childRefs,
+        childrenRef: children,
+        directive: block.directive,
+        dynamicLinks,
+        trackedFields,
+        wordCount,
+    };
+    BLOCK_WORD_STATS_CACHE.set(block, nextEntry);
+    return nextEntry;
+}
+
+/**
+ * Verifies in O(children + trackedFields + dynamicLinks) reference checks whether `cached` still
+ * matches `block` and `entityLookup` without parsing inline syntax or running word regexes.
+ * @param {BlockWordCacheEntry} cached Cached per-block stats entry.
+ * @param {NomBlock} block Candidate block AST node.
+ * @param {Array<NomBlockMember> | null} children Current `block.children` reference.
+ * @param {Map<string, { id: string, titlePlain: string }> | null} entityLookup Indexed entity lookup.
+ * @returns {boolean}
+ */
+function isBlockWordCacheValid(cached, block, children, entityLookup) {
+    if (cached.directive !== block.directive || cached.childrenRef !== children) {
+        return false;
+    }
+    const childCount = children !== null ? children.length : 0;
+    if (cached.childRefs.length !== childCount) {
+        return false;
+    }
+    for (let index = 0; index < childCount; index += 1) {
+        if (children[index] !== cached.childRefs[index]) {
+            return false;
+        }
+    }
+    for (let index = 0; index < cached.trackedFields.length; index += 1) {
+        const tracked = cached.trackedFields[index];
+        const child = children !== null ? children[tracked.childIndex] : null;
+        if (
+            !child ||
+            child.kind !== "field" ||
+            child.name !== tracked.fieldName ||
+            child.arguments !== tracked.argListRef
+        ) {
+            return false;
+        }
+        const arg =
+            tracked.argListRef !== null ? (tracked.argListRef[tracked.argIndex] ?? null) : null;
+        const currentValue =
+            (arg?.kind === "quoted" || arg?.kind === "bare") && typeof arg.value === "string"
+                ? arg.value
+                : "";
+        if (arg !== tracked.argRef || currentValue !== tracked.value) {
+            return false;
+        }
+    }
+    for (let index = 0; index < cached.dynamicLinks.length; index += 1) {
+        const link = cached.dynamicLinks[index];
+        const currentTitle =
+            (entityLookup instanceof Map ? entityLookup.get(link.id)?.titlePlain : null) ??
+            link.id;
+        if (currentTitle !== link.title) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -712,14 +874,14 @@ function resolveInlineFieldArgIndex(directive, fieldName, argCount) {
  * @param {Map<string, { id: string, titlePlain: string }> | null} entityLookup Indexed entity lookup.
  * @returns {string}
  */
-function resolveInlineCountableText(input, entityLookup) {
+function resolveInlineCountableText(input, entityLookup, dynamicLinks = null) {
     if (typeof input !== "string" || input.length === 0) {
         return "";
     }
     /** @type {Array<string>} */
     const parts = [];
     for (const span of parseInline(input)) {
-        appendCountableSpanText(parts, span, entityLookup);
+        appendCountableSpanText(parts, span, entityLookup, dynamicLinks);
     }
     return parts.join("");
 }

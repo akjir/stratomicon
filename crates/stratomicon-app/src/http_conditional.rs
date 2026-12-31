@@ -4,9 +4,14 @@
 //! Pure RFC 9110 conditional-request helpers (`IMF-fixdate` `Last-Modified` and HTTP-date
 //! `If-Range`) shared across `protocol`, `ipc`, and `system_fs::grants` without circular imports.
 
+use std::fs::Metadata;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use stratomicon_library::{civil_from_days, trim_http_ows};
+use stratomicon_library::http;
+use stratomicon_library::trim_http_ows;
+
+/// Maximum Unix timestamp (`9999-12-31T23:59:59Z`) representable as a 4-digit RFC 9110 `IMF-fixdate`.
+const MAX_IMF_FIXDATE_UNIX_SECS: u64 = 253_402_300_799;
 
 /// Parsed RFC 9110 `If-Range` header state for resources validating HTTP-date `Last-Modified`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,27 +28,28 @@ pub(crate) enum RawIfRangeHeader<'a> {
 /// (`Day, DD Mon YYYY HH:MM:SS GMT`), returning `None` for pre-epoch or >9999 timestamps.
 #[must_use]
 pub(crate) fn format_http_imf_fixdate(modified: SystemTime) -> Option<String> {
-    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let unix_seconds = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let days = i64::try_from(unix_seconds / 86_400).ok()?;
-    let (year, month, day) = civil_from_days(days);
-    if !(1970..=9999).contains(&year) {
+    if unix_seconds > MAX_IMF_FIXDATE_UNIX_SECS {
         return None;
     }
-    let weekday_index = usize::try_from((days + 4).rem_euclid(7)).ok()?;
-    let month_index = usize::from(month).checked_sub(1)?;
-    let weekday = *WEEKDAYS.get(weekday_index)?;
-    let month_name = *MONTHS.get(month_index)?;
-    let seconds_in_day = unix_seconds % 86_400;
-    let hour = seconds_in_day / 3_600;
-    let minute = (seconds_in_day % 3_600) / 60;
-    let second = seconds_in_day % 60;
-    Some(format!(
-        "{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT"
-    ))
+    let unix_secs = i64::try_from(unix_seconds).ok()?;
+    Some(http::format_http_imf_fixdate(unix_secs))
+}
+
+/// Formats a lightweight weak `ETag` validator (`W/"<mtime_hex>-<size_hex>"`) from file metadata
+/// alongside its byte length.
+#[must_use]
+pub(crate) fn format_weak_etag_from_metadata(metadata: &Metadata) -> (String, u64) {
+    let size_bytes = metadata.len();
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |duration| duration.as_nanos());
+    (
+        http::format_weak_mtime_etag(mtime_ns, size_bytes),
+        size_bytes,
+    )
 }
 
 /// Evaluates an RFC 9110 Section 13.1.5 HTTP-date `If-Range` validator against `modified` and its
@@ -91,5 +97,34 @@ mod tests {
             Some(&formatted),
             modified + Duration::from_secs(1),
         ));
+        assert!(format_http_imf_fixdate(
+            UNIX_EPOCH + Duration::from_secs(MAX_IMF_FIXDATE_UNIX_SECS)
+        )
+        .is_some());
+        assert!(format_http_imf_fixdate(
+            UNIX_EPOCH + Duration::from_secs(MAX_IMF_FIXDATE_UNIX_SECS + 1)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn weak_etag_from_metadata_delegates_to_canonical_hex_formatter() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "stratomicon-http-cond-etag-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, b"hello-etag").expect("write temp file");
+        let metadata = std::fs::symlink_metadata(&temp_path).expect("read metadata");
+        let expected_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map_or(0_u128, |duration| duration.as_nanos());
+        let (etag, size_bytes) = format_weak_etag_from_metadata(&metadata);
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(size_bytes, 10);
+        assert_eq!(etag, http::format_weak_mtime_etag(expected_ns, 10));
+        assert!(etag.starts_with("W/\"") && etag.ends_with("-a\""));
     }
 }

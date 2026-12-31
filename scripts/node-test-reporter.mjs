@@ -9,10 +9,19 @@
  */
 
 import path from "node:path";
+import { inspect } from "node:util";
 
+const INSPECT_OPTIONS = Object.freeze({
+    breakLength: 100,
+    colors: false,
+    compact: true,
+    depth: 2,
+    maxStringLength: 500,
+});
 const LINE_SPLIT_PATTERN = /\r?\n/;
 const MAX_DIAGNOSTICS = 64;
 const MAX_STDERR_LINES = 128;
+const MAX_STDOUT_LINES = 128;
 
 /**
  * Async generator reporter consumed by `node --test --test-reporter=./scripts/node-test-reporter.mjs`.
@@ -28,7 +37,11 @@ export default async function* compactFailureReporter(source) {
     const diagnostics = [];
     /** @type {string[]} */
     const stderrLines = [];
+    /** @type {string[]} */
+    const stdoutLines = [];
+    let droppedDiagnostics = 0;
     let droppedStderrLines = 0;
+    let droppedStdoutLines = 0;
     let passed = 0;
     let failed = 0;
     let skipped = 0;
@@ -70,12 +83,12 @@ export default async function* compactFailureReporter(source) {
                 break;
             }
             case "test:diagnostic":
-                if (
-                    diagnostics.length < MAX_DIAGNOSTICS
-                    && typeof data?.message === "string"
-                    && data.message.trim().length > 0
-                ) {
-                    diagnostics.push(data.message.trim());
+                if (typeof data?.message === "string" && data.message.trim().length > 0) {
+                    if (diagnostics.length < MAX_DIAGNOSTICS) {
+                        diagnostics.push(data.message.trim());
+                    } else {
+                        droppedDiagnostics += 1;
+                    }
                 }
                 break;
             case "test:stderr":
@@ -93,6 +106,21 @@ export default async function* compactFailureReporter(source) {
                     }
                 }
                 break;
+            case "test:stdout":
+                if (verboseTests && typeof data?.message === "string" && data.message.trim().length > 0) {
+                    for (const rawLine of data.message.split(LINE_SPLIT_PATTERN)) {
+                        const trimmedLine = rawLine.trim();
+                        if (trimmedLine.length === 0) {
+                            continue;
+                        }
+                        if (stdoutLines.length < MAX_STDOUT_LINES) {
+                            stdoutLines.push(trimmedLine);
+                        } else {
+                            droppedStdoutLines += 1;
+                        }
+                    }
+                }
+                break;
             default:
                 break;
         }
@@ -105,7 +133,18 @@ export default async function* compactFailureReporter(source) {
         }
     }
     if (hasFailure && diagnostics.length > 0) {
-        yield `DIAGNOSTICS:\n${diagnostics.join("\n")}\n\n`;
+        const diagTruncationNote =
+            droppedDiagnostics > 0
+                ? `\n... (${droppedDiagnostics} additional diagnostic(s) omitted)`
+                : "";
+        yield `DIAGNOSTICS:\n${diagnostics.join("\n")}${diagTruncationNote}\n\n`;
+    }
+    if (verboseTests && stdoutLines.length > 0) {
+        const stdoutTruncationNote =
+            droppedStdoutLines > 0
+                ? `\n... (${droppedStdoutLines} additional stdout line(s) omitted)`
+                : "";
+        yield `STDOUT:\n${stdoutLines.join("\n")}${stdoutTruncationNote}\n\n`;
     }
     if ((hasFailure || verboseTests) && stderrLines.length > 0) {
         const truncationNote =
@@ -123,6 +162,7 @@ export default async function* compactFailureReporter(source) {
 
 /**
  * Formats an error object from `node:test` failure details concisely without truncating causes.
+ * Includes `failureType`/`code` tags and a bounded `util.inspect` fallback for non-Error payloads.
  * @param {unknown} error Failure error payload.
  * @returns {string}
  */
@@ -131,14 +171,46 @@ function formatFailureError(error) {
         return String(error ?? "Unknown test error");
     }
     const record = /** @type {Record<string, unknown>} */ (error);
-    const cause = record.cause && typeof record.cause === "object"
-        ? /** @type {Record<string, unknown>} */ (record.cause)
-        : record;
-    if (typeof cause.stack === "string" && cause.stack.trim().length > 0) {
-        return cause.stack.trim();
+    const causeValue = "cause" in record && record.cause !== undefined ? record.cause : record;
+    const causeRecord =
+        causeValue && typeof causeValue === "object"
+            ? /** @type {Record<string, unknown>} */ (causeValue)
+            : null;
+    const metadataTags = [];
+    const failureType =
+        typeof record.failureType === "string" && record.failureType.length > 0
+            ? record.failureType
+            : typeof causeRecord?.failureType === "string" && causeRecord.failureType.length > 0
+                ? causeRecord.failureType
+                : "";
+    const errorCode =
+        typeof record.code === "string" && record.code.length > 0
+            ? record.code
+            : typeof causeRecord?.code === "string" && causeRecord.code.length > 0
+                ? causeRecord.code
+                : "";
+    if (failureType.length > 0) {
+        metadataTags.push(`failureType=${failureType}`);
     }
-    if (typeof cause.message === "string" && cause.message.trim().length > 0) {
-        return cause.message.trim();
+    if (errorCode.length > 0) {
+        metadataTags.push(`code=${errorCode}`);
     }
-    return String(cause);
+    const prefix = metadataTags.length > 0 ? `[${metadataTags.join(", ")}] ` : "";
+
+    if (causeRecord && typeof causeRecord.stack === "string" && causeRecord.stack.trim().length > 0) {
+        return `${prefix}${causeRecord.stack.trim()}`;
+    }
+    if (causeRecord && typeof causeRecord.message === "string" && causeRecord.message.trim().length > 0) {
+        return `${prefix}${causeRecord.message.trim()}`;
+    }
+    if (typeof record.stack === "string" && record.stack.trim().length > 0) {
+        return `${prefix}${record.stack.trim()}`;
+    }
+    if (typeof record.message === "string" && record.message.trim().length > 0) {
+        return `${prefix}${record.message.trim()}`;
+    }
+    if (typeof causeValue === "string") {
+        return `${prefix}${causeValue}`;
+    }
+    return `${prefix}${inspect(causeValue, INSPECT_OPTIONS)}`;
 }

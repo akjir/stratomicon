@@ -25,6 +25,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
+    accessSync,
+    constants as fsConstants,
     cpSync,
     existsSync,
     mkdirSync,
@@ -57,12 +59,21 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_GLOBAL_TIMEOUT_MS = 60_000;
 const DEFAULT_HTTP_FETCH_TIMEOUT_MS = 2_000;
 const DEFAULT_STEP_TIMEOUT_MS = 15_000;
+const DEVTOOLS_LISTENING_PATTERN = /DevTools listening on (ws:\/\/127\.0\.0\.1:(\d+)\/[^\s\r\n]+)/;
 const DIAGNOSTIC_TIMEOUT_MS = 2_000;
 const FORCE_EXIT_GRACE_MS = 5_000;
 const FRAME_POLL_INTERVAL_MS = 20;
+const FRAME_PROBE_TIMEOUT_MS = 500;
 const HTTP_POLL_INTERVAL_MS = 20;
+const LINUX_CHROMIUM_BIN_NAMES = Object.freeze([
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+]);
 const PROCESS_KILL_TIMEOUT_MS = 1_000;
 const PROCESS_STOP_TIMEOUT_MS = 3_000;
+const TASKKILL_TIMEOUT_MS = 5_000;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
 const CARGO_TARGET_DIR =
@@ -583,10 +594,7 @@ async function main() {
             cpSync(mermaidNompPath, path.join(externalPluginsDir, path.basename(mermaidNompPath)));
         }
 
-        const [serverPort, cdpPort] = await Promise.all([
-            allocateLoopbackPort(),
-            allocateLoopbackPort(),
-        ]);
+        const serverPort = await allocateLoopbackPort();
         const baseUrl = `http://127.0.0.1:${serverPort}`;
 
         if (runAbortController.signal.aborted) {
@@ -624,7 +632,7 @@ async function main() {
                 "--disable-gpu",
                 "--disable-dev-shm-usage",
                 "--window-size=1280,820",
-                `--remote-debugging-port=${cdpPort}`,
+                "--remote-debugging-port=0",
                 `--user-data-dir=${chromeUserData}`,
                 "about:blank",
             ],
@@ -670,11 +678,17 @@ async function main() {
                         `enabling allow_external via API must succeed (status=${enableResponse.status}, body=${await enableResponse.text()})`
                     );
                 })(),
-                waitForCdpPageTarget(`http://127.0.0.1:${cdpPort}/json/list`, {
-                    childProcess: chromeProcess,
-                    signal: startupSignal,
-                    spawnError: () => chromeSpawnError,
-                }),
+                (async () => {
+                    const cdpPort = await waitForChromiumDevToolsPort(chromeProcess, chromeStderr, {
+                        signal: startupSignal,
+                        spawnError: () => chromeSpawnError,
+                    });
+                    return waitForCdpPageTarget(`http://127.0.0.1:${cdpPort}/json/list`, {
+                        childProcess: chromeProcess,
+                        signal: startupSignal,
+                        spawnError: () => chromeSpawnError,
+                    });
+                })(),
             ]);
         } catch (error) {
             startupAbortController.abort(error);
@@ -926,11 +940,26 @@ async function main() {
             const handleLoad = () => { loadCount += 1; };
             iframe?.addEventListener("load", handleLoad);
             try {
+                const waitForState = (predicate, maxFrames = 30) => new Promise((resolve) => {
+                    let remaining = maxFrames;
+                    const step = () => {
+                        if (predicate() || remaining <= 0) {
+                            resolve(predicate());
+                            return;
+                        }
+                        remaining -= 1;
+                        requestAnimationFrame(step);
+                    };
+                    requestAnimationFrame(step);
+                });
                 document.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, bubbles: true, cancelable: true, key: "2" }));
-                await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 60)));
-                const hiddenOnWorkspace2 = Boolean(tile?.classList.contains("is-hidden-tile") && tile?.inert === true);
+                const hiddenOnWorkspace2 = await waitForState(
+                    () => Boolean(tile?.classList.contains("is-hidden-tile") && tile?.inert === true)
+                );
                 document.dispatchEvent(new KeyboardEvent("keydown", { altKey: true, bubbles: true, cancelable: true, key: "1" }));
-                await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 60)));
+                await waitForState(
+                    () => Boolean(tile && !tile.classList.contains("is-hidden-tile") && tile.inert === false)
+                );
                 return {
                     hiddenOnWorkspace2,
                     loadCount,
@@ -1142,22 +1171,20 @@ async function main() {
         );
 
         const sharedConfigPath = path.join(vaultDir, ".stratomicon", "config.nom");
-        let sharedConfigContent = "";
-        const sharedConfigDeadline = Date.now() + DEFAULT_COMMAND_TIMEOUT_MS;
-        while (Date.now() < sharedConfigDeadline) {
-            if (existsSync(sharedConfigPath)) {
-                try {
-                    const candidate = readFileSync(sharedConfigPath, "utf8");
-                    if (candidate.includes("tab_width 2")) {
-                        sharedConfigContent = candidate;
-                        break;
-                    }
-                } catch {
-                    // Retry if atomic rename is momentarily in progress.
-                }
-            }
-            await delayMs(HTTP_POLL_INTERVAL_MS, runAbortController.signal);
-        }
+        const [sharedConfigContent, deviceSettingsRaw] = await Promise.all([
+            pollFileUntil(
+                sharedConfigPath,
+                (content) => content.includes("tab_width 2"),
+                DEFAULT_COMMAND_TIMEOUT_MS,
+                runAbortController.signal
+            ),
+            pollFileUntil(
+                settingsPath,
+                (content) => content.trim().length > 0,
+                DEFAULT_COMMAND_TIMEOUT_MS,
+                runAbortController.signal
+            ),
+        ]);
         assert.equal(
             existsSync(sharedConfigPath),
             true,
@@ -1184,21 +1211,6 @@ async function main() {
             "vault_shared config.nom must persist edited tab_width 2"
         );
 
-        let deviceSettingsRaw = "";
-        const deviceSettingsDeadline = Date.now() + DEFAULT_COMMAND_TIMEOUT_MS;
-        while (Date.now() < deviceSettingsDeadline) {
-            if (existsSync(settingsPath)) {
-                try {
-                    deviceSettingsRaw = readFileSync(settingsPath, "utf8");
-                    if (deviceSettingsRaw.trim().length > 0) {
-                        break;
-                    }
-                } catch {
-                    // Retry if atomic rename is momentarily in progress.
-                }
-            }
-            await delayMs(HTTP_POLL_INTERVAL_MS, runAbortController.signal);
-        }
         assert.equal(
             existsSync(settingsPath),
             true,
@@ -1371,7 +1383,34 @@ async function main() {
 }
 
 /**
- * Evaluates a probe expression across all attached OOPIF CDP sessions until one returns truthy.
+ * Polls a file on disk until `predicate(content)` returns true or the timeout expires.
+ * @param {string} filePath Absolute path to poll.
+ * @param {(content: string) => boolean} predicate Match predicate over file contents.
+ * @param {number} timeoutMs Maximum wait duration in milliseconds.
+ * @param {AbortSignal | null} [signal] Optional abort signal.
+ * @returns {Promise<string>}
+ */
+async function pollFileUntil(filePath, predicate, timeoutMs, signal = null) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (existsSync(filePath)) {
+            try {
+                const candidate = readFileSync(filePath, "utf8");
+                if (predicate(candidate)) {
+                    return candidate;
+                }
+            } catch {
+                // Retry if atomic rename is momentarily in progress.
+            }
+        }
+        await delayMs(HTTP_POLL_INTERVAL_MS, signal);
+    }
+    return "";
+}
+
+/**
+ * Evaluates a probe expression across all attached OOPIF CDP sessions in parallel via `Promise.any`
+ * until one returns truthy, avoiding head-of-line stalls on closing frames.
  * @param {CdpClient} cdp Connected CDP client.
  * @param {Set<string>} sessionIds Live attached OOPIF session IDs.
  * @param {string} probeExpression JS expression returning a truthy result inside the target iframe.
@@ -1388,14 +1427,29 @@ async function waitForMatchingFrameSession(
 ) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-        for (const sessionId of [...sessionIds]) {
+        const currentSessions = [...sessionIds];
+        if (currentSessions.length > 0) {
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) {
+                break;
+            }
+            const probeTimeoutMs = Math.min(FRAME_PROBE_TIMEOUT_MS, Math.max(150, remainingMs));
             try {
-                const value = await cdp.evaluateInSession(sessionId, probeExpression, 2_000);
-                if (value) {
-                    return { sessionId, value };
-                }
+                return await Promise.any(
+                    currentSessions.map(async (sessionId) => {
+                        const value = await cdp.evaluateInSession(
+                            sessionId,
+                            probeExpression,
+                            probeTimeoutMs
+                        );
+                        if (!value) {
+                            throw new Error("Frame probe returned falsy.");
+                        }
+                        return { sessionId, value };
+                    })
+                );
             } catch {
-                // Session may have detached or belong to another frame.
+                // All currently attached sessions returned falsy or detached; retry until deadline.
             }
         }
         await delayMs(FRAME_POLL_INTERVAL_MS);
@@ -2267,12 +2321,58 @@ function parsePositiveIntEnv(name, fallback) {
 }
 
 /**
- * Resolves the local Chromium executable path.
+ * Checks whether a path points to an executable file on the current OS.
+ * @param {string} candidate File path to probe.
+ * @returns {boolean}
+ */
+function isExecutableFile(candidate) {
+    if (!existsSync(candidate)) {
+        return false;
+    }
+    if (process.platform === "win32") {
+        return true;
+    }
+    try {
+        accessSync(candidate, fsConstants.X_OK);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Resolves the local Chromium executable path (checking env override, `$PATH` on Linux, and standard locations).
  * @returns {string}
  */
 function resolveChromiumBinary() {
+    const envBin = process.env.STRATOMICON_CHROMIUM_BIN?.trim();
+    if (envBin) {
+        if (isExecutableFile(envBin)) {
+            return envBin;
+        }
+        if (!envBin.includes("/") && !envBin.includes("\\")) {
+            const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+            for (const dir of pathEntries) {
+                const candidate = path.join(dir, envBin);
+                if (isExecutableFile(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    if (process.platform !== "win32") {
+        const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+        for (const binName of LINUX_CHROMIUM_BIN_NAMES) {
+            for (const dir of pathEntries) {
+                const candidate = path.join(dir, binName);
+                if (isExecutableFile(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+    }
     for (const candidate of CHROMIUM_CANDIDATES) {
-        if (existsSync(candidate)) {
+        if (isExecutableFile(candidate)) {
             return candidate;
         }
     }
@@ -2282,12 +2382,42 @@ function resolveChromiumBinary() {
 }
 
 /**
- * Terminates a spawned child process cleanly without sleeping past signal exits.
+ * Terminates a spawned child process (and its full Windows process tree via `taskkill /T /F /PID`).
  * @param {import("node:child_process").ChildProcess | null} childProcess Child process.
  */
 async function stopProcess(childProcess) {
     if (hasProcessExited(childProcess)) {
         return;
+    }
+    if (process.platform === "win32" && typeof childProcess.pid === "number") {
+        await new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timerId);
+                    resolve(undefined);
+                }
+            };
+            const killer = spawn("taskkill", ["/T", "/F", "/PID", String(childProcess.pid)], {
+                stdio: "ignore",
+                windowsHide: true,
+            });
+            const timerId = setTimeout(() => {
+                try {
+                    killer.kill();
+                } catch {
+                    // Ignore timeout cleanup errors.
+                }
+                finish();
+            }, TASKKILL_TIMEOUT_MS);
+            killer.once("error", finish);
+            killer.once("exit", finish);
+        });
+        const exitedAfterTaskkill = await waitForProcessExit(childProcess, PROCESS_KILL_TIMEOUT_MS);
+        if (exitedAfterTaskkill || hasProcessExited(childProcess)) {
+            return;
+        }
     }
     try {
         childProcess.kill("SIGTERM");
@@ -2303,6 +2433,105 @@ async function stopProcess(childProcess) {
         }
         await waitForProcessExit(childProcess, PROCESS_KILL_TIMEOUT_MS);
     }
+}
+
+/**
+ * Waits for Chromium started with `--remote-debugging-port=0` to announce its ephemeral DevTools
+ * WebSocket port on stderr.
+ * @param {import("node:child_process").ChildProcess} childProcess Spawned Chromium process.
+ * @param {string[]} stderrChunks Captured stderr chunks array.
+ * @param {{ signal?: AbortSignal | null, spawnError?: () => Error | null, timeoutMs?: number }} [options]
+ * @returns {Promise<number>}
+ */
+async function waitForChromiumDevToolsPort(childProcess, stderrChunks, options = {}) {
+    const {
+        signal = null,
+        spawnError = null,
+        timeoutMs = DEFAULT_STEP_TIMEOUT_MS,
+    } = options;
+    const extractPort = () => {
+        const match = DEVTOOLS_LISTENING_PATTERN.exec(stderrChunks.join(""));
+        if (!match) {
+            return null;
+        }
+        const parsedPort = Number.parseInt(match[2], 10);
+        return Number.isSafeInteger(parsedPort) && parsedPort > 0 ? parsedPort : null;
+    };
+    const immediatePort = extractPort();
+    if (immediatePort !== null) {
+        return immediatePort;
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+            clearTimeout(timerId);
+            childProcess.stderr?.off("data", onData);
+            childProcess.off("exit", onExit);
+            childProcess.off("error", onError);
+            signal?.removeEventListener("abort", onAbort);
+        };
+        const succeed = (port) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            resolve(port);
+        };
+        const fail = (error) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            reject(error);
+        };
+        const onData = () => {
+            const port = extractPort();
+            if (port !== null) {
+                succeed(port);
+            }
+        };
+        const onExit = (code, exitSignal) => {
+            const port = extractPort();
+            if (port !== null) {
+                succeed(port);
+                return;
+            }
+            fail(
+                new Error(
+                    `chromium exited early (code=${String(code)}, signal=${String(exitSignal)}) before printing DevTools port.`
+                )
+            );
+        };
+        const onError = (error) => {
+            fail(new Error(`chromium failed to spawn: ${error.message}`));
+        };
+        const onAbort = () => {
+            fail(new Error("Aborted while waiting for Chromium DevTools port."));
+        };
+        const timerId = setTimeout(() => {
+            fail(new Error(`Timed out waiting for Chromium DevTools listening port after ${timeoutMs}ms.`));
+        }, timeoutMs);
+
+        if (signal?.aborted) {
+            onAbort();
+            return;
+        }
+        const existingError = spawnError ? spawnError() : null;
+        if (existingError) {
+            onError(existingError);
+            return;
+        }
+        if (hasProcessExited(childProcess)) {
+            onExit(childProcess.exitCode, childProcess.signalCode);
+            return;
+        }
+        childProcess.stderr?.on("data", onData);
+        childProcess.once("exit", onExit);
+        childProcess.once("error", onError);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
 }
 
 /**

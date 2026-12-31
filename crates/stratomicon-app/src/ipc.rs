@@ -8,11 +8,12 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 
 use stratomicon_core::{
-    CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase, LogLevel, LogSubsystem,
-    MutationSource, PluginPermission, RuntimeMode, SystemFileDispatch, VaultContainmentCheck,
-    DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
+    CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase, EventSubscriptionId, LogLevel,
+    LogSubsystem, MutationSource, PluginPermission, RuntimeMode, SystemFileDispatch,
+    VaultContainmentCheck, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
 };
 use stratomicon_protocol::{CoreBridge, FilePreviewDto, ThumbnailResolutionDto};
 
@@ -37,6 +38,12 @@ use crate::window_state::WindowStateTracker;
 
 pub use crate::error::IpcError;
 
+/// Owns the Tauri IPC core event bridge subscription and background thread handle for clean exit.
+struct CoreEventBridgeHandle {
+    subscription_id: EventSubscriptionId,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
 /// Thread-safe application state composing [`CoreBridge`], embedded server, and `SystemFsRuntime`.
 #[derive(Clone)]
 pub struct AppState {
@@ -44,8 +51,10 @@ pub struct AppState {
     bridge: CoreBridge,
     #[cfg(not(target_os = "android"))]
     dev_plugin_watcher: Arc<Mutex<Option<DevPluginWatcher>>>,
+    event_bridge: Arc<Mutex<Option<CoreEventBridgeHandle>>>,
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
+    system_fs_subscription_id: Arc<Mutex<Option<EventSubscriptionId>>>,
     thumbnail_grants: Arc<SystemThumbnailGrantRegistry>,
     #[cfg(not(target_os = "android"))]
     vault_watcher: Arc<VaultWatcherRuntime>,
@@ -61,7 +70,8 @@ impl AppState {
         let bridge = CoreBridge::new(mode, MutationSource::Ui);
         let system_fs = Arc::new(SystemFsRuntime::new());
         let thumbnail_grants = Arc::new(SystemThumbnailGrantRegistry::new());
-        subscribe_system_fs_revocations(&bridge, &system_fs, &thumbnail_grants);
+        let system_fs_subscription_id =
+            subscribe_system_fs_revocations(&bridge, &system_fs, &thumbnail_grants);
         #[cfg(not(target_os = "android"))]
         let vault_watcher = VaultWatcherRuntime::new(&bridge);
         Self {
@@ -69,8 +79,10 @@ impl AppState {
             bridge,
             #[cfg(not(target_os = "android"))]
             dev_plugin_watcher: Arc::new(Mutex::new(None)),
+            event_bridge: Arc::new(Mutex::new(None)),
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
+            system_fs_subscription_id: Arc::new(Mutex::new(system_fs_subscription_id)),
             thumbnail_grants,
             #[cfg(not(target_os = "android"))]
             vault_watcher,
@@ -1071,7 +1083,8 @@ impl AppState {
     }
 
     /// Tears down the embedded server, active `system_fs` jobs and directory watches, capability
-    /// grants, live vault watcher, dev plugin watcher, and thumbnail workers cleanly on process exit.
+    /// grants, live vault watcher, dev plugin watcher, core event subscriptions, event bridge
+    /// thread, and thumbnail workers cleanly on process exit.
     pub fn shutdown_for_exit(&self) {
         let server_was_running = self
             .server
@@ -1104,8 +1117,60 @@ impl AppState {
         }
         #[cfg(not(target_os = "android"))]
         self.vault_watcher.shutdown();
+        let system_fs_subscription = self
+            .system_fs_subscription_id
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(subscription_id) = system_fs_subscription {
+            if let Ok(mut core) = self.bridge.lock_core() {
+                let _ = core.unsubscribe_events(subscription_id);
+            }
+        }
+        let bridge_handle = self
+            .event_bridge
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(handle) = bridge_handle {
+            self.teardown_core_event_bridge_handle(handle);
+        }
         self.bridge.wipe_credential_cache();
         self.bridge.shutdown_thumbnail_workers();
+    }
+
+    /// Registers the active `"stratomicon-event-bridge"` subscription and worker thread handle,
+    /// cleanly tearing down any previously attached bridge first.
+    pub(crate) fn attach_core_event_bridge(
+        &self,
+        subscription_id: EventSubscriptionId,
+        worker_handle: JoinHandle<()>,
+    ) {
+        let replacement = CoreEventBridgeHandle {
+            subscription_id,
+            worker_handle: Some(worker_handle),
+        };
+        let previous = self
+            .event_bridge
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(replacement));
+        if let Some(old_handle) = previous {
+            self.teardown_core_event_bridge_handle(old_handle);
+        }
+    }
+
+    /// Unsubscribes the core event bridge callback (closing its queue sender) and joins its thread
+    /// strictly after releasing `Mutex<CoreApi>`.
+    fn teardown_core_event_bridge_handle(&self, mut handle: CoreEventBridgeHandle) {
+        if let Ok(mut core) = self.bridge.lock_core() {
+            let _ = core.unsubscribe_events(handle.subscription_id);
+        }
+        if let Some(join_handle) = handle.worker_handle.take() {
+            if join_handle.thread().id() != thread::current().id() {
+                let _ = join_handle.join();
+            }
+        }
     }
 
     /// Starts (or replaces) the desktop live `--dev-plugin` filesystem watcher for `dirs`.
@@ -1418,7 +1483,7 @@ fn subscribe_system_fs_revocations(
     bridge: &CoreBridge,
     system_fs: &Arc<SystemFsRuntime>,
     thumbnail_grants: &Arc<SystemThumbnailGrantRegistry>,
-) {
+) -> Option<EventSubscriptionId> {
     let weak_system_fs = Arc::downgrade(system_fs);
     let weak_thumbnail_grants = Arc::downgrade(thumbnail_grants);
     let weak_core = Arc::downgrade(&bridge.shared_core());
@@ -1429,7 +1494,7 @@ fn subscribe_system_fs_revocations(
             handle_system_fs_revocation_event(envelope, &runtime, &grants, &weak_core);
         }
     });
-    let _ = bridge.subscribe_events(callback);
+    bridge.subscribe_events(callback).ok()
 }
 
 #[cfg(test)]

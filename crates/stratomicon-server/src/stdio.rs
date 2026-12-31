@@ -143,12 +143,12 @@ where
 
 /// Logs a sanitized `Warn` diagnostic entry when an incoming stdio MCP frame is rejected.
 fn log_stdio_mcp_rejection(state: &ServerState, reason: &'static str, rpc_code: i64) {
-    let _ = state.core().log_event_lazy(
+    state.log_event_lazy_async(
         LogLevel::Warn,
         LogSubsystem::Mcp,
         "mcp.request.rejected",
         None,
-        |fields| {
+        move |fields| {
             fields.insert("reason".to_owned(), reason.to_owned());
             fields.insert("rpc_code".to_owned(), rpc_code.to_string());
             fields.insert("transport".to_owned(), "stdio".to_owned());

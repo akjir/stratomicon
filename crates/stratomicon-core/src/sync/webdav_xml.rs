@@ -9,6 +9,7 @@
 //! namespaces, and non-DAV extensions such as Nextcloud `oc:`/`nc:`), and filters `<propstat>`
 //! blocks strictly to HTTP `200` status entries.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use stratomicon_library::{days_from_civil, NomUtcTimestamp, SECONDS_PER_DAY};
@@ -48,21 +49,22 @@ pub struct DavPropfindEntry {
     pub last_modified: Option<NomUtcTimestamp>,
 }
 
-/// Active XML element frame tracked on the parser's explicit `O(1)`-delta namespace undo stack.
-struct ElementFrame {
-    local_name: String,
-    namespace: String,
-    /// Per-element undo log restoring overwritten or newly added namespace prefixes on close.
-    namespace_undo: Vec<(String, Option<String>)>,
+/// Active XML element frame borrowing slices directly from the XML input with an index into the
+/// parser-owned flat namespace undo stack.
+#[derive(Clone, Copy)]
+struct ElementFrame<'a> {
+    is_dav: bool,
+    local_name: &'a str,
+    /// Starting index in [`MultistatusParser::namespace_undo`] for bindings introduced by this tag.
+    namespace_undo_start: usize,
     /// Exact opening tag qualified name (`prefix:local` or `local`) enforced on closing tag match.
-    raw_qname: String,
+    raw_qname: &'a str,
 }
 
-/// Parsed opening XML tag namespace declarations and closing delimiter state.
-struct ParsedTagAttributes {
+/// Closing delimiter state produced while scanning opening XML tag attributes.
+struct ParsedTagEnd {
     next_cursor: usize,
     self_closing: bool,
-    xmlns_attrs: Vec<(String, String)>,
 }
 
 /// Mutable accumulation state while scanning one `<propstat>` element.
@@ -91,12 +93,14 @@ struct MultistatusParser<'a> {
     bytes: &'a [u8],
     cursor: usize,
     entries: Vec<DavPropfindEntry>,
-    /// Active namespace prefix bindings (`""` key represents the default `xmlns="..."` declaration).
-    namespaces: BTreeMap<String, String>,
+    /// Flat parser-owned undo stack restoring shadowed or added namespace prefixes on element close.
+    namespace_undo: Vec<(&'a str, Option<bool>)>,
+    /// Active namespace prefix bindings (`""` key represents default `xmlns="..."`; `true` iff `"DAV:"`).
+    namespaces: BTreeMap<&'a str, bool>,
     propstat: Option<PropstatBuilder>,
     response: Option<ResponseBuilder>,
     saw_multistatus: bool,
-    stack: Vec<ElementFrame>,
+    stack: Vec<ElementFrame<'a>>,
     text_buffer: String,
 }
 
@@ -108,6 +112,7 @@ impl<'a> MultistatusParser<'a> {
             bytes: stripped.as_bytes(),
             cursor: 0,
             entries: Vec::new(),
+            namespace_undo: Vec::with_capacity(8),
             namespaces: BTreeMap::new(),
             propstat: None,
             response: None,
@@ -212,21 +217,20 @@ impl<'a> MultistatusParser<'a> {
 
     /// Parses an XML opening or self-closing tag `<name attrs... />`.
     fn parse_opening_tag(&mut self) -> Result<(), RemoteError> {
+        let bytes = self.bytes;
         let mut index = self.cursor + 1;
         let name_start = index;
-        while index < self.bytes.len()
-            && !self.bytes[index].is_ascii_whitespace()
-            && !matches!(self.bytes[index], b'/' | b'>')
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'/' | b'>')
         {
             index += 1;
         }
         if index == name_start {
             return Err(xml_corrupt("empty XML tag name in PROPFIND response"));
         }
-        let raw_qname = std::str::from_utf8(&self.bytes[name_start..index])
+        let raw_qname = std::str::from_utf8(&bytes[name_start..index])
             .map_err(|_| xml_corrupt("invalid UTF-8 in XML tag name"))?;
-        let parsed_attrs = parse_tag_attributes(self.bytes, index)?;
-        self.cursor = parsed_attrs.next_cursor;
 
         if self.stack.len() >= MAX_XML_DEPTH {
             return Err(RemoteError::LimitExceeded {
@@ -235,35 +239,26 @@ impl<'a> MultistatusParser<'a> {
             });
         }
 
-        let mut namespace_undo = Vec::with_capacity(parsed_attrs.xmlns_attrs.len());
-        for (prefix_key, uri_value) in parsed_attrs.xmlns_attrs {
-            if !self.namespaces.contains_key(&prefix_key)
-                && self.namespaces.len() >= MAX_XML_NAMESPACES
-            {
-                return Err(RemoteError::LimitExceeded {
-                    limit: MAX_XML_NAMESPACES,
-                    path: "<propfind>".to_owned(),
-                });
-            }
-            let previous = self.namespaces.insert(prefix_key.clone(), uri_value);
-            namespace_undo.push((prefix_key, previous));
-        }
+        let namespace_undo_start = self.namespace_undo.len();
+        let parsed_end =
+            parse_tag_attributes(bytes, index, &mut self.namespaces, &mut self.namespace_undo)?;
+        self.cursor = parsed_end.next_cursor;
 
         let (prefix, local_name) = split_qname(raw_qname);
-        let namespace = self
+        let is_dav = self
             .namespaces
             .get(prefix.unwrap_or(""))
-            .cloned()
-            .unwrap_or_default();
+            .copied()
+            .unwrap_or(false);
 
         let frame = ElementFrame {
-            local_name: local_name.to_owned(),
-            namespace,
-            namespace_undo,
-            raw_qname: raw_qname.to_owned(),
+            is_dav,
+            local_name,
+            namespace_undo_start,
+            raw_qname,
         };
         self.on_element_start(&frame);
-        if parsed_attrs.self_closing {
+        if parsed_end.self_closing {
             self.finish_element(frame)?;
         } else {
             self.stack.push(frame);
@@ -272,15 +267,17 @@ impl<'a> MultistatusParser<'a> {
     }
 
     /// Reconciles element close transitions and restores namespace bindings shadowed by `frame`.
-    fn finish_element(&mut self, frame: ElementFrame) -> Result<(), RemoteError> {
+    fn finish_element(&mut self, frame: ElementFrame<'a>) -> Result<(), RemoteError> {
         let end_result = self.on_element_end(&frame);
-        for (prefix_key, previous) in frame.namespace_undo.into_iter().rev() {
-            match previous {
-                Some(previous_uri) => {
-                    self.namespaces.insert(prefix_key, previous_uri);
-                }
-                None => {
-                    self.namespaces.remove(&prefix_key);
+        while self.namespace_undo.len() > frame.namespace_undo_start {
+            if let Some((prefix_key, previous)) = self.namespace_undo.pop() {
+                match previous {
+                    Some(previous_is_dav) => {
+                        self.namespaces.insert(prefix_key, previous_is_dav);
+                    }
+                    None => {
+                        self.namespaces.remove(prefix_key);
+                    }
                 }
             }
         }
@@ -341,11 +338,11 @@ impl<'a> MultistatusParser<'a> {
     }
 
     /// Handles state transitions upon entering an XML element.
-    fn on_element_start(&mut self, frame: &ElementFrame) {
-        if frame.namespace != DAV_NAMESPACE {
+    fn on_element_start(&mut self, frame: &ElementFrame<'a>) {
+        if !frame.is_dav {
             return;
         }
-        match frame.local_name.as_str() {
+        match frame.local_name {
             "multistatus" if self.stack.is_empty() => {
                 self.saw_multistatus = true;
             }
@@ -384,11 +381,11 @@ impl<'a> MultistatusParser<'a> {
     }
 
     /// Handles state transitions upon leaving an XML element.
-    fn on_element_end(&mut self, frame: &ElementFrame) -> Result<(), RemoteError> {
-        if frame.namespace != DAV_NAMESPACE {
+    fn on_element_end(&mut self, frame: &ElementFrame<'a>) -> Result<(), RemoteError> {
+        if !frame.is_dav {
             return Ok(());
         }
-        match frame.local_name.as_str() {
+        match frame.local_name {
             "href" if self.stack_matches_dav(&["multistatus", "response"]) => {
                 if let Some(response) = self.response.as_mut() {
                     let href = self.text_buffer.trim().to_owned();
@@ -493,9 +490,7 @@ impl<'a> MultistatusParser<'a> {
                 .stack
                 .iter()
                 .zip(expected_path.iter())
-                .all(|(frame, &expected_local)| {
-                    frame.namespace == DAV_NAMESPACE && frame.local_name == expected_local
-                })
+                .all(|(frame, &expected_local)| frame.is_dav && frame.local_name == expected_local)
     }
 }
 
@@ -527,10 +522,11 @@ pub fn parse_http_or_iso_timestamp(raw: &str) -> Option<NomUtcTimestamp> {
     parse_imf_fixdate(trimmed)
 }
 
-/// Decodes XML built-in entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) and numeric char refs.
-fn decode_xml_entities(input: &str) -> Result<String, RemoteError> {
+/// Decodes XML built-in entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) and numeric char
+/// refs, borrowing `input` with zero heap allocation whenever no `&` byte is present.
+fn decode_xml_entities(input: &str) -> Result<Cow<'_, str>, RemoteError> {
     if !input.as_bytes().contains(&b'&') {
-        return Ok(input.to_owned());
+        return Ok(Cow::Borrowed(input));
     }
     let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -560,7 +556,7 @@ fn decode_xml_entities(input: &str) -> Result<String, RemoteError> {
         }
         cursor += amp_pos + 1 + semi_pos + 1;
     }
-    Ok(output)
+    Ok(Cow::Owned(output))
 }
 
 /// Finds the first index of `needle` inside `haystack`.
@@ -667,14 +663,16 @@ fn parse_numeric_char_ref(entity: &str) -> Result<char, RemoteError> {
     char::from_u32(code).ok_or_else(|| xml_corrupt("invalid Unicode scalar in XML char reference"))
 }
 
-/// Parses XML tag attributes starting at `start_index`, retaining only bounded `xmlns` bindings.
-fn parse_tag_attributes(
-    bytes: &[u8],
+/// Parses XML tag attributes starting at `start_index`, decoding and recording only bounded
+/// `xmlns` / `xmlns:*` bindings directly into `namespaces` and the flat `namespace_undo` log.
+fn parse_tag_attributes<'a>(
+    bytes: &'a [u8],
     start_index: usize,
-) -> Result<ParsedTagAttributes, RemoteError> {
+    namespaces: &mut BTreeMap<&'a str, bool>,
+    namespace_undo: &mut Vec<(&'a str, Option<bool>)>,
+) -> Result<ParsedTagEnd, RemoteError> {
     let mut index = start_index;
     let mut attr_count: usize = 0;
-    let mut xmlns_attrs = Vec::new();
     while index < bytes.len() {
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
@@ -683,18 +681,16 @@ fn parse_tag_attributes(
             return Err(xml_corrupt("unterminated opening XML tag"));
         }
         if bytes[index] == b'>' {
-            return Ok(ParsedTagAttributes {
+            return Ok(ParsedTagEnd {
                 next_cursor: index + 1,
                 self_closing: false,
-                xmlns_attrs,
             });
         }
         if bytes[index] == b'/' {
             if bytes.get(index + 1) == Some(&b'>') {
-                return Ok(ParsedTagAttributes {
+                return Ok(ParsedTagEnd {
                     next_cursor: index + 2,
                     self_closing: true,
-                    xmlns_attrs,
                 });
             }
             return Err(xml_corrupt("malformed self-closing XML tag"));
@@ -746,13 +742,22 @@ fn parse_tag_attributes(
                 path: "<propfind>".to_owned(),
             });
         }
-        let decoded_value = decode_xml_entities(raw_value)?;
-        if key == "xmlns" {
-            xmlns_attrs.push((String::new(), decoded_value));
-        } else if let Some(prefix) = key.strip_prefix("xmlns:") {
-            if !prefix.is_empty() {
-                xmlns_attrs.push((prefix.to_owned(), decoded_value));
+        let xmlns_prefix = if key == "xmlns" {
+            Some("")
+        } else {
+            key.strip_prefix("xmlns:")
+                .filter(|prefix| !prefix.is_empty())
+        };
+        if let Some(prefix_key) = xmlns_prefix {
+            let decoded_value = decode_xml_entities(raw_value)?;
+            if !namespaces.contains_key(prefix_key) && namespaces.len() >= MAX_XML_NAMESPACES {
+                return Err(RemoteError::LimitExceeded {
+                    limit: MAX_XML_NAMESPACES,
+                    path: "<propfind>".to_owned(),
+                });
             }
+            let previous = namespaces.insert(prefix_key, decoded_value.as_ref() == DAV_NAMESPACE);
+            namespace_undo.push((prefix_key, previous));
         }
         index += 1;
     }
@@ -1059,5 +1064,78 @@ mod tests {
             parse_propfind_multistatus(leading_whitespace),
             Err(RemoteError::CorruptData { .. })
         ));
+    }
+
+    #[test]
+    fn parses_large_multistatus_xml_with_exact_parity_and_zero_alloc_entity_fast_path() {
+        // Verify decode_xml_entities returns Cow::Borrowed when no '&' is present and Cow::Owned otherwise.
+        let plain = decode_xml_entities("/dav/vault/plain-path.nom").expect("decode plain");
+        assert!(matches!(plain, Cow::Borrowed("/dav/vault/plain-path.nom")));
+        let decoded =
+            decode_xml_entities("/dav/vault/A&amp;B&#x20;C.nom").expect("decode entities");
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(decoded.as_ref(), "/dav/vault/A&B C.nom");
+
+        let total_items = 2_500usize;
+        let mut xml = String::with_capacity(total_items * 380);
+        xml.push_str(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\" data-ignored=\"non-xmlns-&not-an-entity\">",
+        );
+
+        let mut expected = Vec::with_capacity(total_items);
+        for index in 0..total_items {
+            if index % 10 == 0 {
+                // Collection response with shadowed default namespace inside sibling prop.
+                let href = format!("/dav/vault/dir_{index:04}/");
+                let _ = write!(
+                    xml,
+                    "<d:response xml:lang=\"en\"><d:href>{href}</d:href><d:propstat><d:prop xmlns=\"urn:shadow\" attr=\"raw&amp;untouched\"><getetag>\"ignored\"</getetag><d:resourcetype><d:collection/></d:resourcetype><oc:permissions>RGDNVW</oc:permissions></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                );
+                expected.push(DavPropfindEntry {
+                    content_length: None,
+                    etag: None,
+                    href,
+                    is_collection: true,
+                    last_modified: None,
+                });
+            } else if index % 7 == 0 {
+                // Entity-escaped href + etag + CDATA + ignored 404 propstat + alternate DAV prefix.
+                let _ = write!(
+                    xml,
+                    "<d:response xmlns:lp1=\"DAV:\"><lp1:href>/dav/vault/Notes/Item%20&amp;%20{index:04}.nom</lp1:href><lp1:propstat><lp1:prop><lp1:resourcetype/><lp1:getetag><![CDATA[W/\"weak-{index}\"]]></lp1:getetag><lp1:getcontentlength>{len}</lp1:getcontentlength><lp1:getlastmodified>2026-12-15T08:12:31Z</lp1:getlastmodified></lp1:prop><lp1:status>HTTP/1.1 200 OK</lp1:status></lp1:propstat><lp1:propstat><lp1:prop><lp1:getetag>\"404-ignored\"</lp1:getetag></lp1:prop><lp1:status>HTTP/1.1 404 Not Found</lp1:status></lp1:propstat></d:response>",
+                    len = 100 + index
+                );
+                expected.push(DavPropfindEntry {
+                    content_length: Some(u64::try_from(100 + index).expect("u64 len")),
+                    etag: Some(format!("W/\"weak-{index}\"")),
+                    href: format!("/dav/vault/Notes/Item%20&%20{index:04}.nom"),
+                    is_collection: false,
+                    last_modified: parse_http_or_iso_timestamp("2026-12-15T08:12:31Z"),
+                });
+            } else {
+                // Plain zero-entity file entry with IMF-fixdate timestamp and non-xmlns attributes.
+                let href = format!("/dav/vault/doc_{index:04}.nom");
+                let _ = write!(
+                    xml,
+                    "<d:response id=\"r-{index}\"><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"etag-{index}\"</d:getetag><d:getcontentlength>{len}</d:getcontentlength><d:getlastmodified>Tue, 15 Dec 2026 08:12:31 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                    len = 50 + index
+                );
+                expected.push(DavPropfindEntry {
+                    content_length: Some(u64::try_from(50 + index).expect("u64 len")),
+                    etag: Some(format!("\"etag-{index}\"")),
+                    href,
+                    is_collection: false,
+                    last_modified: parse_http_or_iso_timestamp("2026-12-15T08:12:31Z"),
+                });
+            }
+        }
+        // Include one direct non-200 response that must be skipped.
+        xml.push_str(
+            "<d:response><d:href>/dav/vault/denied.nom</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>",
+        );
+
+        let parsed = parse_propfind_multistatus(&xml).expect("parse large multistatus XML");
+        assert_eq!(parsed.len(), expected.len());
+        assert_eq!(parsed, expected);
     }
 }

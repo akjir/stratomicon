@@ -409,6 +409,9 @@ function buildBoardCard(
     if (target !== null) {
         card.tabIndex = 0;
         card.setAttribute("data-entity-id", target.entityId);
+        if (item.kind === "entity" && callbacks.mutatingEntityIds.has(item.id)) {
+            card.setAttribute("data-mutating", "true");
+        }
         if (typeof callbacks.onMoveCardToGroup === "function" && item.kind === "entity") {
             card.setAttribute("data-draggable-card", "true");
         }

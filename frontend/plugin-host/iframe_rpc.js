@@ -92,6 +92,7 @@ const SECURITY_WARN_ERROR_CODES = new Set([
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
  *   frameId?: string | null,
  *   getFrameClientRect?: (() => { bottom?: number, height: number, left: number, right?: number, top: number, width: number } | null) | null,
+ *   getLastTrustedInteractionMs?: (() => number) | null,
  *   getPluginDescriptor?: (() => PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> } | null | undefined) | null,
  *   globalObject?: typeof globalThis | Record<string, any> | null,
  *   isAlive: () => boolean,

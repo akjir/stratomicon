@@ -7,6 +7,8 @@
 
 use std::fs::{self, File, Metadata};
 use std::io::{Error as IoError, ErrorKind};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,12 +26,14 @@ use crate::error::CoreError;
 use crate::events::{
     EventBus, ExternalFileReconcileOutcome, ExternalVaultChangeBatch, ExternalVaultReconcileReport,
 };
+#[cfg(windows)]
+use crate::fs_util::open_pinned_non_reparse_directory;
 use crate::fs_util::{
     canonicalize_contained_regular_file_retrying, format_weak_etag_from_metadata,
     hash_opened_regular_file_bounded, is_symlink_or_reparse_point,
     open_regular_file_nofollow_checked, pause_between_concurrent_rename_retries,
     read_opened_regular_file_bounded, read_opened_regular_file_range, retry_windows_transient_io,
-    OpenRegularFileOutcome, MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+    DirectoryIdentity, OpenRegularFileOutcome, MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
 };
 use crate::history::{HistoryRestoreRequest, HistoryRestoreResult};
 use crate::logging::LogStore;
@@ -299,28 +303,42 @@ impl ResolvedVaultFileHandle {
     }
 
     /// Computes a lightweight weak HTTP `ETag` validator and total byte size after verifying
-    /// every ancestor directory and leaf segment remain non-symlinked inside the vault root.
+    /// vault exclusions and confirming every ancestor directory and leaf segment remain
+    /// non-symlinked inside the vault root.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the file or any ancestor is missing, symlinked, escapes
-    /// containment, or is unreadable.
+    /// Returns [`CoreError::PathExcluded`] when excluded, or [`CoreError`] when the file or any
+    /// ancestor is missing, symlinked, escapes containment, or is unreadable.
     pub fn stat_etag(&self) -> Result<(String, u64), CoreError> {
-        let (_, metadata) = self.verify_contained_path_with_metadata()?;
+        if self.exclusions.is_file_excluded(&self.relative_path) {
+            return Err(CoreError::PathExcluded);
+        }
+        let (canonical_target, metadata) = self.verify_contained_path_with_metadata()?;
+        if let Some(canonical_relative) =
+            canonical_relative_for_exclusion(&self.canonical_root, &canonical_target)
+        {
+            if self.exclusions.is_file_excluded(&canonical_relative) {
+                return Err(CoreError::PathExcluded);
+            }
+        }
         Ok(format_weak_etag_from_metadata(&metadata))
     }
 
-    /// Opens the contained regular file once with no-follow flags, `(dev, ino)` pinning, exclusion
-    /// verification, and pre-open + post-open ancestor verification, retrying briefly only when a
-    /// concurrent atomic save swaps one contained regular file for another.
+    /// Opens the contained regular file once with no-follow flags, `(dev, ino)` pinning, ancestor
+    /// directory identity pinning (plus non-deletable Windows directory handles), Linux/Android
+    /// `/proc/self/fd/<fd>` kernel dentry verification, exclusion verification, and pre-open +
+    /// post-open ancestor containment checks, retrying briefly only when a concurrent atomic save
+    /// swaps one contained regular file for another.
     fn open_contained_regular_file(&self) -> Result<(File, Metadata), CoreError> {
         if self.exclusions.is_file_excluded(&self.relative_path) {
             return Err(CoreError::PathExcluded);
         }
-        let target_path = self.verify_parent_and_build_leaf_path()?;
+        let pinned = self.verify_parent_and_pin_ancestors()?;
         for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+            verify_directory_identities(&pinned.directory_identities)?;
             let link_metadata =
-                match retry_windows_transient_io(|| fs::symlink_metadata(&target_path)) {
+                match retry_windows_transient_io(|| fs::symlink_metadata(&pinned.target_path)) {
                     Ok(metadata) => metadata,
                     Err(error) if error.kind() == ErrorKind::NotFound => {
                         return Err(CoreError::FileNotFound);
@@ -330,9 +348,29 @@ impl ResolvedVaultFileHandle {
             if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.file_type().is_file() {
                 return Err(CoreError::InvalidRelativeVaultPath);
             }
-            match open_regular_file_nofollow_checked(&target_path, &link_metadata) {
+            match open_regular_file_nofollow_checked(&pinned.target_path, &link_metadata) {
                 Ok(OpenRegularFileOutcome::Opened(file, open_metadata)) => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    match check_opened_fd_contained(
+                        &file,
+                        &self.canonical_root,
+                        &pinned.target_path,
+                    ) {
+                        OpenedFdContainment::Contained => {}
+                        OpenedFdContainment::UnlinkedAtTarget => {
+                            if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                                pause_between_concurrent_rename_retries(attempt);
+                            }
+                            continue;
+                        }
+                        OpenedFdContainment::Escaped => {
+                            return Err(CoreError::InvalidRelativeVaultPath);
+                        }
+                    }
+                    verify_directory_identities(&pinned.directory_identities)?;
                     self.verify_ancestors_still_contained()?;
+                    #[cfg(windows)]
+                    drop(pinned.pinned_directories);
                     return Ok((file, open_metadata));
                 }
                 Ok(OpenRegularFileOutcome::IdentityChanged) => {
@@ -420,9 +458,29 @@ impl ResolvedVaultFileHandle {
         })
     }
 
-    /// Walks and canonicalizes parent directories beneath `canonical_root` and returns the
-    /// contained target leaf path before calling `symlink_metadata` + `open` back-to-back.
-    fn verify_parent_and_build_leaf_path(&self) -> Result<PathBuf, CoreError> {
+    /// Walks, pins, and canonicalizes parent directories beneath `canonical_root` and returns the
+    /// contained target leaf path together with pinned ancestor directory identities (and non-deletable
+    /// Windows handles) before calling `symlink_metadata` + `open` back-to-back.
+    fn verify_parent_and_pin_ancestors(&self) -> Result<PinnedVaultAncestors, CoreError> {
+        let root_metadata =
+            match retry_windows_transient_io(|| fs::symlink_metadata(&self.canonical_root)) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FileNotFound);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+        if is_symlink_or_reparse_point(&root_metadata) || !root_metadata.is_dir() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+
+        let mut directory_identities = vec![(
+            self.canonical_root.clone(),
+            DirectoryIdentity::from_metadata(&root_metadata),
+        )];
+        #[cfg(windows)]
+        let mut pinned_directories = vec![open_pinned_non_reparse_directory(&self.canonical_root)?];
+
         let mut current = self.canonical_root.clone();
         let mut segments = self.relative_path.split('/').peekable();
         let mut leaf_segment: Option<&str> = None;
@@ -442,6 +500,10 @@ impl ResolvedVaultFileHandle {
             if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
                 return Err(CoreError::InvalidRelativeVaultPath);
             }
+            #[cfg(windows)]
+            pinned_directories.push(open_pinned_non_reparse_directory(&current)?);
+            directory_identities
+                .push((current.clone(), DirectoryIdentity::from_metadata(&metadata)));
         }
         let Some(leaf_name) = leaf_segment else {
             return Err(CoreError::InvalidRelativeVaultPath);
@@ -467,23 +529,116 @@ impl ResolvedVaultFileHandle {
         if !is_strictly_contained_non_hidden_path(&self.canonical_root, &target_path) {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
-        if let Ok(stripped) = target_path.strip_prefix(&self.canonical_root) {
-            let canonical_segments: Option<Vec<&str>> = stripped
-                .components()
-                .map(|component| match component {
-                    Component::Normal(segment) => segment.to_str(),
-                    _ => None,
-                })
-                .collect();
-            if let Some(segments) = canonical_segments.filter(|parts| !parts.is_empty()) {
-                let canonical_relative = segments.join("/");
-                if self.exclusions.is_file_excluded(&canonical_relative) {
-                    return Err(CoreError::PathExcluded);
-                }
+        if let Some(canonical_relative) =
+            canonical_relative_for_exclusion(&self.canonical_root, &target_path)
+        {
+            if self.exclusions.is_file_excluded(&canonical_relative) {
+                return Err(CoreError::PathExcluded);
             }
         }
-        Ok(target_path)
+        Ok(PinnedVaultAncestors {
+            directory_identities,
+            #[cfg(windows)]
+            pinned_directories,
+            target_path,
+        })
     }
+}
+
+/// Pinned ancestor directory identities (and non-deletable Windows directory handles) held across
+/// a contained regular-file open inside [`ResolvedVaultFileHandle`].
+struct PinnedVaultAncestors {
+    directory_identities: Vec<(PathBuf, DirectoryIdentity)>,
+    #[cfg(windows)]
+    pinned_directories: Vec<File>,
+    target_path: PathBuf,
+}
+
+/// Outcome of verifying `/proc/self/fd/<fd>` dentry containment on Linux and Android.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpenedFdContainment {
+    /// Opened descriptor resolves strictly to `expected_target` inside `canonical_root`.
+    Contained,
+    /// Opened descriptor points outside `canonical_root` or disagrees with `expected_target`.
+    Escaped,
+    /// Opened descriptor resolved to `expected_target` inside `canonical_root`, then was unlinked
+    /// (for example by a concurrent atomic temp-file rename) and should be retried boundedly.
+    UnlinkedAtTarget,
+}
+
+/// Formats a normalized `/`-delimited vault-relative path from `canonical_target` beneath
+/// `canonical_root` for exclusion checks.
+fn canonical_relative_for_exclusion(
+    canonical_root: &Path,
+    canonical_target: &Path,
+) -> Option<String> {
+    let stripped = canonical_target.strip_prefix(canonical_root).ok()?;
+    let segments: Option<Vec<&str>> = stripped
+        .components()
+        .map(|component| match component {
+            Component::Normal(segment) => segment.to_str(),
+            _ => None,
+        })
+        .collect();
+    let parts = segments.filter(|entries| !entries.is_empty())?;
+    Some(parts.join("/"))
+}
+
+/// On Linux and Android, queries `/proc/self/fd/<fd>` for the already-opened file descriptor and
+/// verifies that its kernel-resolved dentry path strictly resides inside `canonical_root` and
+/// matches `expected_target`, distinguishing a concurrent atomic rename (`"<expected> (deleted)"`)
+/// from an ancestor symlink swap-and-restore escape.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn check_opened_fd_contained(
+    file: &File,
+    canonical_root: &Path,
+    expected_target: &Path,
+) -> OpenedFdContainment {
+    let fd_link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let Ok(fd_path) = fs::read_link(&fd_link) else {
+        return OpenedFdContainment::Escaped;
+    };
+    let fd_bytes = fd_path.as_os_str().as_encoded_bytes();
+    let expected_bytes = expected_target.as_os_str().as_encoded_bytes();
+    if fd_bytes == expected_bytes {
+        if fd_path.starts_with(canonical_root) && fd_path != canonical_root {
+            return OpenedFdContainment::Contained;
+        }
+        return OpenedFdContainment::Escaped;
+    }
+    if let Some(live_prefix) = fd_bytes.strip_suffix(b" (deleted)") {
+        if live_prefix == expected_bytes
+            && expected_target.starts_with(canonical_root)
+            && expected_target != canonical_root
+        {
+            return OpenedFdContainment::UnlinkedAtTarget;
+        }
+    }
+    OpenedFdContainment::Escaped
+}
+
+/// Re-verifies in leaf-to-root order that every pinned ancestor directory remains a real
+/// non-symlink directory with unchanged platform identity.
+fn verify_directory_identities(
+    directories: &[(PathBuf, DirectoryIdentity)],
+) -> Result<(), CoreError> {
+    for (directory_path, expected_identity) in directories.iter().rev() {
+        let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(directory_path)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_or_reparse_point(&metadata)
+            || !metadata.is_dir()
+            || DirectoryIdentity::from_metadata(&metadata) != *expected_identity
+        {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    }
+    Ok(())
 }
 
 /// Coordinates document/file reads over [`OpenVault`] and routes every vault content mutation
@@ -1423,6 +1578,131 @@ mod tests {
                 "expected NomEntity from CoreReadHandle::open_native_nom_file"
             ),
         }
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn stat_etag_rejects_excluded_path_without_existence_oracle() {
+        let vault_dir = unique_temp_vault("handle-stat-etag-excluded");
+        fs::create_dir_all(vault_dir.join("secret")).expect("create secret dir");
+        let existing_file = vault_dir.join("secret").join("present.txt");
+        fs::write(&existing_file, b"classified").expect("write present.txt");
+        let canonical_root = fs::canonicalize(&vault_dir).expect("canonical root");
+        let exclusions = Arc::new(PathExclusionSet::new(&["secret/**".to_owned()]));
+
+        let present_handle = ResolvedVaultFileHandle {
+            canonical_path: canonical_root.join("secret").join("present.txt"),
+            canonical_root: canonical_root.clone(),
+            content_type: "text/plain; charset=utf-8",
+            exclusions: Arc::clone(&exclusions),
+            file_name: "present.txt".to_owned(),
+            relative_path: "secret/present.txt".to_owned(),
+        };
+        assert!(
+            matches!(present_handle.stat_etag(), Err(CoreError::PathExcluded)),
+            "stat_etag must reject existing excluded path with PathExcluded"
+        );
+
+        let missing_handle = ResolvedVaultFileHandle {
+            canonical_path: canonical_root.join("secret").join("missing.txt"),
+            canonical_root,
+            content_type: "text/plain; charset=utf-8",
+            exclusions,
+            file_name: "missing.txt".to_owned(),
+            relative_path: "secret/missing.txt".to_owned(),
+        };
+        assert!(
+            matches!(missing_handle.stat_etag(), Err(CoreError::PathExcluded)),
+            "stat_etag must reject nonexistent excluded path with PathExcluded (zero existence oracle)"
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn check_opened_fd_contained_rejects_outside_fd_and_handles_concurrent_unlink() {
+        let vault_dir = unique_temp_vault("fd-contain-vault");
+        let outside_dir = unique_temp_vault("fd-contain-outside");
+        let canonical_root = fs::canonicalize(&vault_dir).expect("canonical vault root");
+        let inside_path = canonical_root.join("doc.txt");
+        let outside_path = fs::canonicalize(&outside_dir)
+            .expect("canonical outside root")
+            .join("secret.txt");
+        fs::write(&inside_path, b"inside").expect("write inside");
+        fs::write(&outside_path, b"outside").expect("write outside");
+
+        let inside_file = File::open(&inside_path).expect("open inside");
+        assert_eq!(
+            check_opened_fd_contained(&inside_file, &canonical_root, &inside_path),
+            OpenedFdContainment::Contained,
+            "contained open fd must pass dentry verification"
+        );
+
+        let outside_file = File::open(&outside_path).expect("open outside");
+        assert_eq!(
+            check_opened_fd_contained(&outside_file, &canonical_root, &inside_path),
+            OpenedFdContainment::Escaped,
+            "fd opened from outside vault must be rejected even if expected_target is inside vault"
+        );
+
+        // Unlinking the contained target while fd stays open models a concurrent atomic rename.
+        fs::remove_file(&inside_path).expect("unlink inside");
+        assert_eq!(
+            check_opened_fd_contained(&inside_file, &canonical_root, &inside_path),
+            OpenedFdContainment::UnlinkedAtTarget,
+            "concurrently unlinked contained target must signal retryable UnlinkedAtTarget"
+        );
+
+        // Unlinking an outside file must still be rejected as Escaped.
+        fs::remove_file(&outside_path).expect("unlink outside");
+        assert_eq!(
+            check_opened_fd_contained(&outside_file, &canonical_root, &inside_path),
+            OpenedFdContainment::Escaped,
+            "unlinked outside fd must remain Escaped"
+        );
+
+        drop(inside_file);
+        drop(outside_file);
+        let _ = fs::remove_dir_all(&vault_dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_directory_identities_rejects_replaced_ancestor_directory() {
+        let vault_dir = unique_temp_vault("dir-identity-swap");
+        let nested_dir = vault_dir.join("nested");
+        fs::create_dir_all(&nested_dir).expect("create nested dir");
+        let root_meta = fs::symlink_metadata(&vault_dir).expect("stat root");
+        let nested_meta = fs::symlink_metadata(&nested_dir).expect("stat nested");
+        let pinned = vec![
+            (
+                vault_dir.clone(),
+                DirectoryIdentity::from_metadata(&root_meta),
+            ),
+            (
+                nested_dir.clone(),
+                DirectoryIdentity::from_metadata(&nested_meta),
+            ),
+        ];
+
+        assert!(
+            verify_directory_identities(&pinned).is_ok(),
+            "unmodified ancestor directories must pass identity verification"
+        );
+
+        // Recreating nested/ at the same path (modeling symlink swap-and-restore) changes its inode.
+        fs::remove_dir(&nested_dir).expect("remove nested dir");
+        fs::create_dir(&nested_dir).expect("recreate nested dir");
+        assert!(
+            matches!(
+                verify_directory_identities(&pinned),
+                Err(CoreError::InvalidRelativeVaultPath)
+            ),
+            "replaced ancestor directory with different inode must be rejected"
+        );
+
         let _ = fs::remove_dir_all(&vault_dir);
     }
 }

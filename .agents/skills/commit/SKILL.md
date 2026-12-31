@@ -5,21 +5,36 @@ description: Applies commit-time architectural minor version bumps for touched c
 
 # Commit Workflow
 
-Trigger: `/commit [force] [push] [<message>]`. Invoking `/commit` is the explicit instruction to commit (and push when `push` is set). Never fix code, refactor logic, or edit `CHANGELOG.md` during this workflow; the sole permitted pre-commit edit is the Step 2 architectural minor version bump and its required version-mirror sync.
-- `force`: Skip Step 3 verification.
-- `push`: Push to `origin` (Step 5), including pushing existing local commits when the working tree is clean. May combine with `force`.
-- `<message>`: Explicit commit subject (overrides auto-generated subject).
+Trigger: `/commit [force] [push] [<message>]`. Authorizes commit (and push if `push` is set). Never fix code, refactor, or edit `CHANGELOG.md` here; only Step 2 version bumps and mirror syncs are allowed pre-commit.
+- **`force`:** Skip Step 3 verification.
+- **`push`:** Push to `origin` (Step 5), including local commits on a clean tree.
+- **`<message>`:** Explicit commit subject overriding the auto-generated subject.
 
-1. **Pre-Flight:** Run `git rev-parse --is-inside-work-tree`; abort if not a Git repo. When `push` is set, verify `git remote get-url origin` succeeds; abort if missing. Run `git status --porcelain`. If empty: stop cleanly without `push`, or skip Steps 2-4 and proceed directly to Step 5 when `push` is set.
-2. **Architectural Minor Version Bump (Commit Time Only):** Inspect `git status --porcelain` and `git diff --stat` for architectural, contract, or behavioral changes to production code/manifests of existing crates (`crates/<name>/src/`, `build.rs`, `Cargo.toml`, `tauri.conf.json`, `frontend/` for `stratomicon-app`, `plugins/core/app-pdf/wasm/src/`), existing plugins (`plugins/<core|examples>/<id>/`), or existing specifications (`docs/specs/<nom|strat>-<topic>-spec.md`). Non-spec docs, comments, formatting, and test-only edits do not bump versions; new crates/plugins keep `0.1.0`, new specs start at `0.10.0`. Preview with `python3 -B scripts/bump-versions.py` (or `python` on Windows), then apply with `--apply` (passing `--exclude`/`--crates`/`--plugins`/`--specs`/`--all-workspace` when overriding auto-detection). Check `git status --porcelain` for renamed existing directories (`D` + `??`): `bump-versions.py` skips manifests absent from `HEAD`, so include renamed continuations explicitly by passing the full `--crates ... --plugins ... --specs ...` list (any explicit override flag disables auto-detection across all three categories) and verify the dry-run output before `--apply`:
-   - Bump each touched existing crate, plugin, or spec minor version by `1` (`X.Y.0` -> `X.(Y+1).0`; specs remain `>= 0.10.0`). Never bump before `/commit`.
-   - **Workspace crates:** On `--all-workspace`, bump `[workspace.package].version` (or `[workspace.metadata.stratomicon].version` when no member inherits `version.workspace = true`) and sync `frontend/index.html` (`#vault-manager-version`), `frontend/views/vault.js` (`coreVersion`), and `README.md`. On subset bumps, set explicit `version = "0.(X+1).0"` in each touched `crates/<name>/Cargo.toml` (`bump-versions.py` moves the baseline to `[workspace.metadata.stratomicon].version` once no member inherits workspace version to avoid Cargo warnings). Production `frontend/` edits bump `stratomicon-app` (`tauri.conf.json`) without forcing `stratomicon-core` (`ipc_tests.rs` checks `stratomicon_core::CORE_VERSION`).
-   - **Standalone PDF WASM (`plugins/core/app-pdf/wasm/`):** Bump `Cargo.toml`, `src/abi.rs` (`PLUGIN_INFO_JSON`), `crates/stratomicon-plugin/tests/{plugin_system,plugin_packaging}.rs`, and `wasmi_engine.rs` (`info.version`), then rebuild via `scripts/build-plugin-wasm.sh`.
-   - **Plugins & specs:** Bump `version 0.(X+1).0` in `plugin.nom` (syncing `plugin_system.rs` and `plugin_packaging.rs` for Core plugins) and `**Version:** X.(Y+1).0` in `docs/specs/*.md`.
-   - **Matrix sync:** Update `docs/codebase-map.md` Section 1.2 so `scripts/check-rules.py` passes.
-3. **Verify (skip if `force`):**
-   - **Without `push` (local commit):** Run `scripts/verify.sh --changed --mode merge` (with `NotificationTimeoutSeconds`).
-   - **With `push` (pre-push full gate):** Run `scripts/verify.sh --push` (with `NotificationTimeoutSeconds`; on Windows hosts under CPU contention, pass `--serial` with `STRATOMICON_RULES_TIMEOUT_SECS=180 STRATOMICON_STEP_TIMEOUT_SECS=600` instead of `force`). Reuses `build/.verify-stamp` when the exact tree already passed.
-   - On non-zero exit, abort without staging, committing, or pushing; report the exact failure.
-4. **Stage & Commit (Authoritative Staging Guard):** Run `git add -A`, then inspect `git status --short` and `git diff --cached --stat`. Abort immediately if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `settings.json`, vault or global `config.nom` outside `plugins/**/rulesets/`, `.env`, private keys, credentials) are staged. Choose a concise factual imperative English subject (`P-LANG-RULES`). When Step 2 bumped versions, record every bumped crate, plugin, and spec in the commit body (`Versions: stratomicon-plugin 0.21.0, app-media 0.22.0, strat-plugin-spec 0.11.0`). Commit via `git commit -m "<subject>"` (plus `-m "<body-line>"` when bumped); report `git log -n 1 --oneline` and `git status --short`.
-5. **Push (only if `push`):** If Step 1 saw a clean tree and `force` is unset, run `scripts/verify.sh --push` first. Then run `git push origin HEAD`; report the push result and `git status -sb`.
+## 1. Pre-Flight
+- **Git & remote:** Run `git rev-parse --is-inside-work-tree` (abort if false); with `push`, verify `git remote get-url origin`.
+- **Tree state:** Run `git status --porcelain`. If empty: stop cleanly without `push`, or jump to Step 5 with `push`.
+
+## 2. Commit-Time Minor Version Bump (Authoritative SSOT)
+Preview via `python3 -B scripts/bump-versions.py` (`--json`, `--staged`, `--since <ref>`, `--paths <p...>`), then apply with `--apply`.
+- **Eligible targets:** Existing crates (`crates/<name>/{src/,build.rs,Cargo.toml}`, `tauri.conf.json`, `frontend/` -> `stratomicon-app`, `app-pdf/wasm/src/`), plugins (`plugins/<core|examples>/<id>/`), and specs (`docs/specs/*.md`) on behavioral/contract edits.
+- **Exclusions & new items:** Skip non-spec docs, comments, formatting, and test-only edits (`--exclude <id...>`). New crates/plugins stay `0.1.0`; new specs start at `0.10.0`.
+- **Increment:** Bump each touched existing minor by `+1` (`X.Y.0` -> `X.(Y+1).0`; specs `>= 0.10.0`). Never bump before `/commit` or `/wt-merge`.
+- **Renamed dirs (`D` + `??`):** `bump-versions.py` skips manifests absent from `HEAD`; pass explicit `--crates ... --plugins ... --specs ...` (disables auto-detection across all 3 categories) and verify dry-run before `--apply`.
+- **Workspace crates:** `--all-workspace` bumps `[workspace.package].version` (or `[workspace.metadata.stratomicon].version` if no member inherits) and syncs `frontend/index.html` (`#vault-manager-version`), `frontend/views/vault.js` (`coreVersion`), and `README.md`.
+- **Subset crates:** Set explicit `version = "0.(X+1).0"` in touched `crates/<name>/Cargo.toml`; prod `frontend/` edits bump `stratomicon-app` (`tauri.conf.json`) without forcing `stratomicon-core`.
+- **PDF WASM (`plugins/core/app-pdf/wasm/`):** Bump `Cargo.toml`, `src/abi.rs` (`PLUGIN_INFO_JSON`), `plugin_system.rs`, `plugin_packaging.rs`, and `wasmi_engine.rs`, then run `scripts/build-plugin-wasm.sh`.
+- **Plugins, specs & matrix:** Bump `plugin.nom` (syncing `plugin_{system,packaging}.rs` for Core), `**Version:** X.(Y+1).0` in `docs/specs/*.md`, and `docs/codebase-map.md` Sec 1.2 so `scripts/check-rules.py` passes.
+
+## 3. Verify (Skip if `force`)
+- **Local commit:** `scripts/verify.sh --changed --mode merge --memory-cap 14G` (with `NotificationTimeoutSeconds`).
+- **Pre-push (`push`):** `scripts/verify.sh --push --memory-cap 16G` (reuses `v3` toolchain-aware stamp; on contended Windows, pass `--serial` with `STRATOMICON_RULES_TIMEOUT_SECS=180 STRATOMICON_STEP_TIMEOUT_SECS=600`).
+- **Failure gate:** On non-zero exit, abort without staging, committing, or pushing.
+
+## 4. Stage & Commit (Authoritative Staging Guard)
+- **Stage & inspect:** Run `git add -A`, then inspect `git status --short` and `git diff --cached --stat`.
+- **Artifact guard:** Abort if staged: `build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`.
+- **Secret/local guard:** Abort if staged: `.stratomicon/`, `*.sqlite3`, `settings.json`, vault/global `config.nom` outside `plugins/**/rulesets/`, `.env`, private keys, credentials.
+- **Commit:** Use factual imperative English (`P-LANG-RULES`). Append `-m "Versions: <target> <X.Y.Z>, ..."` when Step 2 bumped versions. Report `git log -n 1 --oneline` and `git status --short`.
+
+## 5. Push (Only if `push`)
+- **Gate & push:** If Step 1 had a clean tree and `force` is unset, run `scripts/verify.sh --push --memory-cap 16G` first. Run `git push origin HEAD` and report `git status -sb`.

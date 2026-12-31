@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Low-level `SQLite` v7 index connection and transaction layer ([`VaultIndex`]).
+//! Low-level `SQLite` v9 index connection and transaction layer ([`VaultIndex`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Error as IoError, ErrorKind};
@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::{params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension};
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{
+    params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction,
+};
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::{rewrite_relative_path_prefix, PathExclusionSet};
 use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
@@ -26,12 +30,16 @@ use crate::storage::file_tags::{
     PreparedVaultFileTags, VaultFileTagDetail, VaultFileTagFilter, VaultFileTagsListing,
 };
 
-use super::extract::prepare_entity_rows_with_validation;
+use super::extract::{
+    contained_nom_file_has_entity_id, prepare_entity_rows_with_validation,
+    prepare_repaired_nom_entry,
+};
 use super::file_tags_index::{
     delete_vault_file_tags_on_connection, delete_vault_file_tags_under_folder_on_connection,
-    find_image_paths_referencing_sidecar, query_vault_file_tags_by_path,
-    query_vault_file_tags_listing, rename_vault_file_tags_folder_on_connection,
-    upsert_vault_file_tags_on_connection, validate_lookup_relative_path,
+    find_image_paths_referencing_sidecar, insert_extracted_chunks_in_tx,
+    query_vault_file_tags_by_path, query_vault_file_tags_listing,
+    rename_vault_file_tags_folder_on_connection, upsert_vault_file_tags_on_connection,
+    validate_lookup_relative_path,
 };
 use super::fingerprint::compute_ruleset_fingerprint;
 use super::graph::{
@@ -44,9 +52,11 @@ use super::query::{
 };
 use super::query_engine_exec::execute_vault_query_on_connection;
 use super::schema::{
-    encode_offset_cursor, ensure_safe_internal_metadata_dir, register_unicode_lower_function,
-    resolve_pagination_offset, wrap_sqlite_error, EntityFilter, EntityPage, EntityPathMetadata,
-    InsertStatements, PreparedEntityRows, ReadSnapshotGuard, EXCLUSION_FINGERPRINT_META_KEY,
+    encode_offset_cursor, ensure_safe_internal_metadata_dir, lowercase_ascii_fast,
+    register_unicode_lower_function, resolve_pagination_offset, run_bounded_parallel,
+    wrap_sqlite_error, DiscoveredImageEntry, DiscoveredNomFile, EntityFilter, EntityPage,
+    EntityPathMetadata, InsertStatements, PreparedBlockFieldRow, PreparedBlockRow,
+    PreparedEntityRows, ReadSnapshotGuard, EXCLUSION_FINGERPRINT_META_KEY, INDEX_BATCH_SIZE,
     INDEX_CONNECTION_PRAGMAS_SQL, INDEX_READ_ONLY_PRAGMAS_SQL, INDEX_RESET_SQL,
     INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL, MAX_SEARCH_RESULTS,
     MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
@@ -58,6 +68,10 @@ use super::sync::{
 
 /// Default `SQLite` busy wait timeout (milliseconds) restored after non-blocking WAL checkpoints.
 const INDEX_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+/// Minimum block count triggering incremental `blocks`/`block_fields` diff updates on in-place
+/// entity saves instead of full child-table delete-and-reinsert.
+const LARGE_ENTITY_BLOCK_DIFF_THRESHOLD: usize = 128;
 
 /// Read-only `SQLite` WAL query connection strictly enforcing `SQLITE_OPEN_READ_ONLY` and
 /// `PRAGMA query_only = ON` so parallel reader threads can never mutate the disposable cache.
@@ -278,6 +292,18 @@ pub(super) struct EntityUpsertOptions<'a> {
     pub(super) validation: Option<&'a ValidationReport>,
 }
 
+/// Borrowed inputs for single-transaction folder relocation reconciliation on [`VaultIndex`].
+pub(super) struct FolderRelocationReconcileInput<'a> {
+    pub(super) canonical_root: &'a Path,
+    pub(super) discovered_images: &'a [DiscoveredImageEntry],
+    pub(super) discovered_nom: &'a [DiscoveredNomFile],
+    pub(super) exclusions: &'a PathExclusionSet,
+    pub(super) registry: &'a CompiledRegistry,
+    pub(super) source_folder: &'a str,
+    pub(super) target_folder: &'a str,
+    pub(super) vault_root: &'a Path,
+}
+
 /// Manages the local disposable `SQLite` cache for a single Stratomicon vault.
 pub struct VaultIndex {
     connection: Connection,
@@ -286,9 +312,9 @@ pub struct VaultIndex {
 }
 
 impl VaultIndex {
-    /// Wraps an initialized `SQLite` [`Connection`] with empty write-invalidated caches.
+    /// Wraps an initialized `SQLite` [`Connection`] with empty write-invalidated aggregate caches.
     #[must_use]
-    fn from_connection(connection: Connection) -> Self {
+    const fn from_connection(connection: Connection) -> Self {
         Self {
             connection,
             graph_totals_cache: Mutex::new(None),
@@ -867,7 +893,8 @@ impl VaultIndex {
     }
 
     /// Lists or searches indexed entities matching `filter` with deterministic pagination metadata
-    /// (`total_count`, `has_more`, `next_offset`, `next_cursor`).
+    /// (`total_count`, `has_more`, `next_offset`, `next_cursor`), using a `LIMIT + 1` probe to
+    /// skip `SELECT COUNT(*)` whenever a single-page or non-empty final page proves exact totals.
     ///
     /// # Errors
     ///
@@ -881,33 +908,11 @@ impl VaultIndex {
             .unwrap_or(MAX_SEARCH_RESULTS)
             .clamp(1, MAX_SEARCH_RESULTS);
         let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
+        let probe_limit = effective_limit.saturating_add(1);
+        let (sql_query, parameters) =
+            build_list_entities_query(filter, probe_limit, effective_offset);
 
         let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
-        let (count_sql, count_params) = build_count_entities_query(filter);
-        let mut count_statement = self
-            .connection
-            .prepare(&count_sql)
-            .map_err(wrap_sqlite_error)?;
-        let total_i64: i64 = count_statement
-            .query_row(params_from_iter(count_params), |row| row.get(0))
-            .map_err(wrap_sqlite_error)?;
-        let total_count = usize::try_from(total_i64).unwrap_or(0);
-
-        if effective_offset >= total_count {
-            snapshot.finish()?;
-            return Ok(EntityPage {
-                has_more: false,
-                items: Vec::new(),
-                limit: effective_limit,
-                next_cursor: None,
-                next_offset: None,
-                offset: effective_offset,
-                total_count,
-            });
-        }
-
-        let (sql_query, parameters) =
-            build_list_entities_query(filter, effective_limit, effective_offset);
         let mut statement = self
             .connection
             .prepare(&sql_query)
@@ -916,11 +921,30 @@ impl VaultIndex {
             .query_map(params_from_iter(parameters), map_entity_summary_row)
             .map_err(wrap_sqlite_error)?;
         let mut items = collect_rows(rows)?;
+        let has_more_from_probe = items.len() > effective_limit;
+        if has_more_from_probe {
+            items.truncate(effective_limit);
+        }
+
+        let total_count = if !has_more_from_probe && (effective_offset == 0 || !items.is_empty()) {
+            effective_offset.saturating_add(items.len())
+        } else {
+            let (count_sql, count_params) = build_count_entities_query(filter);
+            let mut count_statement = self
+                .connection
+                .prepare(&count_sql)
+                .map_err(wrap_sqlite_error)?;
+            let total_i64: i64 = count_statement
+                .query_row(params_from_iter(count_params), |row| row.get(0))
+                .map_err(wrap_sqlite_error)?;
+            usize::try_from(total_i64).unwrap_or(0)
+        };
+
         attach_fields_to_summaries(&self.connection, &mut items)?;
         snapshot.finish()?;
 
         let end_offset = effective_offset.saturating_add(items.len());
-        let has_more = end_offset < total_count;
+        let has_more = has_more_from_probe || end_offset < total_count;
         let next_offset = has_more.then_some(end_offset);
         let next_cursor = next_offset.map(encode_offset_cursor);
         Ok(EntityPage {
@@ -1033,6 +1057,123 @@ impl VaultIndex {
             planned.push((entity_id, validated));
         }
         Ok(planned)
+    }
+
+    /// Atomically reconciles both `.nom` entities and `vault_file_metadata`/`vault_file_tags`
+    /// across `source_folder` and `target_folder` inside ONE `SQLite` transaction, preparing `.nom`
+    /// rows and image XMP tags in bounded `rayon` parallel batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] or filesystem errors if reconciliation fails.
+    pub(super) fn reconcile_folder_relocation_atomic(
+        &mut self,
+        input: &FolderRelocationReconcileInput<'_>,
+    ) -> Result<usize, CoreError> {
+        self.invalidate_caches();
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+
+        // Pass 1: purge every entity and media tag row beneath old and new folder prefixes.
+        {
+            let mut del_entities = transaction
+                .prepare("DELETE FROM entities WHERE relative_path >= ?1 AND relative_path < ?2")
+                .map_err(wrap_sqlite_error)?;
+            let (source_lower, source_upper) = folder_prefix_bounds(input.source_folder);
+            del_entities
+                .execute(params![&source_lower, &source_upper])
+                .map_err(wrap_sqlite_error)?;
+            let (target_lower, target_upper) = folder_prefix_bounds(input.target_folder);
+            del_entities
+                .execute(params![&target_lower, &target_upper])
+                .map_err(wrap_sqlite_error)?;
+
+            let mut del_media = transaction
+                .prepare(
+                    "DELETE FROM vault_file_metadata
+                     WHERE relative_path >= ?1 AND relative_path < ?2",
+                )
+                .map_err(wrap_sqlite_error)?;
+            del_media
+                .execute(params![&source_lower, &source_upper])
+                .map_err(wrap_sqlite_error)?;
+            del_media
+                .execute(params![&target_lower, &target_upper])
+                .map_err(wrap_sqlite_error)?;
+        }
+
+        // Pass 2: rayon-prepare and upsert every live contained regular `.nom` under `target_folder`.
+        let mut reconciled_count: usize = 0;
+        if !input.discovered_nom.is_empty() {
+            let mut seen_canonical_paths: BTreeSet<String> = BTreeSet::new();
+            let mut seen_entity_ids: HashSet<String> = HashSet::new();
+            let mut lookup_path_stmt = transaction
+                .prepare("SELECT relative_path FROM entities WHERE id = ?1")
+                .map_err(wrap_sqlite_error)?;
+            let mut delete_stale_stmt = transaction
+                .prepare("DELETE FROM entities WHERE id = ?1 OR relative_path = ?2")
+                .map_err(wrap_sqlite_error)?;
+            let mut insert_stmts = InsertStatements::prepare(&transaction)?;
+
+            for chunk in input.discovered_nom.chunks(INDEX_BATCH_SIZE) {
+                let prepared_chunk: Vec<Result<Option<(PathBuf, PreparedEntityRows)>, CoreError>> =
+                    run_bounded_parallel(|| {
+                        chunk
+                            .par_iter()
+                            .map(|entry| {
+                                prepare_repaired_nom_entry(
+                                    input.canonical_root,
+                                    input.vault_root,
+                                    input.exclusions,
+                                    entry,
+                                    input.registry,
+                                )
+                            })
+                            .collect()
+                    });
+                for result in prepared_chunk {
+                    let Some((absolute_path, prepared)) = result? else {
+                        continue;
+                    };
+                    if !seen_canonical_paths.insert(prepared.relative_path.clone()) {
+                        continue;
+                    }
+                    if !seen_entity_ids.insert(prepared.id.clone()) {
+                        continue;
+                    }
+                    let existing_other: Option<String> = lookup_path_stmt
+                        .query_row(params![prepared.id], |row| row.get(0))
+                        .optional()
+                        .map_err(wrap_sqlite_error)?;
+                    if let Some(other_raw) = existing_other {
+                        if other_raw != prepared.relative_path {
+                            if let Ok(other_path) = RelativeNomPath::parse(&other_raw) {
+                                if contained_nom_file_has_entity_id(
+                                    input.canonical_root,
+                                    input.vault_root,
+                                    &other_path,
+                                    &absolute_path,
+                                    &prepared.id,
+                                ) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    delete_stale_stmt
+                        .execute(params![prepared.id, prepared.relative_path])
+                        .map_err(wrap_sqlite_error)?;
+                    insert_stmts.insert_prepared(&prepared)?;
+                    reconciled_count = reconciled_count.saturating_add(1);
+                }
+            }
+        }
+
+        // Pass 3: re-extract and upsert discovered media/sidecar tags under `target_folder`.
+        insert_extracted_chunks_in_tx(&transaction, input.discovered_images)?;
+
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        self.invalidate_caches();
+        Ok(reconciled_count)
     }
 
     /// Rebuilds the disposable `SQLite` cache completely from all non-excluded `.nom` files under
@@ -1215,7 +1356,11 @@ impl VaultIndex {
         self.upsert_prepared_entity_inner(prepared, None)
     }
 
-    /// Shared single-entity atomic delete-and-insert helper invalidating cached aggregates.
+    /// Shared single-entity atomic upsert helper invalidating cached aggregates.
+    ///
+    /// Uses direct primary-key and `UNIQUE(relative_path)` lookups (avoiding multi-way `OR` scans),
+    /// updates existing entities in place while skipping unchanged `FTS5` rewrites, and performs
+    /// incremental `blocks`/`block_fields` diffing for large entities (`>= 128` blocks).
     fn upsert_prepared_entity_inner(
         &mut self,
         prepared: &PreparedEntityRows,
@@ -1223,25 +1368,45 @@ impl VaultIndex {
     ) -> Result<(), CoreError> {
         self.invalidate_caches();
         let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
-        {
-            let mut delete_statement = transaction
-                .prepare(
-                    "DELETE FROM entities
-                     WHERE id = ?1 OR relative_path = ?2 OR (?3 IS NOT NULL AND id = ?3)",
-                )
+
+        let existing_by_id: Option<(i64, String)> = {
+            let mut lookup = transaction
+                .prepare("SELECT rowid, relative_path FROM entities WHERE id = ?1")
                 .map_err(wrap_sqlite_error)?;
-            delete_statement
-                .execute(params![
-                    prepared.id,
-                    prepared.relative_path,
-                    replaced_entity_id
-                ])
+            lookup
+                .query_row(params![prepared.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(wrap_sqlite_error)?
+        };
+        let same_id_same_path = existing_by_id
+            .as_ref()
+            .is_some_and(|(_, existing_path)| existing_path == &prepared.relative_path);
+        let conflicting_path_id: Option<String> = if same_id_same_path {
+            None
+        } else {
+            let mut lookup = transaction
+                .prepare("SELECT id FROM entities WHERE relative_path = ?1")
                 .map_err(wrap_sqlite_error)?;
-        }
-        {
+            lookup
+                .query_row(params![prepared.relative_path], |row| row.get(0))
+                .optional()
+                .map_err(wrap_sqlite_error)?
+        };
+
+        delete_conflicting_other_entities_in_tx(
+            &transaction,
+            &prepared.id,
+            conflicting_path_id.as_deref(),
+            replaced_entity_id,
+        )?;
+
+        if let Some((existing_rowid, _)) = existing_by_id {
+            update_existing_entity_in_place_in_tx(&transaction, existing_rowid, prepared)?;
+        } else {
             let mut statements = InsertStatements::prepare(&transaction)?;
             statements.insert_prepared(prepared)?;
         }
+
         transaction.commit().map_err(wrap_sqlite_error)?;
         self.invalidate_caches();
         Ok(())
@@ -1413,6 +1578,436 @@ impl VaultIndex {
             .busy_timeout(timeout)
             .expect("configure test SQLite busy timeout");
     }
+}
+
+/// Stored `block_fields` row loaded during large-entity incremental diff synchronization.
+struct ExistingBlockFieldRow {
+    arg_index: i64,
+    block_directive: String,
+    field_index: i64,
+    field_name: String,
+    token_kind: String,
+    value_bool: Option<i64>,
+    value_num: SqlValue,
+    value_plain: String,
+    value_raw: String,
+}
+
+/// Stored `blocks` row loaded during large-entity incremental diff synchronization.
+struct ExistingBlockRow {
+    block_id: String,
+    directive: String,
+    modified: Option<String>,
+    parent_path: Option<String>,
+    plain_text: String,
+    position: i64,
+}
+
+/// Returns true when stored `block_fields` rows for one block match `prepared_rows` identically.
+fn block_field_rows_match(
+    block_directive: &str,
+    existing: &[ExistingBlockFieldRow],
+    prepared_rows: &[PreparedBlockFieldRow],
+) -> bool {
+    if existing.len() != prepared_rows.len() {
+        return false;
+    }
+    existing.iter().zip(prepared_rows).all(|(stored, fresh)| {
+        stored.block_directive == block_directive
+            && stored.field_index == fresh.field_index
+            && stored.field_name == fresh.field_name
+            && stored.arg_index == fresh.argument_index
+            && stored.token_kind == fresh.token_kind
+            && stored.value_raw == fresh.value_raw
+            && stored.value_plain == fresh.value_plain
+            && sql_values_exact_eq(&stored.value_num, &fresh.value_num)
+            && stored.value_bool == fresh.value_bool
+    })
+}
+
+/// Returns true when an existing `blocks` row matches a freshly extracted [`PreparedBlockRow`].
+fn block_row_matches(existing: &ExistingBlockRow, fresh: &PreparedBlockRow) -> bool {
+    existing.parent_path == fresh.parent_path
+        && existing.block_id == fresh.block_id
+        && existing.directive == fresh.directive
+        && existing.position == fresh.position
+        && existing.modified == fresh.modified
+        && existing.plain_text == fresh.plain_text
+}
+
+/// Removes any distinct entity ID occupying `relative_path` or flagged as `replaced_entity_id`.
+fn delete_conflicting_other_entities_in_tx(
+    transaction: &Transaction<'_>,
+    keep_entity_id: &str,
+    conflicting_path_id: Option<&str>,
+    replaced_entity_id: Option<&str>,
+) -> Result<(), CoreError> {
+    let delete_path_conflict = conflicting_path_id.filter(|id| *id != keep_entity_id);
+    let delete_replaced =
+        replaced_entity_id.filter(|id| *id != keep_entity_id && delete_path_conflict != Some(*id));
+    if delete_path_conflict.is_none() && delete_replaced.is_none() {
+        return Ok(());
+    }
+    let mut delete_stmt = transaction
+        .prepare("DELETE FROM entities WHERE id = ?1")
+        .map_err(wrap_sqlite_error)?;
+    if let Some(other_id) = delete_path_conflict {
+        delete_stmt
+            .execute(params![other_id])
+            .map_err(wrap_sqlite_error)?;
+    }
+    if let Some(replaced_id) = delete_replaced {
+        delete_stmt
+            .execute(params![replaced_id])
+            .map_err(wrap_sqlite_error)?;
+    }
+    Ok(())
+}
+
+/// Compares two `SQLite` dynamic values bit-identically (avoiding floating-point NaN/sign drift).
+fn sql_values_exact_eq(left: &SqlValue, right: &SqlValue) -> bool {
+    match (left, right) {
+        (SqlValue::Null, SqlValue::Null) => true,
+        (SqlValue::Integer(left_int), SqlValue::Integer(right_int)) => left_int == right_int,
+        (SqlValue::Real(left_real), SqlValue::Real(right_real)) => {
+            left_real.to_bits() == right_real.to_bits()
+        }
+        (SqlValue::Text(left_text), SqlValue::Text(right_text)) => left_text == right_text,
+        (SqlValue::Blob(left_blob), SqlValue::Blob(right_blob)) => left_blob == right_blob,
+        _ => false,
+    }
+}
+
+/// Synchronizes `blocks` and `block_fields` for a large existing entity by diffing against stored
+/// PK/index rows so unchanged blocks incur zero secondary-index deletions or re-insertions.
+fn sync_blocks_and_fields_diff_in_tx(
+    transaction: &Transaction<'_>,
+    statements: &mut InsertStatements<'_>,
+    prepared: &PreparedEntityRows,
+) -> Result<(), CoreError> {
+    let mut existing_blocks: HashMap<String, ExistingBlockRow> =
+        HashMap::with_capacity(prepared.blocks.len());
+    {
+        let mut select_blocks = transaction
+            .prepare(
+                "SELECT block_path, parent_path, block_id, directive, position, modified, plain_text
+                 FROM blocks
+                 WHERE entity_id = ?1",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = select_blocks
+            .query_map(params![prepared.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ExistingBlockRow {
+                        parent_path: row.get(1)?,
+                        block_id: row.get(2)?,
+                        directive: row.get(3)?,
+                        position: row.get(4)?,
+                        modified: row.get(5)?,
+                        plain_text: row.get(6)?,
+                    },
+                ))
+            })
+            .map_err(wrap_sqlite_error)?;
+        for row_result in rows {
+            let (block_path, existing) = row_result.map_err(wrap_sqlite_error)?;
+            existing_blocks.insert(block_path, existing);
+        }
+    }
+
+    {
+        let mut update_block = transaction
+            .prepare(
+                "UPDATE blocks
+                 SET parent_path = ?3, block_id = ?4, directive = ?5, position = ?6,
+                     modified = ?7, plain_text = ?8
+                 WHERE entity_id = ?1 AND block_path = ?2",
+            )
+            .map_err(wrap_sqlite_error)?;
+        for fresh in &prepared.blocks {
+            match existing_blocks.remove(&fresh.block_path) {
+                None => statements.insert_single_block(&prepared.id, fresh)?,
+                Some(stored) => {
+                    if !block_row_matches(&stored, fresh) {
+                        update_block
+                            .execute(params![
+                                prepared.id,
+                                fresh.block_path,
+                                fresh.parent_path,
+                                fresh.block_id,
+                                fresh.directive,
+                                fresh.position,
+                                fresh.modified,
+                                fresh.plain_text
+                            ])
+                            .map_err(wrap_sqlite_error)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if !existing_blocks.is_empty() {
+        let mut delete_block = transaction
+            .prepare("DELETE FROM blocks WHERE entity_id = ?1 AND block_path = ?2")
+            .map_err(wrap_sqlite_error)?;
+        for removed_path in existing_blocks.keys() {
+            delete_block
+                .execute(params![prepared.id, removed_path])
+                .map_err(wrap_sqlite_error)?;
+        }
+    }
+
+    let is_monotonic = prepared
+        .block_fields
+        .windows(2)
+        .all(|pair| pair[0].block_index <= pair[1].block_index);
+    if !is_monotonic {
+        let mut delete_all_fields = transaction
+            .prepare("DELETE FROM block_fields WHERE entity_id = ?1")
+            .map_err(wrap_sqlite_error)?;
+        delete_all_fields
+            .execute(params![prepared.id])
+            .map_err(wrap_sqlite_error)?;
+        statements.insert_block_fields(&prepared.id, &prepared.blocks, &prepared.block_fields)?;
+        return Ok(());
+    }
+
+    let mut existing_fields_by_path: HashMap<String, Vec<ExistingBlockFieldRow>> =
+        HashMap::with_capacity(prepared.blocks.len());
+    {
+        let mut select_fields = transaction
+            .prepare(
+                "SELECT block_path, block_directive, field_index, field_name, arg_index,
+                        token_kind, value_raw, value_plain, value_num, value_bool
+                 FROM block_fields
+                 WHERE entity_id = ?1
+                 ORDER BY block_path ASC, field_index ASC, arg_index ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = select_fields
+            .query_map(params![prepared.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ExistingBlockFieldRow {
+                        block_directive: row.get(1)?,
+                        field_index: row.get(2)?,
+                        field_name: row.get(3)?,
+                        arg_index: row.get(4)?,
+                        token_kind: row.get(5)?,
+                        value_raw: row.get(6)?,
+                        value_plain: row.get(7)?,
+                        value_num: row.get(8)?,
+                        value_bool: row.get(9)?,
+                    },
+                ))
+            })
+            .map_err(wrap_sqlite_error)?;
+        for row_result in rows {
+            let (block_path, existing_field) = row_result.map_err(wrap_sqlite_error)?;
+            existing_fields_by_path
+                .entry(block_path)
+                .or_default()
+                .push(existing_field);
+        }
+    }
+
+    let mut delete_block_fields = transaction
+        .prepare("DELETE FROM block_fields WHERE entity_id = ?1 AND block_path = ?2")
+        .map_err(wrap_sqlite_error)?;
+    let mut field_cursor: usize = 0;
+    let total_fields = prepared.block_fields.len();
+    for (block_index, block) in prepared.blocks.iter().enumerate() {
+        while field_cursor < total_fields
+            && prepared.block_fields[field_cursor].block_index < block_index
+        {
+            field_cursor += 1;
+        }
+        let start = field_cursor;
+        while field_cursor < total_fields
+            && prepared.block_fields[field_cursor].block_index == block_index
+        {
+            field_cursor += 1;
+        }
+        let fresh_slice = &prepared.block_fields[start..field_cursor];
+        let existing_for_block = existing_fields_by_path.remove(&block.block_path);
+        let unchanged = match existing_for_block.as_deref() {
+            Some(stored) => block_field_rows_match(&block.directive, stored, fresh_slice),
+            None => fresh_slice.is_empty(),
+        };
+        if unchanged {
+            continue;
+        }
+        if existing_for_block.is_some() {
+            delete_block_fields
+                .execute(params![prepared.id, block.block_path])
+                .map_err(wrap_sqlite_error)?;
+        }
+        for row in fresh_slice {
+            statements.insert_single_block_field(
+                &prepared.id,
+                &block.block_path,
+                &block.directive,
+                row,
+            )?;
+        }
+    }
+
+    for removed_path in existing_fields_by_path.keys() {
+        delete_block_fields
+            .execute(params![prepared.id, removed_path])
+            .map_err(wrap_sqlite_error)?;
+    }
+    Ok(())
+}
+
+/// Updates an existing entity in place while preserving its `rowid`, skipping unchanged `FTS5`
+/// writes, and diffing `blocks`/`block_fields` for large documents (`>= 128` blocks).
+fn update_existing_entity_in_place_in_tx(
+    transaction: &Transaction<'_>,
+    existing_rowid: i64,
+    prepared: &PreparedEntityRows,
+) -> Result<(), CoreError> {
+    {
+        let mut update_entity = transaction
+            .prepare(
+                "UPDATE entities
+                 SET relative_path = ?2, relative_path_lower = ?3, directive = ?4,
+                     title_plain = ?5, modified = ?6, block_count = ?7, file_mtime_ns = ?8,
+                     file_size_bytes = ?9, revision = ?10, validation_status = ?11,
+                     validation_error_count = ?12, validation_warning_count = ?13,
+                     has_validation_errors = ?14, has_missing_required_fields = ?15
+                 WHERE id = ?1",
+            )
+            .map_err(wrap_sqlite_error)?;
+        update_entity
+            .execute(params![
+                prepared.id,
+                prepared.relative_path,
+                prepared.relative_path_lower,
+                prepared.directive,
+                prepared.title_plain,
+                prepared.modified,
+                prepared.block_count,
+                prepared.stat.mtime_ns,
+                prepared.stat.size_bytes,
+                prepared.revision,
+                prepared.validation_status,
+                prepared.validation_error_count,
+                prepared.validation_warning_count,
+                i64::from(prepared.has_validation_errors),
+                i64::from(prepared.has_missing_required_fields)
+            ])
+            .map_err(wrap_sqlite_error)?;
+    }
+
+    update_entity_fts_if_changed_in_tx(transaction, existing_rowid, prepared)?;
+
+    {
+        let mut del_diagnostics = transaction
+            .prepare("DELETE FROM entity_diagnostics WHERE entity_id = ?1")
+            .map_err(wrap_sqlite_error)?;
+        del_diagnostics
+            .execute(params![prepared.id])
+            .map_err(wrap_sqlite_error)?;
+        let mut del_links = transaction
+            .prepare("DELETE FROM links WHERE source_entity_id = ?1")
+            .map_err(wrap_sqlite_error)?;
+        del_links
+            .execute(params![prepared.id])
+            .map_err(wrap_sqlite_error)?;
+        let mut del_entity_fields = transaction
+            .prepare("DELETE FROM entity_fields WHERE entity_id = ?1")
+            .map_err(wrap_sqlite_error)?;
+        del_entity_fields
+            .execute(params![prepared.id])
+            .map_err(wrap_sqlite_error)?;
+    }
+
+    let mut statements = InsertStatements::prepare(transaction)?;
+    statements.insert_entity_fields(&prepared.id, &prepared.entity_fields)?;
+    statements.insert_links(&prepared.id, &prepared.links)?;
+    statements.insert_diagnostics(&prepared.id, &prepared.diagnostics)?;
+
+    if prepared.blocks.len() < LARGE_ENTITY_BLOCK_DIFF_THRESHOLD {
+        {
+            let mut del_block_fields = transaction
+                .prepare("DELETE FROM block_fields WHERE entity_id = ?1")
+                .map_err(wrap_sqlite_error)?;
+            del_block_fields
+                .execute(params![prepared.id])
+                .map_err(wrap_sqlite_error)?;
+            let mut del_blocks = transaction
+                .prepare("DELETE FROM blocks WHERE entity_id = ?1")
+                .map_err(wrap_sqlite_error)?;
+            del_blocks
+                .execute(params![prepared.id])
+                .map_err(wrap_sqlite_error)?;
+        }
+        statements.insert_blocks(&prepared.id, &prepared.blocks)?;
+        statements.insert_block_fields(&prepared.id, &prepared.blocks, &prepared.block_fields)?;
+    } else {
+        sync_blocks_and_fields_diff_in_tx(transaction, &mut statements, prepared)?;
+    }
+    Ok(())
+}
+
+/// Replaces the `entity_search_fts` row for `entity_rowid` only when indexed text columns changed.
+fn update_entity_fts_if_changed_in_tx(
+    transaction: &Transaction<'_>,
+    entity_rowid: i64,
+    prepared: &PreparedEntityRows,
+) -> Result<(), CoreError> {
+    let title_lower = lowercase_ascii_fast(&prepared.title_plain);
+    let directive_lower = lowercase_ascii_fast(&prepared.directive);
+    let existing_fts: Option<(String, String, String, String)> = {
+        let mut select_fts = transaction
+            .prepare(
+                "SELECT title_plain, relative_path, directive, body_text
+                 FROM entity_search_fts
+                 WHERE rowid = ?1",
+            )
+            .map_err(wrap_sqlite_error)?;
+        select_fts
+            .query_row(params![entity_rowid], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()
+            .map_err(wrap_sqlite_error)?
+    };
+    if let Some((cur_title, cur_rel, cur_dir, cur_body)) = existing_fts {
+        if cur_title == title_lower.as_ref()
+            && cur_rel == prepared.relative_path_lower
+            && cur_dir == directive_lower.as_ref()
+            && cur_body == prepared.fts_body_lower
+        {
+            return Ok(());
+        }
+        let mut delete_fts = transaction
+            .prepare("DELETE FROM entity_search_fts WHERE rowid = ?1")
+            .map_err(wrap_sqlite_error)?;
+        delete_fts
+            .execute(params![entity_rowid])
+            .map_err(wrap_sqlite_error)?;
+    }
+    let mut insert_fts = transaction
+        .prepare(
+            "INSERT INTO entity_search_fts
+                (rowid, title_plain, relative_path, directive, body_text)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(wrap_sqlite_error)?;
+    insert_fts
+        .execute(params![
+            entity_rowid,
+            title_lower.as_ref(),
+            prepared.relative_path_lower,
+            directive_lower.as_ref(),
+            prepared.fts_body_lower
+        ])
+        .map_err(wrap_sqlite_error)?;
+    Ok(())
 }
 
 /// Locks a cache mutex, recovering cleanly if a previous thread panicked.
@@ -2626,5 +3221,300 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         drop(read_only);
         drop(index);
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn list_entities_page_limit_plus_one_preserves_exact_boundaries() {
+        let db_path = temp_index_path("list-entities-page-boundaries");
+        let mut index = VaultIndex::open(&db_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+
+        // Empty vault: offset 0 and offset > 0 both report exact total_count = 0.
+        let empty_zero = index
+            .list_entities_page(&EntityFilter {
+                limit: Some(5),
+                offset: Some(0),
+                ..EntityFilter::default()
+            })
+            .expect("empty offset 0");
+        assert_eq!(empty_zero.total_count, 0);
+        assert_eq!(empty_zero.items, Vec::new());
+        assert!(!empty_zero.has_more);
+
+        let empty_past = index
+            .list_entities_page(&EntityFilter {
+                limit: Some(5),
+                offset: Some(5),
+                ..EntityFilter::default()
+            })
+            .expect("empty offset 5");
+        assert_eq!(empty_past.total_count, 0);
+        assert_eq!(empty_past.items, Vec::new());
+        assert!(!empty_past.has_more);
+
+        // Seed 10 entities to test exact full-page, final-page, partial-page, and past-end bounds.
+        for number in 0..10_u32 {
+            let source =
+                format!("NOM 1.0.0\n\ndocument 4pGbNd{number:04} 2026-12-28T00:00:00Z {{\n}}\n");
+            let file = parse_nom_base_str(&source).expect("parse doc");
+            let path = RelativeNomPath::parse(&format!("notes/Doc{number:02}.nom")).expect("path");
+            index
+                .upsert_entity(
+                    &path,
+                    &file,
+                    &registry,
+                    FileStatSignature::default(),
+                    "sha256:page",
+                )
+                .expect("upsert doc");
+        }
+
+        // First page with more rows remaining (offset 0, limit 5 -> probe sees 6 -> COUNT(*) = 10).
+        let first_page = index
+            .list_entities_page(&EntityFilter {
+                limit: Some(5),
+                offset: Some(0),
+                ..EntityFilter::default()
+            })
+            .expect("first page");
+        assert_eq!(first_page.total_count, 10);
+        assert_eq!(first_page.items.len(), 5);
+        assert!(first_page.has_more);
+        assert_eq!(first_page.next_offset, Some(5));
+        assert_eq!(first_page.next_cursor.as_deref(), Some("offset:5"));
+
+        // Single exact-fit page (offset 0, limit 10 -> skips COUNT(*), exact total_count = 10).
+        let exact_single = index
+            .list_entities_page(&EntityFilter {
+                limit: Some(10),
+                offset: Some(0),
+                ..EntityFilter::default()
+            })
+            .expect("exact single page");
+        assert_eq!(exact_single.total_count, 10);
+        assert_eq!(exact_single.items.len(), 10);
+        assert!(!exact_single.has_more);
+        assert!(exact_single.next_offset.is_none());
+
+        // Exact final full page (offset 5, limit 5 -> skips COUNT(*), exact total_count = 10).
+        let exact_final = index
+            .list_entities_page(&EntityFilter {
+                limit: Some(5),
+                offset: Some(5),
+                ..EntityFilter::default()
+            })
+            .expect("exact final page");
+        assert_eq!(exact_final.total_count, 10);
+        assert_eq!(exact_final.items.len(), 5);
+        assert!(!exact_final.has_more);
+        assert!(exact_final.next_offset.is_none());
+
+        // Partial final page (offset 8, limit 5 -> skips COUNT(*), exact total_count = 10).
+        let partial_final = index
+            .list_entities_page(&EntityFilter {
+                limit: Some(5),
+                offset: Some(8),
+                ..EntityFilter::default()
+            })
+            .expect("partial final page");
+        assert_eq!(partial_final.total_count, 10);
+        assert_eq!(partial_final.items.len(), 2);
+        assert!(!partial_final.has_more);
+
+        // Offset == total_count and offset > total_count fall back to COUNT(*) for exact total 10.
+        for past_offset in [10, 25] {
+            let past = index
+                .list_entities_page(&EntityFilter {
+                    limit: Some(5),
+                    offset: Some(past_offset),
+                    ..EntityFilter::default()
+                })
+                .expect("past-end page");
+            assert_eq!(past.total_count, 10);
+            assert_eq!(past.items, Vec::new());
+            assert!(!past.has_more);
+            assert!(past.next_offset.is_none());
+        }
+
+        // Verify ReadOnlyVaultIndex pagination parity across COUNT(*) and fast-path boundaries.
+        let read_only = ReadOnlyVaultIndex::open(&db_path).expect("open read-only index");
+        let ro_first = read_only
+            .list_entities_page(&EntityFilter {
+                limit: Some(5),
+                offset: Some(0),
+                ..EntityFilter::default()
+            })
+            .expect("read-only first page");
+        assert_eq!(ro_first, first_page);
+        let ro_final = read_only
+            .list_entities_page(&EntityFilter {
+                limit: Some(5),
+                offset: Some(5),
+                ..EntityFilter::default()
+            })
+            .expect("read-only final page");
+        assert_eq!(ro_final, exact_final);
+        drop(read_only);
+
+        drop(index);
+        let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn upsert_large_entity_diff_preserves_exact_blocks_fields_fts_and_deletions() {
+        let db_path = temp_index_path("large-entity-diff");
+        let fresh_db_path = temp_index_path("large-entity-fresh");
+        let mut index = VaultIndex::open(&db_path).expect("open diff index");
+        let mut fresh_index = VaultIndex::open(&fresh_db_path).expect("open fresh index");
+        let registry = CompiledRegistry::empty();
+        let path = RelativeNomPath::parse("Large.nom").expect("parse path");
+
+        let build_large_doc = |block_count: usize,
+                               edited_index: Option<usize>,
+                               skip_index: Option<usize>,
+                               modified_ts: &str|
+         -> String {
+            use std::fmt::Write as _;
+            let mut source = String::with_capacity(block_count * 128);
+            let _ = writeln!(source, "NOM 1.0.0\n");
+            let _ = writeln!(source, "record 4lRgDf0001 {modified_ts} {{");
+            let _ = writeln!(source, "    tags \"large\"");
+            for idx in 0..block_count {
+                if skip_index == Some(idx) {
+                    continue;
+                }
+                let weight = if edited_index == Some(idx) { 999 } else { idx };
+                let body = if edited_index == Some(idx) {
+                    format!("Edited block {idx} payload marker-edited.")
+                } else {
+                    format!("Block {idx} payload marker-base-{idx:03}.")
+                };
+                let _ = writeln!(source, "    item b{idx:03} {modified_ts} {{");
+                let _ = writeln!(source, "        weight {weight}");
+                let _ = writeln!(source, "        body \"{body}\"");
+                let _ = writeln!(source, "    }}");
+            }
+            let _ = writeln!(source, "}}");
+            source
+        };
+
+        // v1: 160 blocks (>= LARGE_ENTITY_BLOCK_DIFF_THRESHOLD).
+        let v1_source = build_large_doc(160, None, None, "2026-12-30T10:00:00Z");
+        let v1_file = parse_nom_base_str(&v1_source).expect("parse v1");
+        index
+            .upsert_entity(
+                &path,
+                &v1_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:v1",
+            )
+            .expect("upsert v1");
+        assert_eq!(index.get_stats().expect("v1 stats").block_count, 160);
+
+        // v2: modify block 5, delete block 10, append block 160 -> 160 total blocks.
+        let v2_source = build_large_doc(161, Some(5), Some(10), "2026-12-30T10:05:00Z");
+        let v2_file = parse_nom_base_str(&v2_source).expect("parse v2");
+        index
+            .upsert_entity(
+                &path,
+                &v2_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:v2",
+            )
+            .expect("upsert v2 via large diff path");
+        fresh_index
+            .upsert_entity(
+                &path,
+                &v2_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:v2",
+            )
+            .expect("upsert v2 into fresh baseline");
+
+        // Compare every row in `blocks` and `block_fields` against the fresh baseline DB.
+        let dump_blocks = |conn: &Connection| -> Vec<(String, i64, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT block_path, position, plain_text FROM blocks ORDER BY block_path ASC",
+                )
+                .expect("prepare dump blocks");
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("query dump blocks")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect dump blocks")
+        };
+        let dump_block_fields = |conn: &Connection| -> Vec<(String, i64, String, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT block_path, field_index, field_name, value_raw
+                     FROM block_fields
+                     ORDER BY block_path ASC, field_index ASC, arg_index ASC",
+                )
+                .expect("prepare dump block_fields");
+            stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("query dump block_fields")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect dump block_fields")
+        };
+        assert_eq!(
+            dump_blocks(index.connection_for_test()),
+            dump_blocks(fresh_index.connection_for_test()),
+            "large-entity diff blocks must match fresh insert byte-for-byte"
+        );
+        assert_eq!(
+            dump_block_fields(index.connection_for_test()),
+            dump_block_fields(fresh_index.connection_for_test()),
+            "large-entity diff block_fields must match fresh insert byte-for-byte"
+        );
+        assert_eq!(
+            index.get_stats().expect("diff stats"),
+            fresh_index.get_stats().expect("fresh stats")
+        );
+
+        // FTS5 must reflect edited and appended markers while removing deleted block 10's marker.
+        let edited_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("marker-edited".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("search edited marker");
+        assert_eq!(edited_hits.len(), 1);
+        let deleted_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("marker-base-010".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("search deleted marker");
+        assert_eq!(deleted_hits, Vec::new());
+
+        // v3: metadata-only timestamp change (unchanged FTS columns) must preserve FTS5 search.
+        let v3_source = build_large_doc(161, Some(5), Some(10), "2026-12-30T10:10:00Z");
+        let v3_file = parse_nom_base_str(&v3_source).expect("parse v3");
+        index
+            .upsert_entity(
+                &path,
+                &v3_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:v3",
+            )
+            .expect("upsert v3 with unchanged FTS");
+        let still_found = index
+            .list_entities(&EntityFilter {
+                search_query: Some("marker-base-160".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("search appended marker after unchanged-FTS save");
+        assert_eq!(still_found.len(), 1);
+
+        drop(fresh_index);
+        drop(index);
+        let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
+        let _ = fs::remove_dir_all(fresh_db_path.parent().expect("fresh parent"));
     }
 }

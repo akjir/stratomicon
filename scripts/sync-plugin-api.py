@@ -19,6 +19,16 @@ import pathlib
 import re
 import sys
 
+sys.dont_write_bytecode = True
+
+
+def configure_utf8_stdio() -> None:
+    """Configures UTF-8 stdout/stderr encoding with replacement fallback on Windows/POSIX."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTRACT_PATH = ROOT / "docs" / "contracts" / "plugin-api-contract.json"
 OVERVIEW_PATH = ROOT / "docs" / "contracts" / "plugin-api-overview.md"
@@ -249,12 +259,13 @@ def render_plugin_api_overview(contract: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _scan_line_delimiters(line: str, state: dict[str, object]) -> tuple[int, int]:
-    """Updates block-comment/string state for one `.d.ts` line and returns `(brace_delta, paren_delta)`."""
+def _scan_line_delimiters(line: str, state: dict[str, object]) -> tuple[int, int, str]:
+    """Updates block-comment/string state for one `.d.ts` line and returns `(brace_delta, paren_delta, code_without_line_comment)`."""
     brace_delta = 0
     paren_delta = 0
     in_block_comment = bool(state["in_block_comment"])
     in_quote = state["in_quote"]
+    code_end = len(line)
     index = 0
     length = len(line)
     while index < length:
@@ -276,6 +287,7 @@ def _scan_line_delimiters(line: str, state: dict[str, object]) -> tuple[int, int
             index += 1
             continue
         if ch == "/" and nxt == "/":
+            code_end = index
             break
         if ch == "/" and nxt == "*":
             in_block_comment = True
@@ -296,7 +308,7 @@ def _scan_line_delimiters(line: str, state: dict[str, object]) -> tuple[int, int
         index += 1
     state["in_block_comment"] = in_block_comment
     state["in_quote"] = in_quote
-    return brace_delta, paren_delta
+    return brace_delta, paren_delta, line[:code_end]
 
 
 def _parse_dts_declarations(text: str) -> list[tuple[str, str]]:
@@ -342,21 +354,21 @@ def _parse_dts_declarations(text: str) -> list[tuple[str, str]]:
         block_lines = [*pending_doc, line]
         pending_doc = []
         state: dict[str, object] = {"in_block_comment": False, "in_quote": None}
-        brace_depth, paren_depth = _scan_line_delimiters(line, state)
+        brace_depth, paren_depth, code_line = _scan_line_delimiters(line, state)
 
-        def is_decl_complete(current_line: str) -> bool:
-            if brace_depth > 0 or paren_depth > 0 or state["in_block_comment"]:
+        def is_decl_complete(current_code_line: str) -> bool:
+            if brace_depth > 0 or paren_depth > 0 or state["in_block_comment"] or state["in_quote"] is not None:
                 return False
-            cleaned = re.sub(r"//[^\n]*$", "", current_line).rstrip()
+            cleaned = current_code_line.rstrip()
             if line.lstrip().startswith(("interface ", "export interface ", "declare interface ", "class ")):
                 return cleaned.endswith("}")
             return cleaned.endswith(";") or cleaned.endswith("}")
 
-        while not is_decl_complete(lines[index]) and index + 1 < total:
+        while not is_decl_complete(code_line) and index + 1 < total:
             index += 1
             next_line = lines[index]
             block_lines.append(next_line)
-            b_delta, p_delta = _scan_line_delimiters(next_line, state)
+            b_delta, p_delta, code_line = _scan_line_delimiters(next_line, state)
             brace_depth += b_delta
             paren_depth += p_delta
 
@@ -367,7 +379,7 @@ def _parse_dts_declarations(text: str) -> list[tuple[str, str]]:
 
 
 def _strip_core_only_shell_members(block_text: str) -> str:
-    """Removes Core-only host methods from `ShellPluginApi` for external SDK consumers."""
+    """Removes Core-only host methods (and attached JSDoc comments) from `ShellPluginApi`."""
     core_only_prefixes = (
         "clearBridgeDiagnostics",
         "fileViews",
@@ -375,6 +387,8 @@ def _strip_core_only_shell_members(block_text: str) -> str:
         "nomViews",
     )
     out_lines: list[str] = []
+    pending_jsdoc: list[str] = []
+    in_member_jsdoc = False
     skip_until_semicolon = False
     for line in block_text.splitlines():
         if skip_until_semicolon:
@@ -382,11 +396,37 @@ def _strip_core_only_shell_members(block_text: str) -> str:
                 skip_until_semicolon = False
             continue
         stripped = line.lstrip()
+        is_indented = len(line) > len(stripped)
+        if in_member_jsdoc:
+            pending_jsdoc.append(line)
+            if "*/" in stripped:
+                in_member_jsdoc = False
+            continue
+        if is_indented and stripped.startswith("/**"):
+            if pending_jsdoc:
+                out_lines.extend(pending_jsdoc)
+                pending_jsdoc = []
+            pending_jsdoc.append(line)
+            if "*/" not in stripped[3:]:
+                in_member_jsdoc = True
+            continue
+        if not stripped or stripped == "}":
+            if pending_jsdoc:
+                out_lines.extend(pending_jsdoc)
+                pending_jsdoc = []
+            out_lines.append(line)
+            continue
         if any(stripped.startswith(prefix) for prefix in core_only_prefixes):
+            pending_jsdoc.clear()
             if not line.rstrip().endswith(";"):
                 skip_until_semicolon = True
             continue
+        if pending_jsdoc:
+            out_lines.extend(pending_jsdoc)
+            pending_jsdoc = []
         out_lines.append(line)
+    if pending_jsdoc:
+        out_lines.extend(pending_jsdoc)
     return "\n".join(out_lines)
 
 
@@ -519,6 +559,7 @@ def render_plugin_sdk_dts(
 
 def main() -> int:
     """Runs the plugin API contract generator or drift verification check."""
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Generate or verify plugin-api-overview.md and sdk/types/stratomicon-plugin-sdk.d.ts."
     )

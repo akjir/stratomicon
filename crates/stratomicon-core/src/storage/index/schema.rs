@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Universal `SQLite` v7 index schema (`FTS5` trigram search, typed field values, revision,
+//! Universal `SQLite` v9 index schema (`FTS5` trigram search, typed field values, revision,
 //! Layer 2 validation diagnostics), DDL, filter/record types, and `.nom` directory discovery helpers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, DirEntry, FileType, Metadata};
 use std::io::ErrorKind;
@@ -12,10 +13,12 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, Connection, Statement, Transaction};
+use rusqlite::{params, Connection, Statement};
 use stratomicon_library::{
     fallback_xmp_sidecar_path, is_taggable_media_path, is_valid_relative_path_segment,
     is_xmp_sidecar_path, preferred_xmp_sidecar_path, PathExclusionSet,
@@ -30,7 +33,7 @@ use crate::fs_util::{
     FileStatSignature,
 };
 use crate::nom::{EntityLink, EntitySummary};
-use crate::runtime::{strip_nom_extension, RelativeFolderPath, RelativeNomPath};
+use crate::runtime::{strip_nom_extension, RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
 
 /// Canonical filename of the disposable `SQLite` database inside the per-vault runtime state directory.
 pub const INDEX_FILE_NAME: &str = "index.sqlite3";
@@ -258,7 +261,51 @@ CREATE TABLE IF NOT EXISTS vault_file_tags (
 );
 ";
 
-/// Secondary B-tree index DDL (`30` indexes) applied immediately on normal open or after bulk row
+/// Delete trigger synchronizing `entity_search_fts` when rows are removed from `entities`.
+pub(super) const INDEX_DELETE_TRIGGER_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS trg_entities_after_delete
+AFTER DELETE ON entities BEGIN
+    DELETE FROM entity_search_fts WHERE rowid = OLD.rowid;
+END;
+";
+
+/// DDL statements dropping all `31` secondary B-tree indexes before bulk full-vault rebuilds so
+/// bulk row insertion skips per-row secondary index maintenance and builds sorted indexes once.
+pub(super) const INDEX_DROP_SECONDARY_INDEXES_SQL: &str = "
+DROP INDEX IF EXISTS idx_entities_relative_path_lower;
+DROP INDEX IF EXISTS idx_entities_modified;
+DROP INDEX IF EXISTS idx_entities_directive_modified;
+DROP INDEX IF EXISTS idx_entities_validation;
+DROP INDEX IF EXISTS idx_entities_title_nocase;
+DROP INDEX IF EXISTS idx_entities_directive_title_nocase;
+DROP INDEX IF EXISTS idx_entity_fields_lookup;
+DROP INDEX IF EXISTS idx_entity_fields_lookup_nocase;
+DROP INDEX IF EXISTS idx_entity_fields_num;
+DROP INDEX IF EXISTS idx_entity_fields_bool;
+DROP INDEX IF EXISTS idx_entity_fields_entity;
+DROP INDEX IF EXISTS idx_entity_fields_entity_name;
+DROP INDEX IF EXISTS idx_blocks_top_modified;
+DROP INDEX IF EXISTS idx_blocks_top_directive_modified;
+DROP INDEX IF EXISTS idx_blocks_top_order;
+DROP INDEX IF EXISTS idx_blocks_entity_directive;
+DROP INDEX IF EXISTS idx_block_fields_block;
+DROP INDEX IF EXISTS idx_block_fields_lookup;
+DROP INDEX IF EXISTS idx_block_fields_name_nocase;
+DROP INDEX IF EXISTS idx_block_fields_num;
+DROP INDEX IF EXISTS idx_block_fields_bool;
+DROP INDEX IF EXISTS idx_block_fields_entity_lookup;
+DROP INDEX IF EXISTS idx_links_source_target;
+DROP INDEX IF EXISTS idx_links_target_source;
+DROP INDEX IF EXISTS idx_links_target_block;
+DROP INDEX IF EXISTS idx_links_source_block;
+DROP INDEX IF EXISTS idx_entity_diagnostics_entity;
+DROP INDEX IF EXISTS idx_entity_diagnostics_top_severity;
+DROP INDEX IF EXISTS idx_entity_diagnostics_top_code;
+DROP INDEX IF EXISTS idx_vault_file_metadata_sidecar;
+DROP INDEX IF EXISTS idx_vault_file_tags_key_path;
+";
+
+/// Secondary B-tree index DDL (`31` indexes) applied immediately on normal open or after bulk row
 /// insertion during off-lock staging rebuilds.
 pub(super) const INDEX_SECONDARY_INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_entities_relative_path_lower ON entities(relative_path_lower, relative_path, id);
@@ -272,32 +319,30 @@ CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup_nocase ON entity_fields(fiel
 CREATE INDEX IF NOT EXISTS idx_entity_fields_num ON entity_fields(field_name, value_num, entity_id) WHERE value_num IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entity_fields_bool ON entity_fields(field_name, value_bool, entity_id) WHERE value_bool IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entity_fields_entity ON entity_fields(entity_id, field_index, arg_index);
-CREATE INDEX IF NOT EXISTS idx_entity_fields_entity_name ON entity_fields(entity_id, field_name, field_index, arg_index, value_plain, value_num, value_bool);
+CREATE INDEX IF NOT EXISTS idx_entity_fields_entity_name ON entity_fields(entity_id, field_name, field_index, arg_index, value_num, value_bool);
 CREATE INDEX IF NOT EXISTS idx_blocks_top_modified ON blocks(modified DESC, entity_id ASC, position ASC, block_id ASC) WHERE parent_path IS NULL AND modified IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_blocks_top_directive_modified ON blocks(directive, modified DESC, entity_id ASC, position ASC, block_id ASC) WHERE parent_path IS NULL;
 CREATE INDEX IF NOT EXISTS idx_blocks_top_order ON blocks(entity_id, position, block_id) WHERE parent_path IS NULL;
 CREATE INDEX IF NOT EXISTS idx_blocks_entity_directive ON blocks(entity_id, directive);
 CREATE INDEX IF NOT EXISTS idx_block_fields_block ON block_fields(entity_id, block_path, field_index, arg_index);
-CREATE INDEX IF NOT EXISTS idx_block_fields_block_name ON block_fields(entity_id, block_path, field_name, field_index, arg_index, value_plain, value_num, value_bool);
 CREATE INDEX IF NOT EXISTS idx_block_fields_lookup ON block_fields(block_directive, field_name, value_plain, entity_id, block_path);
 CREATE INDEX IF NOT EXISTS idx_block_fields_name_nocase ON block_fields(field_name, value_plain COLLATE NOCASE, entity_id, block_path);
 CREATE INDEX IF NOT EXISTS idx_block_fields_num ON block_fields(field_name, value_num, entity_id, block_path) WHERE value_num IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_block_fields_bool ON block_fields(field_name, value_bool, entity_id, block_path) WHERE value_bool IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_block_fields_entity_lookup ON block_fields(entity_id, field_name, block_directive, value_plain COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_links_source_target ON links(source_entity_id, target_entity_id, source_block_path);
+CREATE INDEX IF NOT EXISTS idx_block_fields_entity_lookup ON block_fields(entity_id, field_name, block_directive);
+CREATE INDEX IF NOT EXISTS idx_links_source_target ON links(source_entity_id, target_entity_id, link_kind, source_block_path);
 CREATE INDEX IF NOT EXISTS idx_links_target_source ON links(target_entity_id, source_entity_id, target_block_path);
 CREATE INDEX IF NOT EXISTS idx_links_target_block ON links(target_entity_id, target_block_path, source_entity_id) WHERE target_block_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_links_source_block ON links(source_entity_id, source_block_path, target_entity_id) WHERE source_block_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_entity ON entity_diagnostics(entity_id, top_block_id, severity, code);
 CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_severity ON entity_diagnostics(severity, entity_id, top_block_id) WHERE top_block_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_code ON entity_diagnostics(code, entity_id, top_block_id) WHERE top_block_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_vault_file_metadata_path_lower ON vault_file_metadata(relative_path_lower, relative_path);
 CREATE INDEX IF NOT EXISTS idx_vault_file_metadata_sidecar ON vault_file_metadata(sidecar_path) WHERE sidecar_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_vault_file_tags_key_path ON vault_file_tags(tag_key, relative_path);
 ";
 
 /// Current `PRAGMA user_version` for the disposable `SQLite` cache schema.
-pub(super) const INDEX_SCHEMA_VERSION: i64 = 8;
+pub(super) const INDEX_SCHEMA_VERSION: i64 = 9;
 
 /// Metadata key storing the active [`PathExclusionSet`] fingerprint in `index_meta`.
 pub(super) const EXCLUSION_FINGERPRINT_META_KEY: &str = "exclusion_fingerprint";
@@ -403,7 +448,7 @@ pub(super) struct DiscoveredNomFile {
     pub(super) stat: FileStatSignature,
 }
 
-/// Reusable prepared `INSERT` statements shared across all records inside a single transaction.
+/// Reusable cached `INSERT` statements shared across all records inside a single transaction.
 pub(super) struct InsertStatements<'conn> {
     block_fields: Statement<'conn>,
     blocks: Statement<'conn>,
@@ -415,9 +460,9 @@ pub(super) struct InsertStatements<'conn> {
 }
 
 impl<'conn> InsertStatements<'conn> {
-    /// Prepares all seven universal index `INSERT` statements once for `transaction`.
-    pub(super) fn prepare(transaction: &'conn Transaction<'conn>) -> Result<Self, CoreError> {
-        let entities = transaction
+    /// Prepares all seven universal index `INSERT` statements from `connection`'s statement cache.
+    pub(super) fn prepare(connection: &'conn Connection) -> Result<Self, CoreError> {
+        let entities = connection
             .prepare(
                 "INSERT INTO entities
                     (id, relative_path, relative_path_lower, directive, title_plain, modified,
@@ -427,7 +472,7 @@ impl<'conn> InsertStatements<'conn> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )
             .map_err(wrap_sqlite_error)?;
-        let entity_fields = transaction
+        let entity_fields = connection
             .prepare(
                 "INSERT INTO entity_fields
                     (entity_id, field_index, field_name, arg_index, token_kind,
@@ -435,21 +480,21 @@ impl<'conn> InsertStatements<'conn> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )
             .map_err(wrap_sqlite_error)?;
-        let entity_search_fts = transaction
+        let entity_search_fts = connection
             .prepare(
                 "INSERT INTO entity_search_fts
                     (rowid, title_plain, relative_path, directive, body_text)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .map_err(wrap_sqlite_error)?;
-        let blocks = transaction
+        let blocks = connection
             .prepare(
                 "INSERT INTO blocks
                     (entity_id, block_path, parent_path, block_id, directive, position, modified, plain_text)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .map_err(wrap_sqlite_error)?;
-        let block_fields = transaction
+        let block_fields = connection
             .prepare(
                 "INSERT INTO block_fields
                     (entity_id, block_path, block_directive, field_index, field_name, arg_index,
@@ -457,14 +502,14 @@ impl<'conn> InsertStatements<'conn> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
             .map_err(wrap_sqlite_error)?;
-        let links = transaction
+        let links = connection
             .prepare(
                 "INSERT INTO links
                     (source_entity_id, source_block_path, source_field, link_kind, target_entity_id, target_block_path, label)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(wrap_sqlite_error)?;
-        let entity_diagnostics = transaction
+        let entity_diagnostics = connection
             .prepare(
                 "INSERT INTO entity_diagnostics
                     (entity_id, diagnostic_index, severity, code, address, top_block_id, field_name, line, message)
@@ -507,74 +552,56 @@ impl<'conn> InsertStatements<'conn> {
                 i64::from(prepared.has_missing_required_fields)
             ])
             .map_err(wrap_sqlite_error)?;
+        let directive_lower = lowercase_ascii_fast(&prepared.directive);
+        let title_lower = lowercase_ascii_fast(&prepared.title_plain);
         self.entity_search_fts
             .execute(params![
                 entity_rowid,
-                prepared.title_plain.to_lowercase(),
+                title_lower.as_ref(),
                 prepared.relative_path_lower,
-                prepared.directive.to_lowercase(),
+                directive_lower.as_ref(),
                 prepared.fts_body_lower
             ])
             .map_err(wrap_sqlite_error)?;
         self.insert_entity_fields(&prepared.id, &prepared.entity_fields)?;
         self.insert_blocks(&prepared.id, &prepared.blocks)?;
-        self.insert_block_fields(&prepared.id, &prepared.block_fields)?;
+        self.insert_block_fields(&prepared.id, &prepared.blocks, &prepared.block_fields)?;
         self.insert_links(&prepared.id, &prepared.links)?;
         self.insert_diagnostics(&prepared.id, &prepared.diagnostics)?;
         Ok(())
     }
 
-    /// Inserts all prepared block field rows for one entity.
-    fn insert_block_fields(
+    /// Inserts all prepared block field rows for one entity, borrowing `block_path` and
+    /// `block_directive` from `blocks[row.block_index]` without per-field `String` duplication.
+    pub(super) fn insert_block_fields(
         &mut self,
         entity_id: &str,
+        blocks: &[PreparedBlockRow],
         rows: &[PreparedBlockFieldRow],
     ) -> Result<(), CoreError> {
         for row in rows {
-            self.block_fields
-                .execute(params![
-                    entity_id,
-                    row.block_path,
-                    row.block_directive,
-                    row.field_index,
-                    row.field_name,
-                    row.argument_index,
-                    row.token_kind,
-                    row.value_raw,
-                    row.value_plain,
-                    row.value_num,
-                    row.value_bool
-                ])
-                .map_err(wrap_sqlite_error)?;
+            let Some(block) = blocks.get(row.block_index) else {
+                continue;
+            };
+            self.insert_single_block_field(entity_id, &block.block_path, &block.directive, row)?;
         }
         Ok(())
     }
 
     /// Inserts all prepared flattened block rows for one entity.
-    fn insert_blocks(
+    pub(super) fn insert_blocks(
         &mut self,
         entity_id: &str,
         rows: &[PreparedBlockRow],
     ) -> Result<(), CoreError> {
         for row in rows {
-            self.blocks
-                .execute(params![
-                    entity_id,
-                    row.block_path,
-                    row.parent_path,
-                    row.block_id,
-                    row.directive,
-                    row.position,
-                    row.modified,
-                    row.plain_text
-                ])
-                .map_err(wrap_sqlite_error)?;
+            self.insert_single_block(entity_id, row)?;
         }
         Ok(())
     }
 
     /// Inserts all prepared Layer 2 validation diagnostics for one entity (0 rows for conformant files).
-    fn insert_diagnostics(
+    pub(super) fn insert_diagnostics(
         &mut self,
         entity_id: &str,
         rows: &[PreparedDiagnosticRow],
@@ -598,7 +625,7 @@ impl<'conn> InsertStatements<'conn> {
     }
 
     /// Inserts all prepared direct entity field rows for one entity.
-    fn insert_entity_fields(
+    pub(super) fn insert_entity_fields(
         &mut self,
         entity_id: &str,
         rows: &[PreparedEntityFieldRow],
@@ -622,7 +649,11 @@ impl<'conn> InsertStatements<'conn> {
     }
 
     /// Inserts all extracted `Inline` and `FieldRef` link rows for one entity.
-    fn insert_links(&mut self, entity_id: &str, links: &[EntityLink]) -> Result<(), CoreError> {
+    pub(super) fn insert_links(
+        &mut self,
+        entity_id: &str,
+        links: &[EntityLink],
+    ) -> Result<(), CoreError> {
         for link in links {
             self.links
                 .execute(params![
@@ -638,14 +669,60 @@ impl<'conn> InsertStatements<'conn> {
         }
         Ok(())
     }
+
+    /// Inserts one flattened block row for `entity_id`.
+    pub(super) fn insert_single_block(
+        &mut self,
+        entity_id: &str,
+        row: &PreparedBlockRow,
+    ) -> Result<(), CoreError> {
+        self.blocks
+            .execute(params![
+                entity_id,
+                row.block_path,
+                row.parent_path,
+                row.block_id,
+                row.directive,
+                row.position,
+                row.modified,
+                row.plain_text
+            ])
+            .map_err(wrap_sqlite_error)?;
+        Ok(())
+    }
+
+    /// Inserts one block field argument row for `(entity_id, block_path, block_directive)`.
+    pub(super) fn insert_single_block_field(
+        &mut self,
+        entity_id: &str,
+        block_path: &str,
+        block_directive: &str,
+        row: &PreparedBlockFieldRow,
+    ) -> Result<(), CoreError> {
+        self.block_fields
+            .execute(params![
+                entity_id,
+                block_path,
+                block_directive,
+                row.field_index,
+                row.field_name,
+                row.argument_index,
+                row.token_kind,
+                row.value_raw,
+                row.value_plain,
+                row.value_num,
+                row.value_bool
+            ])
+            .map_err(wrap_sqlite_error)?;
+        Ok(())
+    }
 }
 
 /// Pre-extracted row ready for `block_fields` insertion without holding the source AST.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PreparedBlockFieldRow {
     pub(super) argument_index: i64,
-    pub(super) block_directive: String,
-    pub(super) block_path: String,
+    pub(super) block_index: usize,
     pub(super) field_index: i64,
     pub(super) field_name: String,
     pub(super) token_kind: &'static str,
@@ -778,25 +855,80 @@ pub(super) fn discover_vault_entries_under(
         }
     }
 
-    let mut pending = vec![validated_start];
+    let mut top_subdirs = Vec::new();
     let mut nom_files = Vec::new();
     let mut raw_images: Vec<(PathBuf, String, FileStatSignature)> = Vec::new();
     let mut sidecars: HashMap<String, (PathBuf, FileStatSignature)> = HashMap::new();
-    let mut accumulator = VaultScanAccumulator {
+    let root_context = VaultScanContext {
+        canonical_root: &canonical_root,
         collect_media,
-        nom_files: &mut nom_files,
-        raw_images: &mut raw_images,
-        sidecars: &mut sidecars,
+        exclusions,
+        limits: None,
+        vault_root,
     };
-    while let Some(directory) = pending.pop() {
+    {
+        let mut root_accumulator = VaultScanAccumulator {
+            nom_files: &mut nom_files,
+            raw_images: &mut raw_images,
+            sidecars: &mut sidecars,
+        };
         scan_dir_for_vault_entries(
-            vault_root,
-            &canonical_root,
-            exclusions,
-            &directory,
-            &mut pending,
-            &mut accumulator,
+            &root_context,
+            &validated_start,
+            &mut top_subdirs,
+            &mut root_accumulator,
         )?;
+    }
+
+    if top_subdirs.len() == 1 {
+        let mut accumulator = VaultScanAccumulator {
+            nom_files: &mut nom_files,
+            raw_images: &mut raw_images,
+            sidecars: &mut sidecars,
+        };
+        while let Some(directory) = top_subdirs.pop() {
+            scan_dir_for_vault_entries(
+                &root_context,
+                &directory,
+                &mut top_subdirs,
+                &mut accumulator,
+            )?;
+        }
+    } else if top_subdirs.len() >= 2 {
+        top_subdirs.sort_unstable();
+        let limits = VaultScanLimits::new(nom_files.len(), raw_images.len(), sidecars.len());
+        let parallel_context = VaultScanContext {
+            canonical_root: &canonical_root,
+            collect_media,
+            exclusions,
+            limits: Some(&limits),
+            vault_root,
+        };
+        let results: Vec<Result<SubtreeScanOutput, CoreError>> = run_bounded_parallel(|| {
+            top_subdirs
+                .par_iter()
+                .map(|subdir| scan_subtree_for_vault_entries(&parallel_context, subdir))
+                .collect()
+        });
+        let mut outputs = Vec::with_capacity(results.len());
+        let mut extra_nom: usize = 0;
+        let mut extra_images: usize = 0;
+        let mut extra_sidecars: usize = 0;
+        for result in results {
+            let output = result?;
+            extra_nom = extra_nom.saturating_add(output.nom_files.len());
+            extra_images = extra_images.saturating_add(output.raw_images.len());
+            extra_sidecars = extra_sidecars.saturating_add(output.sidecars.len());
+            outputs.push(output);
+        }
+        nom_files.reserve(extra_nom);
+        raw_images.reserve(extra_images);
+        sidecars.reserve(extra_sidecars);
+        for output in outputs {
+            nom_files.extend(output.nom_files);
+            raw_images.extend(output.raw_images);
+            sidecars.extend(output.sidecars);
+        }
     }
 
     nom_files.sort_unstable_by(|left, right| {
@@ -1027,6 +1159,16 @@ pub(super) fn register_unicode_lower_function(connection: &Connection) -> Result
         .map_err(wrap_sqlite_error)
 }
 
+/// Returns a borrowed lowercase slice when `text` is already lowercase ASCII, avoiding allocation.
+#[must_use]
+pub(super) fn lowercase_ascii_fast(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
+}
+
 /// Wraps a `rusqlite` error into [`CoreError::IndexFailure`].
 pub(super) fn wrap_sqlite_error(error: rusqlite::Error) -> CoreError {
     CoreError::IndexFailure(Box::new(error))
@@ -1114,13 +1256,12 @@ fn os_relative_path_matches_normalized(relative: &Path, normalized: &str) -> boo
 
 /// Validates and records one discovered `.nom` file candidate enforcing [`MAX_VAULT_FILES`].
 fn record_nom_file_candidate(
-    vault_root: &Path,
-    exclusions: &PathExclusionSet,
+    context: &VaultScanContext<'_>,
     entry: &DirEntry,
     entry_path: PathBuf,
     discovered: &mut Vec<DiscoveredNomFile>,
 ) -> Result<(), CoreError> {
-    let Ok(relative) = entry_path.strip_prefix(vault_root) else {
+    let Ok(relative) = entry_path.strip_prefix(context.vault_root) else {
         return Ok(());
     };
     let Some(relative_str) = relative.to_str() else {
@@ -1132,20 +1273,25 @@ fn record_nom_file_candidate(
     if !os_relative_path_matches_normalized(relative, validated.as_str()) {
         return Ok(());
     }
-    if exclusions.is_file_excluded(validated.as_str()) {
+    if context.exclusions.is_file_excluded(validated.as_str()) {
         return Ok(());
     }
-    if discovered.len() >= MAX_VAULT_FILES {
-        return Err(CoreError::VaultFileLimitExceeded {
-            max_files: MAX_VAULT_FILES,
-        });
-    }
+    check_vault_file_limit_before_stat(
+        context.limits.map(|limits| &limits.nom_files),
+        discovered.len(),
+        MAX_VAULT_FILES,
+    )?;
     let Ok(metadata) = entry.metadata() else {
         return Ok(());
     };
     if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
         return Ok(());
     }
+    reserve_vault_file_slot(
+        context.limits.map(|limits| &limits.nom_files),
+        discovered.len(),
+        MAX_VAULT_FILES,
+    )?;
     discovered.push(DiscoveredNomFile {
         absolute_path: entry_path,
         relative_path: validated,
@@ -1257,12 +1403,98 @@ fn resolve_unix_segment_casing_in_directory(
     case_match.unwrap_or_else(|| segment.to_owned())
 }
 
+/// Results collected by one parallel subtree worker during [`discover_vault_entries_under`].
+struct SubtreeScanOutput {
+    nom_files: Vec<DiscoveredNomFile>,
+    raw_images: Vec<(PathBuf, String, FileStatSignature)>,
+    sidecars: HashMap<String, (PathBuf, FileStatSignature)>,
+}
+
 /// Mutable accumulators collected during one shared single-pass vault directory walk.
 struct VaultScanAccumulator<'a> {
-    collect_media: bool,
     nom_files: &'a mut Vec<DiscoveredNomFile>,
     raw_images: &'a mut Vec<(PathBuf, String, FileStatSignature)>,
     sidecars: &'a mut HashMap<String, (PathBuf, FileStatSignature)>,
+}
+
+/// Read-only configuration shared across sequential and parallel vault discovery workers.
+struct VaultScanContext<'a> {
+    canonical_root: &'a Path,
+    collect_media: bool,
+    exclusions: &'a PathExclusionSet,
+    limits: Option<&'a VaultScanLimits>,
+    vault_root: &'a Path,
+}
+
+/// Shared atomic counters enforcing [`MAX_VAULT_FILES`] across parallel subtree scans.
+struct VaultScanLimits {
+    images: AtomicUsize,
+    nom_files: AtomicUsize,
+    sidecars: AtomicUsize,
+}
+
+impl VaultScanLimits {
+    fn new(nom_files: usize, images: usize, sidecars: usize) -> Self {
+        Self {
+            images: AtomicUsize::new(images),
+            nom_files: AtomicUsize::new(nom_files),
+            sidecars: AtomicUsize::new(sidecars),
+        }
+    }
+}
+
+/// Fast non-mutating check rejecting entries once `max_files` has already been reached.
+fn check_vault_file_limit_before_stat(
+    counter: Option<&AtomicUsize>,
+    current_local_len: usize,
+    max_files: usize,
+) -> Result<(), CoreError> {
+    let reached = match counter {
+        Some(atomic) => atomic.load(Ordering::Relaxed) >= max_files,
+        None => current_local_len >= max_files,
+    };
+    if reached {
+        return Err(CoreError::VaultFileLimitExceeded { max_files });
+    }
+    Ok(())
+}
+
+/// Atomically reserves one file slot below `max_files` across parallel workers (or checks local len).
+fn reserve_vault_file_slot(
+    counter: Option<&AtomicUsize>,
+    current_local_len: usize,
+    max_files: usize,
+) -> Result<(), CoreError> {
+    if let Some(atomic) = counter {
+        if atomic.fetch_add(1, Ordering::Relaxed) >= max_files {
+            return Err(CoreError::VaultFileLimitExceeded { max_files });
+        }
+    } else if current_local_len >= max_files {
+        return Err(CoreError::VaultFileLimitExceeded { max_files });
+    }
+    Ok(())
+}
+
+/// Scans one top-level subdirectory subtree completely into thread-local buffers for parallel merge.
+fn scan_subtree_for_vault_entries(
+    context: &VaultScanContext<'_>,
+    root_subdir: &Path,
+) -> Result<SubtreeScanOutput, CoreError> {
+    let mut pending = vec![root_subdir.to_path_buf()];
+    let mut output = SubtreeScanOutput {
+        nom_files: Vec::new(),
+        raw_images: Vec::new(),
+        sidecars: HashMap::new(),
+    };
+    let mut accumulator = VaultScanAccumulator {
+        nom_files: &mut output.nom_files,
+        raw_images: &mut output.raw_images,
+        sidecars: &mut output.sidecars,
+    };
+    while let Some(directory) = pending.pop() {
+        scan_dir_for_vault_entries(context, &directory, &mut pending, &mut accumulator)?;
+    }
+    Ok(output)
 }
 
 /// Associates discovered taggable media files with preferred `<image>.<ext>.xmp` or unambiguous
@@ -1308,14 +1540,12 @@ fn pair_discovered_images_with_sidecars(
 /// Scans one verified contained directory for non-hidden `.nom` files, taggable media/sidecar
 /// files, and subdirectories while enforcing [`MAX_VAULT_FILES`] and TOCTOU containment checks.
 fn scan_dir_for_vault_entries(
-    vault_root: &Path,
-    canonical_root: &Path,
-    exclusions: &PathExclusionSet,
+    context: &VaultScanContext<'_>,
     directory: &Path,
     pending: &mut Vec<PathBuf>,
     accumulator: &mut VaultScanAccumulator<'_>,
 ) -> Result<(), CoreError> {
-    if directory != vault_root {
+    if directory != context.vault_root {
         let Ok(directory_metadata) = fs::symlink_metadata(directory) else {
             return Ok(());
         };
@@ -1327,7 +1557,7 @@ fn scan_dir_for_vault_entries(
         let Ok(canonical_directory) = fs::canonicalize(directory) else {
             return Ok(());
         };
-        if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_directory) {
+        if !is_strictly_contained_non_hidden_path(context.canonical_root, &canonical_directory) {
             return Ok(());
         }
     }
@@ -1345,15 +1575,15 @@ fn scan_dir_for_vault_entries(
         if !is_valid_relative_path_segment(name_str) {
             continue;
         }
-        let path = entry.path();
         if file_type.is_dir() {
-            if !exclusions.is_empty() {
+            let path = entry.path();
+            if !context.exclusions.is_empty() {
                 let is_excluded_dir = path
-                    .strip_prefix(vault_root)
+                    .strip_prefix(context.vault_root)
                     .ok()
                     .and_then(Path::to_str)
                     .and_then(|raw| RelativeFolderPath::parse(raw).ok())
-                    .is_some_and(|folder| exclusions.is_dir_excluded(folder.as_str()));
+                    .is_some_and(|folder| context.exclusions.is_dir_excluded(folder.as_str()));
                 if is_excluded_dir {
                     continue;
                 }
@@ -1361,19 +1591,14 @@ fn scan_dir_for_vault_entries(
             pending.push(path);
         } else if file_type.is_file() {
             if strip_nom_extension(name_str).is_some() {
-                record_nom_file_candidate(
-                    vault_root,
-                    exclusions,
-                    &entry,
-                    path,
-                    accumulator.nom_files,
-                )?;
-            } else if accumulator.collect_media {
+                record_nom_file_candidate(context, &entry, entry.path(), accumulator.nom_files)?;
+            } else if context.collect_media
+                && (is_taggable_media_path(name_str) || is_xmp_sidecar_path(name_str))
+            {
                 record_media_or_sidecar_candidate(
-                    vault_root,
-                    exclusions,
+                    context,
                     &entry,
-                    path,
+                    entry.path(),
                     accumulator.raw_images,
                     accumulator.sidecars,
                 )?;
@@ -1383,14 +1608,89 @@ fn scan_dir_for_vault_entries(
     Ok(())
 }
 
-/// Records one regular non-symlink taggable media or `.xmp` sidecar entry during a shared walk.
+/// Records one regular non-symlink taggable media or `.xmp` sidecar entry during a shared walk,
+/// validating paths via [`RelativeVaultPath`] + [`os_relative_path_matches_normalized`] and
+/// enforcing [`MAX_VAULT_FILES`] on both media files and `.xmp` sidecars.
 fn record_media_or_sidecar_candidate(
+    context: &VaultScanContext<'_>,
+    entry: &DirEntry,
+    path: PathBuf,
+    raw_images: &mut Vec<(PathBuf, String, FileStatSignature)>,
+    sidecars: &mut HashMap<String, (PathBuf, FileStatSignature)>,
+) -> Result<(), CoreError> {
+    let Ok(relative) = path.strip_prefix(context.vault_root) else {
+        return Ok(());
+    };
+    let Some(relative_str) = relative.to_str() else {
+        return Ok(());
+    };
+    let Ok(validated) = RelativeVaultPath::parse(relative_str) else {
+        return Ok(());
+    };
+    let normalized = validated.as_str();
+    if !os_relative_path_matches_normalized(relative, normalized) {
+        return Ok(());
+    }
+    if is_taggable_media_path(normalized) {
+        if context.exclusions.is_file_excluded(normalized) {
+            return Ok(());
+        }
+        check_vault_file_limit_before_stat(
+            context.limits.map(|limits| &limits.images),
+            raw_images.len(),
+            MAX_VAULT_FILES,
+        )?;
+        if let Ok(metadata) = entry.metadata() {
+            if !is_symlink_or_reparse_point(&metadata) && metadata.file_type().is_file() {
+                reserve_vault_file_slot(
+                    context.limits.map(|limits| &limits.images),
+                    raw_images.len(),
+                    MAX_VAULT_FILES,
+                )?;
+                raw_images.push((
+                    path,
+                    normalized.to_owned(),
+                    FileStatSignature::from_metadata(&metadata),
+                ));
+            }
+        }
+    } else if is_xmp_sidecar_path(normalized) && !context.exclusions.is_file_excluded(normalized) {
+        if !sidecars.contains_key(normalized) {
+            check_vault_file_limit_before_stat(
+                context.limits.map(|limits| &limits.sidecars),
+                sidecars.len(),
+                MAX_VAULT_FILES,
+            )?;
+        }
+        if let Ok(metadata) = entry.metadata() {
+            if !is_symlink_or_reparse_point(&metadata) && metadata.file_type().is_file() {
+                if !sidecars.contains_key(normalized) {
+                    reserve_vault_file_slot(
+                        context.limits.map(|limits| &limits.sidecars),
+                        sidecars.len(),
+                        MAX_VAULT_FILES,
+                    )?;
+                }
+                sidecars.insert(
+                    normalized.to_owned(),
+                    (path, FileStatSignature::from_metadata(&metadata)),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inner testable implementation of [`record_media_or_sidecar_candidate`] with explicit `max_files`.
+#[cfg(test)]
+fn record_media_or_sidecar_candidate_with_limit(
     vault_root: &Path,
     exclusions: &PathExclusionSet,
     entry: &DirEntry,
     path: PathBuf,
     raw_images: &mut Vec<(PathBuf, String, FileStatSignature)>,
     sidecars: &mut HashMap<String, (PathBuf, FileStatSignature)>,
+    max_files: usize,
 ) -> Result<(), CoreError> {
     let Ok(relative) = path.strip_prefix(vault_root) else {
         return Ok(());
@@ -1398,30 +1698,37 @@ fn record_media_or_sidecar_candidate(
     let Some(relative_str) = relative.to_str() else {
         return Ok(());
     };
-    let normalized = relative_str.replace('\\', "/");
-    if is_taggable_media_path(&normalized) {
-        if exclusions.is_file_excluded(&normalized) {
+    let Ok(validated) = RelativeVaultPath::parse(relative_str) else {
+        return Ok(());
+    };
+    let normalized = validated.as_str();
+    if !os_relative_path_matches_normalized(relative, normalized) {
+        return Ok(());
+    }
+    if is_taggable_media_path(normalized) {
+        if exclusions.is_file_excluded(normalized) {
             return Ok(());
         }
-        if raw_images.len() >= MAX_VAULT_FILES {
-            return Err(CoreError::VaultFileLimitExceeded {
-                max_files: MAX_VAULT_FILES,
-            });
+        if raw_images.len() >= max_files {
+            return Err(CoreError::VaultFileLimitExceeded { max_files });
         }
         if let Ok(metadata) = entry.metadata() {
             if !is_symlink_or_reparse_point(&metadata) && metadata.file_type().is_file() {
                 raw_images.push((
                     path,
-                    normalized,
+                    normalized.to_owned(),
                     FileStatSignature::from_metadata(&metadata),
                 ));
             }
         }
-    } else if is_xmp_sidecar_path(&normalized) && !exclusions.is_file_excluded(&normalized) {
+    } else if is_xmp_sidecar_path(normalized) && !exclusions.is_file_excluded(normalized) {
+        if sidecars.len() >= max_files && !sidecars.contains_key(normalized) {
+            return Err(CoreError::VaultFileLimitExceeded { max_files });
+        }
         if let Ok(metadata) = entry.metadata() {
             if !is_symlink_or_reparse_point(&metadata) && metadata.file_type().is_file() {
                 sidecars.insert(
-                    normalized,
+                    normalized.to_owned(),
                     (path, FileStatSignature::from_metadata(&metadata)),
                 );
             }
@@ -1502,24 +1809,9 @@ fn verify_contained_start_directory(
     Ok(current)
 }
 
-/// Executes `work` on a 4-thread capped `rayon` pool on Android to bound mobile RSS and CPU spikes.
-#[cfg(target_os = "android")]
+/// Executes `work` on a bounded `rayon` pool (4 threads on Android, global pool on desktop).
 pub(super) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    use std::sync::OnceLock;
-
-    static ANDROID_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let pool =
-        ANDROID_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok());
-    match pool {
-        Some(bounded) => bounded.install(work),
-        None => work(),
-    }
-}
-
-/// Executes `work` on `rayon`'s global work-stealing thread pool on desktop platforms.
-#[cfg(not(target_os = "android"))]
-pub(super) fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    work()
+    crate::fs_util::run_bounded_parallel(work)
 }
 
 #[cfg(test)]
@@ -1703,6 +1995,83 @@ mod tests {
 
             let _ = fs::remove_dir_all(&wrapper);
         }
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn discover_media_and_sidecars_rejects_invalid_or_aliased_paths_and_enforces_sidecar_cap() {
+        let vault_root = unique_temp_dir("discover-media-validation");
+        fs::write(vault_root.join("photo.jpg"), b"fake-jpeg").expect("write photo.jpg");
+        fs::write(vault_root.join("photo.jpg.xmp"), b"<x:xmpmeta/>").expect("write photo.jpg.xmp");
+        fs::write(vault_root.join(" spaced.jpg"), b"bad-space").expect("write spaced media");
+        fs::write(vault_root.join(" spaced.jpg.xmp"), b"<x:xmpmeta/>")
+            .expect("write spaced sidecar");
+        #[cfg(unix)]
+        {
+            fs::write(vault_root.join("sub\\alias.jpg"), b"backslash-media")
+                .expect("write backslash media");
+            fs::write(vault_root.join("sub\\alias.jpg.xmp"), b"<x:xmpmeta/>")
+                .expect("write backslash sidecar");
+            fs::create_dir_all(vault_root.join(" padded ")).expect("create padded dir");
+            fs::write(vault_root.join(" padded ").join("img.png"), b"padded-media")
+                .expect("write nested padded media");
+        }
+
+        let empty = PathExclusionSet::empty();
+        let discovered = discover_vault_entries_under(&vault_root, &vault_root, &empty, true)
+            .expect("discover vault entries");
+        let media_paths: Vec<&str> = discovered
+            .images
+            .iter()
+            .map(|item| item.image_rel.as_str())
+            .collect();
+        assert_eq!(
+            media_paths,
+            vec!["photo.jpg"],
+            "media discovery must skip invalid segments and aliased paths"
+        );
+        assert_eq!(
+            discovered.images[0]
+                .sidecar
+                .as_ref()
+                .map(|(_, rel, _)| rel.as_str()),
+            Some("photo.jpg.xmp"),
+            "valid companion sidecar must remain paired"
+        );
+
+        // Sidecar cap enforcement via record_media_or_sidecar_candidate_with_limit.
+        fs::write(vault_root.join("extra.jpg.xmp"), b"<x:xmpmeta/>").expect("write extra sidecar");
+        let mut raw_images = Vec::new();
+        let mut sidecars = HashMap::new();
+        sidecars.insert(
+            "existing.jpg.xmp".to_owned(),
+            (
+                vault_root.join("existing.jpg.xmp"),
+                FileStatSignature::default(),
+            ),
+        );
+        let extra_entry = fs::read_dir(&vault_root)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_str() == Some("extra.jpg.xmp"))
+            .expect("locate extra.jpg.xmp DirEntry");
+        let cap_result = record_media_or_sidecar_candidate_with_limit(
+            &vault_root,
+            &empty,
+            &extra_entry,
+            extra_entry.path(),
+            &mut raw_images,
+            &mut sidecars,
+            1,
+        );
+        assert!(
+            matches!(
+                cap_result,
+                Err(CoreError::VaultFileLimitExceeded { max_files: 1 })
+            ),
+            "sidecar map at cap must return VaultFileLimitExceeded, got {cap_result:?}"
+        );
 
         let _ = fs::remove_dir_all(&vault_root);
     }

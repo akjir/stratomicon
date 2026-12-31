@@ -55,15 +55,10 @@ const COMMAND_WHEN_KEY_PATTERN = /^[a-zA-Z0-9_.-]+$/;
 const VALID_COMMAND_ROUTINGS = new Set(["focused_window", "spawn_or_focus"]);
 const FORBIDDEN_WHEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const EMPTY_PLUGIN_EVENT_PERMISSIONS = Object.freeze({ approvedHost: new Set(), permissions: new Set(), rawApprovedHost: null, rawPermissions: null });
-const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set([
-    "logging:changed",
-    "shell:command-run",
-    "shell:context-menu-select",
-    "shell:overlay-state",
-    "window:tile-visibility",
-]);
 const FILTER_TRANSPORT_METHODS = Object.freeze(["listEntities", "listEntitiesPage", "listVaultFilesPage"]);
 const GROUP_ID_TRANSPORT_METHODS = Object.freeze(["finishChangeGroup", "getChangeGroup"]);
+/** @type {WeakMap<object, number>} */
+const LAST_TRUSTED_INTERACTION_BY_GLOBAL = new WeakMap();
 const MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32;
 const MAX_CONCURRENT_PLUGIN_MODALS = 1;
 const MAX_EXTERNAL_CONTEXT_MENU_DEPTH = 4;
@@ -99,6 +94,7 @@ const SINGLE_KEY_TRANSPORT_METHODS = Object.freeze([
     ["getLinkGraph", "request", true],
     ["queryVault", "query", true],
 ]);
+const TRUSTED_INTERACTION_WINDOW_MS = 5_000;
 
 let nextFallbackFrameSeq = 0;
 
@@ -114,12 +110,14 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         fileCallbacks = null,
         frameId = null,
         getFrameClientRect = null,
+        getLastTrustedInteractionMs = null,
         getPluginDescriptor = null,
         globalObject = globalThis,
         isAuthorizedInteractive: explicitInteractiveCheck = null,
         isModalOpen: explicitModalCheck = null,
         loadPluginModule = null,
         nomCallbacks = null,
+        now = null,
         onBridgeDiagnostic = null,
         onCustomShellEvent = null,
         plugin,
@@ -211,6 +209,42 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         return false;
     };
 
+    const nowFunction = typeof now === "function" ? now : () => Date.now();
+    const onTrustedHostInteraction = (event) => {
+        if (event?.isTrusted === true) {
+            recordHostTrustedInteraction(globalObject, nowFunction());
+        }
+    };
+    /** @type {Array<{ addEventListener?: Function, removeEventListener?: Function }>} */
+    const interactionTargets = [];
+    if (typeof globalObject?.addEventListener === "function") {
+        interactionTargets.push(globalObject);
+    }
+    if (
+        globalObject?.document &&
+        globalObject.document !== globalObject &&
+        typeof globalObject.document.addEventListener === "function"
+    ) {
+        interactionTargets.push(globalObject.document);
+    }
+    for (const target of interactionTargets) {
+        for (const eventType of ["pointerdown", "keydown"]) {
+            target.addEventListener?.(eventType, onTrustedHostInteraction, {
+                capture: true,
+                passive: true,
+            });
+        }
+    }
+    if (interactionTargets.length > 0) {
+        activeModalReleasers.add(() => {
+            for (const target of interactionTargets) {
+                for (const eventType of ["pointerdown", "keydown"]) {
+                    target.removeEventListener?.(eventType, onTrustedHostInteraction, true);
+                }
+            }
+        });
+    }
+
     const requireExternalLaunchActivation = (methodLabel) => {
         if (!isInteractiveAuthorized()) {
             throw bridgeError(
@@ -220,7 +254,35 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
             );
         }
         const userActivation = globalObject?.navigator?.userActivation;
-        if (userActivation && !userActivation.isActive) {
+        if (userActivation && typeof userActivation.isActive === "boolean") {
+            if (!userActivation.isActive) {
+                throw bridgeError(
+                    "permission_denied",
+                    `Plugin ${pluginId} requires active user interaction to invoke ${methodLabel}.`,
+                    "missing_user_activation"
+                );
+            }
+            return;
+        }
+        // Fail closed when Navigator.userActivation is unavailable: require a recent trusted
+        // host-side interaction (validated sandbox:focus or trusted host pointer/key input).
+        const nowMs = nowFunction();
+        const globalInteractionMs =
+            globalObject !== null &&
+            globalObject !== undefined &&
+            (typeof globalObject === "object" || typeof globalObject === "function")
+                ? (LAST_TRUSTED_INTERACTION_BY_GLOBAL.get(globalObject) ?? -Infinity)
+                : -Infinity;
+        const hostInteractionMs =
+            typeof getLastTrustedInteractionMs === "function"
+                ? Number(getLastTrustedInteractionMs())
+                : -Infinity;
+        const latestInteractionMs = Math.max(globalInteractionMs, hostInteractionMs);
+        if (
+            !Number.isFinite(latestInteractionMs) ||
+            nowMs < latestInteractionMs ||
+            nowMs - latestInteractionMs > TRUSTED_INTERACTION_WINDOW_MS
+        ) {
             throw bridgeError(
                 "permission_denied",
                 `Plugin ${pluginId} requires active user interaction to invoke ${methodLabel}.`,
@@ -600,6 +662,26 @@ export function isPlainObject(value) {
 }
 
 /**
+ * Records a validated host-side trusted user interaction timestamp for `globalObject` as the
+ * fail-closed fallback when `navigator.userActivation` is unavailable.
+ * @param {unknown} globalObject Target host global object.
+ * @param {number} [timestampMs] Monotonic wall-clock timestamp in milliseconds.
+ */
+export function recordHostTrustedInteraction(globalObject, timestampMs = Date.now()) {
+    if (
+        !globalObject ||
+        (typeof globalObject !== "object" && typeof globalObject !== "function") ||
+        !Number.isFinite(timestampMs)
+    ) {
+        return;
+    }
+    const previous = LAST_TRUSTED_INTERACTION_BY_GLOBAL.get(globalObject);
+    if (previous === undefined || timestampMs >= previous) {
+        LAST_TRUSTED_INTERACTION_BY_GLOBAL.set(globalObject, timestampMs);
+    }
+}
+
+/**
  * Resolves and WeakMap-caches the declared permission and approved host permission sets for a plugin.
  * @param {{ approvedHostPermissions?: Array<string>, permissions?: Array<string> } | null | undefined} plugin Plugin descriptor.
  * @returns {{ approvedHost: Set<string>, permissions: Set<string>, rawApprovedHost: Array<string> | null, rawPermissions: Array<string> | null }}
@@ -948,10 +1030,7 @@ function attachShellRpcMethods(
     table.set("shell.focusWindow", (params) => shellApi.focusWindow(String(params.windowId ?? "")));
     table.set("shell.emit", (params) => {
         const eventName = params.eventName;
-        if (
-            isReservedShellEventTopic(eventName) ||
-            EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS.has(String(eventName).trim())
-        ) {
+        if (isReservedShellEventTopic(eventName, { external: !isCore })) {
             throw bridgeError("permission_denied", `Plugins may not emit reserved shell event topic ${String(eventName)}.`);
         }
         shellApi.emit(String(eventName), params.payload);
@@ -1054,7 +1133,9 @@ function attachShellRpcMethods(
         return true;
     });
     table.set("shell.openSystemFile", (params) => {
-        if (!isInteractiveAuthorized()) {
+        if (!isCore) {
+            requireExternalLaunchActivation("shell.openSystemFile");
+        } else if (!isInteractiveAuthorized()) {
             throw bridgeError(
                 "permission_denied",
                 `Plugin ${pluginId} requires active focus to invoke shell.openSystemFile.`,

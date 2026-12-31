@@ -3,9 +3,9 @@
 
 //! Single-pass `O(N)` `NOM Base 1.0.0` AST parser enforcing `NOM-LEX-001` through `NOM-VAL-002`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
-use crate::nom_base::lexer::{self, ParsedLine, SpannedArgument};
+use crate::nom_base::lexer::{self, ParsedLine, ScannedArguments};
 use crate::nom_base::model::{
     self, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode,
     FileNode, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS,
@@ -13,14 +13,36 @@ use crate::nom_base::model::{
 };
 use crate::NomUtcTimestamp;
 
+/// Maximum sibling list size checked linearly without allocating a `HashSet` or cloning IDs.
+const SMALL_SIBLING_LINEAR_LIMIT: usize = 8;
+
+/// Read-only view of closed Entity Top-Level Block IDs used for `deleted` disjointness checks.
+#[derive(Clone, Copy)]
+enum EntityBlockIdsRef<'a> {
+    /// Borrowed directly from `EntityNode::blocks` when the entity stayed below the spill threshold.
+    BorrowedBlocks(&'a [BlockNode]),
+    /// Pre-populated `HashSet` retained from entities that spilled past [`SMALL_SIBLING_LINEAR_LIMIT`].
+    Hashed(&'a HashSet<String>),
+}
+
+impl EntityBlockIdsRef<'_> {
+    /// Returns true when `block_id` matches a live Top-Level Block on the closed Entity.
+    fn contains(&self, block_id: &str) -> bool {
+        match self {
+            Self::BorrowedBlocks(blocks) => blocks.iter().any(|block| block.id == block_id),
+            Self::Hashed(id_set) => id_set.contains(block_id),
+        }
+    }
+}
+
 /// Stateful single-pass `NOM Base 1.0.0` parser.
 struct NomBaseParser {
     /// Decoded trailing `deleted` records once closed.
     deleted: Option<Vec<DeletedBlockRecord>>,
     /// Decoded root Entity once closed.
     entity: Option<EntityNode>,
-    /// Live Top-Level Block IDs recorded for disjointness verification against `deleted`.
-    entity_top_block_ids: BTreeSet<String>,
+    /// Spilled Top-Level Block ID set retained for `O(1)` `deleted` disjointness on large entities.
+    entity_top_block_ids: Option<HashSet<String>>,
     /// Explicit stack of currently open `{ ... }` frames (`len() == depth`).
     frames: Vec<OpenFrame>,
     /// True once Statement 1 (`NOM 1.0.0`) has been accepted.
@@ -35,7 +57,7 @@ impl NomBaseParser {
         Self {
             deleted: None,
             entity: None,
-            entity_top_block_ids: BTreeSet::new(),
+            entity_top_block_ids: None,
             frames: Vec::with_capacity(MAX_NESTING_DEPTH),
             has_version_header: false,
             total_blocks: 0,
@@ -165,7 +187,7 @@ impl NomBaseParser {
                 directive_column,
                 line,
             } => {
-                let Some(first_argument) = arguments.first() else {
+                let Some(first_argument) = arguments.tokens.first() else {
                     return Err(NomBaseError::new(
                         NomBaseErrorCode::MissingVersionHeader,
                         line,
@@ -179,16 +201,20 @@ impl NomBaseParser {
                         directive_column,
                     ));
                 }
-                let is_exact_version_one = arguments.len() == 1
+                let first_column = arguments
+                    .spans
+                    .first()
+                    .map_or(directive_column, |span| span.column);
+                let is_exact_version_one = arguments.tokens.len() == 1
                     && matches!(
-                        &first_argument.token,
+                        first_argument,
                         ArgumentToken::BareWord(version) if version == NOM_BASE_VERSION
                     );
                 if !is_exact_version_one {
                     return Err(NomBaseError::new(
                         NomBaseErrorCode::UnsupportedVersion,
                         line,
-                        first_argument.column,
+                        first_column,
                     ));
                 }
                 self.has_version_header = true;
@@ -246,7 +272,7 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        arguments: Vec<SpannedArgument>,
+        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let depth = self.frames.len();
         if depth >= MAX_NESTING_DEPTH {
@@ -270,7 +296,7 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        arguments: Vec<SpannedArgument>,
+        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let Some(OpenFrame::Entity {
             blocks,
@@ -286,8 +312,8 @@ impl NomBaseParser {
             ));
         };
 
-        let mut argument_iter = arguments.into_iter();
-        let (Some(block_id_argument), Some(modified_argument)) =
+        let mut argument_iter = arguments.tokens.into_iter().zip(arguments.spans);
+        let (Some((block_id_token, block_id_span)), Some((modified_token, modified_span))) =
             (argument_iter.next(), argument_iter.next())
         else {
             return Err(NomBaseError::new(
@@ -305,21 +331,15 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let block_id_column = block_id_argument.column;
-        let id = lexer::take_block_id_argument(block_id_argument, line)?;
-        let modified = lexer::parse_timestamp_argument(&modified_argument, line)?;
-        let attributes = parse_header_attributes(argument_iter, line)?;
-        if !top_block_ids.insert(id.clone()) {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::DuplicateIdentifier,
-                line,
-                block_id_column,
-            ));
-        }
+        let id = lexer::take_block_id_argument(block_id_token, block_id_span)?;
+        let modified = lexer::parse_timestamp_argument(&modified_token, modified_span)?;
+        let attributes = parse_header_attributes(argument_iter)?;
+        check_unique_top_block_id(blocks, top_block_ids, &id, block_id_span)?;
         self.total_blocks += 1;
         self.frames.push(OpenFrame::Block {
             attributes,
-            child_block_ids: BTreeSet::new(),
+            child_block_count: 0,
+            child_block_ids: None,
             children: Vec::new(),
             directive,
             id,
@@ -338,7 +358,7 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        arguments: Vec<SpannedArgument>,
+        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         if directive == "deleted" {
             if self.entity.is_none() || self.deleted.is_some() {
@@ -348,16 +368,16 @@ impl NomBaseParser {
                     directive_column,
                 ));
             }
-            if let Some(first_argument) = arguments.first() {
+            if let Some(first_span) = arguments.spans.first() {
                 return Err(NomBaseError::new(
                     NomBaseErrorCode::InvalidBlockHeader,
-                    line,
-                    first_argument.column,
+                    first_span.line,
+                    first_span.column,
                 ));
             }
             self.frames.push(OpenFrame::Deleted {
                 records: Vec::new(),
-                seen_ids: BTreeSet::new(),
+                seen_ids: None,
             });
             return Ok(());
         }
@@ -369,8 +389,8 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let mut argument_iter = arguments.into_iter();
-        let (Some(entity_id_argument), Some(modified_argument)) =
+        let mut argument_iter = arguments.tokens.into_iter().zip(arguments.spans);
+        let (Some((entity_id_token, entity_id_span)), Some((modified_token, modified_span))) =
             (argument_iter.next(), argument_iter.next())
         else {
             return Err(NomBaseError::new(
@@ -379,9 +399,9 @@ impl NomBaseParser {
                 directive_column,
             ));
         };
-        let id = lexer::take_entity_id_argument(entity_id_argument, line)?;
-        let modified = lexer::parse_timestamp_argument(&modified_argument, line)?;
-        let attributes = parse_header_attributes(argument_iter, line)?;
+        let id = lexer::take_entity_id_argument(entity_id_token, entity_id_span)?;
+        let modified = lexer::parse_timestamp_argument(&modified_token, modified_span)?;
+        let attributes = parse_header_attributes(argument_iter)?;
         self.frames.push(OpenFrame::Entity {
             attributes,
             blocks: Vec::new(),
@@ -393,7 +413,7 @@ impl NomBaseParser {
                 column: directive_column,
                 line,
             },
-            top_block_ids: BTreeSet::new(),
+            top_block_ids: None,
         });
         Ok(())
     }
@@ -404,9 +424,10 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        arguments: Vec<SpannedArgument>,
+        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let Some(OpenFrame::Block {
+            child_block_count,
             child_block_ids,
             children,
             ..
@@ -419,9 +440,13 @@ impl NomBaseParser {
             ));
         };
 
-        let [block_id_argument] = <[SpannedArgument; 1]>::try_from(arguments).map_err(|_| {
+        let [block_id_token] = <[ArgumentToken; 1]>::try_from(arguments.tokens).map_err(|_| {
             NomBaseError::new(NomBaseErrorCode::InvalidBlockHeader, line, directive_column)
         })?;
+        let block_id_span = arguments.spans.first().copied().unwrap_or(SourceSpan {
+            column: directive_column,
+            line,
+        });
         if children.len() >= MAX_STMTS_PER_BLOCK || self.total_blocks >= MAX_BLOCKS_PER_FILE {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::LimitExceeded,
@@ -429,19 +454,20 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let block_id_column = block_id_argument.column;
-        let id = lexer::take_block_id_argument(block_id_argument, line)?;
-        if !child_block_ids.insert(id.clone()) {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::DuplicateIdentifier,
-                line,
-                block_id_column,
-            ));
-        }
+        let id = lexer::take_block_id_argument(block_id_token, block_id_span)?;
+        check_unique_child_block_id(
+            children,
+            *child_block_count,
+            child_block_ids,
+            &id,
+            block_id_span,
+        )?;
+        *child_block_count += 1;
         self.total_blocks += 1;
         self.frames.push(OpenFrame::Block {
             attributes: BTreeMap::new(),
-            child_block_ids: BTreeSet::new(),
+            child_block_count: 0,
+            child_block_ids: None,
             children: Vec::new(),
             directive,
             id,
@@ -460,7 +486,7 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        arguments: Vec<SpannedArgument>,
+        arguments: ScannedArguments,
     ) -> Result<(), NomBaseError> {
         let Some(frame) = self.frames.last_mut() else {
             return Err(NomBaseError::new(
@@ -477,15 +503,27 @@ impl NomBaseParser {
                 children.push(BlockMember::Field(field));
                 Ok(())
             }
-            OpenFrame::Deleted { records, seen_ids } => push_deleted_field(
-                &self.entity_top_block_ids,
-                records,
-                seen_ids,
-                &directive,
-                directive_column,
-                line,
-                arguments,
-            ),
+            OpenFrame::Deleted { records, seen_ids } => {
+                let live_top_ids = match self.entity_top_block_ids.as_ref() {
+                    Some(id_set) => EntityBlockIdsRef::Hashed(id_set),
+                    None => EntityBlockIdsRef::BorrowedBlocks(
+                        self.entity
+                            .as_ref()
+                            .map_or(&[], |entity| entity.blocks.as_slice()),
+                    ),
+                };
+                push_deleted_field(
+                    live_top_ids,
+                    records,
+                    seen_ids,
+                    &directive,
+                    SourceSpan {
+                        column: directive_column,
+                        line,
+                    },
+                    arguments,
+                )
+            }
             OpenFrame::Entity { blocks, fields, .. } => {
                 if !blocks.is_empty() {
                     return Err(NomBaseError::new(
@@ -509,7 +547,8 @@ enum OpenFrame {
     /// Top-Level Block (`depth == 2`) or Nested Sub-Block (`depth` `3..=8`).
     Block {
         attributes: BTreeMap<String, String>,
-        child_block_ids: BTreeSet<String>,
+        child_block_count: usize,
+        child_block_ids: Option<HashSet<String>>,
         children: Vec<BlockMember>,
         directive: String,
         id: String,
@@ -519,7 +558,7 @@ enum OpenFrame {
     /// Optional trailing `deleted` block (`depth == 1`).
     Deleted {
         records: Vec<DeletedBlockRecord>,
-        seen_ids: BTreeSet<String>,
+        seen_ids: Option<HashSet<String>>,
     },
     /// Root Entity body (`depth == 1`).
     Entity {
@@ -530,7 +569,7 @@ enum OpenFrame {
         id: String,
         modified: NomUtcTimestamp,
         span: SourceSpan,
-        top_block_ids: BTreeSet<String>,
+        top_block_ids: Option<HashSet<String>>,
     },
 }
 
@@ -579,15 +618,16 @@ pub fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
     parse_nom_base(input.as_bytes())
 }
 
-/// Validates field arity and statement count bounds, returning a spanned [`FieldNode`].
+/// Validates field arity and statement count bounds, moving pre-scanned token and span vectors
+/// directly into a [`FieldNode`] without intermediate copies.
 fn build_field_node(
     directive: String,
     directive_column: usize,
     line: usize,
-    arguments: Vec<SpannedArgument>,
+    arguments: ScannedArguments,
     existing_statements: usize,
 ) -> Result<FieldNode, NomBaseError> {
-    if arguments.is_empty() {
+    if arguments.tokens.is_empty() {
         return Err(NomBaseError::new(
             NomBaseErrorCode::MissingDirectiveArgument,
             line,
@@ -601,10 +641,9 @@ fn build_field_node(
             directive_column,
         ));
     }
-    let (tokens, argument_spans) = lexer::split_spanned_arguments(arguments, line);
     Ok(FieldNode {
-        argument_spans,
-        arguments: tokens,
+        argument_spans: arguments.spans,
+        arguments: arguments.tokens,
         name: directive,
         span: Some(SourceSpan {
             column: directive_column,
@@ -613,35 +652,175 @@ fn build_field_node(
     })
 }
 
+/// Checks sibling uniqueness for a Nested Sub-Block ID, scanning `children` linearly up to
+/// [`SMALL_SIBLING_LINEAR_LIMIT`] and lazily spilling to a `HashSet` above that bound.
+fn check_unique_child_block_id(
+    children: &[BlockMember],
+    child_block_count: usize,
+    child_block_ids: &mut Option<HashSet<String>>,
+    id: &str,
+    span: SourceSpan,
+) -> Result<(), NomBaseError> {
+    if child_block_count == 0 {
+        return Ok(());
+    }
+    if let Some(id_set) = child_block_ids.as_mut() {
+        if !id_set.insert(id.to_owned()) {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                span.line,
+                span.column,
+            ));
+        }
+        return Ok(());
+    }
+    if children.len() <= SMALL_SIBLING_LINEAR_LIMIT {
+        let duplicate = children
+            .iter()
+            .any(|member| matches!(member, BlockMember::SubBlock(existing) if existing.id == id));
+        if duplicate {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                span.line,
+                span.column,
+            ));
+        }
+        return Ok(());
+    }
+    let mut id_set = HashSet::with_capacity(child_block_count.saturating_add(1));
+    for member in children {
+        if let BlockMember::SubBlock(existing) = member {
+            id_set.insert(existing.id.clone());
+        }
+    }
+    let inserted = id_set.insert(id.to_owned());
+    *child_block_ids = Some(id_set);
+    if !inserted {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::DuplicateIdentifier,
+            span.line,
+            span.column,
+        ));
+    }
+    Ok(())
+}
+
+/// Checks uniqueness for a `deleted` tombstone ID, scanning `records` linearly up to
+/// [`SMALL_SIBLING_LINEAR_LIMIT`] and lazily spilling to a `HashSet` above that bound.
+fn check_unique_deleted_block_id(
+    records: &[DeletedBlockRecord],
+    seen_ids: &mut Option<HashSet<String>>,
+    block_id: &str,
+    span: SourceSpan,
+) -> Result<(), NomBaseError> {
+    if let Some(id_set) = seen_ids.as_mut() {
+        if !id_set.insert(block_id.to_owned()) {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                span.line,
+                span.column,
+            ));
+        }
+        return Ok(());
+    }
+    if records.len() <= SMALL_SIBLING_LINEAR_LIMIT {
+        if records.iter().any(|record| record.block_id == block_id) {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                span.line,
+                span.column,
+            ));
+        }
+        return Ok(());
+    }
+    let mut id_set = HashSet::with_capacity(records.len().saturating_add(1));
+    for record in records {
+        id_set.insert(record.block_id.clone());
+    }
+    let inserted = id_set.insert(block_id.to_owned());
+    *seen_ids = Some(id_set);
+    if !inserted {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::DuplicateIdentifier,
+            span.line,
+            span.column,
+        ));
+    }
+    Ok(())
+}
+
+/// Checks sibling uniqueness for a Top-Level Block ID, scanning `blocks` linearly up to
+/// [`SMALL_SIBLING_LINEAR_LIMIT`] and lazily spilling to a `HashSet` above that bound.
+fn check_unique_top_block_id(
+    blocks: &[BlockNode],
+    top_block_ids: &mut Option<HashSet<String>>,
+    id: &str,
+    span: SourceSpan,
+) -> Result<(), NomBaseError> {
+    if let Some(id_set) = top_block_ids.as_mut() {
+        if !id_set.insert(id.to_owned()) {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                span.line,
+                span.column,
+            ));
+        }
+        return Ok(());
+    }
+    if blocks.len() <= SMALL_SIBLING_LINEAR_LIMIT {
+        if blocks.iter().any(|existing| existing.id == id) {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                span.line,
+                span.column,
+            ));
+        }
+        return Ok(());
+    }
+    let mut id_set = HashSet::with_capacity(blocks.len().saturating_add(1));
+    for existing in blocks {
+        id_set.insert(existing.id.clone());
+    }
+    let inserted = id_set.insert(id.to_owned());
+    *top_block_ids = Some(id_set);
+    if !inserted {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::DuplicateIdentifier,
+            span.line,
+            span.column,
+        ));
+    }
+    Ok(())
+}
+
 /// Parses `0..=MAX_HEADER_ATTRS` optional `<attr-key>=<attr-value>` header attributes on an
 /// Entity or Top-Level Block header, enforcing `MAX_HEADER_ATTRS` before allocating element `N + 1`.
 fn parse_header_attributes(
-    arguments: impl Iterator<Item = SpannedArgument>,
-    line: usize,
+    arguments: impl Iterator<Item = (ArgumentToken, SourceSpan)>,
 ) -> Result<BTreeMap<String, String>, NomBaseError> {
     let mut attributes = BTreeMap::new();
-    for argument in arguments {
+    for (token, span) in arguments {
         if attributes.len() >= MAX_HEADER_ATTRS {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::LimitExceeded,
-                line,
-                argument.column,
+                span.line,
+                span.column,
             ));
         }
-        let ArgumentToken::BareWord(raw) = argument.token else {
+        let ArgumentToken::BareWord(raw) = token else {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::InvalidBlockHeader,
-                line,
-                argument.column,
+                span.line,
+                span.column,
             ));
         };
         let (key, value) = model::parse_header_attr_token(&raw)
-            .map_err(|code| NomBaseError::new(code, line, argument.column))?;
+            .map_err(|code| NomBaseError::new(code, span.line, span.column))?;
         if attributes.contains_key(key) {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::InvalidBlockHeader,
-                line,
-                argument.column,
+                span.line,
+                span.column,
             ));
         }
         attributes.insert(key.to_owned(), value.to_owned());
@@ -651,49 +830,60 @@ fn parse_header_attributes(
 
 /// Appends one validated `block <block_id> <deleted_at_utc>` entry inside trailing `deleted`.
 fn push_deleted_field(
-    entity_top_block_ids: &BTreeSet<String>,
+    live_top_ids: EntityBlockIdsRef<'_>,
     records: &mut Vec<DeletedBlockRecord>,
-    seen_ids: &mut BTreeSet<String>,
+    seen_ids: &mut Option<HashSet<String>>,
     directive: &str,
-    directive_column: usize,
-    line: usize,
-    arguments: Vec<SpannedArgument>,
+    directive_span: SourceSpan,
+    arguments: ScannedArguments,
 ) -> Result<(), NomBaseError> {
     if directive != "block" {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidStructure,
-            line,
-            directive_column,
+            directive_span.line,
+            directive_span.column,
         ));
     }
-    if arguments.is_empty() {
+    if arguments.tokens.is_empty() {
         return Err(NomBaseError::new(
             NomBaseErrorCode::MissingDirectiveArgument,
-            line,
-            directive_column,
+            directive_span.line,
+            directive_span.column,
         ));
     }
-    let [block_id_argument, deleted_at_argument] = <[SpannedArgument; 2]>::try_from(arguments)
+    let [block_id_token, deleted_at_token] = <[ArgumentToken; 2]>::try_from(arguments.tokens)
         .map_err(|_| {
-            NomBaseError::new(NomBaseErrorCode::UnexpectedToken, line, directive_column)
+            NomBaseError::new(
+                NomBaseErrorCode::UnexpectedToken,
+                directive_span.line,
+                directive_span.column,
+            )
+        })?;
+    let [block_id_span, deleted_at_span] =
+        <[SourceSpan; 2]>::try_from(arguments.spans).map_err(|_| {
+            NomBaseError::new(
+                NomBaseErrorCode::UnexpectedToken,
+                directive_span.line,
+                directive_span.column,
+            )
         })?;
     if records.len() >= MAX_DELETED_RECORDS {
         return Err(NomBaseError::new(
             NomBaseErrorCode::LimitExceeded,
-            line,
-            directive_column,
+            directive_span.line,
+            directive_span.column,
         ));
     }
-    let block_id_column = block_id_argument.column;
-    let block_id = lexer::take_block_id_argument(block_id_argument, line)?;
-    let deleted_at = lexer::parse_timestamp_argument(&deleted_at_argument, line)?;
-    if entity_top_block_ids.contains(&block_id) || !seen_ids.insert(block_id.clone()) {
+    let block_id = lexer::take_block_id_argument(block_id_token, block_id_span)?;
+    let deleted_at = lexer::parse_timestamp_argument(&deleted_at_token, deleted_at_span)?;
+    if live_top_ids.contains(&block_id) {
         return Err(NomBaseError::new(
             NomBaseErrorCode::DuplicateIdentifier,
-            line,
-            block_id_column,
+            block_id_span.line,
+            block_id_span.column,
         ));
     }
+    check_unique_deleted_block_id(records, seen_ids, &block_id, block_id_span)?;
     records.push(DeletedBlockRecord {
         block_id,
         deleted_at,
@@ -1393,6 +1583,107 @@ mod tests {
                 .expect_err("oversized attr value must fail")
                 .code,
             NomBaseErrorCode::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn duplicate_block_ids_are_rejected_across_small_linear_and_spilled_hashset_regimes() {
+        use std::fmt::Write as _;
+
+        // 1. Top-level blocks spilling past SMALL_SIBLING_LINEAR_LIMIT (8) detect duplicates cleanly
+        //    and also detect collisions with trailing `deleted` tombstones in both regimes.
+        let mut large_valid = String::from("NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n");
+        for index in 0..12_usize {
+            let _ = write!(
+                large_valid,
+                "    item b{index:02} 2026-12-05T12:00:00Z {{\n        sub s{index:02} {{\n            v {index}\n        }}\n    }}\n"
+            );
+        }
+        large_valid.push_str("}\ndeleted {\n");
+        for index in 0..12_usize {
+            let _ = writeln!(large_valid, "    block d{index:02} 2026-12-05T12:00:00Z");
+        }
+        large_valid.push_str("}\n");
+
+        let parsed = parse_nom_base_str(&large_valid).expect("12 live + 12 deleted blocks valid");
+        assert_eq!(parsed.entity.blocks.len(), 12);
+        assert_eq!(parsed.deleted.len(), 12);
+
+        // Duplicate top-level block right after the spill threshold (block #11 duplicates b00).
+        let mut dup_top_after_spill =
+            String::from("NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n");
+        for index in 0..10_usize {
+            let _ = write!(
+                dup_top_after_spill,
+                "    item b{index:02} 2026-12-05T12:00:00Z {{\n    }}\n"
+            );
+        }
+        dup_top_after_spill.push_str("    item b00 2026-12-05T12:00:00Z {\n    }\n}\n");
+        assert_eq!(
+            parse_nom_base_str(&dup_top_after_spill),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                23,
+                10
+            ))
+        );
+
+        // Duplicate nested sub-block crossing the linear-to-HashSet spill threshold (11 sub-blocks).
+        let mut dup_sub_after_spill = String::from(
+            "NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    list l1 2026-12-05T12:00:00Z {\n",
+        );
+        for index in 0..10_usize {
+            let _ = write!(
+                dup_sub_after_spill,
+                "        item s{index:02} {{\n        }}\n"
+            );
+        }
+        dup_sub_after_spill.push_str("        item s05 {\n        }\n    }\n}\n");
+        assert_eq!(
+            parse_nom_base_str(&dup_sub_after_spill),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                24,
+                14
+            ))
+        );
+
+        // Duplicate deleted tombstone crossing the spill threshold AND collision with live block
+        // in both small (<= 8, borrowed from entity.blocks) and large (> 8, hashed) entities.
+        let mut dup_deleted_after_spill =
+            String::from("NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n}\ndeleted {\n");
+        for index in 0..10_usize {
+            let _ = writeln!(
+                dup_deleted_after_spill,
+                "    block d{index:02} 2026-12-05T12:00:00Z"
+            );
+        }
+        dup_deleted_after_spill.push_str("    block d00 2026-12-05T12:00:00Z\n}\n");
+        assert_eq!(
+            parse_nom_base_str(&dup_deleted_after_spill),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                15,
+                11
+            ))
+        );
+
+        let mut large_deleted_collision =
+            String::from("NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n");
+        for index in 0..10_usize {
+            let _ = write!(
+                large_deleted_collision,
+                "    item b{index:02} 2026-12-05T12:00:00Z {{\n    }}\n"
+            );
+        }
+        large_deleted_collision.push_str("}\ndeleted {\n    block b09 2026-12-05T12:00:00Z\n}\n");
+        assert_eq!(
+            parse_nom_base_str(&large_deleted_collision),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::DuplicateIdentifier,
+                25,
+                11
+            ))
         );
     }
 }

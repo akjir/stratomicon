@@ -10,7 +10,10 @@ set -euo pipefail
 # from platforms/android/, compiles Rust targets, builds APK(s), optionally signs,
 # and writes finished package(s) into dist/android/ by default.
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/_shell_common.sh
+source "${SCRIPT_DIR}/_shell_common.sh"
 APP_DIR="${ROOT_DIR}/crates/stratomicon-app"
 ANDROID_OVERLAY_DIR="${ROOT_DIR}/platforms/android"
 ANDROID_GEN_DIR="${APP_DIR}/gen/android"
@@ -33,7 +36,7 @@ cleanup() {
     local file
     for file in "${TEMP_FILES[@]}"; do
         if [[ -n "$file" && -e "$file" ]]; then
-            rm -f "$file"
+            rm -rf -- "$file"
         fi
     done
 }
@@ -77,8 +80,10 @@ die() {
 
 java_major_version() {
     local java_bin="$1"
-    local version_line major
-    version_line="$("$java_bin" -version 2>&1 | head -n 1)"
+    local version_output="" version_line="" major=""
+    version_output="$("$java_bin" -version 2>&1 || true)"
+    version_line="${version_output%%$'\n'*}"
+    version_line="${version_line%$'\r'}"
     major="$(printf '%s\n' "$version_line" | sed -n 's/.*"\([0-9][0-9]*\)\..*/\1/p')"
     if [[ -z "$major" ]]; then
         major="$(printf '%s\n' "$version_line" | sed -n 's/.*"\([0-9][0-9]*\)".*/\1/p')"
@@ -202,30 +207,10 @@ gradle_flavor_for_target() {
 }
 
 read_app_version() {
-    local python_cmd=()
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            if command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-                python_cmd=(python)
-            fi
-            ;;
-    esac
-    if ((${#python_cmd[@]} == 0)); then
-        if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-            python_cmd=(python3)
-        elif command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-            python_cmd=(python)
-        elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-            python_cmd=(py -3)
-        else
-            die "Python 3.11+ is required to read app version from tauri.conf.json."
-        fi
-    fi
-    local config_path="${APP_DIR}/tauri.conf.json"
-    if command -v cygpath >/dev/null 2>&1; then
-        config_path="$(cygpath -w "${config_path}")"
-    fi
-    "${python_cmd[@]}" - "${config_path}" <<'PY' | tr -d '\r'
+    resolve_python_cmd || die "Python 3.11+ is required to read app version from tauri.conf.json."
+    local config_path
+    config_path="$(to_native_path "${APP_DIR}/tauri.conf.json")"
+    "${PYTHON_CMD[@]}" - "${config_path}" <<'PY' | tr -d '\r'
 import json
 import sys
 
@@ -272,18 +257,21 @@ ensure_debug_keystore() {
     fi
     mkdir -p "$(dirname "$keystore_file")"
     local debug_pass="android"
-    STRATOMICON_INTERNAL_DEBUG_PASS="$debug_pass" \
-        keytool -genkeypair \
-            -v \
-            -keystore "$keystore_file" \
-            -storetype PKCS12 \
-            -storepass:env STRATOMICON_INTERNAL_DEBUG_PASS \
-            -keypass:env STRATOMICON_INTERNAL_DEBUG_PASS \
-            -alias androiddebugkey \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+    (
+        umask 077
+        STRATOMICON_INTERNAL_DEBUG_PASS="$debug_pass" \
+            keytool -genkeypair \
+                -v \
+                -keystore "$keystore_file" \
+                -storetype PKCS12 \
+                -storepass:env STRATOMICON_INTERNAL_DEBUG_PASS \
+                -keypass:env STRATOMICON_INTERNAL_DEBUG_PASS \
+                -alias androiddebugkey \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+    )
     chmod 600 "$keystore_file"
 }
 
@@ -297,11 +285,13 @@ align_and_sign_apk() {
     [[ -x "$zipalign_bin" ]] || die "zipalign not found in ${build_tools_dir}."
     [[ -x "$apksigner_bin" ]] || die "apksigner not found in ${build_tools_dir}."
 
-    local aligned_apk
-    aligned_apk="$(mktemp "${TMPDIR:-/tmp}/stratomicon-aligned-XXXXXX.apk")"
-    TEMP_FILES+=("$aligned_apk")
+    local aligned_dir aligned_apk zipalign_help=""
+    aligned_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-aligned-XXXXXX")"
+    TEMP_FILES+=("$aligned_dir")
+    aligned_apk="${aligned_dir}/aligned.apk"
 
-    if "$zipalign_bin" 2>&1 | grep -q -- '-P <pagesize_kb>'; then
+    zipalign_help="$("$zipalign_bin" 2>&1 || true)"
+    if [[ "$zipalign_help" == *"-P <pagesize_kb>"* ]]; then
         "$zipalign_bin" -f -P 16 4 "$unsigned_apk" "$aligned_apk"
     else
         "$zipalign_bin" -f -p 4 "$unsigned_apk" "$aligned_apk"

@@ -313,7 +313,7 @@
                 ]
             },
             {
-                "label": "Check: Frontend JS types",
+                "label": "Check: Frontend JS types (standard)",
                 "type": "shell",
                 "command": "tsc",
                 "args": [
@@ -332,6 +332,103 @@
                 "problemMatcher": [
                     "$tsc"
                 ]
+            },
+            {
+                "label": "Check: Frontend JS types (strict)",
+                "type": "shell",
+                "command": "tsc",
+                "args": [
+                    "--noEmit",
+                    "-p",
+                    "jsconfig.strict.json"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Check: Frontend JS types",
+                "dependsOn": [
+                    "Check: Frontend JS types (standard)",
+                    "Check: Frontend JS types (strict)"
+                ],
+                "dependsOrder": "sequence",
+                "group": "build",
+                "problemMatcher": []
+            },
+            {
+                "label": "Orient: Agent lookup",
+                "type": "shell",
+                "command": "python3",
+                "windows": {
+                    "command": "python"
+                },
+                "args": [
+                    "-B",
+                    "scripts/agent-orient.py",
+                    "--changed"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Explain: Impact scope",
+                "type": "shell",
+                "command": "python3",
+                "windows": {
+                    "command": "python"
+                },
+                "args": [
+                    "-B",
+                    "scripts/impact-scope.py",
+                    "--changed",
+                    "--format",
+                    "summary"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Audit: Diff pre-scan",
+                "type": "shell",
+                "command": "python3",
+                "windows": {
+                    "command": "python"
+                },
+                "args": [
+                    "-B",
+                    "scripts/check-rules.py",
+                    "--audit-diff",
+                    "HEAD"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
             },
             {
                 "label": "Test: Rust workspace",
@@ -771,7 +868,9 @@
                 "request": "launch",
                 "program": "${file}",
                 "runtimeArgs": [
-                    "--test"
+                    "--test",
+                    "--test-force-exit",
+                    "--test-timeout=60000"
                 ],
                 "cwd": "${workspaceFolder}",
                 "console": "integratedTerminal",

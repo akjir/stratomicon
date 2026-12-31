@@ -220,6 +220,8 @@ impl VaultSession {
         deps.workspace.detach_vault();
         deps.change_groups.clear_for_vault_close();
         self.session.mark_vault_closed();
+        self.read_handle
+            .publish_vault_epoch(self.session.vault_epoch());
         let stream_switched = deps.logging.set_vault_context_with_id(None, None);
 
         let closed_epoch = self.session.vault_epoch();
@@ -1664,6 +1666,8 @@ impl VaultSession {
         self.committed_rebuild_watermark = 0;
         deps.workspace.detach_vault();
         self.session.mark_vault_closed();
+        self.read_handle
+            .publish_vault_epoch(self.session.vault_epoch());
         rollback_failed_vault_open(deps, outgoing_epoch);
     }
 }

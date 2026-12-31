@@ -67,12 +67,29 @@ const SIDE_DRAWERS = Object.freeze(/** @type {const} */ (["left", "right"]));
 /**
  * Creates the per-window drawer subsystem, attaching left/right/bottom drawer containers, resize
  * handles, and the overlay scrim into `body` and `centerColumn`.
- * @param {{ body: HTMLElement, callbacks: { onDrawerStateChange: (patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onStartDrawerResize: (event: PointerEvent, side: WindowDrawerSide) => void }, centerColumn: HTMLElement, documentObject: Document, getGeometry: () => { height: number, width: number }, isDisposed: () => boolean, isHidden: () => boolean, isMountingPlugin: () => boolean, normalizeCleanup: (handle: unknown) => (() => unknown) | null, onFocusTile: () => void, onSyncDrawerToggles: (availability: { bottom: boolean, left: boolean, right: boolean }, openState: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean }) => void, record: TileWindowRecord, renderMountErrorFallback: (documentObject: Document, container: HTMLElement, headingText: string, error: unknown) => void, root: HTMLElement, signal: AbortSignal, surface: HTMLElement }} options Drawer controller dependencies.
+ * @param {{ body: HTMLElement, callbacks: { onDrawerStateChange: (patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onError?: ((topic: string, error: unknown) => void) | null, onStartDrawerResize: (event: PointerEvent, side: WindowDrawerSide) => void }, centerColumn: HTMLElement, documentObject: Document, getGeometry: () => { height: number, width: number }, isDisposed: () => boolean, isHidden: () => boolean, isMountingPlugin: () => boolean, normalizeCleanup: (handle: unknown) => (() => unknown) | null, onError?: ((topic: string, error: unknown) => void) | null, onFocusTile: () => void, onSyncDrawerToggles: (availability: { bottom: boolean, left: boolean, right: boolean }, openState: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean }) => void, record: TileWindowRecord, renderMountErrorFallback: (documentObject: Document, container: HTMLElement, headingText: string, error: unknown) => void, root: HTMLElement, signal: AbortSignal, surface: HTMLElement }} options Drawer controller dependencies.
  */
 export function createWindowDrawers(options) {
     const { callbacks, centerColumn, documentObject, getGeometry, root, signal } = options;
     const { isDisposed, isHidden, isMountingPlugin, normalizeCleanup } = options;
     const { onFocusTile, onSyncDrawerToggles, renderMountErrorFallback } = options;
+    const onError =
+        typeof callbacks?.onError === "function"
+            ? callbacks.onError
+            : typeof options.onError === "function"
+              ? options.onError
+              : null;
+
+    const reportError = (topic, error) => {
+        if (onError === null) {
+            return;
+        }
+        try {
+            onError(topic, error);
+        } catch {
+            // Isolate diagnostic reporter failures from drawer stability.
+        }
+    };
 
     /** @type {{ bottom: Array<WindowDrawerViewSpec>, left: Array<WindowDrawerViewSpec>, right: Array<WindowDrawerViewSpec> }} */
     const drawerViews = { bottom: [], left: [], right: [] };
@@ -492,6 +509,7 @@ export function createWindowDrawers(options) {
                 const cleanup = normalizeCleanup(viewSpec.mount(paneContainer, { signal }));
                 mountedMap.set(activeId, { cleanup, container: paneContainer, failed: false });
             } catch (error) {
+                reportError(`drawer.mount:${side}:${activeId}`, error);
                 renderMountErrorFallback(documentObject, paneContainer, "Drawer view failed to load", error);
                 mountedMap.set(activeId, { cleanup: null, container: paneContainer, failed: true });
                 return;
@@ -501,8 +519,8 @@ export function createWindowDrawers(options) {
         if (!wasAlreadyActive && !mountedMap.get(activeId)?.failed) {
             try {
                 viewSpec.onActivate?.();
-            } catch {
-                // Isolate plugin drawer activation failures.
+            } catch (error) {
+                reportError(`drawer.activate:${side}:${activeId}`, error);
             }
         }
     };
@@ -575,7 +593,8 @@ export function createWindowDrawers(options) {
             const isOpen = openState[DRAWER_SIDE_CONFIG[side].openKey];
             syncMountedDrawerView(side, isOpen);
             if (isOpen) {
-                syncDrawerTabLayout(side);
+                const explicitWidthPx = resolveFallbackDrawerInnerWidth(side);
+                syncDrawerTabLayout(side, explicitWidthPx > 0 ? explicitWidthPx : null);
             }
         }
         if (overlayBecameActive) {
@@ -606,7 +625,7 @@ export function createWindowDrawers(options) {
             return;
         }
         mountedMap.delete(viewId);
-        invokeDrawerCleanup(entry);
+        invokeDrawerCleanup(entry, reportError, side, viewId);
         entry.container.remove();
         if (activeDrawerViewIds[side] === viewId) {
             activeDrawerViewIds[side] = null;
@@ -616,8 +635,8 @@ export function createWindowDrawers(options) {
 
     const disposeDrawerSide = (side) => {
         const mountedMap = mountedDrawerViewsBySide[side];
-        for (const entry of mountedMap.values()) {
-            invokeDrawerCleanup(entry);
+        for (const [entryId, entry] of mountedMap.entries()) {
+            invokeDrawerCleanup(entry, reportError, side, entryId);
         }
         mountedMap.clear();
         activeDrawerViewIds[side] = null;
@@ -1186,7 +1205,7 @@ function estimateFullTabsWidthPx(views) {
     return Math.ceil(totalWidth);
 }
 
-function invokeDrawerCleanup(entry) {
+function invokeDrawerCleanup(entry, reportError, side, viewId) {
     if (typeof entry.cleanup === "function") {
         try {
             const result = entry.cleanup();
@@ -1195,10 +1214,12 @@ function invokeDrawerCleanup(entry) {
                 result !== undefined &&
                 typeof (/** @type {{ then?: unknown }} */ (result)).then === "function"
             ) {
-                void Promise.resolve(result).catch(() => {});
+                void Promise.resolve(result).catch((error) => {
+                    reportError(`drawer.cleanup_async:${side}:${viewId}`, error);
+                });
             }
-        } catch {
-            // Isolate plugin cleanup failures during drawer switch, unregistration, or close.
+        } catch (error) {
+            reportError(`drawer.cleanup:${side}:${viewId}`, error);
         }
     }
 }

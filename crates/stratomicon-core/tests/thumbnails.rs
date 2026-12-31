@@ -795,3 +795,50 @@ fn execute_head_job_serves_metadata_on_cache_miss_hit_and_unsupported(
     ));
     Ok(())
 }
+
+#[test]
+fn inspect_vault_file_preview_derives_nom_size_safely_and_rejects_symlinks(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault = TempDirGuard::create("nom-preview-safe-size")?;
+    let vault_dir = vault.path();
+    let notes_dir = vault_dir.join("notes");
+    fs::create_dir_all(&notes_dir)?;
+    let nom_source = concat!(
+        "NOM 1.0.0\n\n",
+        "record 4pRvSz0001 2026-12-30T00:00:00Z {\n",
+        "    note n1 2026-12-30T00:00:00Z {\n",
+        "        body \"UTF-8 preview payload Übersicht 𐍈\"\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(notes_dir.join("Alpha.nom"), nom_source.as_bytes())?;
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.open_vault(&vault_dir.to_string_lossy(), false)?;
+
+    let preview = core.inspect_vault_file_preview("notes/Alpha.nom", None)?;
+    assert_eq!(preview.kind, PreviewKind::Document);
+    assert_eq!(
+        preview.size_bytes,
+        u64::try_from(nom_source.len()).unwrap_or(0),
+        "nom preview size_bytes must match exact UTF-8 byte length of loaded raw_nom"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDirGuard::create("nom-preview-outside")?;
+        let outside_nom = outside.path().join("secret.nom");
+        fs::write(&outside_nom, nom_source.as_bytes())?;
+        symlink(&outside_nom, notes_dir.join("Linked.nom"))?;
+
+        let result = core.inspect_vault_file_preview("notes/Linked.nom", None);
+        assert!(
+            matches!(result, Err(CoreError::InvalidRelativeVaultPath)),
+            "symlinked .nom preview must fail closed with InvalidRelativeVaultPath, got {result:?}"
+        );
+    }
+
+    Ok(())
+}

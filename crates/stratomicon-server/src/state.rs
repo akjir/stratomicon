@@ -4,6 +4,7 @@
 //! Thread-safe server state composing [`CoreBridge`] with HTTP/MCP host policies and SSE fan-out.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::fs;
 use std::net::SocketAddr;
@@ -24,7 +25,7 @@ use stratomicon_protocol::{
 use tokio::sync::{broadcast, watch};
 
 use crate::error::ServerError;
-use crate::events::{self, EventStreamSetup, PreparedSseEvent, SseConnectionGuard};
+use crate::events::{self, BroadcastCoreEvent, EventStreamSetup, SseConnectionGuard};
 use crate::security;
 
 /// Maximum concurrent Server-Sent Events (`/api/events`) client streams permitted per server.
@@ -138,6 +139,7 @@ impl ServerState {
                 core_subscription_id: subscription_id,
                 event_broadcast,
                 host_mode,
+                inflight_async_logs: Arc::new(AtomicUsize::new(0)),
                 latest_event_sequence,
                 latest_vault_epoch,
                 listener_slot: Mutex::new(ListenerSlot {
@@ -502,6 +504,31 @@ impl ServerState {
         }
     }
 
+    /// Rejects HTTP plugin trust and host-permission policy mutations while running in embedded mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::PluginPolicyLockedByApp`] when `ServerHostMode::Embedded` is active.
+    pub(crate) fn ensure_plugin_policy_mutation_allowed(
+        &self,
+        route: &'static str,
+    ) -> Result<(), ServerError> {
+        if self.inner.host_mode != ServerHostMode::Embedded {
+            return Ok(());
+        }
+        self.log_event_lazy_async(
+            LogLevel::Warn,
+            LogSubsystem::Plugin,
+            "server.plugin_policy.locked_by_app",
+            None,
+            move |fields| {
+                fields.insert("route".to_owned(), route.to_owned());
+                fields.insert("status".to_owned(), "409".to_owned());
+            },
+        );
+        Err(ServerError::PluginPolicyLockedByApp)
+    }
+
     /// Rejects HTTP batch settings mutations targeting `global:server.allow_remote_vault_switch`
     /// or `global:core.excluded_paths` in embedded mode.
     ///
@@ -577,6 +604,29 @@ impl ServerState {
         Ok(())
     }
 
+    /// Offloads a lazy core diagnostic log record off Tokio async worker threads after checking
+    /// [`CoreBridge::should_log_core`] lock-free with a bounded in-flight task cap.
+    pub(crate) fn log_event_lazy_async<F>(
+        &self,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &'static str,
+        message: Option<String>,
+        build_fields: F,
+    ) where
+        F: FnOnce(&mut BTreeMap<String, String>) + Send + 'static,
+    {
+        events::spawn_bridge_log_event_lazy(
+            &self.bridge,
+            &self.inner.inflight_async_logs,
+            level,
+            subsystem,
+            event,
+            message,
+            build_fields,
+        );
+    }
+
     /// Atomically subscribes to the live broadcast channel and captures replay history for SSE.
     ///
     /// # Errors
@@ -602,6 +652,7 @@ impl ServerState {
             bridge: Some(self.bridge.clone()),
             broadcast_receiver,
             current_sequence,
+            inflight_async_logs: Arc::clone(&self.inner.inflight_async_logs),
             latest_sequence: Arc::clone(&self.inner.latest_event_sequence),
             latest_vault_epoch: Arc::clone(&self.inner.latest_vault_epoch),
             replay,
@@ -639,7 +690,7 @@ impl ServerState {
             (current < MAX_SSE_CONNECTIONS).then_some(current + 1)
         });
         if updated.is_err() {
-            let _ = self.bridge.log_event_lazy(
+            self.log_event_lazy_async(
                 LogLevel::Warn,
                 LogSubsystem::Transport,
                 "server.sse.limit_exceeded",
@@ -718,8 +769,9 @@ struct ServerStateInner {
     active_sse_connections: Arc<AtomicUsize>,
     core: Arc<Mutex<CoreApi>>,
     core_subscription_id: Option<EventSubscriptionId>,
-    event_broadcast: broadcast::Sender<Arc<PreparedSseEvent>>,
+    event_broadcast: broadcast::Sender<Arc<BroadcastCoreEvent>>,
     host_mode: ServerHostMode,
+    inflight_async_logs: Arc<AtomicUsize>,
     latest_event_sequence: Arc<AtomicU64>,
     latest_vault_epoch: Arc<AtomicU64>,
     listener_slot: Mutex<ListenerSlot>,

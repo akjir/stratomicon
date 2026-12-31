@@ -283,18 +283,55 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
         }
         const reloadPath = pane.activeVaultFile.relativePath;
         if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
-            if (doc.status !== DOCUMENT_STATES.LOADING) {
-                doc.transition({
-                    type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
-                    vaultGeneration: runtime.state.vaultGeneration,
-                });
-            }
+            const getDocStatus = () => doc.status;
+            const priorVaultFile = doc.state?.vaultFile ?? pane.activeVaultFile;
+            const priorRevision =
+                doc.revision ??
+                (priorVaultFile && "revision" in priorVaultFile && typeof priorVaultFile.revision === "string"
+                    ? priorVaultFile.revision
+                    : null);
+            const priorKind =
+                doc.state?.kind ??
+                (pane.activeVaultFile.kind === "raw_text" ? "raw_text" : "vault_file");
             const capturedGeneration = runtime.state.vaultGeneration;
+            if (getDocStatus() !== DOCUMENT_STATES.LOADING) {
+                const requested = doc.transition({
+                    type: DOCUMENT_EVENTS.RELOAD_REQUESTED,
+                    vaultGeneration: capturedGeneration,
+                });
+                if (requested && !requested.accepted) {
+                    continue;
+                }
+            }
             const reloadSeq = doc.loadSeq;
             if (typeof runtime.transport.openVaultFile === "function") {
                 try {
                     const opened = await runtime.transport.openVaultFile(reloadPath);
-                    if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                    if (
+                        runtime.disposed ||
+                        runtime.state.vaultGeneration !== capturedGeneration ||
+                        getDocStatus() === DOCUMENT_STATES.CLOSED ||
+                        doc.loadSeq !== reloadSeq
+                    ) {
+                        continue;
+                    }
+                    const incomingRevision =
+                        "revision" in opened && typeof opened.revision === "string"
+                            ? opened.revision
+                            : null;
+                    if (!force && reconcileDocumentDirtyFromPanes(runtime, controllers, doc)) {
+                        preserveDirtyVaultFileAsReloadConflict(
+                            runtime,
+                            pane,
+                            doc,
+                            priorVaultFile,
+                            priorRevision,
+                            priorKind,
+                            reloadSeq,
+                            reloadPath,
+                            capturedGeneration,
+                            incomingRevision
+                        );
                         continue;
                     }
                     doc.transition({
@@ -308,10 +345,7 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
                         nomDiagnostic: null,
                         relativePath: opened.relativePath,
                         renderViews: true,
-                        revision:
-                            "revision" in opened && typeof opened.revision === "string"
-                                ? opened.revision
-                                : null,
+                        revision: incomingRevision,
                         type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
                         vaultFile: opened,
                         vaultGeneration: capturedGeneration,
@@ -1079,6 +1113,70 @@ function preserveDirtyDraftAsReloadConflict(
         entityId: activeId,
         message: EXTERNAL_CHANGE_CONFLICT_MESSAGE,
         relativePath: activeRelativePath,
+        revision:
+            incomingRevision && incomingRevision !== priorRevision ? incomingRevision : null,
+        type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
+        vaultGeneration: capturedGeneration,
+    });
+}
+
+function preserveDirtyVaultFileAsReloadConflict(
+    runtime,
+    pane,
+    doc,
+    priorVaultFile,
+    priorRevision,
+    priorKind,
+    reloadSeq,
+    reloadPath,
+    capturedGeneration,
+    incomingRevision
+) {
+    const draftPane =
+        getPanesForDocument(runtime, doc).find(
+            (candidate) =>
+                candidate.activeVaultFile?.kind === "raw_text" &&
+                Boolean(candidate.rawTextEditor?.isDirty())
+        ) ?? pane;
+    const preservedRawText =
+        draftPane.rawTextEditor?.getContent?.() ?? doc.state?.draftRawText ?? "";
+    logDocsDiagnostic(runtime, "info", "docs.external_reload_conflict", null, {
+        action: "reload_vault_file",
+        paneId: draftPane.paneId,
+        relativePath: reloadPath,
+    });
+    if (doc.status === DOCUMENT_STATES.LOADING) {
+        doc.transition({
+            detail: null,
+            draftFile: null,
+            entityId: null,
+            invalidNom: null,
+            kind: priorKind,
+            lastSavedRawSource: "",
+            loadSeq: reloadSeq,
+            nomDiagnostic: null,
+            relativePath: reloadPath,
+            renderViews: false,
+            revision: priorRevision,
+            sourceViewId: draftPane.viewId,
+            type: DOCUMENT_EVENTS.LOAD_SUCCEEDED,
+            vaultFile: priorVaultFile,
+            vaultGeneration: capturedGeneration,
+        });
+    }
+    if (doc.status === DOCUMENT_STATES.CLEAN || doc.status === DOCUMENT_STATES.ERROR) {
+        doc.transition({
+            draftRawText: preservedRawText,
+            sourceViewId: draftPane.viewId,
+            type: DOCUMENT_EVENTS.LOCAL_EDIT,
+            vaultGeneration: capturedGeneration,
+        });
+    }
+    doc.transition({
+        deleted: false,
+        entityId: null,
+        message: EXTERNAL_CHANGE_CONFLICT_MESSAGE,
+        relativePath: reloadPath,
         revision:
             incomingRevision && incomingRevision !== priorRevision ? incomingRevision : null,
         type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,

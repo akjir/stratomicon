@@ -105,7 +105,15 @@
 /**
  * @typedef {{
  *   activeDetail: EntityDetail | null,
- *   activeDisplayView: { dispose: () => void, rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, trimMemory?: () => void, updateReadOnly?: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme?: (nextTheme: string) => void } | null,
+ *   activeDisplayView: {
+ *     dispose: () => void,
+ *     patchBlocks?: (options?: { detail?: EntityDetail, draftFile?: NomFile, draftTitle?: string | null, editingTarget?: AppBaseInlineTarget | null, entityLookup?: Map<string, EntitySummary>, highlightedBlockId?: string | null, readOnly?: boolean }) => { focusTarget: HTMLElement | null, handled: boolean, ready: Promise<HTMLElement | null> | null },
+ *     rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean },
+ *     setInlineTarget?: (nextEditingTarget: AppBaseInlineTarget | null, options?: { detail?: EntityDetail, draftFile?: NomFile, draftTitle?: string | null, entityLookup?: Map<string, EntitySummary>, highlightedBlockId?: string | null, readOnly?: boolean }) => { focusTarget: HTMLElement | null, handled: boolean, ready: Promise<HTMLElement | null> | null },
+ *     trimMemory?: () => void,
+ *     updateReadOnly?: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean,
+ *     updateTheme?: (nextTheme: string) => void,
+ *   } | null,
  *   activeInvalidNom: OpenedInvalidNomFile | null,
  *   activeLayer2Validation: ValidationReport | null,
  *   activeNomDiagnostic: NomDiagnostic | null,
@@ -124,6 +132,7 @@
  *   container: HTMLElement | null,
  *   displayRenderPromise: Promise<HTMLElement | null> | null,
  *   displayRenderSeq: number,
+ *   displayTransitionSeq?: number,
  *   disposers: Array<() => void>,
  *   document: import("./document_store.js").DocumentInstance | null,
  *   documentKey: string | null,
@@ -232,6 +241,8 @@
  *   viewId: string,
  *   viewport: Record<string, any> | null,
  *   windowShell: WindowShellApi | null,
+ *   wordCountPending?: boolean,
+ *   wordCountTimerId?: ReturnType<typeof setTimeout> | null,
  * }} AppBasePaneRuntime
  */
 
@@ -453,6 +464,7 @@
  *   transport: Readonly<ScopedPluginTransport>,
  *   ui: StratomiconUiApi | null,
  *   windows: Map<string, AppBasePaneRuntime>,
+ *   wordCountDebounceMs?: number,
  * }} AppBaseRuntime
  */
 
@@ -516,7 +528,7 @@
  *   clearPendingInlineBlur: (paneId?: string | "all") => void,
  *   commitInlineAliases: (rawAlias: string, fromBlur?: boolean, paneId?: string) => Promise<boolean>,
  *   commitInlineEdit: (paneId?: string) => Promise<boolean>,
- *   commitInlineTags: (rawTags: string, fromBlur?: boolean, paneId?: string) => Promise<void>,
+ *   commitInlineTags: (rawTags: string, fromBlur?: boolean, paneId?: string) => Promise<boolean>,
  *   ensureInlineCommitted?: (paneId?: string) => Promise<boolean>,
  *   handleCapturePointerDown: (event: MouseEvent) => void,
  *   handleCapturePointerUp: () => void,
@@ -582,10 +594,10 @@
  *   disposeActiveDisplayView: (paneId?: string | "all") => void,
  *   disposeActivePluginHost: (paneId?: string | "all") => void,
  *   renderActiveVaultFilePane: (paneId?: string) => void,
- *   renderActiveWorkspace: (paneId?: string, optionsObject?: { focusInlineTarget?: boolean, modeToggleOnly?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
+ *   renderActiveWorkspace: (paneId?: string, optionsObject?: { focusInlineTarget?: boolean, inlineTransitionOnly?: boolean, modeToggleOnly?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
  *   syncEntityChrome: (paneId?: string, syncRawText?: boolean) => void,
  *   syncStubTemplateBar?: (paneId?: string) => void,
- *   syncWordCount?: (paneId?: string) => void,
+ *   syncWordCount?: (paneId?: string, options?: { debounced?: boolean }) => void,
  *   updateActiveWorkspaceTheme: (paneId: string | undefined, nextTheme: string) => void,
  * }} AppBaseRendererController
  */

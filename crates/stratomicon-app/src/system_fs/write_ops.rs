@@ -31,9 +31,10 @@ use super::shared::open_verified_regular_file;
 use super::shared::{
     build_system_fs_entry, check_not_cancelled, generate_temp_entropy_token, is_filesystem_root,
     map_io_error, open_verified_directory, path_exists_no_follow, paths_refer_to_same_entry,
-    prescan_tree_entry, validate_existing_target_dir, validate_single_segment,
-    validate_symlink_target, validate_system_path, verify_directory_identity, DirectoryIdentity,
-    MapSystemFsIo, VerifiedDirectory, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
+    prescan_tree_entry, publish_file_no_overwrite, validate_existing_target_dir,
+    validate_single_segment, validate_symlink_target, validate_system_path,
+    verify_directory_identity, DirectoryIdentity, MapSystemFsIo, VerifiedDirectory,
+    MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
 };
 
 /// Monotonic sequence counter guaranteeing unique temporary sibling names during two-step case renames.
@@ -270,7 +271,7 @@ pub(super) fn rename_entry(raw_path: &str, new_name: &str) -> Result<SystemFsEnt
         }
         rename_via_temp_sibling(parent, &source, &target)?;
     } else {
-        fs::rename(&source, &target).map_sysfs_io()?;
+        publish_file_no_overwrite(&source, &target)?;
     }
     build_system_fs_entry(&target, true)
 }
@@ -1398,6 +1399,48 @@ mod tests {
             ),
             Err(IpcError::SystemFsJobCancelled)
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_entry_renames_regular_files_and_dirs_without_clobbering_collisions() {
+        let root = unique_write_temp_dir("rename-no-clobber");
+        let source_file = root.join("alpha.txt");
+        let colliding_file = root.join("beta.txt");
+        fs::write(&source_file, "alpha-body").expect("write alpha");
+        fs::write(&colliding_file, "beta-body").expect("write beta");
+
+        assert!(matches!(
+            rename_entry(source_file.to_str().expect("utf8 alpha"), "beta.txt"),
+            Err(IpcError::SystemFsConflict)
+        ));
+        assert_eq!(
+            fs::read_to_string(&source_file).expect("read alpha"),
+            "alpha-body"
+        );
+        assert_eq!(
+            fs::read_to_string(&colliding_file).expect("read beta"),
+            "beta-body"
+        );
+
+        let renamed = rename_entry(source_file.to_str().expect("utf8 alpha"), "gamma.txt")
+            .expect("non-colliding file rename must succeed");
+        assert_eq!(renamed.name, "gamma.txt");
+        assert!(!path_exists_no_follow(&source_file));
+        assert_eq!(
+            fs::read_to_string(root.join("gamma.txt")).expect("read gamma"),
+            "alpha-body"
+        );
+
+        let source_directory = root.join("folder-a");
+        fs::create_dir(&source_directory).expect("create folder-a");
+        let renamed_directory =
+            rename_entry(source_directory.to_str().expect("utf8 folder"), "folder-b")
+                .expect("directory rename must succeed");
+        assert!(renamed_directory.is_dir);
+        assert_eq!(renamed_directory.name, "folder-b");
+        assert!(root.join("folder-b").is_dir());
 
         let _ = fs::remove_dir_all(&root);
     }

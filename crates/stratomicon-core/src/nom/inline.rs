@@ -11,7 +11,8 @@ use stratomicon_library::{
 /// Maximum permitted inline spans (outer plus nested child spans) produced from a single field string.
 pub const MAX_INLINE_SPANS: usize = 512;
 
-/// Initial bounded capacity for plain-text staging inside [`InlineScanner`].
+/// Initial bounded capacity for plain-text staging inside [`SpanVecSink`].
+#[cfg(test)]
 const INITIAL_TEXT_BUFFER_CAPACITY: usize = 64;
 
 /// Maximum UTF-8 bytes scanned for an external URL or local path target.
@@ -19,7 +20,8 @@ const MAX_EXTERNAL_TARGET_BYTES: usize = MAX_HTTP_URL_BYTES;
 
 const _: () = assert!(MAX_EXTERNAL_TARGET_BYTES == MAX_INLINE_LOCAL_PATH_BYTES);
 
-/// Parsed external web URL or local OS path link inside an inline field string.
+/// Parsed external web URL or local path link inside an inline field string.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternalLink {
     /// Classification distinguishing web URLs (`http://`/`https://`) from local paths.
@@ -30,13 +32,22 @@ pub struct ExternalLink {
     pub target: String,
 }
 
-/// Target category of a parsed [`ExternalLink`].
+/// Target category of a parsed external link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExternalLinkKind {
     /// Local OS path (`file:///...`, `/...`, `~/...`, or `C:/...` / `C:\...`).
     LocalPath,
     /// External `http://` or `https://` web URL.
     Url,
+}
+
+/// Inline formatting container kind passed from [`InlineScanner`] to [`InlineSink`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FormattedSpanKind {
+    Bold,
+    Highlight,
+    Italic,
+    Strikethrough,
 }
 
 /// Parsed canonical `NOM-ADDR-001` interlink targeting a 10-char Base62 Entity ID and optional block path.
@@ -50,7 +61,8 @@ pub struct InlineLink {
     pub target_entity_id: String,
 }
 
-/// Typed span produced by the single-pass inline parser.
+/// Typed span produced by the single-pass inline parser (test reference AST).
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InlineSpan {
     /// Bold formatted span (`**...**`) containing bounded non-formatting child spans.
@@ -227,8 +239,216 @@ impl SpanBudget {
     }
 }
 
+/// Zero-cost output sink parameterized into [`InlineScanner`] so [`extract_plain_text_and_links_into`]
+/// streams directly into caller buffers with identical [`MAX_INLINE_SPANS`] budget accounting and
+/// zero intermediate AST nodes.
+trait InlineSink {
+    fn emit_code(&mut self, content: &str, budget: &mut SpanBudget);
+
+    fn emit_external_link(
+        &mut self,
+        kind: ExternalLinkKind,
+        label: Option<&str>,
+        target: &str,
+        budget: &mut SpanBudget,
+    );
+
+    fn emit_formatted_container(
+        &mut self,
+        content: &str,
+        kind: FormattedSpanKind,
+        budget: &mut SpanBudget,
+        child_span_limit: usize,
+    );
+
+    fn emit_link(&mut self, link: InlineLink, budget: &mut SpanBudget);
+
+    fn flush_text(&mut self, budget: &mut SpanBudget);
+
+    fn has_pending_text(&self) -> bool;
+
+    fn push_text_char(&mut self, character: char);
+
+    fn push_text_slice(&mut self, slice: &str);
+}
+
+/// Streaming sink writing plain text and canonical interlinks directly into caller-owned buffers.
+struct PlainAndLinksSink<'out> {
+    has_pending_text: bool,
+    links: &'out mut Vec<InlineLink>,
+    output: &'out mut String,
+}
+
+impl InlineSink for PlainAndLinksSink<'_> {
+    fn emit_code(&mut self, content: &str, budget: &mut SpanBudget) {
+        self.flush_text(budget);
+        self.output.push_str(content);
+        budget.used += 1;
+    }
+
+    fn emit_external_link(
+        &mut self,
+        _kind: ExternalLinkKind,
+        label: Option<&str>,
+        target: &str,
+        budget: &mut SpanBudget,
+    ) {
+        self.flush_text(budget);
+        if let Some(label_text) = label {
+            self.output.push_str(label_text);
+        } else {
+            self.output.push_str(target);
+        }
+        budget.used += 1;
+    }
+
+    fn emit_formatted_container(
+        &mut self,
+        content: &str,
+        _kind: FormattedSpanKind,
+        budget: &mut SpanBudget,
+        child_span_limit: usize,
+    ) {
+        self.flush_text(budget);
+        budget.used += 1;
+        if !has_link_syntax(content) || budget.used + 1 >= child_span_limit {
+            budget.used += 1;
+            self.output.push_str(content);
+            return;
+        }
+        let child_sink = PlainAndLinksSink {
+            has_pending_text: false,
+            links: self.links,
+            output: self.output,
+        };
+        let _ = InlineScanner::new(content, false, child_span_limit, child_sink).scan(budget);
+    }
+
+    fn emit_link(&mut self, link: InlineLink, budget: &mut SpanBudget) {
+        self.flush_text(budget);
+        if let Some(ref label_text) = link.label {
+            self.output.push_str(label_text);
+        } else {
+            self.output.push_str(&link.target_entity_id);
+        }
+        self.links.push(link);
+        budget.used += 1;
+    }
+
+    fn flush_text(&mut self, budget: &mut SpanBudget) {
+        if self.has_pending_text {
+            self.has_pending_text = false;
+            budget.used += 1;
+        }
+    }
+
+    fn has_pending_text(&self) -> bool {
+        self.has_pending_text
+    }
+
+    fn push_text_char(&mut self, character: char) {
+        self.output.push(character);
+        self.has_pending_text = true;
+    }
+
+    fn push_text_slice(&mut self, slice: &str) {
+        if !slice.is_empty() {
+            self.output.push_str(slice);
+            self.has_pending_text = true;
+        }
+    }
+}
+
+/// AST-building sink collecting structured [`InlineSpan`] nodes for [`parse_inline`].
+#[cfg(test)]
+struct SpanVecSink {
+    spans: Vec<InlineSpan>,
+    text_buffer: String,
+}
+
+#[cfg(test)]
+impl SpanVecSink {
+    /// Initializes a span sink with bounded initial plain-text buffer capacity.
+    fn with_capacity(text_capacity: usize) -> Self {
+        Self {
+            spans: Vec::new(),
+            text_buffer: String::with_capacity(text_capacity),
+        }
+    }
+}
+
+#[cfg(test)]
+impl InlineSink for SpanVecSink {
+    fn emit_code(&mut self, content: &str, budget: &mut SpanBudget) {
+        self.flush_text(budget);
+        self.spans.push(InlineSpan::Code(content.to_owned()));
+        budget.used += 1;
+    }
+
+    fn emit_external_link(
+        &mut self,
+        kind: ExternalLinkKind,
+        label: Option<&str>,
+        target: &str,
+        budget: &mut SpanBudget,
+    ) {
+        self.flush_text(budget);
+        self.spans.push(InlineSpan::ExternalLink(ExternalLink {
+            kind,
+            label: label.map(str::to_owned),
+            target: target.to_owned(),
+        }));
+        budget.used += 1;
+    }
+
+    fn emit_formatted_container(
+        &mut self,
+        content: &str,
+        kind: FormattedSpanKind,
+        budget: &mut SpanBudget,
+        child_span_limit: usize,
+    ) {
+        self.flush_text(budget);
+        budget.used += 1;
+        let children = parse_inline_children(content, budget, child_span_limit);
+        let span = match kind {
+            FormattedSpanKind::Bold => InlineSpan::Bold(children),
+            FormattedSpanKind::Highlight => InlineSpan::Highlight(children),
+            FormattedSpanKind::Italic => InlineSpan::Italic(children),
+            FormattedSpanKind::Strikethrough => InlineSpan::Strikethrough(children),
+        };
+        self.spans.push(span);
+    }
+
+    fn emit_link(&mut self, link: InlineLink, budget: &mut SpanBudget) {
+        self.flush_text(budget);
+        self.spans.push(InlineSpan::Link(link));
+        budget.used += 1;
+    }
+
+    fn flush_text(&mut self, budget: &mut SpanBudget) {
+        if !self.text_buffer.is_empty() {
+            let chunk = std::mem::take(&mut self.text_buffer);
+            self.spans.push(InlineSpan::Text(chunk));
+            budget.used += 1;
+        }
+    }
+
+    fn has_pending_text(&self) -> bool {
+        !self.text_buffer.is_empty()
+    }
+
+    fn push_text_char(&mut self, character: char) {
+        self.text_buffer.push(character);
+    }
+
+    fn push_text_slice(&mut self, slice: &str) {
+        self.text_buffer.push_str(slice);
+    }
+}
+
 /// Internal single-pass inline scanner state.
-struct InlineScanner<'a> {
+struct InlineScanner<'a, S: InlineSink> {
     allow_formatting: bool,
     bare_link_cache: BareLinkCache,
     bold_cache: DelimiterCache,
@@ -245,15 +465,14 @@ struct InlineScanner<'a> {
     newline_cache: DelimiterCache,
     offset: usize,
     open_bracket_cache: DelimiterCache,
+    sink: S,
     span_limit: usize,
-    spans: Vec<InlineSpan>,
     strikethrough_cache: DelimiterCache,
-    text_buffer: String,
 }
 
-impl<'a> InlineScanner<'a> {
+impl<'a, S: InlineSink> InlineScanner<'a, S> {
     /// Initializes a scanner over `input` with configurable formatting allowance and cumulative span cap.
-    fn new(input: &'a str, allow_formatting: bool, span_limit: usize) -> Self {
+    const fn new(input: &'a str, allow_formatting: bool, span_limit: usize, sink: S) -> Self {
         Self {
             allow_formatting,
             bare_link_cache: BareLinkCache::new(),
@@ -271,10 +490,9 @@ impl<'a> InlineScanner<'a> {
             newline_cache: DelimiterCache::new(),
             offset: 0,
             open_bracket_cache: DelimiterCache::new(),
+            sink,
             span_limit,
-            spans: Vec::new(),
             strikethrough_cache: DelimiterCache::new(),
-            text_buffer: String::with_capacity(input.len().min(INITIAL_TEXT_BUFFER_CAPACITY)),
         }
     }
 
@@ -303,7 +521,7 @@ impl<'a> InlineScanner<'a> {
             })
             .map_or(scan_end, |relative| search_start + relative);
         if let Some(slice) = self.input.get(self.offset..next_delimiter) {
-            self.text_buffer.push_str(slice);
+            self.sink.push_text_slice(slice);
         }
         self.offset = next_delimiter;
     }
@@ -316,12 +534,12 @@ impl<'a> InlineScanner<'a> {
             self.bold_cache
                 .find_at_or_after(self.input, "**", content_start)
         else {
-            self.text_buffer.push_str("**");
+            self.sink.push_text_slice("**");
             self.offset = content_start;
             return;
         };
         if close_position == content_start {
-            self.text_buffer.push_str("**");
+            self.sink.push_text_slice("**");
             self.offset = content_start;
             return;
         }
@@ -329,7 +547,7 @@ impl<'a> InlineScanner<'a> {
             content_start,
             close_position,
             close_position + 2,
-            InlineSpan::Bold,
+            FormattedSpanKind::Bold,
             budget,
         );
     }
@@ -343,18 +561,18 @@ impl<'a> InlineScanner<'a> {
             run_end += 1;
         }
         if run_end > self.offset + 2 {
-            self.text_buffer.push_str(&self.input[self.offset..run_end]);
+            self.sink.push_text_slice(&self.input[self.offset..run_end]);
             self.offset = run_end;
             return;
         }
         let content_start = run_end;
         let Some(first_char) = self.input[content_start..].chars().next() else {
-            self.text_buffer.push_str("==");
+            self.sink.push_text_slice("==");
             self.offset = content_start;
             return;
         };
         if first_char.is_whitespace() {
-            self.text_buffer.push_str("==");
+            self.sink.push_text_slice("==");
             self.offset = content_start;
             return;
         }
@@ -362,7 +580,7 @@ impl<'a> InlineScanner<'a> {
             .highlight_close_cache
             .find_at_or_after(self.input, content_start)
         else {
-            self.text_buffer.push_str("==");
+            self.sink.push_text_slice("==");
             self.offset = content_start;
             return;
         };
@@ -370,7 +588,7 @@ impl<'a> InlineScanner<'a> {
             content_start,
             close_position,
             close_position + 2,
-            InlineSpan::Highlight,
+            FormattedSpanKind::Highlight,
             budget,
         );
     }
@@ -383,12 +601,12 @@ impl<'a> InlineScanner<'a> {
             self.strikethrough_cache
                 .find_at_or_after(self.input, "~~", content_start)
         else {
-            self.text_buffer.push_str("~~");
+            self.sink.push_text_slice("~~");
             self.offset = content_start;
             return;
         };
         if close_position == content_start {
-            self.text_buffer.push_str("~~");
+            self.sink.push_text_slice("~~");
             self.offset = content_start;
             return;
         }
@@ -396,7 +614,7 @@ impl<'a> InlineScanner<'a> {
             content_start,
             close_position,
             close_position + 2,
-            InlineSpan::Strikethrough,
+            FormattedSpanKind::Strikethrough,
             budget,
         );
     }
@@ -404,19 +622,10 @@ impl<'a> InlineScanner<'a> {
     /// Consumes the remainder of the input as a single plain-text span once span limits are reached.
     fn finish_remaining_as_text(&mut self, budget: &mut SpanBudget) {
         if let Some(tail) = self.input.get(self.offset..) {
-            self.text_buffer.push_str(tail);
+            self.sink.push_text_slice(tail);
         }
         self.offset = self.input.len();
-        self.flush_text(budget);
-    }
-
-    /// Flushes accumulated plain text into `spans` if non-empty and accounts for the emitted span.
-    fn flush_text(&mut self, budget: &mut SpanBudget) {
-        if !self.text_buffer.is_empty() {
-            let chunk = std::mem::take(&mut self.text_buffer);
-            self.spans.push(InlineSpan::Text(chunk));
-            budget.used += 1;
-        }
+        self.sink.flush_text(budget);
     }
 
     /// Emits a bounded formatted container span wrapping `input[content_start..close_position]`
@@ -426,41 +635,32 @@ impl<'a> InlineScanner<'a> {
         content_start: usize,
         close_position: usize,
         next_offset: usize,
-        build_span: fn(Vec<InlineSpan>) -> InlineSpan,
+        kind: FormattedSpanKind,
         budget: &mut SpanBudget,
     ) {
-        let pending_text = usize::from(!self.text_buffer.is_empty());
+        let pending_text = usize::from(self.sink.has_pending_text());
         if budget.used + pending_text + 2 >= self.span_limit {
             self.finish_remaining_as_text(budget);
             return;
         }
-        self.flush_text(budget);
-        budget.used += 1;
         let content = &self.input[content_start..close_position];
-        let children = parse_inline_children(content, budget, self.span_limit - 1);
-        self.spans.push(build_span(children));
+        self.sink
+            .emit_formatted_container(content, kind, budget, self.span_limit - 1);
         self.offset = next_offset;
     }
 
-    /// Pushes a structured non-text span, flushing any pending plain text first.
-    fn push_structured_span(&mut self, span: InlineSpan, budget: &mut SpanBudget) {
-        self.flush_text(budget);
-        self.spans.push(span);
-        budget.used += 1;
-    }
-
-    /// Runs the scanner to completion within `budget` and returns the bounded span list.
-    fn scan(mut self, budget: &mut SpanBudget) -> Vec<InlineSpan> {
+    /// Runs the scanner to completion within `budget` and returns the populated sink.
+    fn scan(mut self, budget: &mut SpanBudget) -> S {
         while self.offset < self.input.len() {
-            let projected_count = budget.used + usize::from(!self.text_buffer.is_empty());
+            let projected_count = budget.used + usize::from(self.sink.has_pending_text());
             if projected_count + 1 >= self.span_limit {
                 self.finish_remaining_as_text(budget);
                 break;
             }
             self.step(budget);
         }
-        self.flush_text(budget);
-        self.spans
+        self.sink.flush_text(budget);
+        self.sink
     }
 
     /// Inspects the current byte offset and consumes one formatted/link span or one plain-text run.
@@ -527,14 +727,7 @@ impl<'a> InlineScanner<'a> {
             return false;
         }
 
-        self.push_structured_span(
-            InlineSpan::ExternalLink(ExternalLink {
-                kind,
-                label: None,
-                target: trimmed.to_owned(),
-            }),
-            budget,
-        );
+        self.sink.emit_external_link(kind, None, trimmed, budget);
         self.offset += trimmed.len();
         true
     }
@@ -549,12 +742,12 @@ impl<'a> InlineScanner<'a> {
             return false;
         };
         if close_position == content_start {
-            self.text_buffer.push('`');
+            self.sink.push_text_char('`');
             self.offset = content_start;
             return true;
         }
         let content = &self.input[content_start..close_position];
-        self.push_structured_span(InlineSpan::Code(content.to_owned()), budget);
+        self.sink.emit_code(content, budget);
         self.offset = close_position + 1;
         true
     }
@@ -575,7 +768,7 @@ impl<'a> InlineScanner<'a> {
             content_start,
             close_position,
             close_position + 1,
-            InlineSpan::Italic,
+            FormattedSpanKind::Italic,
             budget,
         );
         true
@@ -605,7 +798,7 @@ impl<'a> InlineScanner<'a> {
             return false;
         };
 
-        self.push_structured_span(InlineSpan::Link(parsed_link), budget);
+        self.sink.emit_link(parsed_link, budget);
         self.offset = close_position + 2;
         true
     }
@@ -652,14 +845,8 @@ impl<'a> InlineScanner<'a> {
             return false;
         };
 
-        self.push_structured_span(
-            InlineSpan::ExternalLink(ExternalLink {
-                kind,
-                label: Some(trimmed_label.to_owned()),
-                target: target.to_owned(),
-            }),
-            budget,
-        );
+        self.sink
+            .emit_external_link(kind, Some(trimmed_label), target, budget);
         self.offset = target_end + 1;
         true
     }
@@ -694,6 +881,7 @@ impl<'a> InlineScanner<'a> {
 }
 
 /// Parses an inline string into bounded [`InlineSpan`] values in a single `O(N)` pass.
+#[cfg(test)]
 #[must_use]
 pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
     if input.is_empty() {
@@ -703,55 +891,46 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
         return vec![InlineSpan::Text(input.to_owned())];
     }
     let mut budget = SpanBudget::new();
-    InlineScanner::new(input, true, MAX_INLINE_SPANS).scan(&mut budget)
+    let sink = SpanVecSink::with_capacity(input.len().min(INITIAL_TEXT_BUFFER_CAPACITY));
+    InlineScanner::new(input, true, MAX_INLINE_SPANS, sink)
+        .scan(&mut budget)
+        .spans
+}
+
+/// Streams readable plain text into `output` and extracts all valid `NOM-ADDR-001` interlinks
+/// into `links` in a single `O(N)` pass without allocating intermediate AST nodes.
+pub(crate) fn extract_plain_text_and_links_into(
+    input: &str,
+    output: &mut String,
+    links: &mut Vec<InlineLink>,
+) {
+    if input.is_empty() {
+        return;
+    }
+    if !has_inline_syntax(input) {
+        output.push_str(input);
+        return;
+    }
+    let mut budget = SpanBudget::new();
+    let sink = PlainAndLinksSink {
+        has_pending_text: false,
+        links,
+        output,
+    };
+    let _ = InlineScanner::new(input, true, MAX_INLINE_SPANS, sink).scan(&mut budget);
 }
 
 /// Projects readable plain text and extracts all valid `NOM-ADDR-001` interlinks in one pass.
+#[cfg(test)]
 #[must_use]
-pub(crate) fn extract_plain_text_and_links(input: &str) -> (String, Vec<InlineLink>) {
+fn extract_plain_text_and_links(input: &str) -> (String, Vec<InlineLink>) {
     if !has_inline_syntax(input) {
         return (input.to_owned(), Vec::new());
     }
     let mut output = String::with_capacity(input.len());
     let mut links = Vec::new();
-    for span in parse_inline(input) {
-        append_span_plain_text_and_link(&mut output, &mut links, span);
-    }
+    extract_plain_text_and_links_into(input, &mut output, &mut links);
     (output, links)
-}
-
-/// Appends the plain-text projection of `span` into `output` and collects internal links into `links`.
-fn append_span_plain_text_and_link(
-    output: &mut String,
-    links: &mut Vec<InlineLink>,
-    span: InlineSpan,
-) {
-    match span {
-        InlineSpan::Bold(children)
-        | InlineSpan::Highlight(children)
-        | InlineSpan::Italic(children)
-        | InlineSpan::Strikethrough(children) => {
-            for child in children {
-                append_span_plain_text_and_link(output, links, child);
-            }
-        }
-        InlineSpan::Code(text) | InlineSpan::Text(text) => output.push_str(&text),
-        InlineSpan::ExternalLink(link) => {
-            if let Some(label) = &link.label {
-                output.push_str(label);
-            } else {
-                output.push_str(&link.target);
-            }
-        }
-        InlineSpan::Link(link) => {
-            if let Some(label) = &link.label {
-                output.push_str(label);
-            } else {
-                output.push_str(&link.target_entity_id);
-            }
-            links.push(link);
-        }
-    }
 }
 
 /// Returns the byte start of `http://`, `https://`, or `file:///` immediately preceding `separator`.
@@ -854,6 +1033,7 @@ fn is_non_whitespace_before(input: &str, offset: usize) -> bool {
 }
 
 /// Parses bounded link-only child spans inside a formatted inline container (`**`, `*`, `~~`, `==`).
+#[cfg(test)]
 fn parse_inline_children(
     content: &str,
     budget: &mut SpanBudget,
@@ -863,7 +1043,10 @@ fn parse_inline_children(
         budget.used += 1;
         return vec![InlineSpan::Text(content.to_owned())];
     }
-    InlineScanner::new(content, false, child_span_limit).scan(budget)
+    let sink = SpanVecSink::with_capacity(content.len().min(INITIAL_TEXT_BUFFER_CAPACITY));
+    InlineScanner::new(content, false, child_span_limit, sink)
+        .scan(budget)
+        .spans
 }
 
 /// Parses the interior of `[[...]]` into a validated `NOM-ADDR-001` [`InlineLink`].

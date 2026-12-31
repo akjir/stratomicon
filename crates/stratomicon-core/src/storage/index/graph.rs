@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Entity-blind vault link-graph and local `N`-hop neighborhood queries over the disposable
-//! `SQLite` v7 index (`entities`, `entity_fields`, and `links`).
+//! `SQLite` v9 index (`entities`, `entity_fields`, and `links`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Formatter, Result as FmtResult, Write as _};
@@ -44,6 +44,95 @@ pub const MAX_GRAPH_UNRESOLVED_LINKS: usize = 200;
 
 /// Maximum entity IDs bound in one `IN (?, ...)` `SQLite` chunk to stay well below bind limits.
 const GRAPH_SQL_CHUNK_SIZE: usize = 200;
+
+/// Fixed cached SQL loading globally ordered graph nodes including zero-degree orphans.
+const GLOBAL_GRAPH_NODES_WITH_ORPHANS_SQL: &str = "WITH resolved_links AS (
+     SELECT l.source_entity_id, l.target_entity_id
+     FROM links l
+     INNER JOIN entities dst ON dst.id = l.target_entity_id
+     WHERE l.source_entity_id != l.target_entity_id
+ ),
+ in_counts AS (
+     SELECT target_entity_id AS entity_id, COUNT(*) AS cnt
+     FROM resolved_links
+     GROUP BY target_entity_id
+ ),
+ out_counts AS (
+     SELECT source_entity_id AS entity_id, COUNT(*) AS cnt
+     FROM resolved_links
+     GROUP BY source_entity_id
+ )
+ SELECT
+     e.id,
+     e.relative_path,
+     e.directive,
+     e.title_plain,
+     e.block_count,
+     e.modified,
+     e.validation_error_count,
+     e.validation_warning_count,
+     COALESCE(ic.cnt, 0) AS incoming_link_count,
+     COALESCE(oc.cnt, 0) AS outgoing_link_count
+ FROM entities e
+ LEFT JOIN in_counts ic ON ic.entity_id = e.id
+ LEFT JOIN out_counts oc ON oc.entity_id = e.id
+ ORDER BY (COALESCE(ic.cnt, 0) + COALESCE(oc.cnt, 0)) DESC,
+          e.title_plain COLLATE NOCASE ASC,
+          e.relative_path ASC,
+          e.id ASC
+ LIMIT ?1";
+
+/// Fixed cached SQL loading globally ordered graph nodes excluding zero-degree orphans.
+const GLOBAL_GRAPH_NODES_NO_ORPHANS_SQL: &str = "WITH resolved_links AS (
+     SELECT l.source_entity_id, l.target_entity_id
+     FROM links l
+     INNER JOIN entities dst ON dst.id = l.target_entity_id
+     WHERE l.source_entity_id != l.target_entity_id
+ ),
+ in_counts AS (
+     SELECT target_entity_id AS entity_id, COUNT(*) AS cnt
+     FROM resolved_links
+     GROUP BY target_entity_id
+ ),
+ out_counts AS (
+     SELECT source_entity_id AS entity_id, COUNT(*) AS cnt
+     FROM resolved_links
+     GROUP BY source_entity_id
+ )
+ SELECT
+     e.id,
+     e.relative_path,
+     e.directive,
+     e.title_plain,
+     e.block_count,
+     e.modified,
+     e.validation_error_count,
+     e.validation_warning_count,
+     COALESCE(ic.cnt, 0) AS incoming_link_count,
+     COALESCE(oc.cnt, 0) AS outgoing_link_count
+ FROM entities e
+ LEFT JOIN in_counts ic ON ic.entity_id = e.id
+ LEFT JOIN out_counts oc ON oc.entity_id = e.id
+ WHERE (COALESCE(ic.cnt, 0) + COALESCE(oc.cnt, 0)) > 0
+ ORDER BY (COALESCE(ic.cnt, 0) + COALESCE(oc.cnt, 0)) DESC,
+          e.title_plain COLLATE NOCASE ASC,
+          e.relative_path ASC,
+          e.id ASC
+ LIMIT ?1";
+
+/// Fixed cached SQL loading globally ordered resolved directed graph edges via covering index.
+const GLOBAL_GRAPH_EDGES_SQL: &str = "SELECT
+     l.source_entity_id,
+     l.target_entity_id,
+     COUNT(*) AS weight,
+     MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
+     MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
+ FROM links l INDEXED BY idx_links_source_target
+ INNER JOIN entities dst ON dst.id = l.target_entity_id
+ WHERE l.target_entity_id != l.source_entity_id
+ GROUP BY l.source_entity_id, l.target_entity_id
+ ORDER BY weight DESC, l.source_entity_id ASC, l.target_entity_id ASC
+ LIMIT ?1";
 
 /// Entity-blind vault link graph snapshot returned by [`crate::CoreApi::get_link_graph`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -604,51 +693,13 @@ fn load_global_graph_nodes(
     include_orphans: bool,
     max_nodes: usize,
 ) -> Result<(Vec<LinkGraphNode>, bool), CoreError> {
-    let orphan_clause = if include_orphans {
-        ""
+    let sql = if include_orphans {
+        GLOBAL_GRAPH_NODES_WITH_ORPHANS_SQL
     } else {
-        "WHERE (COALESCE(ic.cnt, 0) + COALESCE(oc.cnt, 0)) > 0"
+        GLOBAL_GRAPH_NODES_NO_ORPHANS_SQL
     };
-    let sql = format!(
-        "WITH resolved_links AS (
-             SELECT l.source_entity_id, l.target_entity_id
-             FROM links l
-             INNER JOIN entities dst ON dst.id = l.target_entity_id
-             WHERE l.source_entity_id != l.target_entity_id
-         ),
-         in_counts AS (
-             SELECT target_entity_id AS entity_id, COUNT(*) AS cnt
-             FROM resolved_links
-             GROUP BY target_entity_id
-         ),
-         out_counts AS (
-             SELECT source_entity_id AS entity_id, COUNT(*) AS cnt
-             FROM resolved_links
-             GROUP BY source_entity_id
-         )
-         SELECT
-             e.id,
-             e.relative_path,
-             e.directive,
-             e.title_plain,
-             e.block_count,
-             e.modified,
-             e.validation_error_count,
-             e.validation_warning_count,
-             COALESCE(ic.cnt, 0) AS incoming_link_count,
-             COALESCE(oc.cnt, 0) AS outgoing_link_count
-         FROM entities e
-         LEFT JOIN in_counts ic ON ic.entity_id = e.id
-         LEFT JOIN out_counts oc ON oc.entity_id = e.id
-         {orphan_clause}
-         ORDER BY (COALESCE(ic.cnt, 0) + COALESCE(oc.cnt, 0)) DESC,
-                  e.title_plain COLLATE NOCASE ASC,
-                  e.relative_path ASC,
-                  e.id ASC
-         LIMIT ?1"
-    );
     let fetch_limit = i64::try_from(max_nodes.saturating_add(1)).unwrap_or(i64::MAX);
-    let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+    let mut statement = connection.prepare(sql).map_err(wrap_sqlite_error)?;
     let rows = statement
         .query_map(params![fetch_limit], |row| {
             map_link_graph_node_row(row, None)
@@ -698,20 +749,7 @@ fn load_global_graph_edges_with_limit(
 ) -> Result<(Vec<LinkGraphEdge>, bool), CoreError> {
     let fetch_limit = i64::try_from(max_edges.saturating_add(1)).unwrap_or(i64::MAX);
     let mut statement = connection
-        .prepare(
-            "SELECT
-                 l.source_entity_id,
-                 l.target_entity_id,
-                 COUNT(*) AS weight,
-                 MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
-                 MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
-             FROM links l
-             INNER JOIN entities dst ON dst.id = l.target_entity_id
-             WHERE l.target_entity_id != l.source_entity_id
-             GROUP BY l.source_entity_id, l.target_entity_id
-             ORDER BY weight DESC, l.source_entity_id ASC, l.target_entity_id ASC
-             LIMIT ?1",
-        )
+        .prepare(GLOBAL_GRAPH_EDGES_SQL)
         .map_err(wrap_sqlite_error)?;
     let rows = statement
         .query_map(params![fetch_limit], map_link_graph_edge_row)
@@ -1312,6 +1350,30 @@ mod tests {
         assert_eq!(ro_local_after.total_edge_count, 290);
 
         drop(read_only);
+        drop(index);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_graph_edges_query_uses_covering_idx_links_source_target() {
+        let (dir, db_path) = temp_graph_db("covering-links-edge-scan");
+        let index = VaultIndex::open(&db_path).expect("open index");
+        let explain_sql = format!("EXPLAIN QUERY PLAN {GLOBAL_GRAPH_EDGES_SQL}");
+        let mut stmt = index
+            .connection_for_test()
+            .prepare(&explain_sql)
+            .expect("prepare explain");
+        let plan_lines: Vec<String> = stmt
+            .query_map(params![100_i64], |row| row.get::<_, String>(3))
+            .expect("query explain")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect explain");
+        let joined = plan_lines.join(" | ");
+        assert!(
+            joined.contains("COVERING INDEX idx_links_source_target"),
+            "global link graph edge scan must be covered by idx_links_source_target, got: {joined}"
+        );
+        drop(stmt);
         drop(index);
         let _ = fs::remove_dir_all(&dir);
     }

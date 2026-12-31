@@ -2204,3 +2204,109 @@ test("renderPluginsOverview displays external plugin load errors safely and pres
     );
     assert.equal(errorPanel.hidden, true, "load errors panel must hide when cleared");
 });
+
+test("plugins and file handling adopt createSearchInput and plugins_card adopts createKeyValueList while preserving hooks", () => {
+    const doc = createMockDocument();
+    const pluginsContainer = doc.createElement("div");
+    const fileContainer = doc.createElement("div");
+    doc.body.append(pluginsContainer, fileContainer);
+
+    let lastPluginQuery = null;
+    const expandedIds = new Set(["app-docs"]);
+    renderPluginsOverview(
+        pluginsContainer,
+        [
+            {
+                active: true,
+                description: "Document editor",
+                enabled: true,
+                id: "app-docs",
+                name: "Docs",
+                origin: "core",
+                permissions: ["file:read", "file:write"],
+                required: true,
+                status: "active",
+                version: "0.20.0",
+                wasmMode: "none",
+            },
+            {
+                active: true,
+                description: "Graph explorer",
+                enabled: true,
+                id: "app-graph",
+                name: "Graph",
+                origin: "core",
+                permissions: ["file:read"],
+                required: false,
+                status: "active",
+                version: "0.10.0",
+                wasmMode: "none",
+            },
+        ],
+        {
+            expandedPluginIds: expandedIds,
+            globalWasmEnabled: true,
+            onSearchChange: (q) => {
+                lastPluginQuery = q;
+            },
+            onToggleExternalApproval() {},
+            onToggleGlobalWasm() {},
+        }
+    );
+
+    const pluginSearchWrapper = pluginsContainer.querySelector(".skit-search-input");
+    const pluginSearchInput = pluginsContainer.querySelector('[data-action="search-plugins"]');
+    const pluginClearButton = pluginsContainer.querySelector(".skit-search-input-clear");
+    assert.equal(
+        pluginSearchWrapper !== null && pluginSearchInput !== null && pluginClearButton !== null,
+        true,
+        "renderPluginsOverview must adopt createSearchInput while preserving data-action hook"
+    );
+    assert.equal(pluginClearButton.hidden, true);
+    pluginSearchInput.value = "graph";
+    pluginSearchInput.dispatchEvent({ type: "input" });
+    assert.equal(lastPluginQuery, "graph");
+    assert.equal(pluginClearButton.hidden, false);
+    assert.equal(pluginsContainer.querySelectorAll(".plugin-row-card").length, 1);
+    pluginClearButton.click();
+    assert.equal(lastPluginQuery, "");
+    assert.equal(pluginsContainer.querySelectorAll(".plugin-row-card").length, 2);
+
+    const detailGrid = pluginsContainer.querySelector("dl.skit-kv-list.plugin-detail-grid");
+    assert.equal(
+        detailGrid !== null,
+        true,
+        "plugins_card must render expanded metadata via createKeyValueList"
+    );
+    assert.equal(detailGrid.querySelectorAll(".skit-kv-term").length >= 5, true);
+    assert.equal(detailGrid.textContent.includes("app-docs (v0.20.0)"), true);
+
+    let lastFileQuery = null;
+    renderFileHandlingOverview(
+        fileContainer,
+        [
+            { availablePlugins: [], effectiveHandler: "none", extension: ".pdf" },
+            { availablePlugins: [], effectiveHandler: "none", extension: ".png" },
+        ],
+        {
+            onSearchChange: (q) => {
+                lastFileQuery = q;
+            },
+        }
+    );
+    const fileSearchWrapper = fileContainer.querySelector(".skit-search-input");
+    const fileSearchInput = fileContainer.querySelector('[data-action="search-file-handlers"]');
+    const fileClearButton = fileContainer.querySelector(".skit-search-input-clear");
+    assert.equal(
+        fileSearchWrapper !== null && fileSearchInput !== null && fileClearButton !== null,
+        true,
+        "renderFileHandlingOverview must adopt createSearchInput while preserving data-action hook"
+    );
+    fileSearchInput.value = "pdf";
+    fileSearchInput.dispatchEvent({ type: "input" });
+    assert.equal(lastFileQuery, "pdf");
+    assert.equal(fileContainer.querySelectorAll(".file-handling-row").length, 1);
+    fileClearButton.click();
+    assert.equal(lastFileQuery, "");
+    assert.equal(fileContainer.querySelectorAll(".file-handling-row").length, 2);
+});

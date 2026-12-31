@@ -26,6 +26,12 @@ use super::types::{
     SyncCycleRunner, MAX_SWAP_STAGING_ATTEMPTS, SYNC_ENGINE_HANDLER_ID,
 };
 
+/// Outcome of the reverse-shifted remote CAS `PUT` loop inside a staged local rename cycle.
+enum StagedCyclePutOutcome {
+    AbortedCleanly,
+    Completed,
+}
+
 impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
     /// Executes a pending remote deletion for an anchored baseline entry whose remote copy sits at
     /// `op.remote_source_path`, removing only `op.base_path`'s baseline without clobbering any
@@ -1091,10 +1097,91 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             return Ok(());
         };
 
+        let mut new_etags: Vec<Option<RemoteEtag>> = vec![None; prepared.len()];
+        let mut overwritten_count: usize = 0;
+        let put_outcome = self.execute_staged_local_move_cycle_puts(
+            &mut prepared,
+            &staging_path,
+            &mut staging_etag,
+            &mut new_etags,
+            &mut overwritten_count,
+        );
+        match put_outcome {
+            Ok(StagedCyclePutOutcome::Completed) => {
+                // All swap destinations are now durably committed on remote; remove temporary staging copy.
+                let _ = self.remote.delete_object(&staging_path, &staging_etag);
+            }
+            Ok(StagedCyclePutOutcome::AbortedCleanly) => {
+                if overwritten_count == 0 {
+                    let _ = self.remote.delete_object(&staging_path, &staging_etag);
+                }
+                self.refresh_committed_cycle_remote_metas(&prepared, &new_etags);
+                self.mark_local_move_cycle_handled(cycle);
+                return Ok(());
+            }
+            Err(error) => {
+                if overwritten_count == 0 {
+                    let _ = self.remote.delete_object(&staging_path, &staging_etag);
+                }
+                self.refresh_committed_cycle_remote_metas(&prepared, &new_etags);
+                return Err(error);
+            }
+        }
+
+        for item in &prepared {
+            self.remove_baseline_entry_if_owned(&item.base_path, &item.entity_id);
+        }
+        for (item, maybe_etag) in prepared.into_iter().zip(new_etags) {
+            let Some(new_etag) = maybe_etag else {
+                continue;
+            };
+            self.remote_metas.insert(
+                item.local_dest.clone(),
+                RemoteObjectMeta {
+                    etag: new_etag.clone(),
+                    modified_utc: None,
+                    path: item.local_dest.clone(),
+                    size_bytes: u64::try_from(item.final_bytes.len()).unwrap_or(u64::MAX),
+                },
+            );
+            self.save_baseline_entry(
+                &item.local_dest,
+                &item.final_bytes,
+                new_etag,
+                Some(&item.base_entry),
+            )?;
+            self.summary.moved_remote.push(item.local_dest.clone());
+            if item.merged_from_remote {
+                self.summary.merged.push(item.local_dest.clone());
+            } else {
+                self.summary.pushed.push(item.local_dest.clone());
+            }
+            self.cleanly_synced_paths.insert(item.base_path.clone());
+            self.cleanly_synced_paths.insert(item.local_dest.clone());
+            if item.base_path == item.remote_source_path
+                || (!self.local_files.contains_key(&item.base_path)
+                    && !self.remote_metas.contains_key(&item.base_path))
+            {
+                self.handled_paths.insert(item.base_path);
+            }
+            self.handled_paths.insert(item.local_dest);
+        }
+        Ok(())
+    }
+
+    /// Executes the reverse-shifted remote CAS `PUT` sequence for a staged local rename cycle so
+    /// [`Self::handle_local_move_cycle`] can enforce uniform staging cleanup, `remote_metas`
+    /// refresh, and handled-path marking across every early `Ok` and `Err` exit.
+    fn execute_staged_local_move_cycle_puts(
+        &mut self,
+        prepared: &mut [PreparedLocalCycleMove],
+        staging_path: &str,
+        staging_etag: &mut RemoteEtag,
+        new_etags: &mut [Option<RemoteEtag>],
+        overwritten_count: &mut usize,
+    ) -> Result<StagedCyclePutOutcome, SyncError> {
         let cycle_len = prepared.len();
         let max_attempts = self.engine.max_publish_attempts();
-        let mut new_etags: Vec<Option<RemoteEtag>> = vec![None; cycle_len];
-        let mut overwritten_count: usize = 0;
 
         for idx in (0..cycle_len).rev() {
             let mut condition = PutCondition::IfMatch(prepared[idx].dest_expected_etag.clone());
@@ -1109,7 +1196,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 match put_result {
                     Ok(updated_etag) => {
                         committed_etag = Some(updated_etag);
-                        overwritten_count += 1;
+                        *overwritten_count += 1;
                         break;
                     }
                     Err(RemoteError::PreconditionFailed { .. }) if attempt < max_attempts => {
@@ -1159,11 +1246,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                 rollback_detail_timestamp: "Remote object regressed to a superseded revision during local swap retry; local swap preserved.",
                             })?;
                         if integrity != RemoteIntegrityOutcome::Clean {
-                            if overwritten_count == 0 {
-                                let _ = self.remote.delete_object(&staging_path, &staging_etag);
-                                self.mark_local_move_cycle_handled(cycle);
-                            }
-                            return Ok(());
+                            return Ok(StagedCyclePutOutcome::AbortedCleanly);
                         }
 
                         if matches_mover {
@@ -1179,11 +1262,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                 &dest_path,
                             )?;
                             if !reconciled {
-                                if overwritten_count == 0 {
-                                    let _ = self.remote.delete_object(&staging_path, &staging_etag);
-                                    self.mark_local_move_cycle_handled(cycle);
-                                }
-                                return Ok(());
+                                return Ok(StagedCyclePutOutcome::AbortedCleanly);
                             }
                             condition = PutCondition::IfMatch(fresh_etag);
                             continue;
@@ -1198,15 +1277,11 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                 &dest_path,
                             )?;
                             if !reconciled {
-                                if overwritten_count == 0 {
-                                    let _ = self.remote.delete_object(&staging_path, &staging_etag);
-                                    self.mark_local_move_cycle_handled(cycle);
-                                }
-                                return Ok(());
+                                return Ok(StagedCyclePutOutcome::AbortedCleanly);
                             }
                             if occupant_idx == 0 {
-                                staging_etag = self.remote.put_object(
-                                    &staging_path,
+                                *staging_etag = self.remote.put_object(
+                                    staging_path,
                                     &prepared[0].final_bytes,
                                     PutCondition::IfMatch(staging_etag.clone()),
                                 )?;
@@ -1215,18 +1290,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                             continue;
                         }
 
-                        if overwritten_count == 0 {
-                            let _ = self.remote.delete_object(&staging_path, &staging_etag);
-                        }
                         return Err(SyncError::PublishRetriesExhausted {
                             attempts: attempt,
                             relative_path: dest_path,
                         });
                     }
                     Err(RemoteError::PreconditionFailed { .. }) => {
-                        if overwritten_count == 0 {
-                            let _ = self.remote.delete_object(&staging_path, &staging_etag);
-                        }
                         return Err(SyncError::PublishRetriesExhausted {
                             attempts: attempt,
                             relative_path: prepared[idx].local_dest.clone(),
@@ -1237,9 +1306,6 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             }
 
             let Some(etag) = committed_etag else {
-                if overwritten_count == 0 {
-                    let _ = self.remote.delete_object(&staging_path, &staging_etag);
-                }
                 return Err(SyncError::PublishRetriesExhausted {
                     attempts: max_attempts,
                     relative_path: prepared[idx].local_dest.clone(),
@@ -1248,13 +1314,17 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             new_etags[idx] = Some(etag);
         }
 
-        // All swap destinations are now durably committed on remote; remove temporary staging copy.
-        let _ = self.remote.delete_object(&staging_path, &staging_etag);
+        Ok(StagedCyclePutOutcome::Completed)
+    }
 
-        for item in &prepared {
-            self.remove_baseline_entry_if_owned(&item.base_path, &item.entity_id);
-        }
-        for (item, maybe_etag) in prepared.into_iter().zip(new_etags) {
+    /// Updates `self.remote_metas` for every cycle destination already committed on remote before
+    /// an early abort or transport error.
+    fn refresh_committed_cycle_remote_metas(
+        &mut self,
+        prepared: &[PreparedLocalCycleMove],
+        new_etags: &[Option<RemoteEtag>],
+    ) {
+        for (item, maybe_etag) in prepared.iter().zip(new_etags) {
             let Some(new_etag) = maybe_etag else {
                 continue;
             };
@@ -1267,29 +1337,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     size_bytes: u64::try_from(item.final_bytes.len()).unwrap_or(u64::MAX),
                 },
             );
-            self.save_baseline_entry(
-                &item.local_dest,
-                &item.final_bytes,
-                new_etag,
-                Some(&item.base_entry),
-            )?;
-            self.summary.moved_remote.push(item.local_dest.clone());
-            if item.merged_from_remote {
-                self.summary.merged.push(item.local_dest.clone());
-            } else {
-                self.summary.pushed.push(item.local_dest.clone());
-            }
-            self.cleanly_synced_paths.insert(item.base_path.clone());
-            self.cleanly_synced_paths.insert(item.local_dest.clone());
-            if item.base_path == item.remote_source_path
-                || (!self.local_files.contains_key(&item.base_path)
-                    && !self.remote_metas.contains_key(&item.base_path))
-            {
-                self.handled_paths.insert(item.base_path);
-            }
-            self.handled_paths.insert(item.local_dest);
         }
-        Ok(())
     }
 
     /// Reconciles one local swap cycle member against concurrently modified remote bytes and

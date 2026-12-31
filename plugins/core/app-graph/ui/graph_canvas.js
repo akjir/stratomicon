@@ -11,7 +11,9 @@ import { createGraphCanvasInputController } from "./graph_canvas_input.js";
 import {
     buildVisualShapeKey,
     clearEdgeDrawBuffers,
+    clearNodeRenderScratch,
     createEdgeDrawBuffers,
+    createNodeRenderScratch,
     drawEdges,
     drawNodesAndLabels,
     selectVisibleLabels,
@@ -127,6 +129,7 @@ export function createGraphCanvasController(options) {
     /** @type {Array<() => void>} */
     const disposers = [];
     const edgeDrawBuffers = createEdgeDrawBuffers();
+    const nodeRenderScratch = createNodeRenderScratch();
     const context2d = resolveCanvasContext(canvasElement);
 
     const resolvePixelRatio = () =>
@@ -301,6 +304,7 @@ export function createGraphCanvasController(options) {
             labelZoomPct,
             layout,
             palette,
+            scratch: nodeRenderScratch,
             searchHighlightActive,
             searchMatchSet,
             selectedNodeId,
@@ -422,6 +426,7 @@ export function createGraphCanvasController(options) {
             }
             disposers.length = 0;
             clearEdgeDrawBuffers(edgeDrawBuffers);
+            clearNodeRenderScratch(nodeRenderScratch);
             trimLayoutScratchBuffers(layout);
             canvasElement.width = 0;
             canvasElement.height = 0;
@@ -544,6 +549,7 @@ export function createGraphCanvasController(options) {
         },
         trimMemory(trimOptions = null) {
             clearEdgeDrawBuffers(edgeDrawBuffers);
+            clearNodeRenderScratch(nodeRenderScratch);
             trimLayoutScratchBuffers(layout);
             if (!isTileVisible || trimOptions?.releaseBackingStore === true) {
                 canvasElement.width = 0;

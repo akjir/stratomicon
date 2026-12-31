@@ -15,6 +15,16 @@ import json
 import pathlib
 import sys
 
+sys.dont_write_bytecode = True
+
+
+def configure_utf8_stdio() -> None:
+    """Configures UTF-8 stdout/stderr encoding with replacement fallback on Windows/POSIX."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTRACT_PATH = ROOT / "docs" / "contracts" / "api-contract.json"
 OVERVIEW_PATH = ROOT / "docs" / "contracts" / "api-overview.md"
@@ -123,6 +133,7 @@ def load_contract(contract_path: pathlib.Path = CONTRACT_PATH) -> dict[str, obje
 
 def main() -> int:
     """Runs the API overview generator or drift verification check."""
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Generate or verify docs/contracts/api-overview.md from api-contract.json."
     )

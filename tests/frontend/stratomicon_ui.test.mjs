@@ -2175,7 +2175,8 @@ test("createProgressBar supports determinate clamping, indeterminate mode, seman
     assert.equal(track.getAttribute("aria-valuemin"), "0");
     assert.equal(track.getAttribute("aria-valuemax"), "200");
     assert.equal(track.getAttribute("aria-valuenow"), "50");
-    assert.equal(fill.style.width, "25%");
+    assert.equal(fill.style.transform, "scaleX(0.25)");
+    assert.equal(fill.style.width, "");
     assert.equal(fill.classList.contains("skit-progress-indeterminate"), false);
     assert.equal(labelEl.textContent, "<b>Indexing</b>");
     assert.equal(labelEl.querySelector("b"), null, "progress label must remain inert text");
@@ -2183,21 +2184,21 @@ test("createProgressBar supports determinate clamping, indeterminate mode, seman
     // Clamping negative and overflowing values + updating max.
     bar.setValue(-25);
     assert.equal(track.getAttribute("aria-valuenow"), "0");
-    assert.equal(fill.style.width, "0%");
+    assert.equal(fill.style.transform, "scaleX(0)");
 
     bar.setValue(999);
     assert.equal(track.getAttribute("aria-valuenow"), "200");
-    assert.equal(fill.style.width, "100%");
+    assert.equal(fill.style.transform, "scaleX(1)");
 
     bar.setValue(3, 4);
     assert.equal(track.getAttribute("aria-valuemax"), "4");
     assert.equal(track.getAttribute("aria-valuenow"), "3");
-    assert.equal(fill.style.width, "75%");
+    assert.equal(fill.style.transform, "scaleX(0.75)");
 
     // Switching to indeterminate omits aria-valuenow and sets indeterminate class.
     bar.setValue(null);
     assert.equal(track.getAttribute("aria-valuenow"), null);
-    assert.equal(fill.style.width, "");
+    assert.equal(fill.style.transform, "");
     assert.equal(fill.classList.contains("skit-progress-indeterminate"), true);
 
     // Semantic tone transitions do not accumulate stale classes and reject prototype keys.
@@ -3023,4 +3024,280 @@ test("createKeyValueList, createChipList, createStatusPill, and compact modifier
 
     const compactEmpty = createEmptyState(doc, { compact: true, title: "Nothing here" });
     assert.equal(compactEmpty.classList.contains("skit-empty-state-compact"), true);
+});
+
+test("defineNomElement uses Boolean(context.nom.isEditing) for chrome fallback and forwards enter/ctrl-enter commitMode", () => {
+    const doc = createMockDocument();
+    const fakeGlobal = {
+        HTMLElement: doc.createElement("div").constructor,
+        customElements: doc.customElements,
+    };
+    const chromeCalls = [];
+    const commitCalls = [];
+
+    STRATOMICON_UI.dom.defineNomElement(
+        "strat-nom-editing-check",
+        {
+            chrome: "framed",
+            commitMode: /** @type {any} */ ("ctrl-enter"),
+            mount() {},
+        },
+        fakeGlobal
+    );
+    STRATOMICON_UI.dom.defineNomElement(
+        "strat-nom-enter-commit",
+        {
+            chrome: "framed",
+            commitMode: /** @type {any} */ ("enter"),
+            mount() {},
+        },
+        fakeGlobal
+    );
+
+    const CtrlEnterCtor = doc.customElements.get("strat-nom-editing-check");
+    const el = new CtrlEnterCtor("strat-nom-editing-check", doc);
+    el.setPluginContext({
+        nom: {
+            isEditing: false,
+            mode: "edit",
+            onRegisterCardChrome: (c) => chromeCalls.push(c),
+            onRegisterCommitMode: (m) => commitCalls.push(m),
+        },
+    });
+    assert.deepEqual(
+        chromeCalls,
+        ["framed"],
+        "explicit isEditing: false must take precedence over legacy mode: edit"
+    );
+    assert.deepEqual(commitCalls, ["ctrl-enter"]);
+
+    el.updateNomContext({
+        isEditing: true,
+        onRegisterCardChrome: (c) => chromeCalls.push(c),
+        onRegisterCommitMode: (m) => commitCalls.push(m),
+    });
+    assert.deepEqual(chromeCalls, ["framed", "default"]);
+
+    const EnterCtor = doc.customElements.get("strat-nom-enter-commit");
+    const enterEl = new EnterCtor("strat-nom-enter-commit", doc);
+    const enterCommits = [];
+    enterEl.setPluginContext({
+        nom: {
+            isEditing: false,
+            onRegisterCommitMode: (m) => enterCommits.push(m),
+        },
+    });
+    assert.deepEqual(enterCommits, ["enter"]);
+});
+
+test("overlay_service focuses custom/shortcuts modals, defaults popover role to dialog, positions once post-mount, and coalesces scroll/resize via rAF", () => {
+    const doc = createMockDocument();
+    const triggerButton = doc.createElement("button");
+    doc.body.appendChild(triggerButton);
+    triggerButton.focus();
+
+    let nextFrameId = 1;
+    /** @type {Map<number, () => void>} */
+    const scheduledFrames = new Map();
+    const canceledFrameIds = [];
+    const resizeListeners = new Set();
+    const fakeGlobal = {
+        addEventListener(type, fn) {
+            if (type === "resize") {
+                resizeListeners.add(fn);
+            }
+        },
+        cancelAnimationFrame(id) {
+            canceledFrameIds.push(id);
+            scheduledFrames.delete(id);
+        },
+        innerHeight: 800,
+        innerWidth: 1200,
+        removeEventListener(type, fn) {
+            if (type === "resize") {
+                resizeListeners.delete(fn);
+            }
+        },
+        requestAnimationFrame(cb) {
+            const id = nextFrameId++;
+            scheduledFrames.set(id, cb);
+            return id;
+        },
+    };
+    const overlay = createOverlayService({ documentObject: doc, globalObject: fakeGlobal });
+
+    // 1. showCustomModal focuses first focusable descendant.
+    const modalBtn = doc.createElement("button");
+    modalBtn.textContent = "Action";
+    const modalHandle = overlay.showCustomModal({
+        body(container) {
+            container.appendChild(modalBtn);
+        },
+        title: "Custom",
+    });
+    assert.equal(doc.activeElement === modalBtn, true, "showCustomModal must focus first focusable descendant");
+    modalHandle.close();
+
+    // 2. showShortcutsModal (no focusable descendants) focuses the dialog itself.
+    const shortcutsHandle = overlay.showShortcutsModal("Shortcuts", [
+        { items: [{ description: "Close", keys: ["Escape"] }], title: "General" },
+    ]);
+    const shortcutsDialog = doc.body.querySelector(".skit-dialog");
+    assert.equal(
+        doc.activeElement === shortcutsDialog,
+        true,
+        "showShortcutsModal must move initial focus onto .skit-dialog"
+    );
+    shortcutsHandle.close();
+
+    // 3. openLocalPopover defaults role to "dialog", positions ONCE after mount, and coalesces scroll/resize in rAF.
+    const anchor = doc.createElement("button");
+    let rectReads = 0;
+    anchor.setBoundingRect({ bottom: 100, height: 30, left: 40, right: 120, top: 70, width: 80 });
+    const origGetRect = anchor.getBoundingClientRect.bind(anchor);
+    anchor.getBoundingClientRect = () => {
+        rectReads += 1;
+        return origGetRect();
+    };
+    doc.body.appendChild(anchor);
+
+    const popHandle = overlay.showPopover({
+        anchor,
+        ariaLabel: "Inspector",
+        mount(container) {
+            assert.equal(
+                rectReads,
+                0,
+                "openLocalPopover must not position before spec.mount completes"
+            );
+            container.setBoundingRect({ bottom: 80, height: 80, left: 0, right: 160, top: 0, width: 160 });
+        },
+    });
+    const popoverNode = doc.body.querySelector(".skit-popover");
+    assert.equal(popoverNode?.getAttribute("role"), "dialog");
+    assert.equal(rectReads, 1, "openLocalPopover must position exactly once after mount");
+
+    // Burst of scroll + resize events schedules only ONE rAF frame.
+    anchor.setBoundingRect({ bottom: 220, height: 30, left: 40, right: 120, top: 190, width: 80 });
+    doc.dispatchEvent({ type: "scroll" });
+    doc.dispatchEvent({ type: "scroll" });
+    for (const listener of [...resizeListeners]) {
+        listener({ type: "resize" });
+    }
+    assert.equal(scheduledFrames.size, 1, "burst scroll/resize must coalesce into one rAF");
+    assert.equal(popoverNode?.style.top, "106px", "popover must not reposition synchronously before rAF fires");
+    const [frameId, runFrame] = [...scheduledFrames.entries()][0];
+    scheduledFrames.delete(frameId);
+    runFrame();
+    assert.equal(popoverNode?.style.top, "226px", "popover must reposition when rAF executes");
+
+    // Closing while a rAF is pending cancels the animation frame.
+    doc.dispatchEvent({ type: "scroll" });
+    assert.equal(scheduledFrames.size, 1);
+    popHandle.close();
+    assert.equal(scheduledFrames.size, 0);
+    assert.equal(canceledFrameIds.length, 1, "close() must cancel pending rAF reposition");
+
+    // Explicit spec.role overrides default "dialog".
+    const menuPop = overlay.showPopover({
+        anchor,
+        mount() {},
+        role: /** @type {any} */ ("menu"),
+    });
+    assert.equal(doc.body.querySelector(".skit-popover")?.getAttribute("role"), "menu");
+    menuPop.close();
+    overlay.dispose();
+});
+
+test("createVirtualList defers range commit on renderItem throw, guards style writes, and batches contiguous insertions with DocumentFragment", () => {
+    const doc = createMockDocument();
+    let shouldThrow = false;
+    const list = createVirtualList(doc, {
+        itemHeight: 20,
+        items: Array.from({ length: 50 }, (_, index) => `row-${index}`),
+        overscan: 0,
+        renderItem(item, index) {
+            if (shouldThrow && index === 12) {
+                throw new Error("boom");
+            }
+            const row = doc.createElement("div");
+            row.textContent = item;
+            return row;
+        },
+    });
+    list.root.clientHeight = 100;
+    list.refresh();
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 4, startIndex: 0 });
+
+    // Track spacer.style.height writes across scroll (same total height must NOT rewrite style.height).
+    const spacer = list.root.querySelector(".skit-virtual-list-spacer");
+    let spacerHeightWrites = 0;
+    let currentSpacerHeight = spacer.style.height;
+    Object.defineProperty(spacer.style, "height", {
+        configurable: true,
+        get: () => currentSpacerHeight,
+        set: (value) => {
+            spacerHeightWrites += 1;
+            currentSpacerHeight = value;
+        },
+    });
+
+    // Instrument viewport.insertBefore & appendChild to verify contiguous DocumentFragment batching.
+    const viewport = list.root.querySelector(".skit-virtual-list-items");
+    let fragmentInsertCalls = 0;
+    viewport.insertBefore = function mockInsertBefore(node, refNode) {
+        if (node.nodeType === 11) {
+            fragmentInsertCalls += 1;
+        }
+        const childrenToInsert = node.nodeType === 11 ? [...node.childNodes] : [node];
+        for (const child of childrenToInsert) {
+            if (child.parentNode) {
+                child.parentNode.removeChild(child);
+            }
+            child.parentNode = this;
+        }
+        const refIndex = refNode === null ? this.childNodes.length : this.childNodes.indexOf(refNode);
+        this.childNodes.splice(refIndex < 0 ? this.childNodes.length : refIndex, 0, ...childrenToInsert);
+        return node;
+    };
+    const origAppendChild = viewport.appendChild.bind(viewport);
+    viewport.appendChild = (node) => {
+        if (node.nodeType === 11) {
+            fragmentInsertCalls += 1;
+        }
+        return origAppendChild(node);
+    };
+
+    // Scroll down by 3 rows -> 3 contiguous new rows must batch into ONE DocumentFragment append!
+    list.root.scrollTop = 60;
+    list.root.dispatchEvent({ type: "scroll" });
+    assert.equal(spacerHeightWrites, 0, "scrolling within same item count must not rewrite spacer.style.height");
+    assert.equal(fragmentInsertCalls, 1, "contiguous inserted rows must batch via one DocumentFragment");
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 7, startIndex: 3 });
+
+    // Throwing renderItem must NOT commit the failed range, so retrying after fix renders cleanly!
+    shouldThrow = true;
+    list.root.scrollTop = 200; // target range 10..14 (throws at 12)
+    assert.throws(() => list.root.dispatchEvent({ type: "scroll" }), /boom/);
+    assert.notDeepEqual(list.getVisibleRange(), { endIndex: 14, startIndex: 10 });
+
+    shouldThrow = false;
+    list.root.dispatchEvent({ type: "scroll" });
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 14, startIndex: 10 });
+    assert.equal(viewport.children.length, 5);
+    list.dispose();
+});
+
+test("stratomicon-ui.css transitions .skit-progress-fill with composite-only transform (not layout width)", () => {
+    const css = readFileSync(
+        new URL("../../frontend/stratomicon-ui/stratomicon-ui.css", import.meta.url),
+        "utf8"
+    );
+    const fillMatch = css.match(/\.skit-progress-fill\s*\{([^}]*)\}/);
+    assert.equal(fillMatch !== null, true);
+    const block = fillMatch[1];
+    assert.equal(block.includes("width: 100%;"), true);
+    assert.equal(block.includes("transform-origin: left center;"), true);
+    assert.equal(block.includes("transition: transform 140ms ease, background-color 140ms ease;"), true);
+    assert.equal(block.includes("transition: width"), false);
 });

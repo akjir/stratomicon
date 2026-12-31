@@ -88,6 +88,22 @@ impl PendingBatch {
 
     /// Records one file event, escalating to `rescan_vault` once the batch exceeds the cap.
     pub(super) fn record_file_event(&mut self, relative_path: String, kind: EventKind) {
+        let mut flags = PendingFileFlags::default();
+        match kind {
+            EventKind::Create(_) => flags.saw_create = true,
+            EventKind::Remove(_) => flags.saw_remove = true,
+            EventKind::Modify(ModifyKind::Name(_)) => {
+                // Renames can touch either source or destination; never elide as ephemeral temp.
+                flags.saw_modify = true;
+            }
+            _ => flags.saw_modify = true,
+        }
+        self.record_file_flags(relative_path, flags);
+    }
+
+    /// Merges coalesced [`PendingFileFlags`] for one relative file path, escalating to
+    /// `rescan_vault` once unique pending paths exceed [`MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS`].
+    pub(super) fn record_file_flags(&mut self, relative_path: String, flags: PendingFileFlags) {
         if self.rescan_vault {
             return;
         }
@@ -99,15 +115,9 @@ impl PendingBatch {
             return;
         }
         let entry = self.files.entry(relative_path).or_default();
-        match kind {
-            EventKind::Create(_) => entry.saw_create = true,
-            EventKind::Remove(_) => entry.saw_remove = true,
-            EventKind::Modify(ModifyKind::Name(_)) => {
-                // Renames can touch either source or destination; never elide as ephemeral temp.
-                entry.saw_modify = true;
-            }
-            _ => entry.saw_modify = true,
-        }
+        entry.saw_create |= flags.saw_create;
+        entry.saw_modify |= flags.saw_modify;
+        entry.saw_remove |= flags.saw_remove;
     }
 }
 

@@ -580,7 +580,6 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         let check = RevisionCheck::Exact(expected_revision.clone());
         let change_group_owned = options.change_group_id.map(str::to_owned);
         let source_label = self.origin().event_source().as_str();
-        let history_policy = self.history_policy().clone();
         let now_utc = self.now_utc();
         if options.dry_run {
             return self.run_dry_run_stages_one_and_two(
@@ -635,6 +634,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             );
         }
 
+        let history_policy = self.history_policy().clone();
         self.run_five_stage_pipeline(
             MutationKind::StructuredNom,
             &check,
@@ -801,7 +801,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     }
                 };
                 let current_rev = Revision::from_bytes(existing_raw.as_bytes());
-                let prev_rev_str = current_rev.as_str().to_owned();
+                let should_capture =
+                    history_policy.enabled && !history_policy.is_path_excluded(&target_path);
+                let prev_rev_str = should_capture.then(|| current_rev.as_str().to_owned());
                 let observed = ObservedRevision::present(current_rev.clone());
                 if &current_rev != expected_revision {
                     return Ok(PreparedStage::new(
@@ -818,25 +820,28 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         return Err(CoreError::EntityDirectiveMismatch);
                     }
                 }
-                let output_source = format_nom_base_source(raw_source, indent_width)?;
+                let retained_existing_bytes = should_capture.then(|| existing_raw.into_bytes());
+                let output_source = if indent_width == 4 && !raw_source.as_bytes().contains(&b'#') {
+                    serialize_nom_base_with_indent(&parsed, indent_width)?
+                } else {
+                    format_nom_base_source(raw_source, indent_width)?
+                };
                 let final_file = if output_source == raw_source {
                     parsed
                 } else {
                     parse_nom_base_str(&output_source)?
                 };
-                let history_capture =
-                    if history_policy.enabled && !history_policy.is_path_excluded(&target_path) {
-                        Some(PreparedHistoryCapture {
-                            bytes: existing_raw.into_bytes(),
-                            change_group_id: None,
-                            entity_id: Some(final_file.entity.id.clone()),
-                            operation: "save_raw_nom".to_owned(),
-                            path: target_path.clone(),
-                            previous_revision: prev_rev_str,
-                        })
-                    } else {
-                        None
-                    };
+                let history_capture = match (retained_existing_bytes, prev_rev_str) {
+                    (Some(bytes), Some(previous_revision)) => Some(PreparedHistoryCapture {
+                        bytes,
+                        change_group_id: None,
+                        entity_id: Some(final_file.entity.id.clone()),
+                        operation: "save_raw_nom".to_owned(),
+                        path: target_path.clone(),
+                        previous_revision,
+                    }),
+                    _ => None,
+                };
                 Ok(PreparedStage::new(
                     target_path.clone(),
                     observed,
@@ -1024,7 +1029,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     {
                         Ok(file) => {
                             let output_source = if format_options.auto_format {
-                                format_nom_base_source(raw_source, format_options.tab_width)?
+                                if format_options.tab_width == 4
+                                    && !raw_source.as_bytes().contains(&b'#')
+                                {
+                                    serialize_nom_base_with_indent(&file, format_options.tab_width)?
+                                } else {
+                                    format_nom_base_source(raw_source, format_options.tab_width)?
+                                }
                             } else {
                                 raw_source.to_owned()
                             };
@@ -1668,7 +1679,9 @@ fn prepare_save_entity(
         }
     };
     let current_rev = Revision::from_bytes(existing_raw.as_bytes());
-    let prev_rev_str = current_rev.as_str().to_owned();
+    let should_capture_history = history_policy
+        .is_some_and(|policy| policy.enabled && !policy.is_path_excluded(&target_path));
+    let prev_rev_str = should_capture_history.then(|| current_rev.as_str().to_owned());
     let observed = ObservedRevision::present(current_rev.clone());
     if &current_rev != expected_revision {
         return Ok(PreparedStage::new(
@@ -1687,6 +1700,7 @@ fn prepare_save_entity(
             ));
         }
     };
+    let retained_existing_bytes = should_capture_history.then(|| existing_raw.into_bytes());
 
     let reconciled = reconcile_local_save(
         Some(&existing_file),
@@ -1694,18 +1708,20 @@ fn prepare_save_entity(
         request.now_utc,
         options.retention_days,
     )?;
+    drop(existing_file);
     let output_source = serialize_nom_base_with_indent(&reconciled, options.indent_width)?;
     let validation = enforce_structured_ruleset_validation(&reconciled, rulesets)?;
-    let history_capture = history_policy
-        .filter(|policy| policy.enabled && !policy.is_path_excluded(&target_path))
-        .map(|_| PreparedHistoryCapture {
-            bytes: existing_raw.into_bytes(),
+    let history_capture = match (retained_existing_bytes, prev_rev_str) {
+        (Some(bytes), Some(previous_revision)) => Some(PreparedHistoryCapture {
+            bytes,
             change_group_id: options.change_group_id.map(str::to_owned),
             entity_id: Some(reconciled.entity.id.clone()),
             operation: "save_entity".to_owned(),
             path: target_path.clone(),
-            previous_revision: prev_rev_str,
-        });
+            previous_revision,
+        }),
+        _ => None,
+    };
     Ok(PreparedStage::new(
         target_path.clone(),
         observed,

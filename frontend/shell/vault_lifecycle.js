@@ -587,9 +587,10 @@ export function createShellVaultLifecycle(context) {
  * default vault.
  * @param {RuntimeStatus} runtime Core runtime status snapshot.
  * @param {ShellVaultController} vaultController Vault switcher controller.
+ * @param {{ activeVaultId?: string | null, activeVaultPath?: string | null, vaults?: Array<VaultEntry> } | null} [preloadedRegistry] Optional Wave 2 prefetched vault registry.
  * @returns {Promise<{ mustExist: boolean, path: string, seedIfEmpty: boolean } | null>}
  */
-export async function resolveStartupVaultTarget(runtime, vaultController) {
+export async function resolveStartupVaultTarget(runtime, vaultController, preloadedRegistry = null) {
     if (typeof runtime.vaultPath === "string" && runtime.vaultPath.trim().length > 0) {
         return {
             mustExist: false,
@@ -598,7 +599,10 @@ export async function resolveStartupVaultTarget(runtime, vaultController) {
         };
     }
 
-    const registry = await vaultController.refreshVaults();
+    const registry =
+        preloadedRegistry !== null && preloadedRegistry !== undefined
+            ? preloadedRegistry
+            : await vaultController.refreshVaults();
     if (!registry || !Array.isArray(registry.vaults)) {
         return null;
     }

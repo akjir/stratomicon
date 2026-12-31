@@ -21,13 +21,15 @@ mod tests {
     use stratomicon_core::{
         CoreError, CoreEvent, HostSecretStore, HostSecretStoreError, IndexHealthStatus,
         MutationSource, OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest, Revision,
-        RuntimeMode, SecretString, PLUGIN_SECRET_NAMESPACE, WEBDAV_SECRET_NAMESPACE,
+        RuntimeMode, SecretString, SettingsBucket, SettingsScope, SettingsValue,
+        SettingsWriteOptions, LOCAL_SETTINGS_FILE_NAME, PLUGIN_SECRET_NAMESPACE,
+        WEBDAV_SECRET_NAMESPACE,
     };
     use stratomicon_protocol::{
         ConditionalBinaryResponse, ConditionalThumbnailResponse, ConfigureWebDavSyncRequestDto,
         CoreBridge, CoreBridgeError, CreateEntityRequestDto, EntityFilterDto, NomArgTokenDto,
         NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto, PluginSecretScopeDto,
-        VaultFileFilterDto, WebDavSyncModeDto,
+        ThumbnailResolutionDto, VaultFileFilterDto, WebDavSyncModeDto,
     };
 
     static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1369,5 +1371,261 @@ mod tests {
         let _ = bridge.close_vault();
         let _ = fs::remove_dir_all(&vault_root);
         let _ = fs::remove_dir_all(&plugins_root);
+    }
+
+    struct CloseVaultDuringThumbnailBackend {
+        bridge: CoreBridge,
+    }
+
+    impl OsThumbnailBackend for CloseVaultDuringThumbnailBackend {
+        fn backend_name(&self) -> &'static str {
+            "os:test:close_vault_mid_flight"
+        }
+
+        fn generate_thumbnail(
+            &self,
+            request: &OsThumbnailRequest,
+        ) -> Result<OsThumbnailOutcome, CoreError> {
+            let _ = self.bridge.close_vault();
+            fs::write(&request.output_path, VALID_1X1_PNG_BYTES).map_err(CoreError::Io)?;
+            Ok(OsThumbnailOutcome::Generated {
+                provider_id: "os:test:close_vault_mid_flight".to_owned(),
+                source_height: Some(1),
+                source_width: Some(1),
+            })
+        }
+    }
+
+    #[test]
+    fn thumbnail_resolution_verifies_epoch_lock_free_and_file_previews_run_parallel_off_lock() {
+        let vault_root = unique_temp_vault("thumb-epoch-preview-vault");
+        let cache_root = unique_temp_vault("thumb-epoch-preview-cache");
+        let config_root = unique_temp_vault("thumb-epoch-preview-cfg");
+        fs::create_dir_all(vault_root.join("notes")).expect("create notes dir");
+        fs::create_dir_all(vault_root.join("private")).expect("create private dir");
+        fs::create_dir_all(&cache_root).expect("create cache dir");
+        fs::create_dir_all(&config_root).expect("create config dir");
+
+        fs::write(vault_root.join("sample.png"), VALID_1X1_PNG_BYTES).expect("write sample.png");
+        fs::write(vault_root.join("plain.txt"), "Alpha\nBeta\n").expect("write plain.txt");
+        fs::write(vault_root.join("private/secret.png"), VALID_1X1_PNG_BYTES)
+            .expect("write secret.png");
+        fs::write(
+            vault_root.join("notes/Design.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "document 1dEsIgN901 2026-12-30T00:00:00Z {\n",
+                "    text blk-1 2026-12-30T00:00:00Z {\n",
+                "        content \"Parallel preview summary line.\"\n",
+                "    }\n",
+                "    app-media::image blk-2 2026-12-30T00:00:00Z {\n",
+                "        src \"sample.png\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write Design.nom");
+        fs::write(
+            vault_root.join("notes/OnlyExcludedCover.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "document 1cOvExCl91 2026-12-30T00:00:00Z {\n",
+                "    app-media::image blk-1 2026-12-30T00:00:00Z {\n",
+                "        src \"private/secret.png\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write OnlyExcludedCover.nom");
+        fs::write(
+            vault_root.join("notes/FallbackCover.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "document 1cOvFbCk92 2026-12-30T00:00:00Z {\n",
+                "    app-media::image blk-1 2026-12-30T00:00:00Z {\n",
+                "        src \"private/secret.png\"\n",
+                "    }\n",
+                "    app-media::image blk-2 2026-12-30T00:00:00Z {\n",
+                "        src \"sample.png\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write FallbackCover.nom");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let calls = Arc::new(AtomicU64::new(0));
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            core.configure_settings_path(&config_root.join(LOCAL_SETTINGS_FILE_NAME))
+                .expect("configure settings path");
+            let runtime = core.thumbnail_runtime();
+            runtime.set_cache_root(cache_root.clone());
+            runtime.set_os_backend(Arc::new(CountingThumbnailBackend {
+                calls: Arc::clone(&calls),
+            }));
+        }
+        bridge
+            .open_vault(vault_root.to_str().expect("utf8 vault path"), false)
+            .expect("open vault");
+        {
+            let mut core = bridge.lock_core().expect("lock core for exclusions");
+            let scope = SettingsScope::global("core").expect("core scope");
+            core.settings_set(
+                &scope,
+                "excluded_paths",
+                SettingsValue::StringList(vec!["private/".to_owned()]),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
+            )
+            .expect("set excluded_paths");
+        }
+
+        // 1. Thumbnail GET, conditional 304, and HEAD acquire CoreApi ONLY ONCE each (zero
+        // `verify_thumbnail_vault_epoch` mutex locks).
+        let _ = bridge.reset_lock_telemetry();
+        let initial = bridge
+            .get_vault_thumbnail("sample.png", "sm")
+            .expect("initial thumbnail");
+        let etag = match initial {
+            ThumbnailResolutionDto::Ready { etag, .. } => etag,
+            other @ ThumbnailResolutionDto::Unsupported { .. } => {
+                assert!(
+                    matches!(other, ThumbnailResolutionDto::Ready { .. }),
+                    "expected Ready thumbnail DTO, got {other:?}"
+                );
+                String::new()
+            }
+        };
+        let conditional = bridge
+            .resolve_vault_thumbnail_conditional("sample.png", "sm", Some(&etag))
+            .expect("conditional 304");
+        assert_eq!(
+            conditional,
+            ConditionalThumbnailResponse::NotModified { etag }
+        );
+        let head = bridge
+            .head_vault_thumbnail_conditional("sample.png", "sm", None)
+            .expect("head thumbnail");
+        assert!(matches!(head, ConditionalThumbnailResponse::Head { .. }));
+
+        let thumb_telemetry = bridge.lock_telemetry_snapshot();
+        assert!(
+            !thumb_telemetry
+                .operations
+                .iter()
+                .any(|entry| entry.operation == "verify_thumbnail_vault_epoch"),
+            "verify_thumbnail_vault_epoch must run lock-free via CoreReadHandle::current_vault_epoch: {:?}",
+            thumb_telemetry.operations
+        );
+        assert_eq!(
+            thumb_telemetry.writer_locked_reads.count, 3,
+            "3 thumbnail operations must take exactly 3 prepare locks total (1 per call): {:?}",
+            thumb_telemetry.operations
+        );
+
+        // 2. File and .nom previews run off the writer mutex (`parallel_read`, 0 writer locks)
+        // and complete even while the CoreApi writer mutex is actively held.
+        let _ = bridge.reset_lock_telemetry();
+        let image_preview = bridge
+            .inspect_vault_file_preview("sample.png")
+            .expect("image preview");
+        assert_eq!(image_preview.kind, "image");
+        let text_preview = bridge
+            .inspect_vault_file_preview("plain.txt")
+            .expect("text preview");
+        assert_eq!(text_preview.kind, "text");
+        assert_eq!(text_preview.excerpt_lines, vec!["Alpha", "Beta"]);
+        let nom_preview = bridge
+            .inspect_vault_file_preview("notes/Design.nom")
+            .expect("nom preview");
+        assert_eq!(nom_preview.kind, "document");
+        assert_eq!(
+            nom_preview.cover_relative_path.as_deref(),
+            Some("sample.png")
+        );
+        let excluded_err = bridge
+            .inspect_vault_file_preview("private/secret.png")
+            .expect_err("excluded file must fail");
+        assert_eq!(excluded_err.code(), "path_excluded");
+
+        let preview_telemetry = bridge.lock_telemetry_snapshot();
+        assert_eq!(
+            preview_telemetry.parallel_reads.count, 4,
+            "regular file, .nom, and excluded file previews must record parallel reads: {:?}",
+            preview_telemetry.operations
+        );
+        assert_eq!(
+            preview_telemetry.writer_locked_reads.count, 0,
+            "parallel file previews must acquire zero writer mutex locks: {:?}",
+            preview_telemetry.operations
+        );
+
+        // Hold CoreApi writer mutex on this thread and confirm off-lock previews complete immediately.
+        {
+            let _held_writer = bridge.lock_core().expect("hold writer mutex");
+            let preview_bridge = bridge.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let text = preview_bridge.inspect_vault_file_preview("plain.txt");
+                let nom = preview_bridge.inspect_vault_file_preview("notes/Design.nom");
+                let _ = tx.send((text, nom));
+            });
+            let (text_res, nom_res) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("off-lock previews must not block while CoreApi writer mutex is held");
+            assert_eq!(text_res.expect("off-lock text preview").kind, "text");
+            assert_eq!(nom_res.expect("off-lock nom preview").kind, "document");
+            worker.join().expect("join preview worker");
+        }
+
+        // 3. Exclusion parity for folders and .nom files with excluded first covers.
+        let only_excluded = bridge
+            .inspect_vault_file_preview("notes/OnlyExcludedCover.nom")
+            .expect("OnlyExcludedCover preview");
+        assert_eq!(only_excluded.cover_relative_path, None);
+        let fallback_cover = bridge
+            .inspect_vault_file_preview("notes/FallbackCover.nom")
+            .expect("FallbackCover preview");
+        assert_eq!(
+            fallback_cover.cover_relative_path.as_deref(),
+            Some("sample.png")
+        );
+        let notes_folder = bridge
+            .inspect_vault_file_preview("notes")
+            .expect("folder preview");
+        assert_eq!(notes_folder.kind, "folder");
+        assert_eq!(notes_folder.excerpt_lines.len(), 3);
+
+        // 4. Mid-flight vault close during off-lock thumbnail execution triggers lock-free StaleVaultEpoch.
+        {
+            let core = bridge.lock_core().expect("lock core for epoch backend");
+            core.thumbnail_runtime()
+                .set_os_backend(Arc::new(CloseVaultDuringThumbnailBackend {
+                    bridge: bridge.clone(),
+                }));
+        }
+        let _ = bridge.clear_thumbnail_cache().expect("clear cache");
+        let _ = bridge.reset_lock_telemetry();
+        let stale_err = bridge
+            .get_vault_thumbnail("sample.png", "sm")
+            .expect_err("mid-flight vault close must fail with StaleVaultEpoch");
+        assert!(
+            matches!(stale_err, CoreBridgeError::Core(CoreError::StaleVaultEpoch)),
+            "expected StaleVaultEpoch via lock-free current_vault_epoch(), got {stale_err:?}"
+        );
+        let stale_telemetry = bridge.lock_telemetry_snapshot();
+        assert!(
+            !stale_telemetry
+                .operations
+                .iter()
+                .any(|entry| entry.operation == "verify_thumbnail_vault_epoch"),
+            "stale-epoch check must not acquire CoreApi mutex: {:?}",
+            stale_telemetry.operations
+        );
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&cache_root);
+        let _ = fs::remove_dir_all(&config_root);
     }
 }

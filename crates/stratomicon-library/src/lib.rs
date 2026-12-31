@@ -28,8 +28,9 @@ pub mod xmp;
 
 pub use crate::base64::{decode_base64_strict, encode_base64, Base64DecodeError};
 pub use crate::http::{
-    accepts_json_media_type, decode_base64_header_sentinel, if_none_match_matches,
-    if_range_matches_strong, is_executable_javascript_mime, is_json_content_type,
+    accepts_json_media_type, decode_base64_header_sentinel, format_http_imf_fixdate,
+    format_weak_mtime_etag, if_none_match_matches, if_range_matches_strong,
+    is_active_document_mime, is_executable_javascript_mime, is_json_content_type,
     is_valid_http_field_value, is_valid_strong_etag, parse_single_byte_range,
     safe_untrusted_file_mime, trim_http_ows, ByteRangeResult, HeaderSentinelError,
     MAX_HTTP_RANGE_CHUNK_BYTES,

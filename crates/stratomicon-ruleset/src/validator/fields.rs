@@ -10,8 +10,8 @@ use crate::diagnostics::{DiagnosticCode, DiagnosticSeverity};
 use crate::model::{ArgSlotRule, FieldRule, UnknownMemberPolicy, WildcardFieldRule};
 use crate::primitives::validate_slot_argument;
 use crate::validator::context::{
-    build_diagnostic, DiagnosticAnchor, DiagnosticSink, FieldRuleScope, FieldSlotTarget,
-    FieldTracker, RuleOriginMeta,
+    build_diagnostic, AddressPath, DiagnosticAnchor, DiagnosticSink, FieldRuleScope,
+    FieldSlotTarget, FieldTracker, RuleOriginMeta,
 };
 
 /// Executes Step 5 of the Field Matching Algorithm (named `field` cardinalities then `any_field`).
@@ -39,7 +39,7 @@ pub(super) fn check_field_cardinalities(
 /// Executes Steps 1 to 4 of the Field Matching Algorithm (`STRAT-RULESET-014`).
 pub(super) fn validate_one_field<'a>(
     field: &'a FieldNode,
-    address: &str,
+    address: &AddressPath<'_>,
     scope: FieldRuleScope<'_>,
     tracker: &mut FieldTracker<'a>,
     sink: &mut DiagnosticSink,
@@ -193,7 +193,7 @@ fn check_wildcard_field_cardinality(
 /// Validates arity and each present argument through the 3-stage gate (`STRAT-RULESET-014` Step 4).
 fn validate_field_arguments(
     field: &FieldNode,
-    address: &str,
+    address: &AddressPath<'_>,
     fixed_args: &[ArgSlotRule],
     rest_arg: Option<&ArgSlotRule>,
     arity_bounds: (usize, usize),
@@ -258,7 +258,7 @@ fn validate_one_field_argument(
     token: &ArgumentToken,
     zero_index: usize,
     slot: &ArgSlotRule,
-    address: &str,
+    address: &AddressPath<'_>,
     meta: RuleOriginMeta<'_>,
     sink: &mut DiagnosticSink,
 ) {

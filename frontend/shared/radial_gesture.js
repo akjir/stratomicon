@@ -85,6 +85,23 @@ export function createRadialGestureState(options = {}) {
 
     const getTopRing = () => (rings.length > 0 ? rings[rings.length - 1] : null);
 
+    const getPendingDwellDelayMs = (nowMs = Date.now()) => {
+        if (
+            mode !== "marking" ||
+            rings.length === 0 ||
+            activeHit?.kind !== "item" ||
+            activeHit.slot === null ||
+            activeHit.slot.item.disabled ||
+            activeHit.slot.item.children === null ||
+            activeHit.slot.item.children.length === 0 ||
+            activeHit.distance < submenuCommitDistancePx
+        ) {
+            return null;
+        }
+        const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+        return Math.max(0, dwellCommitMs - Math.max(0, safeNow - lastMoveAtMs));
+    };
+
     const getSnapshot = () =>
         Object.freeze({
             activeHit,
@@ -180,7 +197,7 @@ export function createRadialGestureState(options = {}) {
     const handlePointerMove = (params) => {
         const topRing = getTopRing();
         if (mode === "idle" || topRing === null) {
-            return { action: "none", snapshot: getSnapshot() };
+            return { action: "none", snapshot: null };
         }
         const px = Number.isFinite(params.clientX) ? params.clientX : lastPointerX;
         const py = Number.isFinite(params.clientY) ? params.clientY : lastPointerY;
@@ -263,11 +280,11 @@ export function createRadialGestureState(options = {}) {
     const handleDwellTick = (params) => {
         const topRing = getTopRing();
         if (mode !== "marking" || topRing === null) {
-            return { action: "none", snapshot: getSnapshot() };
+            return { action: "none", snapshot: null };
         }
         const nowMs = Number.isFinite(params?.nowMs) ? params.nowMs : Date.now();
         if (nowMs - lastMoveAtMs < dwellCommitMs) {
-            return { action: "none", snapshot: getSnapshot() };
+            return { action: "none", snapshot: null };
         }
         if (
             activeHit?.kind === "item" &&
@@ -288,13 +305,13 @@ export function createRadialGestureState(options = {}) {
                 return { action: "enter_submenu", snapshot: getSnapshot() };
             }
         }
-        return { action: "none", snapshot: getSnapshot() };
+        return { action: "none", snapshot: null };
     };
 
     const handlePointerUp = (params) => {
         const topRing = getTopRing();
         if (mode !== "marking" || topRing === null) {
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
         const px = Number.isFinite(params.clientX) ? params.clientX : lastPointerX;
         const py = Number.isFinite(params.clientY) ? params.clientY : lastPointerY;
@@ -346,11 +363,11 @@ export function createRadialGestureState(options = {}) {
     const handleClickItem = (slotIndex, params) => {
         const topRing = getTopRing();
         if (mode === "idle" || topRing === null) {
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
         const slot = topRing.layout.slots[slotIndex] ?? null;
         if (slot === null || slot.item.disabled) {
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
         if (slot.item.children !== null && slot.item.children.length > 0) {
             const px = Number.isFinite(params?.clientX) ? params.clientX : slot.x;
@@ -366,7 +383,7 @@ export function createRadialGestureState(options = {}) {
 
     const handleClickCenter = () => {
         if (mode === "idle") {
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
         const outcome = popSubmenuRing();
         if (outcome === "pop_submenu") {
@@ -378,7 +395,7 @@ export function createRadialGestureState(options = {}) {
     const handleKeyDown = (key, params) => {
         const topRing = getTopRing();
         if (mode === "idle" || topRing === null) {
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
         if (key === "Escape") {
             close();
@@ -389,7 +406,7 @@ export function createRadialGestureState(options = {}) {
         }
         const slotCount = topRing.layout.slots.length;
         if (slotCount === 0) {
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
         if (key === "ArrowRight" || key === "ArrowDown") {
             const currentIndex = activeHit?.kind === "item" ? activeHit.index : -1;
@@ -424,15 +441,15 @@ export function createRadialGestureState(options = {}) {
             if (digitIndex < slotCount) {
                 return handleClickItem(digitIndex, params);
             }
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
         if (key === "Enter" || key === " ") {
             if (activeHit?.kind === "item" && activeHit.index >= 0) {
                 return handleClickItem(activeHit.index, params);
             }
-            return { action: "none", item: null, snapshot: getSnapshot() };
+            return { action: "none", item: null, snapshot: null };
         }
-        return { action: "none", item: null, snapshot: getSnapshot() };
+        return { action: "none", item: null, snapshot: null };
     };
 
     const setMarkingMode = (enabled) => {
@@ -441,6 +458,7 @@ export function createRadialGestureState(options = {}) {
 
     return {
         close,
+        getPendingDwellDelayMs,
         getSnapshot,
         handleClickCenter,
         handleClickItem,

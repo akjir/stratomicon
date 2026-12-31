@@ -116,12 +116,12 @@ fn log_mcp_http_rejection(
     status: StatusCode,
     rpc_code: Option<i64>,
 ) {
-    let _ = state.core().log_event_lazy(
+    state.log_event_lazy_async(
         LogLevel::Warn,
         LogSubsystem::Mcp,
         "mcp.request.rejected",
         None,
-        |fields| {
+        move |fields| {
             fields.insert("reason".to_owned(), reason.to_owned());
             if let Some(code) = rpc_code {
                 fields.insert("rpc_code".to_owned(), code.to_string());

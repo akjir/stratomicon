@@ -36,9 +36,11 @@ import {
 import {
     createManagedPdfLoader,
     disposeAllPdfLoaders,
+    isSafePdfSourceUrl,
 } from "../../plugins/core/app-pdf/ui/pdf_source_loader.js";
 import { createPdfToolkitController } from "../../plugins/core/app-pdf/ui/pdf_toolkit_panel.js";
 import { createPdfViewerWorkspaceController } from "../../plugins/core/app-pdf/ui/pdf_viewer_workspace.js";
+import { createPdfViewportController } from "../../plugins/core/app-pdf/ui/pdf_viewport.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 const SAMPLE_PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n%sample\n%%EOF\n");
@@ -2063,5 +2065,217 @@ test("app-pdf adopts stratomicon-ui components, demotes Open externally, removes
         windowContainer.querySelector(".skit-banner.app-pdf-banner-danger") !== null,
         true,
         "PDF viewport error status must adopt createBanner"
+    );
+});
+
+test("app-pdf enforces strict isSafePdfSourceUrl allowlist in loader and viewport and logs pdf.unsafe_source_blocked", (t) => {
+    t.after(() => disposeAllPdfLoaders(null));
+    const sameOriginGlobal = /** @type {any} */ ({
+        location: { origin: "https://stratomicon.local:8443" },
+    });
+
+    assert.equal(
+        isSafePdfSourceUrl("stratomicon-plugin://localhost/vault/docs/manual.pdf", sameOriginGlobal),
+        true,
+        "stratomicon-plugin:// vault URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("stratomicon-plugin://localhost/system-file/tok-123", sameOriginGlobal),
+        true,
+        "stratomicon-plugin:// system-file URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("http://stratomicon-plugin.localhost/vault/docs/manual.pdf", sameOriginGlobal),
+        true,
+        "Windows/Android http://stratomicon-plugin.localhost/vault/ URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("https://stratomicon-plugin.localhost/system-file/tok-123", sameOriginGlobal),
+        true,
+        "Windows/Android https://stratomicon-plugin.localhost/system-file/ URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("blob:dogfood-pdf-1", sameOriginGlobal),
+        true,
+        "blob: URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("/api/files/raw/docs/manual.pdf?v=1", sameOriginGlobal),
+        true,
+        "relative /api/files/raw/ URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl(
+            "https://stratomicon.local:8443/api/files/raw/docs/manual.pdf",
+            sameOriginGlobal
+        ),
+        true,
+        "same-origin /api/files/raw/ URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("http://127.0.0.1:4173/api/files/raw/docs/manual.pdf", sameOriginGlobal),
+        true,
+        "loopback 127.0.0.1 /api/files/raw/ URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("http://localhost:4173/api/files/raw/docs/manual.pdf", sameOriginGlobal),
+        true,
+        "loopback localhost /api/files/raw/ URL must be allowed"
+    );
+    assert.equal(
+        isSafePdfSourceUrl("http://[::1]:4173/api/files/raw/docs/manual.pdf", sameOriginGlobal),
+        true,
+        "loopback IPv6 /api/files/raw/ URL must be allowed"
+    );
+
+    const rejectedUrls = [
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(document.domain)",
+        "data:text/html,<script>alert(1)</script>",
+        "data:application/pdf;base64,JVBERi0=",
+        "https://evil.example/manual.pdf",
+        "https://evil.example/api/files/raw/manual.pdf",
+        "http://127.0.0.1:4173/other/manual.pdf",
+        "/api/files/raw/../../etc/passwd",
+        "//evil.example/api/files/raw/manual.pdf",
+        "http://user:pass@localhost:4173/api/files/raw/manual.pdf",
+        "stratomicon-plugin:opaque-no-host",
+        "stratomicon-plugin://localhost/sandbox",
+        "stratomicon-plugin://evil.example/vault/manual.pdf",
+        "http://stratomicon-plugin.localhost/sandbox",
+        "file:///etc/passwd",
+    ];
+    for (const badUrl of rejectedUrls) {
+        assert.equal(
+            isSafePdfSourceUrl(badUrl, sameOriginGlobal),
+            false,
+            `isSafePdfSourceUrl must reject unsafe URL: ${badUrl}`
+        );
+    }
+
+    const doc = createMockDocument();
+    const globalStub = /** @type {any} */ ({
+        document: doc,
+        location: { origin: "http://127.0.0.1:4173" },
+        navigator: { pdfViewerEnabled: true },
+    });
+
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const loaderLogs = [];
+    const loaderLogSpy = {
+        warn(event, fields) {
+            loaderLogs.push({ event, fields: fields ?? {}, level: "warn" });
+        },
+    };
+    const readyUrls = [];
+    const loaderErrors = [];
+    let currentMockUrl = "javascript:alert(1)";
+    const loader = createManagedPdfLoader({
+        documentObject: doc,
+        globalObject: globalStub,
+        log: /** @type {any} */ (loaderLogSpy),
+        onError(message) {
+            loaderErrors.push(message);
+        },
+        onSourceReady(url) {
+            readyUrls.push(url);
+        },
+        transport: /** @type {any} */ ({
+            resolveVaultFileUrl() {
+                return currentMockUrl;
+            },
+        }),
+    });
+    t.after(() => loader.dispose());
+
+    for (const badUrl of [
+        "javascript:alert(1)",
+        "data:text/html,<svg/onload=alert(1)>",
+        "https://evil.example/secret.pdf",
+    ]) {
+        currentMockUrl = badUrl;
+        loader.load("docs/untrusted.pdf");
+    }
+    assert.deepEqual(
+        readyUrls,
+        [null, null, null],
+        "loader must pass null to onSourceReady when blocking unsafe URLs"
+    );
+    assert.equal(loaderErrors.length, 3, "loader must notify onError for every blocked URL");
+    assert.equal(
+        loaderLogs.filter((entry) => entry.event === "pdf.unsafe_source_blocked").length,
+        3,
+        "loader must emit pdf.unsafe_source_blocked via log.warn for each rejected URL"
+    );
+    assert.equal(
+        JSON.stringify(loaderLogs).includes("evil.example"),
+        false,
+        "unsafe_source_blocked logs must not leak raw remote hostnames or URLs"
+    );
+
+    // Viewport defense-in-depth rejects unsafe vault and system URLs without mounting an iframe.
+    const viewportLogs = [];
+    const viewportLogSpy = {
+        warn(event, fields) {
+            viewportLogs.push({ event, fields: fields ?? {}, level: "warn" });
+        },
+    };
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const viewport = createPdfViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            displayPath: "/tmp/evil.pdf",
+            fileName: "evil.pdf",
+            fileUrl: "javascript:alert(1)",
+            grantToken: "X".repeat(44),
+            relativePath: "",
+            sizeBytes: 64,
+            sourceKind: "system",
+        },
+        globalObject: globalStub,
+        log: /** @type {any} */ (viewportLogSpy),
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => viewport.dispose());
+
+    assert.equal(
+        container.querySelector("iframe.app-pdf-frame") === null,
+        true,
+        "viewport must never mount an iframe for javascript: system URL"
+    );
+    viewport.loadFile({
+        displayPath: "/tmp/data.pdf",
+        fileName: "data.pdf",
+        fileUrl: "data:text/html,<h1>x</h1>",
+        grantToken: "Y".repeat(44),
+        relativePath: "",
+        sizeBytes: 64,
+        sourceKind: "system",
+    });
+    assert.equal(
+        container.querySelector("iframe.app-pdf-frame") === null,
+        true,
+        "viewport must never mount an iframe for data:text/html URL"
+    );
+    viewport.loadFile({
+        displayPath: "/tmp/remote.pdf",
+        fileName: "remote.pdf",
+        fileUrl: "https://attacker.example/file.pdf",
+        grantToken: "Z".repeat(44),
+        relativePath: "",
+        sizeBytes: 64,
+        sourceKind: "system",
+    });
+    assert.equal(
+        container.querySelector("iframe.app-pdf-frame") === null,
+        true,
+        "viewport must never mount an iframe for remote https:// URL"
+    );
+    assert.equal(
+        viewportLogs.filter((entry) => entry.event === "pdf.unsafe_source_blocked").length,
+        3,
+        "viewport must emit pdf.unsafe_source_blocked warnings for all three unsafe sources"
     );
 });

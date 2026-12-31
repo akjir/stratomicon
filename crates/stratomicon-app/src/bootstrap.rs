@@ -399,39 +399,57 @@ fn collect_available_monitors(window: &tauri::WebviewWindow) -> Vec<MonitorRect>
 pub(crate) fn initialize_core_event_bridge(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     let emitter = app_handle.clone();
+    let _ = start_core_event_bridge_with_emitter(state.inner(), move |envelope| {
+        #[cfg(not(target_os = "android"))]
+        if should_sync_window_frame_for_event(&envelope.event) {
+            let app_state = emitter.state::<AppState>();
+            commands::platform_window::apply_configured_window_frame(&emitter, app_state.inner());
+        }
+        let _ = emitter.emit(CORE_EVENT_IPC_CHANNEL, envelope);
+    });
+}
+
+/// Spawns the `"stratomicon-event-bridge"` thread, subscribes to `CoreApi`, and stores both the
+/// [`stratomicon_core::EventSubscriptionId`] and [`std::thread::JoinHandle`] inside `state` for
+/// deterministic teardown during [`AppState::shutdown_for_exit`].
+pub(crate) fn start_core_event_bridge_with_emitter<F>(state: &AppState, emit_envelope: F) -> bool
+where
+    F: FnMut(CoreEventEnvelopeDto) + Send + 'static,
+{
     let (sender, receiver) = EventBridgeQueue::channel(CORE_EVENT_BRIDGE_CAPACITY);
 
-    if let Err(error) = thread::Builder::new()
+    let worker_handle = match thread::Builder::new()
         .name("stratomicon-event-bridge".to_owned())
         .spawn(move || {
-            run_core_event_bridge_loop(&receiver, |envelope| {
-                #[cfg(not(target_os = "android"))]
-                if should_sync_window_frame_for_event(&envelope.event) {
-                    let app_state = emitter.state::<AppState>();
-                    commands::platform_window::apply_configured_window_frame(
-                        &emitter,
-                        app_state.inner(),
-                    );
-                }
-                let _ = emitter.emit(CORE_EVENT_IPC_CHANNEL, envelope);
-            });
-        })
-    {
-        let sanitized_error = sanitize_stderr_text(&error.to_string());
-        eprintln!(
-            "[warn][transport] Failed to spawn Tauri IPC event bridge thread: {sanitized_error}"
-        );
-        return;
-    }
+            run_core_event_bridge_loop(&receiver, emit_envelope);
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!(
+                "[warn][transport] Failed to spawn Tauri IPC event bridge thread: {sanitized_error}"
+            );
+            return false;
+        }
+    };
 
     let callback = Arc::new(move |envelope: &CoreEventEnvelope| {
         enqueue_bridge_event(&sender, envelope);
     });
-    if let Err(error) = state.core().subscribe_events(callback) {
-        let sanitized_error = sanitize_stderr_text(&error.to_string());
-        eprintln!(
-            "[warn][transport] Failed to subscribe Tauri IPC core event bridge: {sanitized_error}"
-        );
+    match state.core().subscribe_events(callback) {
+        Ok(subscription_id) => {
+            state.attach_core_event_bridge(subscription_id, worker_handle);
+            true
+        }
+        Err(error) => {
+            // `callback` (and its `EventBridgeSender`) was dropped on Err, closing the queue.
+            let _ = worker_handle.join();
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!(
+                "[warn][transport] Failed to subscribe Tauri IPC core event bridge: {sanitized_error}"
+            );
+            false
+        }
     }
 }
 
@@ -2012,5 +2030,84 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_for_exit_unsubscribes_all_app_listeners_and_joins_event_bridge_thread() {
+        use std::sync::atomic::AtomicBool;
+        use stratomicon_core::MAX_EVENT_SUBSCRIBERS;
+
+        struct ThreadExitSentinel(Arc<AtomicBool>);
+
+        impl Drop for ThreadExitSentinel {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let thread_exited = Arc::new(AtomicBool::new(false));
+        let (delivered_sender, delivered_receiver) = mpsc::channel();
+        let sentinel = ThreadExitSentinel(Arc::clone(&thread_exited));
+
+        assert!(
+            start_core_event_bridge_with_emitter(&state, move |envelope| {
+                let _keep_alive = &sentinel;
+                let _ = delivered_sender.send(envelope);
+            }),
+            "event bridge must start and subscribe cleanly"
+        );
+
+        // Emit one event through CoreApi to confirm the bridge thread is actively running.
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "tab_width".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
+                    name: "editor".to_owned(),
+                },
+                value: Value::from(2),
+            })
+            .expect("settings change emits CoreEvent");
+        let received = delivered_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("event bridge must forward live CoreEvent");
+        assert!(matches!(
+            received.event,
+            CoreEventDto::SettingsChanged { .. }
+        ));
+        assert!(
+            !thread_exited.load(Ordering::Acquire),
+            "event bridge thread must remain alive before shutdown_for_exit"
+        );
+
+        state.shutdown_for_exit();
+        assert!(
+            thread_exited.load(Ordering::Acquire),
+            "shutdown_for_exit must unsubscribe, close the queue, and synchronously join stratomicon-event-bridge"
+        );
+
+        // Registering MAX_EVENT_SUBSCRIBERS fresh subscribers succeeds iff 0 subscriptions remain.
+        let mut core = state.core().lock_core().expect("lock core after shutdown");
+        let mut probe_ids = Vec::with_capacity(MAX_EVENT_SUBSCRIBERS);
+        for _ in 0..MAX_EVENT_SUBSCRIBERS {
+            let subscription_id = core.subscribe_events(Arc::new(|_| {})).expect(
+                "zero leaked subscriptions must leave all MAX_EVENT_SUBSCRIBERS slots free",
+            );
+            probe_ids.push(subscription_id);
+        }
+        assert!(
+            matches!(
+                core.subscribe_events(Arc::new(|_| {})),
+                Err(CoreError::EventSubscriberLimitExceeded { .. })
+            ),
+            "cap must still trigger at MAX_EVENT_SUBSCRIBERS + 1"
+        );
+        for subscription_id in probe_ids {
+            assert!(core.unsubscribe_events(subscription_id));
+        }
     }
 }

@@ -12,6 +12,7 @@ import { TransportError } from "../transport/errors.js";
 
 const CONTROL_OR_BIDI_PATTERN = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]/;
 const EXCLUDED_TOP_DIRS = new Set(["node_modules", "target", "tests", "wasm"]);
+const MAX_CACHED_PLUGIN_GRAPHS = 128;
 const MAX_MODULE_PATH_BYTES = 256;
 const MAX_PARALLEL_MODULE_FETCHES = 8;
 export const MAX_PLUGIN_MODULE_GRAPH_BYTES = 24 * 1024 * 1024;
@@ -74,6 +75,7 @@ const STMT_PAREN_KEYWORDS = new Set(["for", "if", "while", "with"]);
  *   entryPath: string,
  *   entrySource?: string | null,
  *   fetchModuleText: (relativePath: string) => Promise<string>,
+ *   graphCache?: Map<string, Readonly<{ entryPath: string, modules: ReadonlyArray<RewrittenPluginModule> }>> | null,
  *   knownPaths?: Iterable<string> | null,
  *   maxFiles?: number,
  *   maxTotalBytes?: number,
@@ -82,7 +84,7 @@ const STMT_PAREN_KEYWORDS = new Set(["for", "if", "while", "with"]);
  *   sessionBudget?: { loadedBytes: number, loadedPaths: Set<string> } | null,
  *   signal?: AbortSignal | null,
  * }} options Graph loading options and containment hooks.
- * @returns {Promise<{ entryPath: string, modules: Array<RewrittenPluginModule> }>}
+ * @returns {Promise<Readonly<{ entryPath: string, modules: ReadonlyArray<RewrittenPluginModule> }>>}
  */
 export async function loadPluginModuleGraph(options) {
     const normalizedEntryPath = normalizeContainedModulePath(options.entryPath);
@@ -107,11 +109,68 @@ export async function loadPluginModuleGraph(options) {
     }
 
     const budget = options.sessionBudget ?? { loadedBytes: 0, loadedPaths: new Set() };
+    const graphCache = options.graphCache instanceof Map ? options.graphCache : null;
     const rewriteCache = options.rewriteCache instanceof Map ? options.rewriteCache : null;
     const cachePrefix =
         typeof options.rewriteCacheKeyPrefix === "string" && options.rewriteCacheKeyPrefix.length > 0
             ? `${options.rewriteCacheKeyPrefix}\0`
             : "";
+    const canUseGraphCache =
+        graphCache !== null &&
+        cachePrefix.length > 0 &&
+        knownSet.size === 0 &&
+        typeof options.entrySource !== "string";
+    const graphCacheKey = canUseGraphCache ? `${cachePrefix}${normalizedEntryPath}` : "";
+
+    if (canUseGraphCache) {
+        if (options.signal?.aborted) {
+            throw new TransportError(
+                "asset_fetch_aborted",
+                "Plugin module graph loading was aborted.",
+                "plugin-sandbox"
+            );
+        }
+        const cachedGraph = graphCache.get(graphCacheKey);
+        if (cachedGraph !== undefined) {
+            graphCache.delete(graphCacheKey);
+            graphCache.set(graphCacheKey, cachedGraph);
+            /** @type {Array<string>} */
+            const cachedBudgetPaths = [];
+            let cachedBudgetBytes = 0;
+            try {
+                for (const mod of cachedGraph.modules) {
+                    const isNewToSession = !budget.loadedPaths.has(mod.path);
+                    if (isNewToSession && budget.loadedPaths.size + 1 > maxFiles) {
+                        throw new TransportError(
+                            "plugin_module_limit_exceeded",
+                            "Plugin module graph exceeds the maximum file limit.",
+                            "plugin-sandbox"
+                        );
+                    }
+                    if (budget.loadedBytes + mod.source.length > maxTotalBytes) {
+                        throw new TransportError(
+                            "plugin_module_limit_exceeded",
+                            "Plugin module graph exceeds the maximum total byte limit.",
+                            "plugin-sandbox"
+                        );
+                    }
+                    if (isNewToSession) {
+                        budget.loadedPaths.add(mod.path);
+                        cachedBudgetPaths.push(mod.path);
+                    }
+                    budget.loadedBytes += mod.source.length;
+                    cachedBudgetBytes += mod.source.length;
+                }
+            } catch (error) {
+                for (const addedPath of cachedBudgetPaths) {
+                    budget.loadedPaths.delete(addedPath);
+                }
+                budget.loadedBytes = Math.max(0, budget.loadedBytes - cachedBudgetBytes);
+                throw error;
+            }
+            return cachedGraph;
+        }
+    }
 
     /** @type {Map<string, RewrittenPluginModule>} */
     const rewrittenByPath = new Map();
@@ -143,7 +202,8 @@ export async function loadPluginModuleGraph(options) {
                 knownSet.has(depPath) ||
                 rewrittenByPath.has(depPath) ||
                 visiting.has(depPath) ||
-                prefetchedTexts.has(depPath)
+                prefetchedTexts.has(depPath) ||
+                (rewriteCache !== null && rewriteCache.has(`${cachePrefix}${depPath}`))
             ) {
                 continue;
             }
@@ -191,39 +251,54 @@ export async function loadPluginModuleGraph(options) {
         }
 
         visiting.add(modulePath);
-        let rawSource;
-        if (typeof inlineSource === "string") {
-            rawSource = inlineSource;
-        } else {
-            const prefetched = prefetchedTexts.get(modulePath);
-            if (prefetched !== undefined) {
-                prefetchedTexts.delete(modulePath);
-                rawSource = await prefetched;
-            } else {
-                rawSource = await options.fetchModuleText(modulePath);
-            }
-        }
-        if (options.signal?.aborted) {
-            throw new TransportError(
-                "asset_fetch_aborted",
-                "Plugin module graph loading was aborted.",
-                "plugin-sandbox"
-            );
-        }
-        if (budget.loadedBytes + rawSource.length > maxTotalBytes) {
-            throw new TransportError(
-                "plugin_module_limit_exceeded",
-                "Plugin module graph exceeds the maximum total byte limit.",
-                "plugin-sandbox"
-            );
-        }
-        budget.loadedBytes += rawSource.length;
-        addedBudgetBytes += rawSource.length;
-
         const useRewriteCache = rewriteCache !== null && typeof inlineSource !== "string";
         const cacheKey = useRewriteCache ? `${cachePrefix}${modulePath}` : "";
         let rewritten = useRewriteCache ? rewriteCache.get(cacheKey) : undefined;
-        if (rewritten === undefined) {
+        if (rewritten !== undefined) {
+            if (useRewriteCache) {
+                rewriteCache.delete(cacheKey);
+                rewriteCache.set(cacheKey, rewritten);
+            }
+            const billedLength = rewritten.source.length;
+            if (budget.loadedBytes + billedLength > maxTotalBytes) {
+                throw new TransportError(
+                    "plugin_module_limit_exceeded",
+                    "Plugin module graph exceeds the maximum total byte limit.",
+                    "plugin-sandbox"
+                );
+            }
+            budget.loadedBytes += billedLength;
+            addedBudgetBytes += billedLength;
+        } else {
+            let rawSource;
+            if (typeof inlineSource === "string") {
+                rawSource = inlineSource;
+            } else {
+                const prefetched = prefetchedTexts.get(modulePath);
+                if (prefetched !== undefined) {
+                    prefetchedTexts.delete(modulePath);
+                    rawSource = await prefetched;
+                } else {
+                    rawSource = await options.fetchModuleText(modulePath);
+                }
+            }
+            if (options.signal?.aborted) {
+                throw new TransportError(
+                    "asset_fetch_aborted",
+                    "Plugin module graph loading was aborted.",
+                    "plugin-sandbox"
+                );
+            }
+            if (budget.loadedBytes + rawSource.length > maxTotalBytes) {
+                throw new TransportError(
+                    "plugin_module_limit_exceeded",
+                    "Plugin module graph exceeds the maximum total byte limit.",
+                    "plugin-sandbox"
+                );
+            }
+            budget.loadedBytes += rawSource.length;
+            addedBudgetBytes += rawSource.length;
+
             rewritten = rewritePluginModuleSource(rawSource, modulePath);
             if (useRewriteCache) {
                 if (rewriteCache.size >= MAX_PLUGIN_MODULE_GRAPH_FILES) {
@@ -234,9 +309,6 @@ export async function loadPluginModuleGraph(options) {
                 }
                 rewriteCache.set(cacheKey, rewritten);
             }
-        } else if (useRewriteCache) {
-            rewriteCache.delete(cacheKey);
-            rewriteCache.set(cacheKey, rewritten);
         }
 
         prefetchSiblings(rewritten.staticDeps);
@@ -259,6 +331,20 @@ export async function loadPluginModuleGraph(options) {
         }
         budget.loadedBytes = Math.max(0, budget.loadedBytes - addedBudgetBytes);
         throw error;
+    }
+    if (canUseGraphCache) {
+        const frozenGraph = Object.freeze({
+            entryPath: normalizedEntryPath,
+            modules: Object.freeze(orderedModules),
+        });
+        if (graphCache.size >= MAX_CACHED_PLUGIN_GRAPHS) {
+            const oldestKey = graphCache.keys().next().value;
+            if (oldestKey !== undefined) {
+                graphCache.delete(oldestKey);
+            }
+        }
+        graphCache.set(graphCacheKey, frozenGraph);
+        return frozenGraph;
     }
     return { entryPath: normalizedEntryPath, modules: orderedModules };
 }

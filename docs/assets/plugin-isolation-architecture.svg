@@ -212,7 +212,7 @@
   <rect x="898" y="644" width="274" height="144" rx="8" class="tier-decl" />
   <text x="912" y="668" class="title-sm">Vault &amp; Local Persistence</text>
   <text x="912" y="688" class="label-muted">• .nom files (Sole Source of Truth)</text>
-  <text x="912" y="706" class="label-muted">• SQLite v8 (Disposable cache)</text>
+  <text x="912" y="706" class="label-muted">• SQLite v9 (Disposable cache)</text>
   <text x="912" y="724" class="label-muted">• Settings: JSON local + .nom sync</text>
   <text x="912" y="742" class="label-muted">• workspace_state.json (v2 flat)</text>
   <text x="912" y="766" class="mono-green">Zero plugin direct disk access</text>

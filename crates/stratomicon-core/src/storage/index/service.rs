@@ -32,6 +32,7 @@ use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
 use crate::storage::file_tags::{inspect_vault_image_tags_on_disk, PreparedVaultFileTags};
 use crate::storage::files::FileStore;
 
+use super::extract::contained_nom_file_has_entity_id;
 use super::graph::{LinkGraph, LinkGraphRequest};
 use super::ledger::{
     recovery_ledger_path, sanitize_index_error, IndexHealthTracker, RecoveryLedgerLoadOutcome,
@@ -43,10 +44,13 @@ use super::rebuild::{
     remove_sqlite_sidecar_files, PreparedIndexRebuild, SWAP_BACKUP_PREFIX,
 };
 use super::schema::{
-    discover_nom_files_under, resolve_contained_vault_directory, resolve_contained_vault_nom_file,
-    EntityFilter, EntityPage, EntityPathMetadata, PreparedEntityRows, INDEX_FILE_NAME,
+    discover_nom_files_under, discover_vault_entries_under, resolve_contained_vault_directory,
+    resolve_contained_vault_nom_file, DiscoveredVaultEntries, EntityFilter, EntityPage,
+    EntityPathMetadata, PreparedEntityRows, INDEX_FILE_NAME,
 };
-use super::store::{validate_sqlite_database_paths, EntityUpsertOptions, VaultIndex};
+use super::store::{
+    validate_sqlite_database_paths, EntityUpsertOptions, FolderRelocationReconcileInput, VaultIndex,
+};
 
 /// Structured report returned by [`crate::CoreApi::repair_index`] describing the recovery strategy
 /// executed and the resulting index health and aggregate statistics.
@@ -642,15 +646,6 @@ impl IndexService {
         Ok((stats, health_change))
     }
 
-    /// Reconciles `SQLite` across both `source_folder` and `target_folder` after a committed folder
-    /// rename/move when pre-existing dirty ledger entries overlapped either subtree.
-    ///
-    /// Runs a two-pass delete-then-upsert across both prefixes and clears dirty ledger entries
-    /// strictly beneath either folder once synchronization succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::IndexDegraded`], [`CoreError::IndexFailure`], or containment/I/O errors.
     /// Drains all pooled read-only connections and performs a best-effort WAL truncate checkpoint
     /// prior to closing the active vault so stale WAL files do not linger on disk.
     pub(crate) fn prepare_for_close(&mut self) {
@@ -660,6 +655,13 @@ impl IndexService {
         }
     }
 
+    /// Reconciles `SQLite` entities and `vault_file_metadata`/`vault_file_tags` across both
+    /// `source_folder` and `target_folder` inside ONE atomic `SQLite` transaction after a committed
+    /// folder rename/move when pre-existing dirty ledger entries overlapped either subtree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::IndexFailure`], or containment/I/O errors.
     pub(crate) fn reconcile_folder_relocation(
         &mut self,
         source_folder: &RelativeFolderPath,
@@ -672,36 +674,32 @@ impl IndexService {
             &self.vault_root,
             target_folder.as_str(),
         )? {
-            Some(target_absolute) => discover_nom_files_under(
+            Some(target_absolute) => discover_vault_entries_under(
                 &self.vault_root,
                 &target_absolute,
                 self.exclusions.as_ref(),
+                true,
             )?,
-            None => Vec::new(),
+            None => DiscoveredVaultEntries {
+                images: Vec::new(),
+                nom_files: Vec::new(),
+            },
         };
 
-        // Pass 1: remove every indexed entity under both old and new folder prefixes before
-        // re-indexing the live destination tree so stale ghosts or pre-dirty rows are purged.
-        let _ = self
+        let exclusions = Arc::clone(&self.exclusions);
+        let vault_root = self.vault_root.clone();
+        let reconciled_count = self
             .require_index_mut()?
-            .delete_entities_in_folder(source_folder.as_str())?;
-        let _ = self
-            .require_index_mut()?
-            .delete_entities_in_folder(target_folder.as_str())?;
-
-        // Pass 2: parse and upsert every live contained regular `.nom` file under `target_folder`.
-        let mut reconciled_count: usize = 0;
-        let mut seen_canonical_paths = BTreeSet::new();
-        for entry in &discovered {
-            if self.upsert_repaired_nom_path(
-                &canonical_root,
-                entry.relative_path.as_str(),
+            .reconcile_folder_relocation_atomic(&FolderRelocationReconcileInput {
+                canonical_root: &canonical_root,
+                discovered_images: &discovered.images,
+                discovered_nom: &discovered.nom_files,
+                exclusions: exclusions.as_ref(),
                 registry,
-                Some(&mut seen_canonical_paths),
-            )? {
-                reconciled_count = reconciled_count.saturating_add(1);
-            }
-        }
+                source_folder: source_folder.as_str(),
+                target_folder: target_folder.as_str(),
+                vault_root: &vault_root,
+            })?;
 
         self.health
             .clear_repaired_subtree_entries(source_folder.as_str());
@@ -1686,8 +1684,9 @@ impl IndexService {
             .find_relative_path(&file.entity.id)?
             .filter(|existing| existing.as_str() != resolved_relative_path.as_str())
         {
-            if self.contained_nom_file_has_entity_id(
+            if contained_nom_file_has_entity_id(
                 canonical_root,
+                &self.vault_root,
                 &other_path,
                 &absolute_path,
                 &file.entity.id,
@@ -1706,34 +1705,6 @@ impl IndexService {
             revision.as_str(),
         )?;
         Ok(true)
-    }
-
-    /// Returns true when `other_path` resolves to a distinct live contained regular `.nom` file
-    /// whose parsed entity ID matches `expected_entity_id`.
-    fn contained_nom_file_has_entity_id(
-        &self,
-        canonical_root: &Path,
-        other_path: &RelativeNomPath,
-        current_absolute: &Path,
-        expected_entity_id: &str,
-    ) -> bool {
-        let Ok(Some((other_absolute, _, _))) =
-            resolve_contained_vault_nom_file(canonical_root, &self.vault_root, other_path)
-        else {
-            return false;
-        };
-        if FileStore::is_same_physical_file(&other_absolute, current_absolute) {
-            return false;
-        }
-        let Ok(other_raw) = read_regular_file_bounded_utf8(
-            &other_absolute,
-            MAX_FILE_BYTES,
-            |length, max_length| CoreError::NomFileTooLarge { length, max_length },
-        ) else {
-            return false;
-        };
-        parse_nom_base_str(&other_raw)
-            .is_ok_and(|other_file| other_file.entity.id == expected_entity_id)
     }
 
     /// Removes any indexed entity currently mapped to `relative_path`.
@@ -2699,6 +2670,73 @@ mod tests {
             Some("5cAsEfL002".to_owned()),
             "exact-case lookup must find Notes/Doc.nom after repair"
         );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn reconcile_folder_relocation_reconciles_unindexed_media_and_sidecar_tags_atomically() {
+        let vault_root = unique_vault_root("relocate-media-tags");
+        fs::create_dir_all(vault_root.join("album")).expect("create album dir");
+        fs::write(
+            vault_root.join("album/Note.nom"),
+            "NOM 1.0.0\n\nrecord 4rElOcM001 2026-12-30T09:00:00Z {\n}\n",
+        )
+        .expect("write Note.nom");
+        let xmp_sidecar = concat!(
+            "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+            "<rdf:Description xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\">",
+            "<lr:hierarchicalSubject><rdf:Bag><rdf:li>Travel|Alps</rdf:li></rdf:Bag></lr:hierarchicalSubject>",
+            "</rdf:Description></rdf:RDF></x:xmpmeta>",
+            "<?xpacket end=\"w\"?>",
+        );
+        fs::write(vault_root.join("album/old.jpg"), b"\xFF\xD8\xFF\xD9").expect("write old.jpg");
+        fs::write(vault_root.join("album/old.jpg.xmp"), xmp_sidecar).expect("write old.jpg.xmp");
+
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert!(service
+            .require_index()
+            .expect("index")
+            .get_vault_file_tags("album/old.jpg")
+            .expect("old tags")
+            .is_some());
+
+        // Drop a brand-new unindexed image into album/ before renaming album -> trips.
+        fs::write(vault_root.join("album/new_dirty.jpg"), b"\xFF\xD8\xFF\xD9")
+            .expect("write new_dirty.jpg");
+        fs::write(vault_root.join("album/new_dirty.jpg.xmp"), xmp_sidecar)
+            .expect("write new_dirty.jpg.xmp");
+        fs::rename(vault_root.join("album"), vault_root.join("trips")).expect("rename folder");
+
+        let source = RelativeFolderPath::parse("album").expect("source");
+        let target = RelativeFolderPath::parse("trips").expect("target");
+        let reconciled = service
+            .reconcile_folder_relocation(&source, &target, &registry)
+            .expect("reconcile_folder_relocation must succeed");
+        assert_eq!(reconciled, 1);
+
+        let index = service.require_index().expect("index");
+        assert!(
+            index
+                .get_vault_file_tags("album/old.jpg")
+                .expect("stale source tag lookup")
+                .is_none(),
+            "old source_folder media tags must be purged"
+        );
+        let moved_old = index
+            .get_vault_file_tags("trips/old.jpg")
+            .expect("moved old tags")
+            .expect("trips/old.jpg must be indexed");
+        assert_eq!(moved_old.tags, vec!["Travel/Alps".to_owned()]);
+        let moved_new = index
+            .get_vault_file_tags("trips/new_dirty.jpg")
+            .expect("moved new_dirty tags")
+            .expect("previously unindexed dirty image must be reconciled");
+        assert_eq!(moved_new.tags, vec!["Travel/Alps".to_owned()]);
 
         drop(service);
         let _ = fs::remove_dir_all(&vault_root);

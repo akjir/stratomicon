@@ -1436,3 +1436,90 @@ test("Host views adopt stratomicon-ui components, isolate image tag storage rows
     assert.equal(submitButton?.classList.contains("skit-btn"), true);
     assert.equal(submitButton?.type, "submit");
 });
+
+test("settings controller centralizes vault-context transition resets across all setters regardless of call order or null vault keys", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+    let resolveInFlightSave = null;
+    const settings = createShellSettingsController({
+        addListener(target, event, handler, capture) {
+            target.addEventListener(event, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        onNotify() {},
+        onPluginsChanged: async () => {},
+        onThemeChange() {},
+        onWindowFrameChange: async () => {},
+    });
+    settings.setTransport({
+        async settingsSet() {
+            return new Promise((resolve) => {
+                resolveInFlightSave = resolve;
+            });
+        },
+    });
+
+    // Open Vault A with saved exclusion pattern.
+    settings.setVaultExcludedPaths(["VaultA/"], true, "/vaults/a");
+    settings.setImageTagStorage("sidecar", true, "/vaults/a");
+    settings.setVaultWatchEnabled(true, true, "/vaults/a");
+    settings.setRestoreWorkspaceState(true, true, "/vaults/a");
+
+    const toggle = elements.fileHandlingListContainer.querySelector(
+        '[data-action="toggle-vault-exclusions"]'
+    );
+    const textarea = elements.fileHandlingListContainer.querySelector(
+        '[data-action="vault-excluded-paths-input"]'
+    );
+    const saveButton = elements.fileHandlingListContainer.querySelector(
+        '[data-action="save-vault-excluded-paths"]'
+    );
+    assert.equal(toggle !== null && textarea !== null && saveButton !== null, true);
+    toggle.dispatchEvent({ bubbles: true, target: toggle, type: "click" });
+
+    // Start in-flight save in Vault A while textarea stays focused and dirty.
+    textarea.focus();
+    textarea.value = "VaultADirty/";
+    textarea.dispatchEvent({ bubbles: true, target: textarea, type: "input" });
+    saveButton.dispatchEvent({ bubbles: true, target: saveButton, type: "click" });
+    assert.equal(textarea.disabled, true, "in-flight save must lock exclusion textarea");
+    assert.equal(typeof resolveInFlightSave, "function");
+
+    // 1. Switch to Vault B with setImageTagStorage FIRST (before setVaultExcludedPaths!):
+    //    Saving lock must unlock immediately AND subsequent setVaultExcludedPaths must populate Vault B's patterns
+    //    even while textarea remains focused!
+    settings.setImageTagStorage("embedded", true, "/vaults/b");
+    assert.equal(
+        textarea.disabled,
+        false,
+        "setImageTagStorage vault transition must clear vaultExcludedPathsSaving lock"
+    );
+    settings.setVaultExcludedPaths(["VaultB/"], true, "/vaults/b");
+    assert.equal(
+        textarea.value,
+        "VaultB/",
+        "focused clean exclusion draft must update to Vault B patterns after transition"
+    );
+
+    // 2. Dirty Vault B draft + transition to closed via setRestoreWorkspaceState FIRST (omitted vaultKey):
+    textarea.value = "VaultBDirty/";
+    textarea.dispatchEvent({ bubbles: true, target: textarea, type: "input" });
+    settings.setRestoreWorkspaceState(true, false);
+    assert.equal(textarea.value, "", "closing vault via setRestoreWorkspaceState must clear dirty draft");
+    assert.equal(textarea.disabled, true);
+
+    // 3. Open Vault C with omitted/null vaultKey via setVaultWatchEnabled -> setVaultExcludedPaths:
+    settings.setVaultWatchEnabled(false, true);
+    settings.setVaultExcludedPaths(["VaultC/"], true);
+    assert.equal(textarea.value, "VaultC/");
+    assert.equal(textarea.disabled, false);
+
+    resolveInFlightSave?.({
+        bucket: "vault_shared",
+        bucketEntries: { excluded_paths: ["VaultADirty/"] },
+        effectiveEntries: { excluded_paths: ["VaultADirty/"] },
+        scope: { kind: "global", name: "core" },
+    });
+    settings.dispose();
+});

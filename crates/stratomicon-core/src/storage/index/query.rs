@@ -65,7 +65,8 @@ pub(super) fn build_list_entities_query(
     query.push_str(
         " ORDER BY e.title_plain COLLATE NOCASE ASC, e.relative_path ASC LIMIT ? OFFSET ?",
     );
-    let limit_i64 = i64::try_from(effective_limit.clamp(1, MAX_SEARCH_RESULTS)).unwrap_or(200);
+    let limit_i64 = i64::try_from(effective_limit.clamp(1, MAX_SEARCH_RESULTS.saturating_add(1)))
+        .unwrap_or(201);
     let offset_i64 = i64::try_from(effective_offset).unwrap_or(i64::MAX);
     parameters.push(SqlValue::Integer(limit_i64));
     parameters.push(SqlValue::Integer(offset_i64));

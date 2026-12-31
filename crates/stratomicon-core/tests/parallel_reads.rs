@@ -606,3 +606,39 @@ fn read_handle_open_native_nom_file_reports_rebuilding_status_matching_core_api(
     );
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+#[test]
+fn read_handle_current_vault_epoch_tracks_core_api_lock_free_across_lifecycle() {
+    let vault_dir = common::unique_temp_vault("read-handle-atomic-epoch");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let read_handle = core.read_handle();
+    assert_eq!(read_handle.current_vault_epoch(), core.vault_epoch());
+    assert_eq!(read_handle.current_vault_epoch(), 0);
+    assert_eq!(read_handle.vault_epoch(), None);
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault first time");
+    let open_epoch = core.vault_epoch();
+    assert!(open_epoch >= 1);
+    assert_eq!(read_handle.current_vault_epoch(), open_epoch);
+    assert_eq!(read_handle.vault_epoch(), Some(open_epoch));
+
+    assert!(core.close_vault());
+    let closed_epoch = core.vault_epoch();
+    assert!(closed_epoch > open_epoch);
+    assert_eq!(read_handle.current_vault_epoch(), closed_epoch);
+    assert_eq!(read_handle.vault_epoch(), None);
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("reopen vault");
+    let reopened_epoch = core.vault_epoch();
+    assert!(reopened_epoch > closed_epoch);
+    assert_eq!(read_handle.current_vault_epoch(), reopened_epoch);
+    assert_eq!(read_handle.vault_epoch(), Some(reopened_epoch));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

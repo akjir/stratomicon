@@ -7,51 +7,47 @@
 
 ## 1. Context
 
-Stratomicon's initial seven-region App Shell (`Status bar`, `Left panel`, `Right panel`, `Ribbon`, `Viewport`, `Titlebar`, `Bottom panel`) locked the workspace to one active viewport at a time (at most a 2-pane horizontal split inside a single plugin) and shared global side panels and titlebar tabs across that single active owner. That architecture created four structural limitations:
+Stratomicon's initial seven-region App Shell (`Status bar`, `Left/Right/Bottom panel`, `Ribbon`, `Viewport`, `Titlebar`) locked the UI to one active viewport at a time with shared global chrome, creating four limitations:
 
-1. **No cross-plugin side-by-side workflows:** Users could not tile a `.nom` document workspace beside a declarative Kanban board, a diagnostic log console, or an external sandboxed plugin window.
-2. **Legacy Core coupling:** Earlier `app-base` (now `app-docs`) and `app-log` injected hardcoded host DOM IDs (`paneElementId`, `tabElementId`, `elementId`), owned a special 2-pane split protocol (`setViewportSplit`, `setTabsState`), and declarative views hardcoded `activateViewport("nom-workspace")`.
-3. **Weak external plugin ergonomics inside strict isolation:** External JS UI plugins ran inside `<iframe sandbox="allow-scripts">` with zero UI kit components, no per-window drawer coordination, and separate disconnected iframes per shell slot.
-4. **Heavy chrome on small screens and tiled layouts:** Seven fixed outer regions consumed horizontal and vertical space on narrow tiles and mobile screens.
+1. **No cross-plugin tiling:** Users could not place `.nom` notes beside a Kanban board, log console, or external sandboxed plugin.
+2. **Legacy Core coupling:** Earlier `app-base` (now `app-docs`) and `app-log` injected hardcoded host DOM IDs (`paneElementId`, `tabElementId`, `elementId`), owned a special 2-pane split protocol, and declarative views hardcoded `activateViewport("nom-workspace")`.
+3. **Weak external ergonomics:** Sandboxed `<iframe sandbox="allow-scripts">` plugins lacked UI kit components, per-window drawer coordination, and unified window frames.
+4. **Heavy chrome on small screens:** Seven outer regions consumed excessive space on narrow tiles and mobile viewports.
 
-An interactive prototype (`prototypes/tile-ui/`) validated a Binary Space Partitioning (BSP) tiling window manager with a minimal three-region outer skeleton, per-window container-responsive mini-shells, and explicit single-window vs multi-window plugin launch semantics.
+Prototype `prototypes/tile-ui/` validated a Binary Space Partitioning (BSP) tiling shell with three outer regions, per-window mini-shells, and single- vs multi-window plugin modes.
 
 ## 2. Decision
 
-On branch `tile-ui`, Stratomicon discards the legacy seven-region App Shell completely and adopts the **Tile Window Shell** as the sole production UI architecture:
+On branch `tile-ui`, Stratomicon replaces the seven-region shell with the **Tile Window Shell**:
 
-1. **Three-Region Outer Skeleton:**
-   - **Region A (Ribbon):** Vertical far-left launcher rail (`44px`) on desktop and tablet that moves to a `54px` Bottom Navigation Bar below `640px` (`5A`). Hosts registered plugin window-type launchers (with multi-window counts), Core bottom-placed utility launchers (`placement bottom`, such as `app-log`), Balance splits, and permanently anchored Shell-owned Vault switcher and Settings controls.
-   - **Region B (Top Bar):** Compact single header strip (`38px` desktop, `44px` mobile) containing fixed-expandable Workspaces `1..5` expandable via `+` up to `9` with double-click rename (`2B`), the Active Window Fast Switcher pill (`4A`), Tiled/Maximized/Auto-max toggle, Pinned/Hover-reveal window header toggle (`6B`), frameless Tauri OS drag spacer, right-aligned Top Bar plugin status pills (`8A`), `?` shortcuts trigger, theme toggle, and pinned desktop OS window controls.
-   - **Region C (Tiling Stage):** Flat-projected BSP tiling area hosting one window instance per leaf tile (`3A`, center drop swaps windows; each tiled window shows one active view with Back/Forward history and zero internal document tabs). Global Status bar is removed and replaced by Top Bar status pills plus bottom-right transient floating toast notices with inline `Undo` actions (`8A`).
-2. **Zero-Reparent Flat DOM Projection:**
-   - The BSP split tree exists strictly in JavaScript state (`tiling/bsp_tree.js` + `tiling/layout_solver.js`). Every live `WindowShell` mounts as a direct flat child of `.tile-stage-windows` positioned with integer-exact coordinates.
-   - Background workspace windows and non-focused windows in Maximum Mode remain mounted with `visibility: hidden`, `pointer-events: none`, `inert = true`, and `aria-hidden = "true"`. Splitting, dragging, swapping, maximizing, or switching workspaces never reparents DOM nodes and therefore never reloads sandboxed external `<iframe>` plugins or resets editor scroll/caret state.
-   - Shell layout persists in `workspace_state.json` (`shell` slice, `version: 2`) as flat arrays of workspaces, BSP nodes, and windows (constant JSON depth `<= 8`, well within `MAX_WORKSPACE_STATE_JSON_DEPTH = 16`).
-3. **Per-Window Container-Responsive Mini-Shell:**
-   - Each window instance is an isolated container (`isolation: isolate`, CSS container queries on `tile-window-frame` and `tile-window-body`) with always-visible `pinned` headers on desktop by default (`6B`, toggleable to Hyprland-style `auto` hover-reveal and persisted in `app.window_header_mode`, or automatic `touch-bar` on coarse-pointer/mobile devices).
-   - Plugins opt into per-window Left, Right, and Bottom drawers through `windowContext.windowShell.registerDrawerView(...)`. Drawers automatically dock inline with internal resize handles on wide tiles (`>= 760px` dual, `>= 520px` single) and collapse into window-scoped slide-over overlays on narrow tiles (`< 520px`).
-4. **Explicit Single-Window vs Multi-Window Plugins (`1A`):**
-   - `STRAT-PLUGIN 0.4.0` (`plugin_spec 0.4.0`) replaces legacy 7-region slots with four Tile Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`).
-   - `window` slots declare `window_mode multi` (default; Ribbon click spawns a new independent tiled window) or `window_mode single` (hard cap of 1 live instance across all workspaces; Ribbon click or `spawnWindow` focuses the existing instance and switches workspace if needed).
-5. **100% Pure Core Plugins (Mandatory `app-docs`, `app-sync`, `app-log`; Optional `app-media`, `app-gallery`, `app-pdf`) with Zero Shell Hardcodes:**
-   - Mandatory Core plugins `app-docs` (`window_mode multi`, `capabilities nom_entity_host vault_file_host`, `global_write_domains editor history`), `app-sync` (`top_bar` + `settings`, `permissions settings:read settings:write sync:manage`, `global_write_domains sync`), and `app-log` (`window_mode single`, `placement bottom`, `global_write_domains logging`), together with Optional Core plugins `app-media` (`required false`, `window_mode multi`, `placement none`, `file_handler.window_slot viewer`, `app-media::image` and `app-media::video` blocks), `app-gallery` (`required false`, `requires app-media`, `window_mode single`, `placement top`, vault image overview and import), and `app-pdf` (`required false`, `window_mode multi`, `placement none`, `file_handler.window_slot viewer`, Right `Inspector`/`Tools` drawers, optional WASM inspector + toolkit), interact with the Shell exclusively through the public plugin abstractions (`context.shell`, `windowContext.windowShell`, `context.ui`, `context.transport`, `context.settings`, `context.files`, `context.state`, `context.log`, `context.signal`).
-   - All Core-only DOM ID injection (`paneElementId`, `tabElementId`, `elementId`) and hardcoded `"nom-workspace"` references are removed from `frontend/`. Declarative views and plugins open `.nom` entities via entity-blind `shell.openEntity(entityId, blockId)` routed to any active window type declaring capability `nom_entity_host`, and open vault files via authoritative `shell.openVaultFile(relativePath, options?)` (`frontend/shell/file_routing.js`), which resolves `CoreApi::open_vault_file` (honoring `Settings -> File handling`, `file_handler.window_slot`, `external_open`, and `vault_file_host` fallback).
-   - `app-docs` drops its legacy 2-pane split controller and internal document tabs; each spawned `app-docs` window hosts one active document or vault file view with per-window Back/Forward history and Left/Right drawers (including Version history) while sharing vault-level `DocumentStore` synchronization.
-6. **Isolation with Freedom ("As Isolated as Necessary, As Free as Possible"):**
-   - External JS UI plugins remain strictly isolated inside `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`, zero host DOM/token/Tauri access) over authenticated `plugin-bridge/1` `MessageChannel` RPC.
-   - Inside that sandbox, external plugins receive host-injected `stratomicon-ui.css`, a safe-DOM `context.ui` library, and full `windowShell.*` drawer/header coordination (rendering drawers in the window's single sandboxed iframe while mirroring toggle controls and state to the host Window Header).
-   - Verified Core plugins (`origin core`, compile-time SHA-256 whitelisted) execute in the main Shell realm (`CoreIntegrated`) for zero-latency native editing while respecting the exact same public Shell and UI Kit abstractions. Declarative-only plugins execute zero JavaScript (`DataModelOnly`). WASM modules execute in fuel-metered `wasmi` ABI v2 (`WasmSandbox`).
+### 2.1 Three-Region Outer Skeleton
+- **Region A (Ribbon):** `44px` left rail moving to a `54px` Bottom Navigation Bar at `< 640px` (`5A`). Hosts plugin launchers (with multi-window counts), Core bottom utilities (`placement bottom`), and anchored Vault switcher and Settings controls.
+- **Region B (Top Bar):** `38px` desktop / `44px` mobile bar with Workspaces `1..5` (expandable to `9`, double-click rename, `2B`), Fast Switcher (`4A`), Tiled/Maximized/Auto-max toggle, Pinned/Hover-reveal header toggle (`6B`), frameless OS drag spacer, right-aligned plugin status pills (`8A`), `?` shortcuts, theme toggle, and desktop OS controls.
+- **Region C (Tiling Stage):** Flat-projected BSP stage with one window per leaf (`3A`, center drop swaps; one active view + Back/Forward history, zero internal tabs). Top Bar pills and bottom-right Undo toasts (`8A`) replace the global Status bar.
+
+### 2.2 Zero-Reparent Flat DOM Projection
+- The BSP tree lives only in JS (`tiling/bsp_tree.js`, `tiling/layout_solver.js`); every live `WindowShell` mounts as a flat child of `.tile-stage-windows` at integer coordinates.
+- Hidden background workspace and Maximum Mode windows keep `visibility: hidden`, `pointer-events: none`, `inert = true`, `aria-hidden = "true"`. Layout operations never reparent DOM nodes, preserving `<iframe>` state and editor scroll/caret positions.
+- `workspace_state.json` (`shell`, `version: 2`) saves flat `nodes[]`/`windows[]` arrays (`depth <= 8`, within `MAX_WORKSPACE_STATE_JSON_DEPTH = 16`).
+
+### 2.3 Container-Responsive Per-Window Mini-Shell & Cardinality (`1A`)
+- Each window enforces `isolation: isolate` and container queries (`tile-window-frame`, `tile-window-body`) with `pinned` desktop headers (`6B`, toggleable to `auto` via `app.window_header_mode`, or `touch-bar` on touch/mobile).
+- Opt-in L/R/B drawers (`registerDrawerView`) dock inline on wide tiles (`>= 760px` dual, `>= 520px` single) and open as window-scoped overlays at `< 520px`.
+- `STRAT-PLUGIN 0.4.0` (`plugin_spec 0.4.0`) defines four regions (`window`, `top_bar`, `ribbon_action`, `settings`) with `window_mode multi` (spawns new tile) vs `single` (max 1 live instance across all workspaces).
+
+### 2.4 100% Pure Core Plugins & Isolation with Freedom
+- Mandatory (`app-docs`, `app-sync`, `app-log`) and Optional (`app-media`, `app-gallery`, `app-pdf`, etc.) Core plugins use public abstractions only (`context.shell`, `windowShell`, `context.ui`, `context.transport`, `context.settings`, `context.files`, `context.state`, `context.log`, `context.signal`); Core DOM ID injection and `"nom-workspace"` hardcodes are removed.
+- Entity-blind routing: `shell.openEntity` targets `nom_entity_host`; `shell.openVaultFile` (`shell/file_routing.js`) resolves `CoreApi::open_vault_file` (`file_handler.window_slot`, `external_open`, `vault_file_host`). `app-docs` shares vault-level `DocumentStore` across tiled windows with zero internal document tabs.
+- External JS UI plugins stay inside `<iframe sandbox="allow-scripts">` (opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC) while receiving `stratomicon-ui.css`, safe-DOM `context.ui`, and `windowShell.*` drawer/header sync. Verified Core runs in Shell realm (`CoreIntegrated`, SHA-256 whitelisted); declarative plugins run zero JS (`DataModelOnly`); WASM runs in `wasmi` ABI v2 (`WasmSandbox`).
 
 ## 3. Consequences
 
 ### Positive
-- Arbitrary cross-plugin tiling (`app-docs` beside `task-tracker`, `app-log`, or external sandboxed windows) across up to 9 workspaces with zero iframe reloads.
-- True architectural symmetry: mandatory `app-docs`, `app-sync`, and `app-log` plus optional `app-media`, `app-gallery`, and `app-pdf` have zero privileged UI backdoors in `frontend/` and can be replaced or disabled cleanly (`STRATOMICON_DISABLE_APP_PLUGINS=1` or per-plugin toggles for optional Core plugins).
-- Dramatically smaller, cleaner plugin manifest (`4` regions instead of `11`) and uniform per-window drawer ergonomics across Core and External plugins.
-- Full mobile usability (`< 640px` bottom navigation bar, touch-bar headers, overflow `⋮` window menu, automatic Maximum Mode below `720px`).
+- Cross-plugin tiling across up to 9 workspaces with zero iframe reloads.
+- True architectural symmetry: Core plugins hold zero UI backdoors and disable cleanly (`STRATOMICON_DISABLE_APP_PLUGINS=1` or per-plugin toggles).
+- Lean manifest (`4` regions vs `11`), uniform per-window drawers, and full mobile adaptation (`< 640px` bottom bar, touch headers, `⋮` menu, `< 720px` auto-max).
 
 ### Trade-offs and Migration Notes
-- Breaking change for `plugin.nom` manifests (`plugin_spec 0.3.0` -> `0.4.0`): legacy seven-region manifests are rejected cleanly (`unsupported_plugin_spec`) rather than carrying legacy compatibility shims.
-- Legacy `workspace_state.json` `shell` entries (`version: 1`) are ignored cleanly on first launch of `tile-ui`, spawning the default workspace cleanly and persisting `version: 2` flat tile state.
-- Legacy `app.left_panel_open` and `app.right_panel_open` defaults are removed in favor of `app.window_header_mode` (`pinned` | `auto`, default `pinned`).
+- Breaking `plugin_spec 0.3.0` -> `0.4.0`: legacy seven-region manifests reject cleanly (`unsupported_plugin_spec`) without shims.
+- Legacy `workspace_state.json` `version: 1` entries are ignored on upgrade and replaced by `version: 2`.
+- Legacy `app.left_panel_open` / `app.right_panel_open` are replaced by `app.window_header_mode` (`pinned` | `auto`).

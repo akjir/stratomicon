@@ -10,6 +10,7 @@
  * - Per-window `windowShell.registerClipboardTarget` and `.is-clipboard-cut` visual dimming
  */
 
+import { logDocsDiagnostic } from "./app_docs_runtime.js";
 import { cloneNomFile, insertClonedBlocksAt } from "./editor_model.js";
 import {
     canDeleteOrCutBlock,
@@ -137,6 +138,7 @@ export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
         types.splice(1, 0, "stratomicon/nom-entities");
     }
 
+    const capturedGeneration = state.vaultGeneration;
     /** @type {ActiveCutTarget | null} */
     let pendingCut = null;
     if (effect === "cut") {
@@ -148,7 +150,7 @@ export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
             kind: "vault-entry",
             pending: true,
             relativePath: normalizedPath,
-            vaultGeneration: state.vaultGeneration,
+            vaultGeneration: capturedGeneration,
         };
         ACTIVE_CUT_BY_RUNTIME.set(runtime, pendingCut);
     }
@@ -163,17 +165,21 @@ export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
         },
         types,
     });
+    const staleAfterWrite =
+        runtime.disposed || state.vaultGeneration !== capturedGeneration;
     if (pendingCut !== null && ACTIVE_CUT_BY_RUNTIME.get(runtime) === pendingCut) {
-        if (written === null || runtime.disposed) {
+        if (written === null || staleAfterWrite) {
             ACTIVE_CUT_BY_RUNTIME.delete(runtime);
-            syncCutDimmingClasses(runtime, null);
+            if (!runtime.disposed) {
+                syncCutDimmingClasses(runtime, null);
+            }
         } else {
             pendingCut.clipboardId = typeof written.id === "string" ? written.id : null;
             pendingCut.pending = false;
             syncCutDimmingClasses(runtime, written);
         }
     }
-    if (written !== null && !runtime.disposed) {
+    if (written !== null && !staleAfterWrite) {
         const displayName = extractVaultFileName(normalizedPath) || normalizedPath;
         controllers.save.setNotice(
             effect === "cut" ? `Cut ${displayName}.` : `Copied ${displayName}.`,
@@ -229,6 +235,7 @@ export async function copyOrCutBlock(runtime, controllers, blockIndex, effect, p
         dataByType["text/plain"] = plainText;
         types.push("text/plain");
     }
+    const capturedGeneration = state.vaultGeneration;
     /** @type {ActiveCutTarget | null} */
     let pendingCut = null;
     if (effect === "cut") {
@@ -240,7 +247,7 @@ export async function copyOrCutBlock(runtime, controllers, blockIndex, effect, p
             kind: "nom-block",
             pending: true,
             relativePath: null,
-            vaultGeneration: state.vaultGeneration,
+            vaultGeneration: capturedGeneration,
         };
         ACTIVE_CUT_BY_RUNTIME.set(runtime, pendingCut);
     }
@@ -254,17 +261,21 @@ export async function copyOrCutBlock(runtime, controllers, blockIndex, effect, p
         },
         types,
     });
+    const staleAfterWrite =
+        runtime.disposed || state.vaultGeneration !== capturedGeneration;
     if (pendingCut !== null && ACTIVE_CUT_BY_RUNTIME.get(runtime) === pendingCut) {
-        if (written === null || runtime.disposed) {
+        if (written === null || staleAfterWrite) {
             ACTIVE_CUT_BY_RUNTIME.delete(runtime);
-            syncCutDimmingClasses(runtime, null);
+            if (!runtime.disposed) {
+                syncCutDimmingClasses(runtime, null);
+            }
         } else {
             pendingCut.clipboardId = typeof written.id === "string" ? written.id : null;
             pendingCut.pending = false;
             syncCutDimmingClasses(runtime, written);
         }
     }
-    if (written !== null && !runtime.disposed) {
+    if (written !== null && !staleAfterWrite) {
         controllers.save.setNotice(
             effect === "cut" ? "Cut block." : "Copied block.",
             "info"
@@ -293,10 +304,18 @@ export async function pasteIntoFolder(
     if (runtime.disposed) {
         return none;
     }
+    const capturedGeneration = state.vaultGeneration;
     const payload =
         explicitPayload ??
         (typeof shell.clipboard?.read === "function" ? await shell.clipboard.read() : null);
-    if (runtime.disposed || !payload || typeof payload !== "object") {
+    if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+        logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+            action: "paste_into_folder",
+            folderPath: normalizeVaultRelativePath(targetFolderPath),
+        });
+        return none;
+    }
+    if (!payload || typeof payload !== "object") {
         return none;
     }
     const normalizedFolder = normalizeVaultRelativePath(targetFolderPath);
@@ -306,7 +325,11 @@ export async function pasteIntoFolder(
         const isCut = payload.effect === "cut";
         let changedCount = 0;
         for (const entry of vaultEntries) {
-            if (runtime.disposed) {
+            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+                    action: "paste_into_folder",
+                    folderPath: normalizedFolder,
+                });
                 return none;
             }
             const sourcePath = normalizeVaultRelativePath(entry?.relativePath);
@@ -320,11 +343,21 @@ export async function pasteIntoFolder(
                 : isCut
                   ? await controllers.explorer.moveFileToFolder(sourcePath, normalizedFolder)
                   : await controllers.explorer.copyFileToFolder(sourcePath, normalizedFolder);
+            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+                    action: "paste_into_folder",
+                    folderPath: normalizedFolder,
+                });
+                return none;
+            }
             if (ok) {
                 changedCount += 1;
             }
         }
         if (changedCount > 0) {
+            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                return none;
+            }
             if (explicitPayload === null && isCut && typeof shell.clipboard?.consumeCut === "function") {
                 shell.clipboard.consumeCut(payload.id);
             }
@@ -345,6 +378,9 @@ export async function pasteIntoFolder(
             systemEntries.filter((entry) => entry && !entry.isDir && typeof entry.path === "string").map((entry) => entry.path),
             normalizedFolder
         );
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return none;
+        }
         if (imported.length > 0) {
             uncollapseAncestorFolders(state.collapsedFolders, imported[0]);
             return { accepted: true, consumeCut: false, effect: "copy" };
@@ -403,12 +439,14 @@ export async function importOsFilesIntoFolder(runtime, controllers, hostPaths, t
     }
     if (importedPaths.length > 0 && !runtime.disposed && state.vaultGeneration === expectedGeneration) {
         await controllers.save.refreshCatalogAndStats?.();
-        controllers.save.setNotice(
-            importedPaths.length === 1
-                ? `Imported ${importedPaths[0]}.`
-                : `Imported ${importedPaths.length} files.`,
-            "success"
-        );
+        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            controllers.save.setNotice(
+                importedPaths.length === 1
+                    ? `Imported ${importedPaths[0]}.`
+                    : `Imported ${importedPaths.length} files.`,
+                "success"
+            );
+        }
     }
     return importedPaths;
 }
@@ -540,12 +578,23 @@ export async function pasteBlocksIntoPane(
     insertIndex = null,
     explicitPayload = null
 ) {
-    const { shell } = runtime;
+    const { shell, state } = runtime;
     const none = { accepted: false, consumeCut: false, effect: /** @type {"none"} */ ("none") };
+    if (runtime.disposed) {
+        return none;
+    }
+    const capturedGeneration = state.vaultGeneration;
     const payload =
         explicitPayload ??
         (typeof shell.clipboard?.read === "function" ? await shell.clipboard.read() : null);
-    if (runtime.disposed || !payload || typeof payload !== "object") {
+    if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+        logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+            action: "paste_blocks",
+            paneId: paneId ?? "",
+        });
+        return none;
+    }
+    if (!payload || typeof payload !== "object") {
         return none;
     }
     const blockPayload = payload.dataByType?.["stratomicon/nom-blocks"];
@@ -559,7 +608,7 @@ export async function pasteBlocksIntoPane(
         blockPayload.blocks,
         insertIndex
     );
-    if (!inserted) {
+    if (!inserted || runtime.disposed || state.vaultGeneration !== capturedGeneration) {
         return none;
     }
     const isCut = payload.effect === "cut";
@@ -618,9 +667,10 @@ export function insertTextIntoInput(inputElement, text) {
  * @returns {Promise<boolean>}
  */
 export async function cutFromTextInput(runtime, inputElement) {
-    if (!inputElement || typeof inputElement.value !== "string") {
+    if (runtime.disposed || !inputElement || typeof inputElement.value !== "string") {
         return false;
     }
+    const capturedGeneration = runtime.state.vaultGeneration;
     const start = Number.isInteger(inputElement.selectionStart) ? inputElement.selectionStart : 0;
     const end = Number.isInteger(inputElement.selectionEnd) ? inputElement.selectionEnd : start;
     if (end <= start) {
@@ -635,7 +685,7 @@ export async function cutFromTextInput(runtime, inputElement) {
                   types: ["text/plain"],
               })) !== null
             : await runtime.shell.copyText(selectedText);
-    if (!wrote || runtime.disposed) {
+    if (!wrote || runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
         return false;
     }
     return insertTextIntoInput(inputElement, "");
@@ -652,8 +702,9 @@ export async function pasteIntoTextInput(runtime, inputElement, isPlainUnformatt
     if (runtime.disposed || typeof runtime.shell.clipboard?.read !== "function") {
         return false;
     }
+    const capturedGeneration = runtime.state.vaultGeneration;
     const payload = await runtime.shell.clipboard.read();
-    if (runtime.disposed || !payload) {
+    if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration || !payload) {
         return false;
     }
     if (!isPlainUnformatted) {
@@ -962,12 +1013,16 @@ export function registerAppDocsWindowClipboardTarget(runtime, controllers, pane)
                     pane.activeDetail !== null &&
                     isCopiedVaultMediaPayload(payload, runtime.shell.clipboard?.getInfo?.() ?? null)
                 ) {
+                    const capturedGeneration = runtime.state.vaultGeneration;
                     const dispatched = await tryDispatchMediaEditorPasteAction(
                         runtime,
                         controllers,
                         pane.paneId,
                         targetFolder
                     );
+                    if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                        return { accepted: false, consumeCut: false, effect: "none" };
+                    }
                     if (dispatched !== null && dispatched.accepted) {
                         return dispatched;
                     }
@@ -1460,6 +1515,7 @@ async function tryDispatchMediaEditorPasteAction(runtime, controllers, paneId, t
     if (!clipboard) {
         return null;
     }
+    const capturedGeneration = runtime.state.vaultGeneration;
     const surfaceContext = {
         folderPath: targetFolder,
         importSystemFiles: (hostPaths) =>
@@ -1474,7 +1530,12 @@ async function tryDispatchMediaEditorPasteAction(runtime, controllers, paneId, t
             : typeof clipboard.resolvePasteMenu === "function"
               ? await clipboard.resolvePasteMenu(surfaceContext)
               : [];
-    if (!Array.isArray(rawActions) || rawActions.length === 0) {
+    if (
+        runtime.disposed ||
+        runtime.state.vaultGeneration !== capturedGeneration ||
+        !Array.isArray(rawActions) ||
+        rawActions.length === 0
+    ) {
         return null;
     }
     const mediaActions = rawActions.filter(
@@ -1484,7 +1545,13 @@ async function tryDispatchMediaEditorPasteAction(runtime, controllers, paneId, t
             !NON_MEDIA_EDITOR_PASTE_ACTION_IDS.has(action.actionId)
     );
     for (const action of mediaActions) {
+        if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+            return null;
+        }
         const result = await action.run();
+        if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+            return null;
+        }
         if (result?.accepted) {
             return result;
         }

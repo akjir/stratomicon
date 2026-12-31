@@ -1456,10 +1456,12 @@ html[data-theme="light"] .skit-btn-danger-solid:hover:not(:disabled) {
 
 .skit-progress-fill {
     height: 100%;
-    width: 0%;
+    width: 100%;
     border-radius: 999px;
     background: var(--accent);
-    transition: width 140ms ease, background-color 140ms ease;
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition: transform 140ms ease, background-color 140ms ease;
 }
 
 .skit-progress-success .skit-progress-fill {
@@ -1480,6 +1482,7 @@ html[data-theme="light"] .skit-btn-danger-solid:hover:not(:disabled) {
     bottom: 0;
     left: 0;
     width: 38%;
+    transform: none;
     animation: skit-progress-indeterminate 1.4s ease-in-out infinite;
 }
 

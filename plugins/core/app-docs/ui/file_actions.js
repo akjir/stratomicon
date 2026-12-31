@@ -210,8 +210,13 @@ export async function commitInlineFolderRename(
  */
 export async function createPlainTextFileInFolder(runtime, controllers, folderPath = "", paneId) {
     const { shell, state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
     const targetPane = runtime.getPane(paneId);
     if (targetPane === null || !(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
+        return false;
+    }
+    if (isVaultActionStale(runtime, expectedGeneration)) {
+        logStaleVaultActionAborted(runtime, "create_raw_text_file", { paneId: targetPane.paneId });
         return false;
     }
     const rawName =
@@ -224,6 +229,10 @@ export async function createPlainTextFileInFolder(runtime, controllers, folderPa
                   title: "New plain text file",
               })
             : "Note.md";
+    if (isVaultActionStale(runtime, expectedGeneration)) {
+        logStaleVaultActionAborted(runtime, "create_raw_text_file", { paneId: targetPane.paneId });
+        return false;
+    }
     if (rawName === null || rawName === undefined) {
         return false;
     }
@@ -243,10 +252,9 @@ export async function createPlainTextFileInFolder(runtime, controllers, folderPa
     const normalizedFolder = normalizeVaultRelativePath(folderPath);
     const relativePath =
         normalizedFolder.length > 0 ? `${normalizedFolder}/${trimmed}` : trimmed;
-    const expectedGeneration = state.vaultGeneration;
     try {
         const created = await invokePluginCreateRawTextFile(runtime, relativePath, "");
-        if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        if (isVaultActionStale(runtime, expectedGeneration)) {
             return false;
         }
         uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
@@ -263,10 +271,13 @@ export async function createPlainTextFileInFolder(runtime, controllers, folderPa
         await controllers.navigation.openVaultFileByPath(created.relativePath, {
             paneId: targetPane.paneId,
         });
+        if (isVaultActionStale(runtime, expectedGeneration)) {
+            return false;
+        }
         controllers.save.setNotice(`Created file ${created.relativePath}.`, "success");
         return true;
     } catch (error) {
-        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+        if (!isVaultActionStale(runtime, expectedGeneration)) {
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "create_raw_text_file",
                 relativePath,
@@ -286,6 +297,7 @@ export async function createPlainTextFileInFolder(runtime, controllers, folderPa
  */
 export async function deleteFolderByPath(runtime, controllers, folderPath) {
     const { shell, state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
     const normalized = normalizeVaultRelativePath(folderPath);
     if (normalized.length === 0 || state.isCommittingRename) {
         return false;
@@ -303,12 +315,15 @@ export async function deleteFolderByPath(runtime, controllers, folderPath) {
         if (!confirmed) {
             return false;
         }
+        if (isVaultActionStale(runtime, expectedGeneration) || state.isCommittingRename) {
+            logStaleVaultActionAborted(runtime, "delete_folder", { folderPath: normalized });
+            return false;
+        }
     }
-    const expectedGeneration = state.vaultGeneration;
     state.isCommittingRename = true;
     try {
         await invokePluginDeleteFolder(runtime, normalized, hasDescendants);
-        if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        if (isVaultActionStale(runtime, expectedGeneration)) {
             return false;
         }
         clearPaneRenamePath(runtime, "folder", normalized);
@@ -342,15 +357,21 @@ export async function deleteFolderByPath(runtime, controllers, folderPath) {
         }
         commitCatalogDeltaUi(runtime, controllers, delta);
         for (const affectedPaneId of affectedPaneIds) {
+            if (isVaultActionStale(runtime, expectedGeneration)) {
+                return false;
+            }
             if (runtime.windows.has(affectedPaneId)) {
                 await controllers.navigation.loadActiveViewFromBackend(affectedPaneId, false);
             }
+        }
+        if (isVaultActionStale(runtime, expectedGeneration)) {
+            return false;
         }
         controllers.save.setNotice(`Deleted folder ${normalized}.`, "info");
         runtime.markSessionStateDirty();
         return true;
     } catch (error) {
-        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+        if (!isVaultActionStale(runtime, expectedGeneration)) {
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "delete_folder",
                 folderPath: normalized,
@@ -372,6 +393,7 @@ export async function deleteFolderByPath(runtime, controllers, folderPath) {
  */
 export async function deleteVaultFileByPath(runtime, controllers, relativePath) {
     const { shell, state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
     const normalized = normalizeVaultRelativePath(relativePath);
     if (normalized.length === 0 || state.isCommittingRename) {
         return false;
@@ -391,8 +413,11 @@ export async function deleteVaultFileByPath(runtime, controllers, relativePath) 
         if (!confirmed) {
             return false;
         }
+        if (isVaultActionStale(runtime, expectedGeneration) || state.isCommittingRename) {
+            logStaleVaultActionAborted(runtime, "delete_vault_file", { relativePath: normalized });
+            return false;
+        }
     }
-    const expectedGeneration = state.vaultGeneration;
     let expectedRevision = null;
     for (const pane of runtime.getVisiblePanes()) {
         if (
@@ -411,7 +436,7 @@ export async function deleteVaultFileByPath(runtime, controllers, relativePath) 
     state.isCommittingRename = true;
     try {
         await invokePluginDeleteVaultFile(runtime, normalized, expectedRevision);
-        if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        if (isVaultActionStale(runtime, expectedGeneration)) {
             return false;
         }
         clearPaneRenamePath(runtime, "file", normalized);
@@ -442,15 +467,21 @@ export async function deleteVaultFileByPath(runtime, controllers, relativePath) 
             })
         );
         for (const affectedPaneId of affectedPaneIds) {
+            if (isVaultActionStale(runtime, expectedGeneration)) {
+                return false;
+            }
             if (runtime.windows.has(affectedPaneId)) {
                 await controllers.navigation.loadActiveViewFromBackend(affectedPaneId, false);
             }
+        }
+        if (isVaultActionStale(runtime, expectedGeneration)) {
+            return false;
         }
         controllers.save.setNotice(`Deleted ${normalized}.`, "info");
         runtime.markSessionStateDirty();
         return true;
     } catch (error) {
-        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+        if (!isVaultActionStale(runtime, expectedGeneration)) {
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "delete_vault_file",
                 relativePath: normalized,
@@ -616,6 +647,7 @@ export async function moveFolderToFolder(
     targetParentFolderPath
 ) {
     const { state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
     const normalizedSource = normalizeVaultRelativePath(sourceFolderPath);
     const normalizedParent = normalizeVaultRelativePath(targetParentFolderPath);
     if (normalizedSource.length === 0 || state.isCommittingRename) {
@@ -642,6 +674,10 @@ export async function moveFolderToFolder(
     }
 
     for (const pane of runtime.getVisiblePanes()) {
+        if (isVaultActionStale(runtime, expectedGeneration)) {
+            logStaleVaultActionAborted(runtime, "move_folder", { folderPath: normalizedSource });
+            return false;
+        }
         const isMovingPaneResource =
             isPathInsideFolder(pane.activeDetail?.relativePath, normalizedSource) ||
             isPathInsideFolder(pane.activeInvalidNom?.relativePath, normalizedSource) ||
@@ -653,8 +689,11 @@ export async function moveFolderToFolder(
             return false;
         }
     }
+    if (isVaultActionStale(runtime, expectedGeneration) || state.isCommittingRename) {
+        logStaleVaultActionAborted(runtime, "move_folder", { folderPath: normalizedSource });
+        return false;
+    }
 
-    const expectedGeneration = state.vaultGeneration;
     state.isCommittingRename = true;
     try {
         const moved = await invokePluginMoveFolder(runtime, normalizedSource, nextFolderPath);
@@ -722,6 +761,7 @@ export async function moveFolderToFolder(
  * @returns {Promise<boolean>}
  */
 export async function promptMoveFolder(runtime, controllers, folderPath) {
+    const expectedGeneration = runtime.state.vaultGeneration;
     const normalized = normalizeVaultRelativePath(folderPath);
     if (normalized.length === 0 || typeof runtime.shell.showPrompt !== "function") {
         return false;
@@ -733,6 +773,10 @@ export async function promptMoveFolder(runtime, controllers, folderPath) {
         placeholder: "projects/archive",
         title: `Move folder "${extractVaultFileName(normalized)}"`,
     });
+    if (isVaultActionStale(runtime, expectedGeneration) || runtime.state.isCommittingRename) {
+        logStaleVaultActionAborted(runtime, "move_folder", { folderPath: normalized });
+        return false;
+    }
     if (destination === null || destination === undefined) {
         return false;
     }
@@ -775,6 +819,7 @@ export async function moveVaultFileToPath(
     options = {}
 ) {
     const { state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
     if (
         !oldRelativePath ||
         !newRelativePath ||
@@ -785,6 +830,10 @@ export async function moveVaultFileToPath(
     }
 
     for (const pane of runtime.getVisiblePanes()) {
+        if (isVaultActionStale(runtime, expectedGeneration)) {
+            logStaleVaultActionAborted(runtime, "move_file", { oldRelativePath });
+            return false;
+        }
         const isMovingPaneResource =
             pane.activeDetail?.relativePath === oldRelativePath ||
             pane.activeInvalidNom?.relativePath === oldRelativePath ||
@@ -796,8 +845,11 @@ export async function moveVaultFileToPath(
             return false;
         }
     }
+    if (isVaultActionStale(runtime, expectedGeneration) || state.isCommittingRename) {
+        logStaleVaultActionAborted(runtime, "move_file", { oldRelativePath });
+        return false;
+    }
 
-    const expectedGeneration = state.vaultGeneration;
     state.isCommittingRename = true;
     try {
         const moved = await invokePluginMoveVaultFile(runtime, oldRelativePath, newRelativePath);
@@ -876,11 +928,16 @@ export async function renameVaultFolder(
     options = {}
 ) {
     const { state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
     if (!oldFolderPath || !newFolderName || state.isCommittingRename) {
         return false;
     }
 
     for (const pane of runtime.getVisiblePanes()) {
+        if (isVaultActionStale(runtime, expectedGeneration)) {
+            logStaleVaultActionAborted(runtime, "rename_folder", { folderPath: oldFolderPath });
+            return false;
+        }
         const isRenamingPaneResource =
             isPathInsideFolder(pane.activeDetail?.relativePath, oldFolderPath) ||
             isPathInsideFolder(pane.activeInvalidNom?.relativePath, oldFolderPath) ||
@@ -892,8 +949,11 @@ export async function renameVaultFolder(
             return false;
         }
     }
+    if (isVaultActionStale(runtime, expectedGeneration) || state.isCommittingRename) {
+        logStaleVaultActionAborted(runtime, "rename_folder", { folderPath: oldFolderPath });
+        return false;
+    }
 
-    const expectedGeneration = state.vaultGeneration;
     state.isCommittingRename = true;
     try {
         const renamed = await invokePluginRenameFolder(runtime, oldFolderPath, newFolderName);
@@ -966,6 +1026,7 @@ export async function renameVaultFolder(
  * @returns {Promise<void>}
  */
 export async function revealFileInExplorer(runtime, controllers, relativePath) {
+    const expectedGeneration = runtime.state.vaultGeneration;
     if (typeof runtime.transport.revealFileInExplorer !== "function") {
         controllers.save.setNotice(
             "Revealing files in the system explorer is unavailable in this environment.",
@@ -976,11 +1037,13 @@ export async function revealFileInExplorer(runtime, controllers, relativePath) {
     try {
         await runtime.transport.revealFileInExplorer(relativePath);
     } catch (error) {
-        logDocsDiagnostic(runtime, "warn", "docs.file_action_failed", error, {
-            action: "reveal_in_explorer",
-            relativePath,
-        });
-        controllers.save.setNotice(formatErrorMessage(error), "error");
+        if (!isVaultActionStale(runtime, expectedGeneration)) {
+            logDocsDiagnostic(runtime, "warn", "docs.file_action_failed", error, {
+                action: "reveal_in_explorer",
+                relativePath,
+            });
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
     }
 }
 
@@ -1098,6 +1161,17 @@ function resolveRenamingPane(runtime, kind, targetPath, paneId) {
         }
     }
     return null;
+}
+
+function isVaultActionStale(runtime, expectedGeneration) {
+    return Boolean(runtime.disposed || runtime.state.vaultGeneration !== expectedGeneration);
+}
+
+function logStaleVaultActionAborted(runtime, action, meta = null) {
+    logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+        ...(meta ?? {}),
+        action,
+    });
 }
 
 /**

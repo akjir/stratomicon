@@ -221,10 +221,21 @@ export function createOverlayService(options) {
             modal.close();
             throw error;
         }
-        if (closedDuringMount && typeof bodyCleanup === "function") {
-            const cleanup = bodyCleanup;
-            bodyCleanup = null;
-            cleanup();
+        if (closedDuringMount) {
+            if (typeof bodyCleanup === "function") {
+                const cleanup = bodyCleanup;
+                bodyCleanup = null;
+                cleanup();
+            }
+        } else {
+            const activeElement = /** @type {Node | null} */ (documentObject.activeElement ?? null);
+            const alreadyInsideDialog =
+                activeElement !== null && (dialog.contains?.(activeElement) ?? false);
+            if (!alreadyInsideDialog) {
+                const focusable = collectModalFocusableElements(dialog);
+                const initialTarget = focusable[0] ?? dialog;
+                initialTarget.focus?.();
+            }
         }
         return {
             close() {
@@ -590,16 +601,57 @@ function openLocalPopover(
     const popoverController = new AbortController();
     const ariaLabel =
         typeof spec.ariaLabel === "string" && spec.ariaLabel.trim() ? spec.ariaLabel : "Popover";
+    const rawRole = /** @type {{ role?: unknown }} */ (spec).role;
+    const popoverRole =
+        typeof rawRole === "string" && rawRole.trim().length > 0 ? rawRole.trim() : "dialog";
     const popover = createElement(documentObject, "div", {
-        attrs: { "aria-label": ariaLabel, role: "menu" },
+        attrs: { "aria-label": ariaLabel, role: popoverRole },
         className: "skit-popover",
     });
     const placement = spec.placement === "top" ? "top" : "bottom";
     const align = spec.align === "end" ? "end" : "start";
     const onCloseCallback = /** @type {{ onClose?: () => void }} */ (spec).onClose;
+    const requestFrame =
+        typeof globalObject?.requestAnimationFrame === "function"
+            ? globalObject.requestAnimationFrame.bind(globalObject)
+            : typeof documentObject?.defaultView?.requestAnimationFrame === "function"
+              ? documentObject.defaultView.requestAnimationFrame.bind(documentObject.defaultView)
+              : null;
+    const cancelFrame =
+        typeof globalObject?.cancelAnimationFrame === "function"
+            ? globalObject.cancelAnimationFrame.bind(globalObject)
+            : typeof documentObject?.defaultView?.cancelAnimationFrame === "function"
+              ? documentObject.defaultView.cancelAnimationFrame.bind(documentObject.defaultView)
+              : null;
     /** @type {(() => void) | null} */
     let mountCleanup = null;
+    /** @type {number | null} */
+    let pendingRepositionFrameId = null;
+    let repositionScheduled = false;
     let closed = false;
+
+    const cancelPendingReposition = () => {
+        if (!repositionScheduled) {
+            return;
+        }
+        repositionScheduled = false;
+        const frameId = pendingRepositionFrameId;
+        pendingRepositionFrameId = null;
+        if (frameId !== null && cancelFrame !== null) {
+            cancelFrame(frameId);
+        }
+    };
+
+    const runReposition = () => {
+        if (closed) {
+            return;
+        }
+        if (spec.anchor && spec.anchor.isConnected === false) {
+            close();
+            return;
+        }
+        positionPopover(popover, spec.anchor, placement, align, globalObject);
+    };
 
     const handleViewportUpdate = (event) => {
         if (closed) {
@@ -613,7 +665,24 @@ function openLocalPopover(
             close();
             return;
         }
-        positionPopover(popover, spec.anchor, placement, align, globalObject);
+        if (requestFrame === null) {
+            positionPopover(popover, spec.anchor, placement, align, globalObject);
+            return;
+        }
+        if (repositionScheduled) {
+            return;
+        }
+        repositionScheduled = true;
+        let ranSync = false;
+        const frameId = requestFrame(() => {
+            ranSync = true;
+            repositionScheduled = false;
+            pendingRepositionFrameId = null;
+            runReposition();
+        });
+        if (!ranSync && repositionScheduled) {
+            pendingRepositionFrameId = typeof frameId === "number" ? frameId : null;
+        }
     };
 
     const close = () => {
@@ -621,6 +690,7 @@ function openLocalPopover(
             return;
         }
         closed = true;
+        cancelPendingReposition();
         if (getActivePopoverClose() === close) {
             setActivePopoverClose(null);
         }
@@ -645,7 +715,6 @@ function openLocalPopover(
     if (documentObject.body) {
         documentObject.body.appendChild(popover);
     }
-    positionPopover(popover, spec.anchor, placement, align, globalObject);
 
     try {
         const rawCleanup = spec.mount(popover, close);

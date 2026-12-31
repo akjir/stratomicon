@@ -12,7 +12,10 @@ import {
     createPluginLogApi,
     defaultDynamicImport,
     detachAndDisconnectElement,
+    ensureCustomElementsRegistered,
+    getCachedCorePluginModule,
     isPluginActive,
+    setCachedCorePluginModule,
 } from "./helpers.js";
 import { mountSandboxedPluginIframe } from "./iframe_host.js";
 import {
@@ -35,8 +38,6 @@ import {
 } from "./thumbnails.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9]*-[a-z0-9-]+$/;
-/** @type {WeakMap<Function, Map<string, unknown>>} */
-const IMPORTED_CORE_MODULES_BY_IMPORTER = new WeakMap();
 const MAX_CUSTOM_ELEMENT_TAG_CHARS = 128;
 const OBSERVABLE_NOM_EVENT_TOPICS = new Set(["index:rebuilt", "vault:opened"]);
 
@@ -205,7 +206,7 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     /** @type {Omit<NomPluginContext, "nom">} */
     let baseContext;
     try {
-        ensureCustomElementsRegistered(loadedModule, globalObject, tagName);
+        ensureCustomElementsRegistered(loadedModule, globalObject, tagName, STRATOMICON_UI);
 
         element = /** @type {NomPluginHostElement} */ (documentObject.createElement(tagName));
         element.className = "nom-plugin-mounted-element";
@@ -496,27 +497,6 @@ function compareEntityCandidates(left, right) {
 }
 
 /**
- * Invokes an optional `registerNomComponents(globalObject, ui)` hook when the custom element tag is
- * not yet defined in the target `globalObject.customElements` registry.
- * @param {unknown} loadedModule Dynamically imported plugin UI module.
- * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
- * @param {string} tagName Target custom HTML element tag name.
- */
-function ensureCustomElementsRegistered(loadedModule, globalObject, tagName) {
-    const registry = globalObject?.customElements;
-    if (registry && typeof registry.get === "function" && registry.get(tagName)) {
-        return;
-    }
-    const moduleRecord =
-        typeof loadedModule === "object" && loadedModule !== null
-            ? /** @type {Record<string, unknown>} */ (loadedModule)
-            : null;
-    if (typeof moduleRecord?.registerNomComponents === "function") {
-        moduleRecord.registerNomComponents(globalObject, STRATOMICON_UI);
-    }
-}
-
-/**
  * Single-pass `O(P * H)` `STRAT-PLUGIN-019` resolver for active or inactive `block_handler`s.
  * @param {Iterable<PluginDescriptor>} plugins Candidate plugin descriptors.
  * @param {string} entityDirective Enclosing root `<entity_directive>`.
@@ -608,17 +588,6 @@ function freezeHandlerSpec(handler) {
         });
     }
     return Object.freeze({ ...handler });
-}
-
-/**
- * Returns a previously resolved Core plugin module for `(importModule, entryUrl)` so repeat mounts
- * attach registered Core Web Components synchronously without yielding across paint frames.
- * @param {Function} importModule Dynamic module loader function.
- * @param {string} entryUrl Resolved cache-busted module URL.
- * @returns {unknown}
- */
-function getCachedCorePluginModule(importModule, entryUrl) {
-    return IMPORTED_CORE_MODULES_BY_IMPORTER.get(importModule)?.get(entryUrl);
 }
 
 /**
@@ -824,22 +793,4 @@ function resolveAssetUrl(transport, pluginId, assetPath, packageSha256 = null) {
         transport.resolvePluginAssetUrl(pluginId, assetPath),
         packageSha256
     );
-}
-
-/**
- * Stores a resolved Core plugin module in the per-importer cache for synchronous repeat mounts.
- * @param {Function} importModule Dynamic module loader function.
- * @param {string} entryUrl Resolved cache-busted module URL.
- * @param {unknown} loadedModule Resolved ES module namespace.
- */
-function setCachedCorePluginModule(importModule, entryUrl, loadedModule) {
-    if (typeof importModule !== "function" || loadedModule === undefined) {
-        return;
-    }
-    let urlCache = IMPORTED_CORE_MODULES_BY_IMPORTER.get(importModule);
-    if (!urlCache) {
-        urlCache = new Map();
-        IMPORTED_CORE_MODULES_BY_IMPORTER.set(importModule, urlCache);
-    }
-    urlCache.set(entryUrl, loadedModule);
 }

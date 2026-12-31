@@ -6,7 +6,7 @@
  * spawning/splitting, and Window Shell title, subtitle, icon, and dirty synchronization for `app-docs`.
  */
 
-import { evictRemoteEntityBlocksCache } from "./app_docs_runtime.js";
+import { evictRemoteEntityBlocksCache, logDocsDiagnostic } from "./app_docs_runtime.js";
 import { applyEntityDeletedCatalogDelta, commitCatalogDeltaUi } from "./catalog_store.js";
 import { detachPaneFromDocument } from "./document_pane_sync.js";
 import {
@@ -47,6 +47,7 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
     if (!targetId) {
         return;
     }
+    const capturedGeneration = state.vaultGeneration;
     if (options.confirm && typeof shell.showConfirm === "function") {
         const summary = state.entityLookup.get(targetId) ?? null;
         const label = summary?.titlePlain || targetId;
@@ -59,8 +60,14 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
         if (!confirmed) {
             return;
         }
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+                action: "delete_entity",
+                entityId: targetId,
+            });
+            return;
+        }
     }
-    const capturedGeneration = state.vaultGeneration;
     const preDeleteDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
     for (const pane of runtime.getVisiblePanes()) {
         if (

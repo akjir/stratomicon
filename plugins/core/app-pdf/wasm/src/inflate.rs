@@ -12,9 +12,6 @@ const MAX_HUFFMAN_BITS: usize = 15;
 /// Maximum decompressed size of a single PDF metadata stream (`1 MiB`).
 pub(crate) const MAX_INFLATED_STREAM_BYTES: usize = 1024 * 1024;
 
-/// Maximum cumulative decompressed metadata bytes across one WASM invocation (`4 MiB`).
-pub(crate) const MAX_TOTAL_INFLATED_BYTES: usize = 4 * 1024 * 1024;
-
 /// Extra bits for RFC 1951 length codes `257..=285`.
 const LENGTH_EXTRA_BITS: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,

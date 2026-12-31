@@ -23,6 +23,7 @@ const MAX_CACHED_PLUGIN_ASSETS = 256;
 const MAX_SANDBOX_RUNTIME_CACHE_ENTRIES = 16;
 const PLUGIN_ASSET_INFLIGHT_CACHE = new WeakMap();
 const PLUGIN_ASSET_TEXT_CACHE = new WeakMap();
+const PLUGIN_MODULE_GRAPH_CACHE = new WeakMap();
 const PLUGIN_REWRITTEN_MODULE_CACHE = new WeakMap();
 const SANDBOX_RUNTIME_ENTRY_PATH = "plugin-host/sandbox_kit_entry.js";
 const SANDBOX_RUNTIME_GRAPH_CACHE = new WeakMap();
@@ -134,11 +135,16 @@ export function createPluginModuleFetcher(options) {
 }
 
 /**
- * Returns a hash-scoped rewrite cache binding for verified external plugin packages so repeated
- * block mounts and window opens reuse frozen rewritten ES modules without re-lexing vendor bundles.
+ * Returns hash-scoped rewrite and full-graph cache bindings for verified external plugin packages
+ * so repeated block mounts and window opens reuse frozen rewritten ES modules and complete module
+ * graphs without re-fetching or re-lexing vendor bundles.
  * @param {Record<string, any>} plugin Verified plugin descriptor.
  * @param {Function} fetchAsset Asset fetch implementation key.
- * @returns {{ rewriteCache: Map<string, import("./sandbox_modules.js").RewrittenPluginModule> | null, rewriteCacheKeyPrefix: string | null }}
+ * @returns {{
+ *   graphCache: Map<string, Readonly<{ entryPath: string, modules: ReadonlyArray<import("./sandbox_modules.js").RewrittenPluginModule> }>> | null,
+ *   rewriteCache: Map<string, import("./sandbox_modules.js").RewrittenPluginModule> | null,
+ *   rewriteCacheKeyPrefix: string | null,
+ * }}
  */
 export function getPluginModuleRewriteCache(plugin, fetchAsset) {
     const packageSha256 =
@@ -146,14 +152,20 @@ export function getPluginModuleRewriteCache(plugin, fetchAsset) {
             ? plugin.packageSha256
             : null;
     if (packageSha256 === null || typeof fetchAsset !== "function") {
-        return { rewriteCache: null, rewriteCacheKeyPrefix: null };
+        return { graphCache: null, rewriteCache: null, rewriteCacheKeyPrefix: null };
     }
     let cacheForFetcher = PLUGIN_REWRITTEN_MODULE_CACHE.get(fetchAsset);
     if (!cacheForFetcher) {
         cacheForFetcher = new Map();
         PLUGIN_REWRITTEN_MODULE_CACHE.set(fetchAsset, cacheForFetcher);
     }
+    let graphCacheForFetcher = PLUGIN_MODULE_GRAPH_CACHE.get(fetchAsset);
+    if (!graphCacheForFetcher) {
+        graphCacheForFetcher = new Map();
+        PLUGIN_MODULE_GRAPH_CACHE.set(fetchAsset, graphCacheForFetcher);
+    }
     return {
+        graphCache: graphCacheForFetcher,
         rewriteCache: cacheForFetcher,
         rewriteCacheKeyPrefix: `${String(plugin?.id ?? "")}\u0000${packageSha256}`,
     };
@@ -218,7 +230,7 @@ export async function initializeSandboxSession(context) {
 
     const hasExplicitEntrySource = typeof options.entrySource === "string";
     let entrySource = hasExplicitEntrySource ? options.entrySource : null;
-    /** @type {Array<import("./sandbox_modules.js").RewrittenPluginModule> | null} */
+    /** @type {ReadonlyArray<import("./sandbox_modules.js").RewrittenPluginModule> | null} */
     let entryModules = null;
     /** @type {string | null} */
     let resolvedEntryPath = null;
@@ -237,9 +249,12 @@ export async function initializeSandboxSession(context) {
                   transport: options.transport ?? null,
               });
 
-    const { rewriteCache, rewriteCacheKeyPrefix } = getPluginModuleRewriteCache(plugin, fetchAsset);
+    const { graphCache, rewriteCache, rewriteCacheKeyPrefix } = getPluginModuleRewriteCache(
+        plugin,
+        fetchAsset
+    );
 
-    /** @type {Promise<{ entryPath: string | null, error: unknown, modules: Array<import("./sandbox_modules.js").RewrittenPluginModule> | null, text: string | null }>} */
+    /** @type {Promise<{ entryPath: string | null, error: unknown, modules: ReadonlyArray<import("./sandbox_modules.js").RewrittenPluginModule> | null, text: string | null }>} */
     let entryFetchPromise;
     if (hasExplicitEntrySource) {
         let effectiveEntryPath = "ui/entry.js";
@@ -292,6 +307,7 @@ export async function initializeSandboxSession(context) {
         entryFetchPromise = loadPluginModuleGraph({
             entryPath: normalizedEntryPath,
             fetchModuleText: moduleFetcher,
+            graphCache,
             rewriteCache,
             rewriteCacheKeyPrefix,
             sessionBudget: sessionModuleBudget,

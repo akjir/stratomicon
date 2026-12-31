@@ -43,6 +43,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         container: null,
         displayRenderPromise: null,
         displayRenderSeq: 0,
+        displayTransitionSeq: 0,
         disposers: [],
         document: null,
         documentKey: null,
@@ -145,6 +146,8 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         viewId: `win:${paneId}`,
         viewport: null,
         windowShell,
+        wordCountPending: false,
+        wordCountTimerId: null,
     };
 }
 
@@ -187,8 +190,14 @@ export function resetPaneRuntimeState(pane) {
         clearTimeout(pane.rawValidationTimerId);
         pane.rawValidationTimerId = null;
     }
+    if (pane.wordCountTimerId !== null && pane.wordCountTimerId !== undefined) {
+        clearTimeout(pane.wordCountTimerId);
+        pane.wordCountTimerId = null;
+    }
+    pane.wordCountPending = false;
     pane.rawValidationSeq += 1;
     pane.displayRenderSeq += 1;
+    pane.displayTransitionSeq = (pane.displayTransitionSeq ?? 0) + 1;
     pane.pluginHostRenderSeq = (pane.pluginHostRenderSeq ?? 0) + 1;
     pane.loadSequence += 1;
     pane.displayRenderPromise = null;

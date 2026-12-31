@@ -4,16 +4,21 @@
 //! Single-pass parallel `.nom` file ingestion and pre-extraction into [`PreparedEntityRows`].
 //!
 //! Runs inside `rayon` worker threads so full [`FileNode`] ASTs are dropped immediately per file
-//! and each `QuotedString` argument is inline-scanned once via `extract_plain_text_and_links`.
+//! and each `QuotedString` argument is inline-scanned once via `extract_plain_text_and_links_into`
+//! using reusable per-file scratch buffers without intermediate AST allocations.
 
 use std::borrow::Cow;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use rusqlite::types::Value as SqlValue;
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{
     parse_nom_base_str, ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode,
 };
-use stratomicon_library::{is_valid_entity_id, parse_node_address, truncate_utf8};
+use stratomicon_library::{
+    is_valid_entity_id, parse_node_address, truncate_utf8, PathExclusionSet,
+};
 use stratomicon_ruleset::{
     validate, ArgSlotRule, BlockRule, BlocksMode, CompiledRegistry, DiagnosticCode,
     DiagnosticSeverity, EntityRule, EntityValidationStatus, FieldRule, PrimitiveType, SubBlockRule,
@@ -22,13 +27,14 @@ use stratomicon_ruleset::{
 
 use crate::error::CoreError;
 use crate::fs_util::{read_regular_file_bounded_utf8, FileStatSignature};
-use crate::nom::{extract_plain_text_and_links, EntityLink, LinkKind};
+use crate::nom::{extract_plain_text_and_links_into, EntityLink, InlineLink, LinkKind};
 use crate::revision::Revision;
 use crate::runtime::RelativeNomPath;
+use crate::storage::files::FileStore;
 
 use super::schema::{
-    DiscoveredNomFile, PreparedBlockFieldRow, PreparedBlockRow, PreparedDiagnosticRow,
-    PreparedEntityFieldRow, PreparedEntityRows, MAX_FTS_BODY_BYTES,
+    resolve_contained_vault_nom_file, DiscoveredNomFile, PreparedBlockFieldRow, PreparedBlockRow,
+    PreparedDiagnosticRow, PreparedEntityFieldRow, PreparedEntityRows, MAX_FTS_BODY_BYTES,
     MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE,
     MAX_INDEXED_VALUE_BYTES,
 };
@@ -102,9 +108,11 @@ impl<'a> ActiveRuleContext<'a> {
 /// Mutable accumulators populated while extracting one flattened block's fields, links, and FTS text.
 struct BlockExtractionSink<'a> {
     block_fields: &'a mut Vec<PreparedBlockFieldRow>,
+    block_index: usize,
     fts_buffer: &'a mut String,
     links: &'a mut Vec<EntityLink>,
     plain_buffer: &'a mut String,
+    scratch: &'a mut InlineScratch,
 }
 
 /// Mutable accumulators populated while extracting direct entity fields, links, and FTS text.
@@ -112,6 +120,23 @@ struct EntityExtractionSink<'a> {
     entity_fields: &'a mut Vec<PreparedEntityFieldRow>,
     fts_buffer: &'a mut String,
     links: &'a mut Vec<EntityLink>,
+    scratch: &'a mut InlineScratch,
+}
+
+/// Reusable per-file inline extraction buffers avoiding per-field `String` and `Vec` allocations.
+struct InlineScratch {
+    links: Vec<InlineLink>,
+    plain: String,
+}
+
+impl InlineScratch {
+    /// Initializes empty reusable inline scratch buffers.
+    const fn new() -> Self {
+        Self {
+            links: Vec::new(),
+            plain: String::new(),
+        }
+    }
 }
 
 /// Flattened block item paired with its resolved optional ruleset context for single-pass indexing.
@@ -121,6 +146,34 @@ struct FlattenedBlock<'a> {
     parent_path: Option<String>,
     position: usize,
     rule_context: Option<ActiveRuleContext<'a>>,
+}
+
+/// Returns true when `other_path` resolves to a distinct live contained regular `.nom` file
+/// whose parsed entity ID matches `expected_entity_id`.
+pub(super) fn contained_nom_file_has_entity_id(
+    canonical_root: &Path,
+    vault_root: &Path,
+    other_path: &RelativeNomPath,
+    current_absolute: &Path,
+    expected_entity_id: &str,
+) -> bool {
+    let Ok(Some((other_absolute, _, _))) =
+        resolve_contained_vault_nom_file(canonical_root, vault_root, other_path)
+    else {
+        return false;
+    };
+    if FileStore::is_same_physical_file(&other_absolute, current_absolute) {
+        return false;
+    }
+    let Ok(other_raw) =
+        read_regular_file_bounded_utf8(&other_absolute, MAX_FILE_BYTES, |length, max_length| {
+            CoreError::NomFileTooLarge { length, max_length }
+        })
+    else {
+        return false;
+    };
+    parse_nom_base_str(&other_raw)
+        .is_ok_and(|other_file| other_file.entity.id == expected_entity_id)
 }
 
 /// Reads, Layer-1-parses, and pre-extracts one `.nom` file for parallel indexing, skipping
@@ -146,6 +199,60 @@ pub(super) fn parse_and_prepare_nom_file_for_index(
     ))
 }
 
+/// Resolves, containment-verifies, parses, and pre-extracts one discovered `.nom` file during
+/// folder relocation reconciliation, returning `Ok(None)` for missing, excluded, symlinked,
+/// oversized, invalid UTF-8, or Layer-1-corrupt files so one broken sibling never aborts the batch.
+pub(super) fn prepare_repaired_nom_entry(
+    canonical_root: &Path,
+    vault_root: &Path,
+    exclusions: &PathExclusionSet,
+    entry: &DiscoveredNomFile,
+    registry: &CompiledRegistry,
+) -> Result<Option<(PathBuf, PreparedEntityRows)>, CoreError> {
+    if exclusions.is_file_excluded(entry.relative_path.as_str()) {
+        return Ok(None);
+    }
+    let (absolute_path, resolved_relative_path, metadata) =
+        match resolve_contained_vault_nom_file(canonical_root, vault_root, &entry.relative_path) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) | Err(CoreError::InvalidRelativeVaultPath) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+    if exclusions.is_file_excluded(resolved_relative_path.as_str()) {
+        return Ok(None);
+    }
+    let raw_nom = match read_regular_file_bounded_utf8(
+        &absolute_path,
+        MAX_FILE_BYTES,
+        |length, max_length| CoreError::NomFileTooLarge { length, max_length },
+    ) {
+        Ok(content) => content,
+        Err(CoreError::Io(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::InvalidInput | ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(CoreError::NomFileTooLarge { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Ok(file) = parse_nom_base_str(&raw_nom) else {
+        return Ok(None);
+    };
+    let stat = FileStatSignature::from_metadata(&metadata);
+    let revision = Revision::from_bytes(raw_nom.as_bytes());
+    let prepared = prepare_entity_rows(
+        &resolved_relative_path,
+        &file,
+        registry,
+        stat,
+        revision.as_str(),
+    );
+    Ok(Some((absolute_path, prepared)))
+}
+
 /// Pre-extracts all bounded `SQLite` rows (`entities`, `entity_fields`, `blocks`, `block_fields`,
 /// `links`, and `entity_diagnostics`) from `file` in a single pass, inline-scanning each `QuotedString` once.
 pub(crate) fn prepare_entity_rows(
@@ -169,17 +276,27 @@ pub(super) fn prepare_entity_rows_with_validation(
     precomputed_validation: Option<&ValidationReport>,
 ) -> PreparedEntityRows {
     let entity = &file.entity;
-    let entity_rule = registry.entity_rule(&entity.directive);
+    let entity_rule = if registry.is_empty() {
+        None
+    } else {
+        registry.entity_rule(&entity.directive)
+    };
     let entity_context = entity_rule.map(ActiveRuleContext::Entity);
 
     let mut entity_fields = Vec::with_capacity(entity.fields.len().min(MAX_INDEXED_ENTITY_FIELDS));
     let mut links = Vec::new();
-    let mut fts_body_lower = String::new();
+    let mut fts_body_lower = if entity.blocks.is_empty() {
+        String::new()
+    } else {
+        String::with_capacity(256)
+    };
+    let mut scratch = InlineScratch::new();
     {
         let mut entity_sink = EntityExtractionSink {
             entity_fields: &mut entity_fields,
             fts_buffer: &mut fts_body_lower,
             links: &mut links,
+            scratch: &mut scratch,
         };
         for (field_index, field) in entity.fields.iter().enumerate() {
             extract_direct_entity_field(field_index, field, entity_context, &mut entity_sink);
@@ -188,51 +305,72 @@ pub(super) fn prepare_entity_rows_with_validation(
 
     let flattened = flatten_entity_blocks_with_rules(entity, entity_rule, registry);
     let mut blocks = Vec::with_capacity(flattened.len());
-    let mut block_fields = Vec::new();
-    for item in flattened {
-        let block_row =
-            extract_flattened_block(&item, &mut block_fields, &mut links, &mut fts_body_lower);
+    let mut block_fields =
+        Vec::with_capacity(flattened.len().min(MAX_INDEXED_BLOCK_FIELDS_PER_FILE));
+    for (block_index, item) in flattened.into_iter().enumerate() {
+        let block_row = extract_flattened_block(
+            block_index,
+            item,
+            &mut block_fields,
+            &mut links,
+            &mut fts_body_lower,
+            &mut scratch,
+        );
         blocks.push(block_row);
     }
 
-    let validation: Cow<'_, ValidationReport> = match precomputed_validation {
-        Some(existing) => Cow::Borrowed(existing),
-        None => Cow::Owned(validate(file, registry)),
+    let validation: Option<Cow<'_, ValidationReport>> = match precomputed_validation {
+        Some(existing) => Some(Cow::Borrowed(existing)),
+        None if entity.directive == "ruleset" || entity_rule.is_none() => None,
+        None => Some(Cow::Owned(validate(file, registry))),
     };
-    let validation_status = match validation.entity_status {
-        EntityValidationStatus::Matched { .. } => "matched",
-        EntityValidationStatus::MetaRuleset => "meta_ruleset",
-        EntityValidationStatus::UnrecognizedEntity => "unrecognized_entity",
+    let validation_status = match validation.as_deref() {
+        Some(report) => match report.entity_status {
+            EntityValidationStatus::Matched { .. } => "matched",
+            EntityValidationStatus::MetaRuleset => "meta_ruleset",
+            EntityValidationStatus::UnrecognizedEntity => "unrecognized_entity",
+        },
+        None if entity.directive == "ruleset" => "meta_ruleset",
+        None => "unrecognized_entity",
     };
     let mut error_count: usize = 0;
     let mut warning_count: usize = 0;
     let mut has_missing_required_fields = false;
-    let mut diagnostics = Vec::with_capacity(validation.diagnostics.len());
-    for (diag_index, diagnostic) in validation.diagnostics.iter().enumerate() {
-        let severity = match diagnostic.severity {
-            DiagnosticSeverity::Error => {
-                error_count = error_count.saturating_add(1);
-                "error"
+    let mut diagnostics = Vec::with_capacity(
+        validation
+            .as_deref()
+            .map_or(0, |report| report.diagnostics.len()),
+    );
+    if let Some(report) = validation.as_deref() {
+        for (diag_index, diagnostic) in report.diagnostics.iter().enumerate() {
+            let severity = match diagnostic.severity {
+                DiagnosticSeverity::Error => {
+                    error_count = error_count.saturating_add(1);
+                    "error"
+                }
+                DiagnosticSeverity::Warning => {
+                    warning_count = warning_count.saturating_add(1);
+                    "warning"
+                }
+            };
+            if diagnostic.code == DiagnosticCode::MissingRequiredField {
+                has_missing_required_fields = true;
             }
-            DiagnosticSeverity::Warning => {
-                warning_count = warning_count.saturating_add(1);
-                "warning"
-            }
-        };
-        if diagnostic.code == DiagnosticCode::MissingRequiredField {
-            has_missing_required_fields = true;
+            diagnostics.push(PreparedDiagnosticRow {
+                address: diagnostic.address.clone(),
+                code: diagnostic.code.as_str(),
+                diagnostic_index: i64::try_from(diag_index).unwrap_or(i64::MAX),
+                field_name: diagnostic.field_name.clone(),
+                line: i64::try_from(diagnostic.line).unwrap_or(i64::MAX),
+                message: truncate_utf8(&diagnostic.message, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                severity,
+                top_block_id: extract_top_block_id(&diagnostic.address),
+            });
         }
-        diagnostics.push(PreparedDiagnosticRow {
-            address: diagnostic.address.clone(),
-            code: diagnostic.code.as_str(),
-            diagnostic_index: i64::try_from(diag_index).unwrap_or(i64::MAX),
-            field_name: diagnostic.field_name.clone(),
-            line: i64::try_from(diagnostic.line).unwrap_or(i64::MAX),
-            message: truncate_utf8(&diagnostic.message, MAX_INDEXED_VALUE_BYTES).to_owned(),
-            severity,
-            top_block_id: extract_top_block_id(&diagnostic.address),
-        });
     }
+    let has_validation_errors = validation
+        .as_deref()
+        .is_some_and(ValidationReport::has_errors);
 
     let relative_path_owned = relative_path.as_str().to_owned();
     let relative_path_lower = relative_path_owned.to_lowercase();
@@ -245,7 +383,7 @@ pub(super) fn prepare_entity_rows_with_validation(
         entity_fields,
         fts_body_lower,
         has_missing_required_fields,
-        has_validation_errors: validation.has_errors(),
+        has_validation_errors,
         id: entity.id.clone(),
         links,
         modified: entity.modified.to_string(),
@@ -341,8 +479,7 @@ fn extract_block_field_argument(
                 let (value_num, value_bool) = parse_bare_word_typed_values(raw);
                 sink.block_fields.push(PreparedBlockFieldRow {
                     argument_index: argument_index_i64,
-                    block_directive: item.block.directive.clone(),
-                    block_path: item.block_path.clone(),
+                    block_index: sink.block_index,
                     field_index: field_index_i64,
                     field_name: field_name.to_owned(),
                     token_kind: "bare",
@@ -362,25 +499,26 @@ fn extract_block_field_argument(
             );
         }
         ArgumentToken::QuotedString(text) => {
-            let plain = extract_quoted_plain_and_links(
+            extract_quoted_plain_and_links_into(
                 text,
                 Some(&item.block_path),
                 field_name,
+                sink.scratch,
                 sink.links,
             );
-            append_plain_fragment(sink.plain_buffer, &plain);
-            append_fts_fragment(sink.fts_buffer, &plain);
+            append_plain_fragment(sink.plain_buffer, &sink.scratch.plain);
+            append_fts_fragment(sink.fts_buffer, &sink.scratch.plain);
             if record_row {
                 sink.block_fields.push(PreparedBlockFieldRow {
                     argument_index: argument_index_i64,
-                    block_directive: item.block.directive.clone(),
-                    block_path: item.block_path.clone(),
+                    block_index: sink.block_index,
                     field_index: field_index_i64,
                     field_name: field_name.to_owned(),
                     token_kind: "quoted",
                     value_bool: None,
                     value_num: SqlValue::Null,
-                    value_plain: truncate_utf8(&plain, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                    value_plain: truncate_utf8(&sink.scratch.plain, MAX_INDEXED_VALUE_BYTES)
+                        .to_owned(),
                     value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
                 });
             }
@@ -446,8 +584,8 @@ fn extract_direct_entity_field_argument(
             );
         }
         ArgumentToken::QuotedString(text) => {
-            let plain = extract_quoted_plain_and_links(text, None, field_name, sink.links);
-            append_fts_fragment(sink.fts_buffer, &plain);
+            extract_quoted_plain_and_links_into(text, None, field_name, sink.scratch, sink.links);
+            append_fts_fragment(sink.fts_buffer, &sink.scratch.plain);
             if record_field_rows {
                 sink.entity_fields.push(PreparedEntityFieldRow {
                     argument_index: argument_index_i64,
@@ -456,7 +594,8 @@ fn extract_direct_entity_field_argument(
                     token_kind: "quoted",
                     value_bool: None,
                     value_num: SqlValue::Null,
-                    value_plain: truncate_utf8(&plain, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                    value_plain: truncate_utf8(&sink.scratch.plain, MAX_INDEXED_VALUE_BYTES)
+                        .to_owned(),
                     value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
                 });
             }
@@ -466,23 +605,27 @@ fn extract_direct_entity_field_argument(
 
 /// Projects one flattened block node into its [`PreparedBlockRow`], block fields, links, and FTS text.
 fn extract_flattened_block(
-    item: &FlattenedBlock<'_>,
+    block_index: usize,
+    item: FlattenedBlock<'_>,
     block_fields: &mut Vec<PreparedBlockFieldRow>,
     links: &mut Vec<EntityLink>,
     fts_buffer: &mut String,
+    scratch: &mut InlineScratch,
 ) -> PreparedBlockRow {
     let mut plain_buffer = String::new();
     {
         let mut sink = BlockExtractionSink {
             block_fields,
+            block_index,
             fts_buffer,
             links,
             plain_buffer: &mut plain_buffer,
+            scratch,
         };
         let mut field_index: usize = 0;
         for member in &item.block.children {
             if let BlockMember::Field(field) = member {
-                extract_block_field(item, field_index, field, &mut sink);
+                extract_block_field(&item, field_index, field, &mut sink);
                 field_index = field_index.saturating_add(1);
             }
         }
@@ -490,24 +633,28 @@ fn extract_flattened_block(
     let modified = item.block.modified.map(|timestamp| timestamp.to_string());
     PreparedBlockRow {
         block_id: item.block.id.clone(),
-        block_path: item.block_path.clone(),
+        block_path: item.block_path,
         directive: item.block.directive.clone(),
         modified,
-        parent_path: item.parent_path.clone(),
+        parent_path: item.parent_path,
         plain_text: plain_buffer,
         position: i64::try_from(item.position).unwrap_or(i64::MAX),
     }
 }
 
-/// Inline-scans `text` once, appends bounded `Inline` links into `links`, and returns plain text.
-fn extract_quoted_plain_and_links(
+/// Inline-scans `text` once into `scratch` without intermediate AST allocation and appends
+/// bounded `Inline` links into `links`.
+fn extract_quoted_plain_and_links_into(
     text: &str,
     source_block_path: Option<&str>,
     source_field: &str,
+    scratch: &mut InlineScratch,
     links: &mut Vec<EntityLink>,
-) -> String {
-    let (plain, inline_links) = extract_plain_text_and_links(text);
-    for link in inline_links {
+) {
+    scratch.plain.clear();
+    scratch.links.clear();
+    extract_plain_text_and_links_into(text, &mut scratch.plain, &mut scratch.links);
+    for link in scratch.links.drain(..) {
         if links.len() >= MAX_INDEXED_LINKS_PER_FILE {
             break;
         }
@@ -520,29 +667,50 @@ fn extract_quoted_plain_and_links(
             target_entity_id: link.target_entity_id,
         });
     }
-    plain
 }
 
 /// Flattens Top-Level Blocks and Nested Sub-Blocks iteratively in declaration order alongside their
-/// resolved ruleset contexts without nested loops.
+/// resolved ruleset contexts without nested loops or repeated homogeneous ruleset map lookups.
 fn flatten_entity_blocks_with_rules<'a>(
     entity: &'a EntityNode,
     entity_rule: Option<&'a EntityRule>,
     registry: &'a CompiledRegistry,
 ) -> Vec<FlattenedBlock<'a>> {
+    let has_rules = !registry.is_empty();
     let allow_wildcard_blocks =
         entity_rule.is_none_or(|rule| rule.blocks_mode() == BlocksMode::Open);
     let mut flattened = Vec::with_capacity(entity.blocks.len());
     let mut stack: Vec<FlattenedBlock<'a>> = Vec::with_capacity(entity.blocks.len());
+    let mut last_top_rule: Option<(&str, Option<&'a BlockRule>)> = None;
 
     for (position, block) in entity.blocks.iter().enumerate().rev() {
-        let block_rule = resolve_top_block_rule(
-            registry,
-            entity_rule,
-            &entity.directive,
-            &block.directive,
-            allow_wildcard_blocks,
-        );
+        let block_rule = if !has_rules {
+            None
+        } else if let Some((cached_directive, cached_rule)) = last_top_rule {
+            if cached_directive == block.directive.as_str() {
+                cached_rule
+            } else {
+                let resolved = resolve_top_block_rule(
+                    registry,
+                    entity_rule,
+                    &entity.directive,
+                    &block.directive,
+                    allow_wildcard_blocks,
+                );
+                last_top_rule = Some((block.directive.as_str(), resolved));
+                resolved
+            }
+        } else {
+            let resolved = resolve_top_block_rule(
+                registry,
+                entity_rule,
+                &entity.directive,
+                &block.directive,
+                allow_wildcard_blocks,
+            );
+            last_top_rule = Some((block.directive.as_str(), resolved));
+            resolved
+        };
         stack.push(FlattenedBlock {
             block,
             block_path: block.id.clone(),
@@ -570,6 +738,11 @@ fn maybe_push_field_ref_link(
     links: &mut Vec<EntityLink>,
 ) {
     if links.len() >= MAX_INDEXED_LINKS_PER_FILE {
+        return;
+    }
+    // Both `EntityId` and `NodeAddress` require a 10-character Base62 leading entity ID segment.
+    let leading_segment = raw.split(':').next().unwrap_or("");
+    if !is_valid_entity_id(leading_segment) {
         return;
     }
     let Some(slot) = context.and_then(|active| active.arg_slot(source_field, argument_index))
@@ -616,12 +789,22 @@ fn push_child_sub_blocks<'a>(
 ) {
     let mut child_sub_blocks: Vec<FlattenedBlock<'a>> = Vec::new();
     let mut child_position: usize = 0;
+    let mut last_sub_rule: Option<(&str, Option<&'a SubBlockRule>)> = None;
     for member in &parent_item.block.children {
         if let BlockMember::SubBlock(sub_block) = member {
             let sub_path = format!("{}:{}", parent_item.block_path, sub_block.id);
             let child_context = parent_item
                 .rule_context
-                .and_then(|context| context.resolve_child_sub_block(registry, &sub_block.directive))
+                .and_then(|context| {
+                    if let Some((cached_directive, cached_rule)) = last_sub_rule {
+                        if cached_directive == sub_block.directive.as_str() {
+                            return cached_rule;
+                        }
+                    }
+                    let resolved = context.resolve_child_sub_block(registry, &sub_block.directive);
+                    last_sub_rule = Some((sub_block.directive.as_str(), resolved));
+                    resolved
+                })
                 .map(ActiveRuleContext::SubBlock);
             child_sub_blocks.push(FlattenedBlock {
                 block: sub_block,

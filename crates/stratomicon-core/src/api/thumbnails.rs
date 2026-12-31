@@ -152,8 +152,6 @@ impl CoreApi {
         if has_nom_extension(validated_file.as_str()) {
             let handle =
                 DocumentService::resolve_vault_file_handle(open_vault, validated_file.as_str())?;
-            let size_bytes =
-                std::fs::metadata(handle.canonical_path()).map_or(0, |meta| meta.len());
             if let Ok(OpenedVaultFile::NomEntity { detail, .. }) = DocumentService::open_vault_file(
                 open_vault,
                 validated_file.as_str(),
@@ -162,6 +160,7 @@ impl CoreApi {
                 self.plugins.ruleset_registry(),
                 &self.settings,
             ) {
+                let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
                 return Ok(build_nom_entity_preview_with_exclusions(
                     &detail,
                     size_bytes,

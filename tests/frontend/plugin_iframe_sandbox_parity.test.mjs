@@ -1867,7 +1867,7 @@ test("sandbox context.ui.components mirrors createTabs, createProgressBar, and c
         const track = captured.progress.root.querySelector('[role="progressbar"]');
         const fill = captured.progress.root.querySelector(".skit-progress-fill");
         assert.equal(track.getAttribute("aria-valuenow"), "25");
-        assert.equal(fill.style.width, "50%");
+        assert.equal(fill.style.transform, "scaleX(0.5)");
         captured.progress.setValue(null);
         assert.equal(track.getAttribute("aria-valuenow"), null);
         assert.equal(fill.classList.contains("skit-progress-indeterminate"), true);

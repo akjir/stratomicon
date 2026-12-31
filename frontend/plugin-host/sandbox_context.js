@@ -458,11 +458,27 @@ export function createSandboxPluginContext(runtimeDeps) {
         };
         return Object.freeze({
             batch: emitBatch,
-            debug: (event, fields = {}, message = null) => emitLog("debug", event, fields, message),
-            error: (event, fields = {}, message = null) => emitLog("error", event, fields, message),
+            debug: (
+                /** @type {string} */ event,
+                /** @type {Record<string, unknown>} */ fields = {},
+                /** @type {string | null} */ message = null
+            ) => emitLog("debug", event, fields, message),
+            error: (
+                /** @type {string} */ event,
+                /** @type {Record<string, unknown>} */ fields = {},
+                /** @type {string | null} */ message = null
+            ) => emitLog("error", event, fields, message),
             event: emitLog,
-            info: (event, fields = {}, message = null) => emitLog("info", event, fields, message),
-            warn: (event, fields = {}, message = null) => emitLog("warn", event, fields, message),
+            info: (
+                /** @type {string} */ event,
+                /** @type {Record<string, unknown>} */ fields = {},
+                /** @type {string | null} */ message = null
+            ) => emitLog("info", event, fields, message),
+            warn: (
+                /** @type {string} */ event,
+                /** @type {Record<string, unknown>} */ fields = {},
+                /** @type {string | null} */ message = null
+            ) => emitLog("warn", event, fields, message),
             withContext: (extraFields) =>
                 buildSandboxLogApi(normalizeSandboxLogFields(extraFields, frozenBase)),
         });
@@ -1390,8 +1406,16 @@ export function createSandboxPluginContext(runtimeDeps) {
         windowObject,
     });
 
-    /** @type {Set<string>} */
-    const activeSandboxBlobUrls = new Set();
+    const DEFAULT_MAX_ACTIVE_SANDBOX_BLOB_URLS = 512;
+    const MAX_ACTIVE_SANDBOX_BLOB_URLS =
+        typeof initPayload?.maxSandboxBlobUrls === "number" &&
+        Number.isSafeInteger(initPayload.maxSandboxBlobUrls) &&
+        initPayload.maxSandboxBlobUrls >= 1
+            ? Math.min(initPayload.maxSandboxBlobUrls, DEFAULT_MAX_ACTIVE_SANDBOX_BLOB_URLS)
+            : DEFAULT_MAX_ACTIVE_SANDBOX_BLOB_URLS;
+    /** @type {Map<string, boolean>} Insertion-ordered LRU map (`blobUrl -> pinned`). */
+    const activeSandboxBlobUrls = new Map();
+    let evictedBlobWarningCount = 0;
     /** @type {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
     const activeSandboxThumbnailBindings = new Set();
     /** @type {Set<{ dispose: () => void, getCacheSize?: () => number, trimMemory: () => void }>} */
@@ -1446,6 +1470,36 @@ export function createSandboxPluginContext(runtimeDeps) {
             // Ignore already-revoked object URLs during sandbox teardown.
         }
     };
+    const trackSandboxBlobUrl = (blobUrl, pinned) => {
+        activeSandboxBlobUrls.delete(blobUrl);
+        activeSandboxBlobUrls.set(blobUrl, Boolean(pinned));
+        while (activeSandboxBlobUrls.size > MAX_ACTIVE_SANDBOX_BLOB_URLS) {
+            /** @type {string | null} */
+            let oldestUnpinnedUrl = null;
+            for (const [candidateUrl, isPinned] of activeSandboxBlobUrls.entries()) {
+                if (!isPinned && candidateUrl !== blobUrl) {
+                    oldestUnpinnedUrl = candidateUrl;
+                    break;
+                }
+            }
+            if (oldestUnpinnedUrl === null) {
+                break;
+            }
+            revokeSandboxBlobUrl(oldestUnpinnedUrl);
+            evictedBlobWarningCount += 1;
+            if (evictedBlobWarningCount === 1 || evictedBlobWarningCount % 32 === 0) {
+                void log.warn(
+                    "sandbox.blob_url_lru_evicted",
+                    {
+                        activeCount: activeSandboxBlobUrls.size,
+                        evictedCount: evictedBlobWarningCount,
+                        limit: MAX_ACTIVE_SANDBOX_BLOB_URLS,
+                    },
+                    "Revoked oldest unpinned sandbox thumbnail Blob URL because active Blob URL cap was reached."
+                );
+            }
+        }
+    };
     mountedCleanups.push(() => {
         for (const poolEntry of [...activeSandboxThumbnailPools]) {
             try {
@@ -1464,7 +1518,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         }
         activeSandboxThumbnailBindings.clear();
         releaseSandboxVisibilityListenerIfUnused();
-        for (const blobUrl of [...activeSandboxBlobUrls]) {
+        for (const blobUrl of [...activeSandboxBlobUrls.keys()]) {
             revokeSandboxBlobUrl(blobUrl);
         }
     });
@@ -1496,7 +1550,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         return bytes;
     };
 
-    const requestSandboxThumbnail = async (requestOptions) => {
+    const requestSandboxThumbnailInternal = async (requestOptions, pinned) => {
         const signal = requestOptions?.signal ?? null;
         if (signal?.aborted) {
             const abortError = new Error("Thumbnail request was aborted.");
@@ -1541,7 +1595,7 @@ export function createSandboxPluginContext(runtimeDeps) {
                 type: contentType,
             });
             url = createObjectURL.call(windowObject.URL, blob);
-            activeSandboxBlobUrls.add(url);
+            trackSandboxBlobUrl(url, pinned);
             const trackedUrl = url;
             release = () => revokeSandboxBlobUrl(trackedUrl);
         }
@@ -1561,6 +1615,11 @@ export function createSandboxPluginContext(runtimeDeps) {
         });
     };
 
+    const requestSandboxThumbnail = (requestOptions) =>
+        requestSandboxThumbnailInternal(requestOptions, false);
+    const requestPinnedSandboxThumbnail = (requestOptions) =>
+        requestSandboxThumbnailInternal(requestOptions, true);
+
     const isSandboxThumbnailDisposed = () => runtime.disposed || Boolean(lifecycleSignal?.aborted);
     const registerSandboxThumbnailBinding = (entry) => {
         activeSandboxThumbnailBindings.add(entry);
@@ -1578,7 +1637,7 @@ export function createSandboxPluginContext(runtimeDeps) {
             isContextDisposed: isSandboxThumbnailDisposed,
             options: initialOptions,
             registerBinding: registerSandboxThumbnailBinding,
-            requestThumbnail: requestSandboxThumbnail,
+            requestThumbnail: requestPinnedSandboxThumbnail,
             unregisterBinding: unregisterSandboxThumbnailBinding,
         });
 
@@ -1599,7 +1658,7 @@ export function createSandboxPluginContext(runtimeDeps) {
                     abortCleanup = () => lifecycleSignal.removeEventListener("abort", onAbort);
                 }
             },
-            requestThumbnail: requestSandboxThumbnail,
+            requestThumbnail: requestPinnedSandboxThumbnail,
             unregisterBinding: unregisterSandboxThumbnailBinding,
             unregisterPool: (poolEntry) => {
                 activeSandboxThumbnailPools.delete(poolEntry);

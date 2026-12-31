@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 sys.dont_write_bytecode = True
@@ -122,16 +125,67 @@ def run_git(root: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def file_exists_in_head(root: pathlib.Path, rel_path: str) -> bool:
-    """Returns True when `rel_path` exists in `HEAD` (or when `root` is not a git repo)."""
+def configure_utf8_stdio() -> None:
+    """Configures UTF-8 stdout/stderr encoding with replacement fallback on Windows/POSIX."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def atomic_write_text(target: pathlib.Path, content: str) -> None:
+    """Writes UTF-8 LF text atomically via same-directory temp file and `os.replace`."""
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = pathlib.Path(handle.name)
+            handle.write(content)
+            handle.flush()
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def collect_head_files(root: pathlib.Path) -> set[str] | None:
+    """Returns all normalized file paths tracked in `HEAD` in one git call, or None outside git."""
+    ls_res = run_git(root, "ls-tree", "-r", "--name-only", "HEAD")
+    if ls_res.returncode == 0:
+        return {
+            line.strip().replace("\\", "/")
+            for line in ls_res.stdout.splitlines()
+            if line.strip()
+        }
     inside = run_git(root, "rev-parse", "--is-inside-work-tree")
     if inside.returncode != 0:
+        return None
+    return set()
+
+
+def file_exists_in_head(
+    root: pathlib.Path,
+    rel_path: str,
+    head_files: set[str] | None = None,
+) -> bool:
+    """Returns True when `rel_path` exists in `HEAD` (or when `root` is not a git repo)."""
+    if head_files is not None:
+        return rel_path in head_files
+    cached = collect_head_files(root)
+    if cached is None:
         return True
-    head_check = run_git(root, "rev-parse", "--verify", "HEAD")
-    if head_check.returncode != 0:
-        return False
-    exists = run_git(root, "cat-file", "-e", f"HEAD:{rel_path}")
-    return exists.returncode == 0
+    return rel_path in cached
 
 
 def discover_crates(root: pathlib.Path) -> tuple[str | None, list[CrateInfo]]:
@@ -354,7 +408,7 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
         verify_ref = run_git(root, "rev-parse", "--verify", f"{args.since}^{{commit}}")
         if verify_ref.returncode != 0:
             raise ValueError(f"Invalid --since ref: {args.since}")
-        diff_res = run_git(root, "-c", "core.quotepath=false", "diff", "--name-only", f"{args.since}...HEAD")
+        diff_res = run_git(root, "diff", "--name-only", f"{args.since}...HEAD")
         if diff_res.returncode != 0:
             raise RuntimeError(f"git diff --name-only failed: {diff_res.stderr.strip()}")
         for line in diff_res.stdout.splitlines():
@@ -363,7 +417,7 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
                 paths.add(cleaned)
 
     if args.staged:
-        staged_res = run_git(root, "-c", "core.quotepath=false", "diff", "--cached", "--name-only")
+        staged_res = run_git(root, "diff", "--cached", "--name-only")
         if staged_res.returncode != 0:
             raise RuntimeError(f"git diff --cached failed: {staged_res.stderr.strip()}")
         for line in staged_res.stdout.splitlines():
@@ -373,7 +427,7 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
         return sorted(paths)
 
     # Default auto mode combines staged, unstaged, and untracked changes.
-    status_res = run_git(root, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall")
+    status_res = run_git(root, "status", "--porcelain=v1", "-uall")
     if status_res.returncode != 0:
         raise RuntimeError(f"git status failed: {status_res.stderr.strip()}")
     for line in status_res.stdout.splitlines():
@@ -429,11 +483,15 @@ def classify_changed_paths(
         for info in plugins_by_id.values()
     }
     spec_by_rel = {info.doc_rel: info for info in specs_by_id.values()}
+    head_files = collect_head_files(root)
+
+    def tracked_in_head(manifest_rel: str) -> bool:
+        return head_files is None or manifest_rel in head_files
 
     for rel_path in changed_paths:
         spec_info = spec_by_rel.get(rel_path)
         if spec_info is not None:
-            if file_exists_in_head(root, spec_info.doc_rel):
+            if tracked_in_head(spec_info.doc_rel):
                 bumped_specs.add(spec_info.spec_id)
             continue
 
@@ -442,15 +500,15 @@ def classify_changed_paths(
 
         if rel_path.startswith("frontend/"):
             if pathlib.PurePosixPath(rel_path).suffix.lower() in FRONTEND_PROD_EXTENSIONS:
-                if "stratomicon-app" in crates_by_name and file_exists_in_head(
-                    root, crates_by_name["stratomicon-app"].manifest_rel
+                if "stratomicon-app" in crates_by_name and tracked_in_head(
+                    crates_by_name["stratomicon-app"].manifest_rel
                 ):
                     bumped_crates.add("stratomicon-app")
             continue
 
         if rel_path.startswith("platforms/android/"):
-            if "stratomicon-app" in crates_by_name and file_exists_in_head(
-                root, crates_by_name["stratomicon-app"].manifest_rel
+            if "stratomicon-app" in crates_by_name and tracked_in_head(
+                crates_by_name["stratomicon-app"].manifest_rel
             ):
                 bumped_crates.add("stratomicon-app")
             continue
@@ -461,7 +519,7 @@ def classify_changed_paths(
                 rel_path.startswith("plugins/core/app-pdf/wasm/src/")
                 or rel_path == "plugins/core/app-pdf/wasm/Cargo.toml"
             ):
-                if file_exists_in_head(root, pdf_crate.manifest_rel):
+                if tracked_in_head(pdf_crate.manifest_rel):
                     bumped_crates.add(pdf_crate.name)
             continue
 
@@ -472,12 +530,15 @@ def classify_changed_paths(
                 crate_info = crate_by_dir.get(crate_dir)
                 if crate_info is not None:
                     sub_path = "/".join(parts[2:])
-                    if sub_path.startswith("src/") or sub_path in {
-                        "build.rs",
-                        "Cargo.toml",
-                        "tauri.conf.json",
-                    }:
-                        if file_exists_in_head(root, crate_info.manifest_rel):
+                    if (
+                        sub_path.startswith("src/")
+                        or sub_path in {"build.rs", "Cargo.toml", "tauri.conf.json"}
+                        or (
+                            crate_info.name == "stratomicon-app"
+                            and sub_path.startswith(("capabilities/", "icons/"))
+                        )
+                    ):
+                        if tracked_in_head(crate_info.manifest_rel):
                             bumped_crates.add(crate_info.name)
             continue
 
@@ -486,7 +547,7 @@ def classify_changed_paths(
             if len(parts) >= 4:
                 plugin_dir = f"{parts[0]}/{parts[1]}/{parts[2]}"
                 plugin_info = plugin_by_dir.get(plugin_dir)
-                if plugin_info is not None and file_exists_in_head(root, plugin_info.manifest_rel):
+                if plugin_info is not None and tracked_in_head(plugin_info.manifest_rel):
                     bumped_plugins.add(plugin_info.plugin_id)
 
     return bumped_crates, bumped_plugins, bumped_specs
@@ -1043,6 +1104,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Bump [workspace.package].version, all workspace crates, and workspace version mirrors.",
     )
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON bump plan instead of human-readable summary.",
+    )
+    parser.add_argument(
         "--root",
         default=str(DEFAULT_ROOT),
         help="Repository root directory (defaults to parent of scripts/).",
@@ -1052,6 +1118,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for scripts/bump-versions.py."""
+    configure_utf8_stdio()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     root = pathlib.Path(args.root).resolve()
@@ -1102,6 +1169,23 @@ def main(argv: list[str] | None = None) -> int:
         selected_specs.discard(excluded)
 
     if not selected_crates and not selected_plugins and not selected_specs and not args.all_workspace:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "applied": bool(args.apply),
+                        "bumpedCrates": {},
+                        "bumpedPlugins": {},
+                        "bumpedSpecs": {},
+                        "modifiedFiles": [],
+                        "notes": [],
+                        "versionsTrailer": "",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 0
         print("No crate, plugin, or spec version bumps required.")
         return 0
 
@@ -1119,43 +1203,68 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.apply:
         for rel_path, content in sorted(changed_files.items()):
-            (root / rel_path).write_text(content, encoding="utf-8", newline="\n")
+            atomic_write_text(root / rel_path, content)
+
+    ordered_crates = [info.name for info in crates if info.name in crate_updates]
+    ordered_plugins = [info.plugin_id for info in plugins if info.plugin_id in plugin_updates]
+    ordered_specs = [info.spec_id for info in specs if info.spec_id in spec_updates]
+    trailer_parts: list[str] = [
+        *(f"{name} {crate_updates[name]}" for name in ordered_crates),
+        *(f"{pid} {plugin_updates[pid]}" for pid in ordered_plugins),
+        *(f"{sid} {spec_updates[sid]}" for sid in ordered_specs),
+    ]
+    versions_trailer = f"Versions: {', '.join(trailer_parts)}" if trailer_parts else ""
+
+    if args.json:
+        payload = {
+            "applied": bool(args.apply),
+            "bumpedCrates": {
+                name: {"from": crates_by_name[name].version, "to": crate_updates[name]}
+                for name in ordered_crates
+            },
+            "bumpedPlugins": {
+                pid: {"from": plugins_by_id[pid].version, "to": plugin_updates[pid]}
+                for pid in ordered_plugins
+            },
+            "bumpedSpecs": {
+                sid: {"from": specs_by_id[sid].version, "to": spec_updates[sid]}
+                for sid in ordered_specs
+            },
+            "modifiedFiles": sorted(changed_files),
+            "notes": notes,
+            "versionsTrailer": versions_trailer,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
 
     mode = "Applied" if args.apply else "Dry-run"
-    trailer_parts: list[str] = []
-    if crate_updates:
-        ordered_crates = [info.name for info in crates if info.name in crate_updates]
+    if ordered_crates:
         summary = ", ".join(
             f"{name} ({crates_by_name[name].version} -> {crate_updates[name]})"
             for name in ordered_crates
         )
         print(f"{mode} crate bumps: {summary}")
-        trailer_parts.extend(f"{name} {crate_updates[name]}" for name in ordered_crates)
 
-    if plugin_updates:
-        ordered_plugins = [info.plugin_id for info in plugins if info.plugin_id in plugin_updates]
+    if ordered_plugins:
         summary = ", ".join(
             f"{pid} ({plugins_by_id[pid].version} -> {plugin_updates[pid]})"
             for pid in ordered_plugins
         )
         print(f"{mode} plugin bumps: {summary}")
-        trailer_parts.extend(f"{pid} {plugin_updates[pid]}" for pid in ordered_plugins)
 
-    if spec_updates:
-        ordered_specs = [info.spec_id for info in specs if info.spec_id in spec_updates]
+    if ordered_specs:
         summary = ", ".join(
             f"{sid} ({specs_by_id[sid].version} -> {spec_updates[sid]})"
             for sid in ordered_specs
         )
         print(f"{mode} spec bumps: {summary}")
-        trailer_parts.extend(f"{sid} {spec_updates[sid]}" for sid in ordered_specs)
 
     label = "Modified files" if args.apply else "Would modify"
     print(f"{label} ({len(changed_files)}): {', '.join(sorted(changed_files))}")
     for note in notes:
         print(note)
-    if trailer_parts:
-        print(f"Versions: {', '.join(trailer_parts)}")
+    if versions_trailer:
+        print(versions_trailer)
     return 0
 
 
