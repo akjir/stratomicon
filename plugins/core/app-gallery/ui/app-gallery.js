@@ -12,6 +12,7 @@
  * - Unified `trimPluginMemory()` and `disposePluginRuntime()` lifecycle hooks
  */
 
+import { registerGalleryContextActions } from "./gallery_context_menu.js";
 import {
     APP_GALLERY_PLUGIN_ID,
     APP_GALLERY_SETTINGS_SECTION_ID,
@@ -244,6 +245,7 @@ export async function activate(context) {
             workspaceController.mount(windowContext)
         )
     );
+    scope.add(registerGalleryContextActions(shell));
 
     if (typeof context.state?.registerProvider === "function") {
         scope.add(

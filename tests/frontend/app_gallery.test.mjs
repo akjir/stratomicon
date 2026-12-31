@@ -117,11 +117,14 @@ function createFakeGalleryShellHarness(initialFiles) {
     const eventHandlers = new Map();
     const notifications = [];
     const copiedTexts = [];
+    const openedContextMenus = [];
     const openedVaultFiles = [];
+    const registeredActions = new Map();
     const spawnedWindows = [];
     const externalOpens = [];
     const revealedPaths = [];
     const importedExternalFiles = [];
+    let modalOpen = false;
     let promptReply = null;
     let confirmReply = true;
     let registeredWindowType = null;
@@ -174,6 +177,9 @@ function createFakeGalleryShellHarness(initialFiles) {
             copiedTexts.push(text);
             return true;
         },
+        getPlatformCapabilities() {
+            return { revealInExplorerSupported: true };
+        },
         getVaultEpoch() {
             return vaultEpoch;
         },
@@ -181,6 +187,9 @@ function createFakeGalleryShellHarness(initialFiles) {
             return vaultOpen
                 ? { fileCount: vaultFiles.length, vaultName: "Demo", vaultPath: "/vault" }
                 : null;
+        },
+        isModalOpen() {
+            return modalOpen;
         },
         notify(message, tone = "info") {
             notifications.push({ message, tone });
@@ -192,9 +201,20 @@ function createFakeGalleryShellHarness(initialFiles) {
             eventHandlers.get(topic).add(handler);
             return () => eventHandlers.get(topic)?.delete(handler);
         },
+        openContextMenu(spec) {
+            openedContextMenus.push(spec);
+        },
         async openVaultFile(relativePath, options = {}) {
             openedVaultFiles.push({ options, relativePath });
             return true;
+        },
+        registerAction(spec) {
+            registeredActions.set(spec.id, spec);
+            return () => {
+                if (registeredActions.get(spec.id) === spec) {
+                    registeredActions.delete(spec.id);
+                }
+            };
         },
         registerSettingsSection(spec) {
             registeredSettingsSection = spec;
@@ -423,11 +443,15 @@ function createFakeGalleryShellHarness(initialFiles) {
 
     const createWindowShell = () => {
         const drawers = new Map();
+        const drawerCalls = [];
         const externalDropHandlers = [];
         let captureClose = null;
         const meta = { badge: null, headerActions: [], subtitle: null, title: "" };
         return {
             api: {
+                activateDrawerView(side, id) {
+                    drawerCalls.push({ action: "activate", id, side });
+                },
                 onCaptureCloseState(callback) {
                     captureClose = callback;
                     return () => {
@@ -451,6 +475,9 @@ function createFakeGalleryShellHarness(initialFiles) {
                         drawers.delete(spec.id);
                     };
                 },
+                setDrawerOpen(side, open) {
+                    drawerCalls.push({ action: "open", open, side });
+                },
                 setHeaderActions(elements) {
                     meta.headerActions = Array.isArray(elements) ? [...elements] : [];
                 },
@@ -470,6 +497,7 @@ function createFakeGalleryShellHarness(initialFiles) {
                     handler(dropEvent);
                 }
             },
+            drawerCalls,
             drawers,
             meta,
         };
@@ -491,16 +519,24 @@ function createFakeGalleryShellHarness(initialFiles) {
         getStateDirtyCount: () => stateDirtyCount,
         importedExternalFiles,
         notifications,
+        openedContextMenus,
         openedVaultFiles,
+        registeredActions,
         revealedPaths,
         setConfirmReply(reply) {
             confirmReply = reply;
+        },
+        setModalOpen(open) {
+            modalOpen = Boolean(open);
         },
         setPromptReply(reply) {
             promptReply = reply;
         },
         setVaultOpen(open) {
             vaultOpen = Boolean(open);
+        },
+        setVaultEpoch(epoch) {
+            vaultEpoch = epoch;
         },
         settingsSetCalls,
         spawnedWindows,
@@ -2813,4 +2849,416 @@ test("gallery_actions enforces HTTP picker fallback, native picker epoch/disposa
     assert.equal(batchNotifications[1].tone, "error");
     assert.equal(batchNotifications[1].message.includes("delete 2 items"), true);
 });
+
+test("app-gallery right-click marks cards, preserves multi-selection, opens single/multi/surface context menus, and registers contextual actions", async (t) => {
+    const entries = [
+        makeImageEntry("assets/alpha.png", 2048, 3000),
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "beta.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "clips/beta.mp4",
+            sizeBytes: 120_000,
+        },
+        makeImageEntry("assets/gamma.png", 4096, 1000),
+    ];
+    const harness = createFakeGalleryShellHarness(entries);
+    harness.context.ui = STRATOMICON_UI;
+    harness.context.files.setVaultFileTags = async (relativePath, tags) => ({
+        relativePath,
+        sidecarPath: null,
+        source: "embedded",
+        tags: [...tags],
+    });
+    harness.context.files.batchUpdateVaultFileTags = async (paths, addTags) => ({
+        failed: [],
+        updated: paths.map((relativePath) => ({
+            relativePath,
+            sidecarPath: null,
+            source: "embedded",
+            tags: [...addTags],
+        })),
+    });
+
+    const activation = await activateAppGallery(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    assert.equal(
+        harness.registeredActions.has("app-gallery:media-delete"),
+        true,
+        "activate() must register app-gallery contextual actions"
+    );
+    assert.equal(
+        harness.registeredActions.has("app-gallery:batch-delete"),
+        true,
+        "activate() must register batch delete contextual action"
+    );
+
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const winShell = harness.createWindowShell();
+    const unmount = harness.getRegisteredWindowType().mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-context-menu",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    const findMenuItem = (items, label) =>
+        items.find((entry) => entry && entry.type !== "separator" && entry.label === label) ?? null;
+
+    // 1. Right-click on unselected image marks it and opens single-item context menu.
+    const alphaCard = container.querySelector('[data-relative-path="assets/alpha.png"]');
+    assert.equal(alphaCard !== null, true);
+    let prevented = false;
+    alphaCard.dispatchEvent({
+        clientX: 120,
+        clientY: 160,
+        preventDefault() {
+            prevented = true;
+        },
+        target: alphaCard,
+        type: "contextmenu",
+    });
+    assert.equal(prevented, true, "contextmenu on card must prevent default browser menu");
+    assert.equal(
+        alphaCard.classList.contains("is-selected"),
+        true,
+        "right-clicking an unselected card must mark it selected"
+    );
+    const alphaBadge = alphaCard.querySelector('[data-action="toggle-select-card"]');
+    assert.equal(alphaBadge?.getAttribute("aria-pressed"), "true");
+    assert.equal(
+        winShell.drawers.get("details").container.textContent.includes("alpha.png"),
+        true,
+        "right-clicking a card must sync the Details drawer to that item"
+    );
+    assert.equal(harness.openedContextMenus.length, 1);
+    const singleMenu = harness.openedContextMenus[0];
+    assert.equal(singleMenu.clientX, 120);
+    assert.equal(singleMenu.clientY, 160);
+    assert.equal(singleMenu.context?.kind, "app-gallery:media");
+    assert.equal(singleMenu.items.length <= 16, true, "single menu must fit 16-item top-level budget");
+
+    const openItem = findMenuItem(singleMenu.items, "Open");
+    const copyAsSubmenu = findMenuItem(singleMenu.items, "Copy as");
+    const systemSubmenu = findMenuItem(singleMenu.items, "System");
+    const editTagsItem = findMenuItem(singleMenu.items, "Edit tags...");
+    const deleteItem = findMenuItem(singleMenu.items, "Delete");
+    const pasteItem = findMenuItem(singleMenu.items, "Paste");
+    assert.equal(openItem !== null, true);
+    assert.equal(Array.isArray(copyAsSubmenu?.children), true);
+    assert.equal(Array.isArray(systemSubmenu?.children), true);
+    assert.equal(editTagsItem !== null, true);
+    assert.equal(deleteItem?.danger, true);
+    assert.equal(pasteItem?.disabled, true);
+
+    openItem.onSelect();
+    assert.equal(harness.openedVaultFiles.length, 1);
+    assert.equal(harness.openedVaultFiles[0].relativePath, "assets/alpha.png");
+
+    findMenuItem(copyAsSubmenu.children, "Copy path").onSelect();
+    findMenuItem(copyAsSubmenu.children, "Copy .nom image block").onSelect();
+    await flushMicrotasks();
+    assert.equal(harness.copiedTexts[0], "assets/alpha.png");
+    assert.equal(harness.copiedTexts[1].includes("app-media::image"), true);
+
+    editTagsItem.onSelect();
+    assert.equal(
+        winShell.drawerCalls.some((call) => call.action === "open" && call.side === "right" && call.open === true),
+        true
+    );
+
+    // 2. Right-click on unselected video replaces selection and offers video block copy.
+    const betaCard = container.querySelector('[data-relative-path="clips/beta.mp4"]');
+    betaCard.dispatchEvent({
+        clientX: 200,
+        clientY: 220,
+        preventDefault() {},
+        target: betaCard,
+        type: "contextmenu",
+    });
+    assert.equal(betaCard.classList.contains("is-selected"), true);
+    assert.equal(alphaCard.classList.contains("is-selected"), false);
+    const videoMenu = harness.openedContextMenus[1];
+    const videoCopyAs = findMenuItem(videoMenu.items, "Copy as");
+    const videoBlockItem = findMenuItem(videoCopyAs.children, "Copy .nom video block");
+    assert.equal(videoBlockItem !== null, true);
+    videoBlockItem.onSelect();
+    await flushMicrotasks();
+    assert.equal(harness.copiedTexts.some((text) => text.includes("app-media::video")), true);
+
+    // 3. Multi-select (alpha + beta): right-click inside preserves multi-select and opens batch menu.
+    alphaCard.dispatchEvent({
+        ctrlKey: true,
+        target: alphaCard,
+        type: "click",
+    });
+    assert.equal(alphaCard.classList.contains("is-selected"), true);
+    assert.equal(betaCard.classList.contains("is-selected"), true);
+    betaCard.dispatchEvent({
+        clientX: 240,
+        clientY: 260,
+        preventDefault() {},
+        target: betaCard,
+        type: "contextmenu",
+    });
+    assert.equal(alphaCard.classList.contains("is-selected"), true, "multi-selection must stay intact");
+    assert.equal(betaCard.classList.contains("is-selected"), true, "right-clicked card stays selected");
+    const multiMenu = harness.openedContextMenus[2];
+    assert.equal(multiMenu.items.length <= 16, true, "multi menu must fit 16-item top-level budget");
+    const copyPathsItem = findMenuItem(multiMenu.items, "Copy 2 paths");
+    const batchDeleteMenuItem = findMenuItem(multiMenu.items, "Delete 2 items");
+    assert.equal(copyPathsItem !== null, true);
+    assert.equal(batchDeleteMenuItem?.danger, true);
+    copyPathsItem.onSelect();
+    await flushMicrotasks();
+    assert.equal(harness.copiedTexts.at(-1), "assets/alpha.png\nclips/beta.mp4");
+
+    // 4. Right-click on a card outside the multi-selection collapses selection to that card.
+    const gammaCard = container.querySelector('[data-relative-path="assets/gamma.png"]');
+    gammaCard.dispatchEvent({
+        clientX: 300,
+        clientY: 260,
+        preventDefault() {},
+        target: gammaCard,
+        type: "contextmenu",
+    });
+    assert.equal(gammaCard.classList.contains("is-selected"), true);
+    assert.equal(alphaCard.classList.contains("is-selected"), false);
+    assert.equal(betaCard.classList.contains("is-selected"), false);
+    assert.equal(findMenuItem(harness.openedContextMenus[3].items, "Delete") !== null, true);
+
+    // 5. Right-click on empty gallery surface opens surface menu (Sort by, Thumbnail size, toggles).
+    const scrollSurface = container.querySelector(".app-gallery-scroll");
+    scrollSurface.dispatchEvent({
+        clientX: 40,
+        clientY: 45,
+        preventDefault() {},
+        target: scrollSurface,
+        type: "contextmenu",
+    });
+    const surfaceMenu = harness.openedContextMenus[4];
+    assert.equal(surfaceMenu.context?.kind, "app-gallery:surface");
+    const sortSubmenu = findMenuItem(surfaceMenu.items, "Sort by");
+    const sizeSubmenu = findMenuItem(surfaceMenu.items, "Thumbnail size");
+    const cardInfoToggle = findMenuItem(surfaceMenu.items, "Show card info");
+    assert.equal(Array.isArray(sortSubmenu?.children), true);
+    assert.equal(Array.isArray(sizeSubmenu?.children), true);
+    assert.equal(cardInfoToggle?.checked, true);
+    findMenuItem(sizeSubmenu.children, "Large").onSelect();
+    assert.equal(container.querySelector(".app-gallery-grid")?.getAttribute("data-grid-size"), "large");
+
+    // 6. Editable targets and open modals ignore gallery contextmenu.
+    const countBeforeGuard = harness.openedContextMenus.length;
+    const inlineInput = harness.doc.createElement("input");
+    container.appendChild(inlineInput);
+    let editablePrevented = false;
+    inlineInput.dispatchEvent({
+        clientX: 10,
+        clientY: 10,
+        preventDefault() {
+            editablePrevented = true;
+        },
+        target: inlineInput,
+        type: "contextmenu",
+    });
+    assert.equal(editablePrevented, false);
+    assert.equal(harness.openedContextMenus.length, countBeforeGuard);
+
+    harness.setModalOpen(true);
+    gammaCard.dispatchEvent({
+        clientX: 10,
+        clientY: 10,
+        preventDefault() {},
+        target: gammaCard,
+        type: "contextmenu",
+    });
+    assert.equal(harness.openedContextMenus.length, countBeforeGuard);
+    harness.setModalOpen(false);
+
+    // 7. Every emitted actionId is registered, and stale vaultEpoch guards cancel delayed menu callbacks.
+    const collectActionIds = (items) => {
+        const ids = [];
+        for (const item of items) {
+            if (!item || item.type === "separator") {
+                continue;
+            }
+            if (typeof item.actionId === "string") {
+                ids.push(item.actionId);
+            }
+            if (Array.isArray(item.children)) {
+                ids.push(...collectActionIds(item.children));
+            }
+        }
+        return ids;
+    };
+    for (const openedMenu of harness.openedContextMenus) {
+        for (const actionId of collectActionIds(openedMenu.items)) {
+            assert.equal(
+                harness.registeredActions.has(actionId),
+                true,
+                `emitted context menu actionId ${actionId} must be registered`
+            );
+        }
+    }
+    const opensBeforeEpochBump = harness.openedVaultFiles.length;
+    harness.setVaultEpoch(99);
+    openItem.onSelect();
+    assert.equal(
+        harness.openedVaultFiles.length,
+        opensBeforeEpochBump,
+        "stale context menu callbacks must no-op after vaultEpoch changes"
+    );
+
+    // 8. Dispose removes all registered contextual actions.
+    activation.dispose();
+    assert.equal(harness.registeredActions.size, 0);
+});
+
+test("app-gallery supports single and multi-select delete via toolbar, right-click, batch bar, and keyboard with single-flight guard, anchor cleanup, and redacted logging", async (t) => {
+    const entries = [
+        makeImageEntry("assets/one.png", 1024, 1000),
+        makeImageEntry("assets/two.png", 2048, 2000),
+        makeImageEntry("assets/three.png", 3072, 3000),
+        makeImageEntry("assets/four.png", 4096, 4000),
+    ];
+    const harness = createFakeGalleryShellHarness(entries);
+    harness.context.ui = STRATOMICON_UI;
+    const logEvents = [];
+    harness.context.log = {
+        debug(event, fields) {
+            logEvents.push({ event, fields, level: "debug" });
+        },
+        error(event, fields) {
+            logEvents.push({ event, fields, level: "error" });
+        },
+        info(event, fields) {
+            logEvents.push({ event, fields, level: "info" });
+        },
+        warn(event, fields) {
+            logEvents.push({ event, fields, level: "warn" });
+        },
+    };
+
+    const activation = await activateAppGallery(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const winShell = harness.createWindowShell();
+    const unmount = harness.getRegisteredWindowType().mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-delete",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    const toolbarDeleteBtn = container.querySelector('[data-action="delete-selected"]');
+    assert.equal(toolbarDeleteBtn !== null, true, "toolbar must expose contextual Delete button");
+    assert.equal(toolbarDeleteBtn.disabled, true, "toolbar Delete must be disabled with no selection");
+
+    // 1. Single selection enables toolbar Delete; cancel keeps item intact.
+    const cardOne = container.querySelector('[data-relative-path="assets/one.png"]');
+    cardOne.click();
+    assert.equal(toolbarDeleteBtn.disabled, false);
+    assert.equal(toolbarDeleteBtn.textContent, "Delete");
+    harness.setConfirmReply(false);
+    toolbarDeleteBtn.click();
+    await flushMicrotasks();
+    assert.equal(harness.vaultFiles.length, 4, "cancelled delete must keep file");
+
+    // 2. Confirm single delete via toolbar removes item, disables button, and logs redacted info.
+    harness.setConfirmReply(true);
+    toolbarDeleteBtn.click();
+    await flushMicrotasks();
+    assert.equal(
+        harness.vaultFiles.some((entry) => entry.relativePath === "assets/one.png"),
+        false
+    );
+    assert.equal(toolbarDeleteBtn.disabled, true, "toolbar Delete must disable after deleting sole item");
+    const deleteLog = logEvents.find((entry) => entry.event === "gallery.file_deleted");
+    assert.equal(deleteLog !== undefined, true, "successful delete must emit diagnostic log");
+    assert.equal(
+        JSON.stringify(deleteLog.fields ?? {}).includes("one.png"),
+        false,
+        "diagnostic log must redact raw vault file names and paths"
+    );
+
+    // 3. Single-flight guard prevents duplicate confirm dialogs on rapid double-click.
+    const cardTwo = container.querySelector('[data-relative-path="assets/two.png"]');
+    cardTwo.click();
+    let confirmCount = 0;
+    /** @type {(value: boolean) => void} */
+    let resolveConfirm = () => {};
+    harness.setConfirmReply(() => {
+        confirmCount += 1;
+        return new Promise((resolve) => {
+            resolveConfirm = resolve;
+        });
+    });
+    toolbarDeleteBtn.click();
+    toolbarDeleteBtn.click();
+    assert.equal(confirmCount, 1, "in-flight delete must block re-entrant confirmation dialogs");
+    resolveConfirm(false);
+    await flushMicrotasks();
+
+    // 4. Multi-select shows "Delete (2)" in toolbar and deletes both via right-click menu.
+    const cardThree = container.querySelector('[data-relative-path="assets/three.png"]');
+    cardThree.dispatchEvent({ ctrlKey: true, target: cardThree, type: "click" });
+    assert.equal(toolbarDeleteBtn.disabled, false);
+    assert.equal(toolbarDeleteBtn.textContent, "Delete (2)");
+
+    harness.setConfirmReply(true);
+    cardThree.dispatchEvent({
+        clientX: 140,
+        clientY: 180,
+        preventDefault() {},
+        target: cardThree,
+        type: "contextmenu",
+    });
+    const batchMenu = harness.openedContextMenus.at(-1);
+    const deleteTwoItem = batchMenu.items.find(
+        (entry) => entry && entry.type !== "separator" && entry.label === "Delete 2 items"
+    );
+    assert.equal(deleteTwoItem !== null && deleteTwoItem !== undefined, true);
+    deleteTwoItem.onSelect();
+    await flushMicrotasks();
+    assert.equal(harness.vaultFiles.length, 1);
+    assert.equal(harness.vaultFiles[0].relativePath, "assets/four.png");
+    assert.equal(toolbarDeleteBtn.disabled, true);
+
+    // 5. Escape on single selection clears selection and disables toolbar Delete.
+    const cardFour = container.querySelector('[data-relative-path="assets/four.png"]');
+    cardFour.click();
+    assert.equal(cardFour.classList.contains("is-selected"), true);
+    assert.equal(toolbarDeleteBtn.disabled, false);
+    container.dispatchEvent({
+        key: "Escape",
+        preventDefault() {},
+        target: container,
+        type: "keydown",
+    });
+    assert.equal(cardFour.classList.contains("is-selected"), false);
+    assert.equal(toolbarDeleteBtn.disabled, true);
+});
+
 

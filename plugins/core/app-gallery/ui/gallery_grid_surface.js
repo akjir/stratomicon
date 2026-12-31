@@ -14,6 +14,7 @@ import {
     formatByteSize,
     getMediaFormatBadge,
     getMediaKind,
+    isEditableEventTarget,
 } from "./gallery_model.js";
 import { createManagedGalleryLoader } from "./gallery_source_loader.js";
 
@@ -71,6 +72,14 @@ const VIRTUAL_OVERSCAN_ROWS = 1;
  *   onCardClick: (cardElement: HTMLElement, relativePath: string, modifiers: { range: boolean, toggle: boolean }) => void,
  *   onCardOpen: (relativePath: string, newWindow: boolean) => void,
  *   onClearMultiSelect: () => void,
+ *   onContextMenu?: (details: {
+ *     card: HTMLElement | null,
+ *     clientX: number,
+ *     clientY: number,
+ *     event: MouseEvent,
+ *     relativePath: string | null,
+ *   }) => void,
+ *   onDeleteSelected?: () => void,
  *   onDimensionsLoaded: (relativePath: string, dims: { naturalHeight: number, naturalWidth: number }) => void,
  *   onGridSizeChange: (nextSize: "small" | "medium" | "large") => void,
  *   onImportClick?: () => void,
@@ -106,6 +115,8 @@ export function createGalleryGridSurface(options) {
         onCardClick,
         onCardOpen,
         onClearMultiSelect,
+        onContextMenu,
+        onDeleteSelected,
         onDimensionsLoaded,
         onGridSizeChange,
         onImportClick,
@@ -245,6 +256,16 @@ export function createGalleryGridSurface(options) {
         signal: surfaceController.signal,
     });
 
+    const deleteSelectedButton = buildToolbarButton(documentObject, components, {
+        action: "delete-selected",
+        label: "Delete",
+        onClick: () => onDeleteSelected?.(),
+        signal: surfaceController.signal,
+        title: "Select one or more items to delete (Del)",
+        variant: "danger",
+    });
+    deleteSelectedButton.disabled = true;
+
     const countLabel =
         typeof components?.createBadge === "function"
             ? components.createBadge(documentObject, {
@@ -269,6 +290,7 @@ export function createGalleryGridSurface(options) {
                       sortSelect,
                       cardInfoButton,
                       refreshButton,
+                      deleteSelectedButton,
                   ],
                   right: [countLabel],
               })
@@ -280,6 +302,7 @@ export function createGalleryGridSurface(options) {
                   sortSelect,
                   cardInfoButton,
                   refreshButton,
+                  deleteSelectedButton,
                   countLabel,
               ]);
     bar.hidden = !currentShowToolbar;
@@ -683,6 +706,41 @@ export function createGalleryGridSurface(options) {
         { signal: surfaceController.signal }
     );
 
+    layout.addEventListener(
+        "contextmenu",
+        (event) => {
+            if (typeof onContextMenu !== "function") {
+                return;
+            }
+            const mouseEvent = /** @type {MouseEvent} */ (event);
+            const target = /** @type {HTMLElement | null} */ (event.target ?? null);
+            if (!target || isEditableEventTarget(target)) {
+                return;
+            }
+            if (isNodeInsideContainer(target, bar) || isNodeInsideContainer(target, batchBar)) {
+                return;
+            }
+            const card = findAncestorCard(target, gridElement);
+            const relativePath = card?.getAttribute("data-relative-path") ?? null;
+            if (
+                card === null &&
+                target !== layout &&
+                !isNodeInsideContainer(target, scrollElement) &&
+                !isNodeInsideContainer(target, emptyStateHost)
+            ) {
+                return;
+            }
+            onContextMenu({
+                card,
+                clientX: Number.isFinite(mouseEvent.clientX) ? mouseEvent.clientX : 0,
+                clientY: Number.isFinite(mouseEvent.clientY) ? mouseEvent.clientY : 0,
+                event: mouseEvent,
+                relativePath,
+            });
+        },
+        { signal: surfaceController.signal }
+    );
+
     root.appendChild(layout);
     container.replaceChildren(root);
 
@@ -830,6 +888,7 @@ export function createGalleryGridSurface(options) {
         const selectedPaths = getSelectedPaths();
         const primarySelected = getSelectedPrimaryPath();
         const multiCount = selectedPaths.size;
+        const selectedCount = multiCount > 0 ? multiCount : primarySelected !== null ? 1 : 0;
         gridElement.setAttribute("data-multi-select", String(multiCount > 1));
         for (const [relativePath, mounted] of mountedCardsByPath.entries()) {
             const isSelected =
@@ -845,6 +904,15 @@ export function createGalleryGridSurface(options) {
                 badge.setAttribute("aria-pressed", isSelected ? "true" : "false");
             }
         }
+        deleteSelectedButton.disabled = selectedCount === 0;
+        deleteSelectedButton.textContent =
+            selectedCount > 1 ? `Delete (${selectedCount})` : "Delete";
+        deleteSelectedButton.title =
+            selectedCount === 0
+                ? "Select one or more items to delete (Del)"
+                : selectedCount === 1
+                  ? "Delete selected item (Del)"
+                  : `Delete ${selectedCount} selected items (Del)`;
         batchBar.hidden = multiCount < 2;
         batchCount.textContent = `${multiCount} items selected`;
     };
@@ -864,13 +932,21 @@ export function createGalleryGridSurface(options) {
             disposeFallbackGridResources();
             mountedCardsByPath.clear();
         },
-        focusCard(relativePath) {
+        focusCard(relativePath, focusOptions = null) {
             if (disposed || typeof relativePath !== "string" || relativePath.length === 0) {
                 return;
             }
             const mounted = mountedCardsByPath.get(relativePath);
             if (mounted && typeof mounted.card.focus === "function") {
-                mounted.card.focus();
+                if (focusOptions?.preventScroll) {
+                    try {
+                        mounted.card.focus({ preventScroll: true });
+                    } catch {
+                        mounted.card.focus();
+                    }
+                } else {
+                    mounted.card.focus();
+                }
             }
         },
         getColumnCount() {
@@ -1529,6 +1605,32 @@ function findAncestorCard(target, grid) {
         current = /** @type {HTMLElement | null} */ (current.parentNode ?? null);
     }
     return null;
+}
+
+/**
+ * Returns true when `node` equals `ancestor` or descends from `ancestor`.
+ * @param {Node | null} node Candidate descendant.
+ * @param {Node | null} ancestor Candidate container.
+ * @returns {boolean}
+ */
+function isNodeInsideContainer(node, ancestor) {
+    if (!node || !ancestor) {
+        return false;
+    }
+    if (node === ancestor) {
+        return true;
+    }
+    if (typeof ancestor.contains === "function") {
+        return ancestor.contains(node);
+    }
+    let current = node.parentNode ?? null;
+    while (current) {
+        if (current === ancestor) {
+            return true;
+        }
+        current = current.parentNode ?? null;
+    }
+    return false;
 }
 
 /**

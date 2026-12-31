@@ -17,6 +17,11 @@ import {
     runBatchMediaMutationAction,
     runImageMutationAction,
 } from "./gallery_actions.js";
+import {
+    buildGalleryMediaContextMenu,
+    buildGallerySurfaceContextMenu,
+    openGalleryContextMenu,
+} from "./gallery_context_menu.js";
 import { renderDetailsDrawer, renderFoldersAndFiltersDrawer } from "./gallery_drawers.js";
 import { createGalleryGridSurface } from "./gallery_grid_surface.js";
 import {
@@ -249,8 +254,105 @@ export function createGalleryWorkspaceController(options) {
     const syncSelectionStateMirror = (pane) => {
         pane.selectionState.selectedIds = pane.selectedPaths;
         pane.selectionState.cursorId = pane.selectedPath;
-        if (pane.selectionState.anchorId === null && pane.selectedPath !== null) {
+        if (
+            pane.selectionState.anchorId !== null &&
+            !allVaultPaths.has(pane.selectionState.anchorId) &&
+            !pane.selectedPaths.has(pane.selectionState.anchorId)
+        ) {
             pane.selectionState.anchorId = pane.selectedPath;
+        } else if (pane.selectionState.anchorId === null && pane.selectedPath !== null) {
+            pane.selectionState.anchorId = pane.selectedPath;
+        }
+    };
+
+    const canPasteIntoGallery = () => {
+        const clipInfo = shell.clipboard?.getInfo?.() ?? null;
+        return Boolean(
+            clipInfo?.hasContent &&
+                Array.isArray(clipInfo.types) &&
+                (clipInfo.types.includes("stratomicon/vault-files") ||
+                    clipInfo.types.includes("stratomicon/system-fs-entries"))
+        );
+    };
+
+    const copyEntryNomBlock = (entry) => {
+        const isVideo = getMediaKind(entry.relativePath) === "video";
+        void shell
+            .copyText(
+                buildNomMediaBlockSnippet(
+                    entry.relativePath,
+                    splitStemExtension(entry.fileName).stem
+                )
+            )
+            .then((copied) => {
+                if (copied && !disposed) {
+                    shell.notify(
+                        isVideo ? "Copied .nom video block." : "Copied .nom image block.",
+                        "info"
+                    );
+                }
+            });
+    };
+
+    const copyEntryPath = (entry) => {
+        void shell.copyText(entry.relativePath).then((copied) => {
+            if (copied && !disposed) {
+                shell.notify("Copied file path.", "info");
+            }
+        });
+    };
+
+    const copyMultipleEntryPaths = (entries) => {
+        const pathsText = entries.map((entry) => entry.relativePath).join("\n");
+        if (pathsText.length === 0) {
+            return;
+        }
+        void shell.copyText(pathsText).then((copied) => {
+            if (copied && !disposed) {
+                shell.notify(`Copied ${entries.length} file paths.`, "info");
+            }
+        });
+    };
+
+    const openEntryExternally = (entry) => {
+        void transport?.openFileExternally?.(entry.relativePath).catch((error) => {
+            void context.log?.warn?.("gallery.file_action_failed", {
+                action: "open_external",
+                code: String(error?.code ?? "unknown"),
+            });
+            shell.notify(
+                typeof error?.message === "string"
+                    ? error.message
+                    : "Could not open file externally.",
+                "warn"
+            );
+        });
+    };
+
+    const revealEntryInExplorer = (entry) => {
+        void transport?.revealFileInExplorer?.(entry.relativePath).catch((error) => {
+            void context.log?.warn?.("gallery.file_action_failed", {
+                action: "reveal_explorer",
+                code: String(error?.code ?? "unknown"),
+            });
+            shell.notify(
+                typeof error?.message === "string"
+                    ? error.message
+                    : "Could not reveal file in explorer.",
+                "warn"
+            );
+        });
+    };
+
+    const openDetailsDrawerForPane = (pane, focusSelector = null) => {
+        pane.windowShell.setDrawerOpen?.("right", true);
+        pane.windowShell.activateDrawerView?.("right", "details");
+        syncDetailsDrawer(pane);
+        if (focusSelector && pane.detailsDrawerContainer !== null) {
+            const targetInput = /** @type {HTMLElement | null} */ (
+                pane.detailsDrawerContainer.querySelector?.(focusSelector) ?? null
+            );
+            targetInput?.focus?.();
         }
     };
 
@@ -587,13 +689,7 @@ export function createGalleryWorkspaceController(options) {
         const selectedEntry =
             pane.selectedPath !== null ? (mediaByPath.get(pane.selectedPath) ?? null) : null;
         const selectedList = [...pane.selectedPaths];
-        const clipInfo = shell.clipboard?.getInfo?.() ?? null;
-        const canPaste = Boolean(
-            clipInfo?.hasContent &&
-                Array.isArray(clipInfo.types) &&
-                (clipInfo.types.includes("stratomicon/vault-files") ||
-                    clipInfo.types.includes("stratomicon/system-fs-entries"))
-        );
+        const canPaste = canPasteIntoGallery();
         renderDetailsDrawer({
             allTagCounts,
             canPaste,
@@ -638,67 +734,18 @@ export function createGalleryWorkspaceController(options) {
                     : undefined,
             onClearMultiSelect: () => clearMultiSelect(pane),
             onCopy: (entry) => void copyOrCutGalleryImage(actionDeps, entry, "copy"),
-            onCopyNomBlock: (entry) => {
-                const isVideo = getMediaKind(entry.relativePath) === "video";
-                void shell
-                    .copyText(
-                        buildNomMediaBlockSnippet(
-                            entry.relativePath,
-                            splitStemExtension(entry.fileName).stem
-                        )
-                    )
-                    .then((copied) => {
-                        if (copied) {
-                            shell.notify(
-                                isVideo ? "Copied .nom video block." : "Copied .nom image block.",
-                                "info"
-                            );
-                        }
-                    });
-            },
-            onCopyPath: (entry) => {
-                void shell.copyText(entry.relativePath).then((copied) => {
-                    if (copied) {
-                        shell.notify("Copied file path.", "info");
-                    }
-                });
-            },
+            onCopyNomBlock: copyEntryNomBlock,
+            onCopyPath: copyEntryPath,
             onCut: (entry) => void copyOrCutGalleryImage(actionDeps, entry, "cut"),
             onDelete: (entry) => void runImageMutationAction(actionDeps, pane, "delete", entry),
             onMove: (entry) => void runImageMutationAction(actionDeps, pane, "move", entry),
-            onOpenExternally: (entry) => {
-                void transport?.openFileExternally?.(entry.relativePath).catch((error) => {
-                    void context.log?.warn?.("gallery.file_action_failed", {
-                        action: "open_external",
-                        code: String(error?.code ?? "unknown"),
-                    });
-                    shell.notify(
-                        typeof error?.message === "string"
-                            ? error.message
-                            : "Could not open file externally.",
-                        "warn"
-                    );
-                });
-            },
+            onOpenExternally: openEntryExternally,
             onOpenImage: (entry, newWindow) => {
                 openMediaViaShell(pane, entry.relativePath, newWindow);
             },
             onPaste: () => void pasteIntoGallery(actionDeps, pane),
             onRename: (entry) => void runImageMutationAction(actionDeps, pane, "rename", entry),
-            onRevealInExplorer: (entry) => {
-                void transport?.revealFileInExplorer?.(entry.relativePath).catch((error) => {
-                    void context.log?.warn?.("gallery.file_action_failed", {
-                        action: "reveal_explorer",
-                        code: String(error?.code ?? "unknown"),
-                    });
-                    shell.notify(
-                        typeof error?.message === "string"
-                            ? error.message
-                            : "Could not reveal file in explorer.",
-                        "warn"
-                    );
-                });
-            },
+            onRevealInExplorer: revealEntryInExplorer,
             selectedEntry,
             selectedPaths: selectedList,
             tagsByPath,
@@ -839,6 +886,20 @@ export function createGalleryWorkspaceController(options) {
         persistPanePreference("show_toolbar", pane.showToolbar);
     };
 
+    const clearAllSelection = (pane) => {
+        if (selectionApi !== null) {
+            selectionApi.clearSelection(pane.selectionState, { keepCursor: false });
+        } else {
+            pane.selectedPaths.clear();
+            pane.selectionState.anchorId = null;
+            pane.selectionState.cursorId = null;
+        }
+        pane.selectedPath = null;
+        pane.surface?.syncSelectionUi();
+        syncDetailsDrawer(pane);
+        onStateChanged();
+    };
+
     const clearMultiSelect = (pane) => {
         if (selectionApi !== null) {
             selectionApi.clearSelection(pane.selectionState, { keepCursor: true });
@@ -852,6 +913,190 @@ export function createGalleryWorkspaceController(options) {
         }
         pane.surface?.syncSelectionUi();
         syncDetailsDrawer(pane);
+    };
+
+    const selectCardForContextMenu = (pane, cardElement, relativePath) => {
+        if (pane.selectedPaths.size > 1 && pane.selectedPaths.has(relativePath)) {
+            pane.selectedPath = relativePath;
+            pane.selectionState.cursorId = relativePath;
+            pane.surface?.syncSelectionUi();
+            syncDetailsDrawer(pane);
+            return getSelectedEntriesOrdered(pane);
+        }
+        selectGalleryCard(pane, cardElement, relativePath, { range: false, toggle: false });
+        return getSelectedEntriesOrdered(pane);
+    };
+
+    const triggerPaneImport = (pane) => {
+        void importViaNativePickerIfAvailable(actionDeps, pane).then((handled) => {
+            if (!handled && !disposed && openWindows.has(pane.windowId)) {
+                pane.fileInput.value = "";
+                pane.fileInput.click();
+            }
+        });
+    };
+
+    const handleSurfaceContextMenu = (pane, details) => {
+        if (
+            disposed ||
+            !openWindows.has(pane.windowId) ||
+            shell.isModalOpen?.() ||
+            isEditableEventTarget(details.event?.target ?? null)
+        ) {
+            return;
+        }
+        details.event?.preventDefault?.();
+
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        const guardMenuAction = (handler) => (...args) => {
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            handler(...args);
+        };
+
+        const canPaste = canPasteIntoGallery();
+        const visibleCount = pane.lastFilteredPaths.length;
+
+        if (typeof details.relativePath === "string" && details.relativePath.length > 0) {
+            const targetEntry = mediaByPath.get(details.relativePath) ?? null;
+            if (targetEntry !== null) {
+                const selectedEntries = selectCardForContextMenu(
+                    pane,
+                    details.card,
+                    details.relativePath
+                );
+                pane.surface?.focusCard(details.relativePath, { preventScroll: true });
+                const primaryEntry =
+                    mediaByPath.get(details.relativePath) ?? selectedEntries[0] ?? targetEntry;
+                const platformCaps = shell.getPlatformCapabilities?.() ?? null;
+                const canRevealInExplorer =
+                    (platformCaps === null || platformCaps.revealInExplorerSupported !== false) &&
+                    typeof transport?.revealFileInExplorer === "function";
+                const canOpenExternally = typeof transport?.openFileExternally === "function";
+                const descriptor = buildGalleryMediaContextMenu({
+                    actions: {
+                        onBatchCopy: guardMenuAction((entries) => {
+                            void copyOrCutGalleryImage(actionDeps, entries, "copy");
+                        }),
+                        onBatchCopyPaths: guardMenuAction(copyMultipleEntryPaths),
+                        onBatchCut: guardMenuAction((entries) => {
+                            void copyOrCutGalleryImage(actionDeps, entries, "cut");
+                        }),
+                        onBatchDelete: guardMenuAction((entries) => {
+                            void runBatchMediaMutationAction(actionDeps, pane, "delete", entries);
+                        }),
+                        onBatchMove: guardMenuAction((entries) => {
+                            void runBatchMediaMutationAction(actionDeps, pane, "move", entries);
+                        }),
+                        onBatchTags: guardMenuAction(() =>
+                            openDetailsDrawerForPane(pane, '[data-action="batch-tag-input"]')
+                        ),
+                        onClearSelection: guardMenuAction(() => clearAllSelection(pane)),
+                        onCopy: guardMenuAction((entry) => {
+                            void copyOrCutGalleryImage(actionDeps, entry, "copy");
+                        }),
+                        onCopyNomBlock: guardMenuAction(copyEntryNomBlock),
+                        onCopyPath: guardMenuAction(copyEntryPath),
+                        onCut: guardMenuAction((entry) => {
+                            void copyOrCutGalleryImage(actionDeps, entry, "cut");
+                        }),
+                        onDelete: guardMenuAction((entry) => {
+                            void runImageMutationAction(actionDeps, pane, "delete", entry);
+                        }),
+                        onEditTags: guardMenuAction(() =>
+                            openDetailsDrawerForPane(pane, '[data-action="image-tag-input"]')
+                        ),
+                        onInspect: guardMenuAction(() => openDetailsDrawerForPane(pane)),
+                        onMove: guardMenuAction((entry) => {
+                            void runImageMutationAction(actionDeps, pane, "move", entry);
+                        }),
+                        onOpen: guardMenuAction((entry, newWindow) =>
+                            openMediaViaShell(pane, entry.relativePath, newWindow)
+                        ),
+                        onOpenExternally: guardMenuAction(openEntryExternally),
+                        onPaste: guardMenuAction(() => {
+                            void pasteIntoGallery(actionDeps, pane);
+                        }),
+                        onRename: guardMenuAction((entry) => {
+                            void runImageMutationAction(actionDeps, pane, "rename", entry);
+                        }),
+                        onRevealInExplorer: guardMenuAction(revealEntryInExplorer),
+                        onSelectAll: guardMenuAction(() => selectAllVisible(pane)),
+                    },
+                    canBatchEditTags: typeof filesApi?.batchUpdateVaultFileTags === "function",
+                    canEditTags: typeof filesApi?.setVaultFileTags === "function",
+                    canOpenExternally,
+                    canPaste,
+                    canRevealInExplorer,
+                    primaryEntry,
+                    selectedEntries:
+                        selectedEntries.length > 0 ? selectedEntries : [primaryEntry],
+                    visibleCount,
+                    windowId: pane.windowId,
+                });
+                openGalleryContextMenu(shell, {
+                    clientX: details.clientX,
+                    clientY: details.clientY,
+                    context: descriptor.context,
+                    items: descriptor.items,
+                    trigger: details.event,
+                });
+                return;
+            }
+        }
+
+        const selectedCount =
+            pane.selectedPaths.size > 0
+                ? pane.selectedPaths.size
+                : pane.selectedPath !== null
+                  ? 1
+                  : 0;
+        const descriptor = buildGallerySurfaceContextMenu({
+            actions: {
+                onClearSelection: guardMenuAction(() => clearAllSelection(pane)),
+                onImport: guardMenuAction(() => triggerPaneImport(pane)),
+                onPaste: guardMenuAction(() => {
+                    void pasteIntoGallery(actionDeps, pane);
+                }),
+                onRefresh: guardMenuAction(() => {
+                    void refreshVaultImages({ bustCache: true });
+                }),
+                onSelectAll: guardMenuAction(() => selectAllVisible(pane)),
+                onSelectGridSize: guardMenuAction((nextSize) => {
+                    pane.userOverrodeGridSize = true;
+                    pane.gridSize = nextSize;
+                    applyPaneDisplayState(pane);
+                    onStateChanged();
+                }),
+                onSelectSortMode: guardMenuAction((nextSort) => {
+                    pane.sortMode = nextSort;
+                    syncWindowView(pane, { preserveScrollTop: false });
+                    onStateChanged();
+                }),
+                onToggleCardInfo: guardMenuAction(() => togglePaneCardInfo(pane)),
+                onToggleToolbar: guardMenuAction(() => togglePaneToolbar(pane)),
+            },
+            canPaste,
+            gridSize: pane.gridSize,
+            selectedCount,
+            showCardInfo: pane.showCardInfo,
+            showToolbar: pane.showToolbar,
+            sortMode: pane.sortMode,
+            visibleCount,
+            windowId: pane.windowId,
+        });
+        openGalleryContextMenu(shell, {
+            clientX: details.clientX,
+            clientY: details.clientY,
+            context: descriptor.context,
+            items: descriptor.items,
+            trigger: details.event,
+        });
     };
 
     const selectAllVisible = (pane) => {
@@ -1247,6 +1492,13 @@ export function createGalleryWorkspaceController(options) {
                 openMediaViaShell(pane, relativePath, newWindow);
             },
             onClearMultiSelect: () => clearMultiSelect(pane),
+            onContextMenu: (details) => handleSurfaceContextMenu(pane, details),
+            onDeleteSelected: () => {
+                const selectedEntries = getSelectedEntriesOrdered(pane);
+                if (selectedEntries.length > 0) {
+                    void runBatchMediaMutationAction(actionDeps, pane, "delete", selectedEntries);
+                }
+            },
             onDimensionsLoaded: (relativePath, dims) => {
                 dimensionsByPath.set(relativePath, dims);
                 if (pane.selectedPath === relativePath) {
@@ -1259,24 +1511,13 @@ export function createGalleryWorkspaceController(options) {
                 applyPaneDisplayState(pane);
                 onStateChanged();
             },
-            onImportClick: () => {
-                void importViaNativePickerIfAvailable(actionDeps, pane).then((handled) => {
-                    if (!handled && !disposed && openWindows.has(pane.windowId)) {
-                        fileInput.value = "";
-                        fileInput.click();
-                    }
-                });
-            },
+            onImportClick: () => triggerPaneImport(pane),
             onMediaTypeChange: (nextType) => {
                 pane.mediaType = nextType;
                 syncWindowView(pane, { preserveScrollTop: false });
                 onStateChanged();
             },
-            onOpenBatchTags: () => {
-                pane.windowShell.setDrawerOpen?.("right", true);
-                pane.windowShell.activateDrawerView?.("right", "details");
-                syncDetailsDrawer(pane);
-            },
+            onOpenBatchTags: () => openDetailsDrawerForPane(pane, '[data-action="batch-tag-input"]'),
             onRefreshClick: () => {
                 void refreshVaultImages({ bustCache: true });
             },
@@ -1419,6 +1660,9 @@ export function createGalleryWorkspaceController(options) {
                 if (pane.selectedPaths.size > 1) {
                     keyboardEvent.preventDefault();
                     clearMultiSelect(pane);
+                } else if (pane.selectedPaths.size === 1 || pane.selectedPath !== null) {
+                    keyboardEvent.preventDefault();
+                    clearAllSelection(pane);
                 }
                 return;
             }

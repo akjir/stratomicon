@@ -25,6 +25,7 @@ import {
     splitStemExtension,
 } from "./gallery_model.js";
 
+const ACTIVE_MUTATION_PANES = new WeakSet();
 const ASCII_UPPERCASE_PATTERN = /[A-Z]/g;
 const DUPLICATE_SLASH_PATTERN = /\/{2,}/g;
 const LEADING_OR_TRAILING_SLASH_PATTERN = /^\/+|\/+$/g;
@@ -623,160 +624,173 @@ export async function runBatchMediaMutationAction(deps, pane, action, entries) {
         await runImageMutationAction(deps, pane, action, entries[0]);
         return;
     }
+    if (ACTIVE_MUTATION_PANES.has(pane)) {
+        return;
+    }
+    ACTIVE_MUTATION_PANES.add(pane);
     const capturedEpoch = shell.getVaultEpoch?.() ?? null;
     const isStale = () =>
         deps.isDisposed() ||
         !deps.isPaneOpen(pane.windowId) ||
         (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch);
 
-    if (action === "move") {
-        const initialFolder = pane.activeFolder ?? extractParentFolder(entries[0].relativePath);
-        const nextFolder = await shell.showPrompt({
-            confirmLabel: "Move all",
-            defaultValue: initialFolder,
-            label: `Target vault folder for ${entries.length} items (leave empty for vault root)`,
-            title: `Move ${entries.length} items`,
-            validate: (candidate) =>
-                normalizeImportFolder(candidate, null) === null
-                    ? "Enter a valid vault-relative folder path."
-                    : null,
-        });
-        if (isStale() || nextFolder === null || nextFolder === undefined) {
-            return;
-        }
-        const normalizedFolder = normalizeImportFolder(nextFolder, null);
-        if (normalizedFolder === null) {
-            return;
-        }
-        const workingPaths = new Set(deps.getAllVaultPaths());
-        let movedCount = 0;
-        let failedCount = 0;
-        /** @type {Array<string>} */
-        const newSelectedPaths = [];
-        for (const entry of entries) {
-            if (isStale()) {
+    try {
+        if (action === "move") {
+            const initialFolder = pane.activeFolder ?? extractParentFolder(entries[0].relativePath);
+            const nextFolder = await shell.showPrompt({
+                confirmLabel: "Move all",
+                defaultValue: initialFolder,
+                label: `Target vault folder for ${entries.length} items (leave empty for vault root)`,
+                title: `Move ${entries.length} items`,
+                validate: (candidate) =>
+                    normalizeImportFolder(candidate, null) === null
+                        ? "Enter a valid vault-relative folder path."
+                        : null,
+            });
+            if (isStale() || nextFolder === null || nextFolder === undefined) {
                 return;
             }
-            const ext = extractLowercaseExtension(entry.fileName) || ".png";
-            const desiredPath = normalizedFolder
-                ? `${normalizedFolder}/${entry.fileName}`
-                : entry.fileName;
-            if (desiredPath === entry.relativePath) {
-                newSelectedPaths.push(entry.relativePath);
-                continue;
+            const normalizedFolder = normalizeImportFolder(nextFolder, null);
+            if (normalizedFolder === null) {
+                return;
             }
-            const targetPath = buildUniqueImportTargetPath(
-                workingPaths,
-                normalizedFolder,
-                entry.fileName,
-                ext
-            );
-            try {
-                const moved = await filesApi.moveVaultFile(entry.relativePath, targetPath);
+            const workingPaths = new Set(deps.getAllVaultPaths());
+            let movedCount = 0;
+            let failedCount = 0;
+            /** @type {Array<string>} */
+            const newSelectedPaths = [];
+            for (const entry of entries) {
                 if (isStale()) {
                     return;
                 }
-                rekeyDimensions(dimensionsByPath, entry.relativePath, moved.newRelativePath);
-                workingPaths.delete(entry.relativePath);
-                workingPaths.add(moved.newRelativePath);
-                newSelectedPaths.push(moved.newRelativePath);
-                movedCount += 1;
-            } catch (error) {
-                failedCount += 1;
-                void log?.warn?.("gallery.file_action_failed", {
-                    action: "batch_move",
-                    code: String(error?.code ?? "unknown"),
-                    extension: ext,
-                });
-            }
-        }
-        if (movedCount > 0 && !isStale()) {
-            if (pane.selectedPaths) {
-                pane.selectedPaths.clear();
-                for (const selectedPath of newSelectedPaths) {
-                    pane.selectedPaths.add(selectedPath);
+                const ext = extractLowercaseExtension(entry.fileName) || ".png";
+                const desiredPath = normalizedFolder
+                    ? `${normalizedFolder}/${entry.fileName}`
+                    : entry.fileName;
+                if (desiredPath === entry.relativePath) {
+                    newSelectedPaths.push(entry.relativePath);
+                    continue;
+                }
+                const targetPath = buildUniqueImportTargetPath(
+                    workingPaths,
+                    normalizedFolder,
+                    entry.fileName,
+                    ext
+                );
+                try {
+                    const moved = await filesApi.moveVaultFile(entry.relativePath, targetPath);
+                    if (isStale()) {
+                        return;
+                    }
+                    rekeyDimensions(dimensionsByPath, entry.relativePath, moved.newRelativePath);
+                    workingPaths.delete(entry.relativePath);
+                    workingPaths.add(moved.newRelativePath);
+                    newSelectedPaths.push(moved.newRelativePath);
+                    movedCount += 1;
+                } catch (error) {
+                    failedCount += 1;
+                    void log?.warn?.("gallery.file_action_failed", {
+                        action: "batch_move",
+                        code: String(error?.code ?? "unknown"),
+                        extension: ext,
+                    });
                 }
             }
-            pane.selectedPath = newSelectedPaths[0] ?? null;
-            await deps.refreshVaultImages();
-            if (!isStale()) {
+            if (movedCount > 0 && !isStale()) {
+                if (pane.selectedPaths) {
+                    pane.selectedPaths.clear();
+                    for (const selectedPath of newSelectedPaths) {
+                        pane.selectedPaths.add(selectedPath);
+                    }
+                }
+                pane.selectedPath = newSelectedPaths[0] ?? null;
+                await deps.refreshVaultImages();
+                if (!isStale()) {
+                    shell.notify(
+                        failedCount > 0
+                            ? `Moved ${movedCount} items; ${failedCount} failed.`
+                            : `Moved ${movedCount} items.`,
+                        failedCount > 0 ? "warn" : "success"
+                    );
+                    deps.onStateChanged();
+                }
+            } else if (failedCount > 0 && !isStale()) {
                 shell.notify(
-                    failedCount > 0
-                        ? `Moved ${movedCount} items; ${failedCount} failed.`
-                        : `Moved ${movedCount} items.`,
-                    failedCount > 0 ? "warn" : "success"
+                    failedCount === 1
+                        ? "Could not move 1 item."
+                        : `Could not move ${failedCount} items.`,
+                    "error"
                 );
-                deps.onStateChanged();
             }
-        } else if (failedCount > 0 && !isStale()) {
-            shell.notify(
-                failedCount === 1
-                    ? "Could not move 1 item."
-                    : `Could not move ${failedCount} items.`,
-                "error"
-            );
+            return;
         }
-        return;
-    }
 
-    if (action === "delete") {
-        const confirmed = await shell.showConfirm({
-            body: `Delete ${entries.length} media files permanently from the vault?`,
-            confirmDanger: true,
-            confirmLabel: "Delete all",
-            title: `Delete ${entries.length} items`,
-        });
-        if (isStale() || !confirmed) {
-            return;
-        }
-        let deletedCount = 0;
-        let failedCount = 0;
-        for (const entry of entries) {
-            if (isStale()) {
+        if (action === "delete") {
+            const confirmed = await shell.showConfirm({
+                body: `Delete ${entries.length} media files permanently from the vault?`,
+                confirmDanger: true,
+                confirmLabel: "Delete all",
+                title: `Delete ${entries.length} items`,
+            });
+            if (isStale() || !confirmed) {
                 return;
             }
-            try {
-                await filesApi.deleteVaultFile(entry.relativePath);
+            let deletedCount = 0;
+            let failedCount = 0;
+            for (const entry of entries) {
                 if (isStale()) {
                     return;
                 }
-                dimensionsByPath.delete(entry.relativePath);
-                pane.selectedPaths?.delete(entry.relativePath);
-                if (pane.selectedPath === entry.relativePath) {
-                    pane.selectedPath = null;
+                try {
+                    await filesApi.deleteVaultFile(entry.relativePath);
+                    if (isStale()) {
+                        return;
+                    }
+                    dimensionsByPath.delete(entry.relativePath);
+                    pane.selectedPaths?.delete(entry.relativePath);
+                    if (pane.selectedPath === entry.relativePath) {
+                        pane.selectedPath = null;
+                    }
+                    deletedCount += 1;
+                } catch (error) {
+                    failedCount += 1;
+                    void log?.warn?.("gallery.file_action_failed", {
+                        action: "batch_delete",
+                        code: String(error?.code ?? "unknown"),
+                        extension: extractLowercaseExtension(entry.relativePath),
+                    });
                 }
-                deletedCount += 1;
-            } catch (error) {
-                failedCount += 1;
-                void log?.warn?.("gallery.file_action_failed", {
-                    action: "batch_delete",
-                    code: String(error?.code ?? "unknown"),
-                    extension: extractLowercaseExtension(entry.relativePath),
+            }
+            if (deletedCount > 0 && !isStale()) {
+                void log?.info?.("gallery.file_deleted", {
+                    count: deletedCount,
+                    failedCount,
+                    mode: "batch",
                 });
-            }
-        }
-        if (deletedCount > 0 && !isStale()) {
-            if (pane.selectedPath === null && pane.selectedPaths && pane.selectedPaths.size > 0) {
-                pane.selectedPath = [...pane.selectedPaths][0] ?? null;
-            }
-            await deps.refreshVaultImages();
-            if (!isStale()) {
+                if (pane.selectedPath === null && pane.selectedPaths && pane.selectedPaths.size > 0) {
+                    pane.selectedPath = [...pane.selectedPaths][0] ?? null;
+                }
+                await deps.refreshVaultImages();
+                if (!isStale()) {
+                    shell.notify(
+                        failedCount > 0
+                            ? `Deleted ${deletedCount} items; ${failedCount} failed.`
+                            : `Deleted ${deletedCount} items.`,
+                        failedCount > 0 ? "warn" : "info"
+                    );
+                    deps.onStateChanged();
+                }
+            } else if (failedCount > 0 && !isStale()) {
                 shell.notify(
-                    failedCount > 0
-                        ? `Deleted ${deletedCount} items; ${failedCount} failed.`
-                        : `Deleted ${deletedCount} items.`,
-                    failedCount > 0 ? "warn" : "info"
+                    failedCount === 1
+                        ? "Could not delete 1 item."
+                        : `Could not delete ${failedCount} items.`,
+                    "error"
                 );
-                deps.onStateChanged();
             }
-        } else if (failedCount > 0 && !isStale()) {
-            shell.notify(
-                failedCount === 1
-                    ? "Could not delete 1 item."
-                    : `Could not delete ${failedCount} items.`,
-                "error"
-            );
         }
+    } finally {
+        ACTIVE_MUTATION_PANES.delete(pane);
     }
 }
 
@@ -790,9 +804,10 @@ export async function runBatchMediaMutationAction(deps, pane, action, entries) {
  */
 export async function runImageMutationAction(deps, pane, action, entry) {
     const { dimensionsByPath, filesApi, log, shell } = deps;
-    if (deps.isDisposed() || !filesApi) {
+    if (deps.isDisposed() || !filesApi || ACTIVE_MUTATION_PANES.has(pane)) {
         return;
     }
+    ACTIVE_MUTATION_PANES.add(pane);
     const capturedEpoch = shell.getVaultEpoch?.() ?? null;
     const isStale = () =>
         deps.isDisposed() ||
@@ -923,6 +938,11 @@ export async function runImageMutationAction(deps, pane, action, entry) {
             if (pane.selectedPath === entry.relativePath) {
                 pane.selectedPath = null;
             }
+            void log?.info?.("gallery.file_deleted", {
+                count: 1,
+                extension: extractLowercaseExtension(entry.relativePath),
+                mode: "single",
+            });
             await deps.refreshVaultImages();
             if (!isStale()) {
                 shell.notify(`Deleted ${entry.fileName}.`, "info");
@@ -945,6 +965,8 @@ export async function runImageMutationAction(deps, pane, action, entry) {
                 "error"
             );
         }
+    } finally {
+        ACTIVE_MUTATION_PANES.delete(pane);
     }
 }
 
