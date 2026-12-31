@@ -742,12 +742,17 @@ mod tests {
                 title: "Alpha".to_owned(),
             })
             .expect("create Alpha");
+        let db_dir = bridge
+            .active_vault_db_dir()
+            .expect("read active_vault_db_dir")
+            .expect("open vault has db dir");
         let _ = bridge.close_vault().expect("close vault");
 
         // Reopen in Degraded mode (directory at index.sqlite3) so zero open SQLite handles exist.
-        let metadata_dir = vault_root.join(".stratomicon");
-        let database_path = metadata_dir.join("index.sqlite3");
+        let database_path = db_dir.join("index.sqlite3");
         let _ = fs::remove_file(&database_path);
+        let _ = fs::remove_file(database_path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(database_path.with_extension("sqlite3-shm"));
         fs::create_dir_all(&database_path).expect("obstruct index.sqlite3");
         let degraded_snapshot = bridge
             .open_vault(&vault_path_text, false)
@@ -783,8 +788,8 @@ mod tests {
         rebuilding_receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("rebuilding event");
-        fs::remove_dir_all(&metadata_dir).expect("remove metadata dir");
-        fs::write(&metadata_dir, b"not-a-dir").expect("replace .stratomicon with regular file");
+        fs::remove_dir_all(&db_dir).expect("remove db dir");
+        fs::write(&db_dir, b"not-a-dir").expect("replace db dir with regular file");
         obstructed_sender.send(()).expect("resume thread 1");
 
         // Acquire CoreApi immediately after Thread 1 releases it for off-lock build_staging().
@@ -792,7 +797,7 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
 
         // Recover to Current and start a newer in-flight rebuild before Thread 1 runs fail handler.
-        fs::remove_file(&metadata_dir).expect("remove obstructing file");
+        fs::remove_file(&db_dir).expect("remove obstructing file");
         let repair_report = guard
             .repair_index(true)
             .expect("repair_index(true) must recover to Current");
@@ -996,9 +1001,15 @@ mod tests {
         );
 
         // Verify repair_index(false) on a Degraded vault also escalates to off-lock staging.
+        let db_dir = bridge
+            .active_vault_db_dir()
+            .expect("read active_vault_db_dir")
+            .expect("open vault has db dir");
         let _ = bridge.close_vault().expect("close vault");
-        let database_path = vault_root.join(".stratomicon").join("index.sqlite3");
+        let database_path = db_dir.join("index.sqlite3");
         let _ = fs::remove_file(&database_path);
+        let _ = fs::remove_file(database_path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(database_path.with_extension("sqlite3-shm"));
         fs::create_dir_all(&database_path).expect("obstruct index.sqlite3");
         let degraded = bridge
             .open_vault(&vault_path_text, false)

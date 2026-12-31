@@ -16,7 +16,7 @@ use std::thread;
 
 use stratomicon_core::{
     CoreError, CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, LogLevel,
-    LogSubsystem, EXCLUDE_REQUIRED_CORE_PLUGINS, LOCAL_SETTINGS_FILE_NAME,
+    LogSubsystem, StorageRoots, EXCLUDE_REQUIRED_CORE_PLUGINS, LOCAL_SETTINGS_FILE_NAME,
 };
 use stratomicon_library::{is_forbidden_control_or_bidi, is_truthy_env_flag};
 use stratomicon_protocol::{CoreBridgeError, CoreEventDto};
@@ -285,13 +285,13 @@ pub(crate) fn initialize_credentials(app_handle: &AppHandle) {
     }
 }
 
-/// Loads device `settings.json` during startup, ensures the device-local storage root is
+/// Loads device `settings.json` during startup, ensures the OS-native [`StorageRoots`] are
 /// configured even if `settings.json` cannot be attached, and applies the desktop window frame.
 pub(crate) fn initialize_settings(app_handle: &AppHandle) {
-    let storage_root = resolve_app_storage_root(app_handle);
+    let storage_roots = resolve_app_storage_roots(app_handle);
     let settings_path = resolve_settings_path(app_handle);
     let state = app_handle.state::<AppState>();
-    if !initialize_settings_with_storage_root(state.inner(), &storage_root, &settings_path) {
+    if !initialize_settings_with_storage_roots(state.inner(), storage_roots, &settings_path) {
         return;
     }
 
@@ -697,9 +697,31 @@ fn enqueue_bridge_event(sender: &EventBridgeSender, envelope: &CoreEventEnvelope
     sender.enqueue(envelope);
 }
 
-/// Configures `storage_root` as the fallback device-local vault runtime storage root before
-/// attaching `settings_path` so vaults never write `SQLite`, history, or sync state into
+/// Configures OS-native [`StorageRoots`] (`LOCAL_APP_DATA`, `LOCAL_CACHE`, `LOCAL_TEMP`,
+/// `LOCAL_THUMBNAILS`) before attaching `settings_path` so vaults never write local state into
 /// `<vault_root>/.stratomicon/` even if `settings.json` fails to attach.
+fn initialize_settings_with_storage_roots(
+    state: &AppState,
+    storage_roots: Result<StorageRoots, CoreError>,
+    settings_path: &Path,
+) -> bool {
+    match storage_roots {
+        Ok(roots) => {
+            if let Err(error) = state.core().configure_storage_roots(roots) {
+                let sanitized_error = sanitize_stderr_text(&error.to_string());
+                eprintln!("[warn][core] Failed to configure OS storage roots: {sanitized_error}");
+            }
+        }
+        Err(error) => {
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!("[warn][core] Failed to resolve OS storage roots: {sanitized_error}");
+        }
+    }
+    initialize_settings_at_path(state, settings_path)
+}
+
+/// Configures `storage_root` as an override root before attaching `settings_path`.
+#[cfg(test)]
 fn initialize_settings_with_storage_root(
     state: &AppState,
     storage_root: &Path,
@@ -709,11 +731,11 @@ fn initialize_settings_with_storage_root(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(storage_root);
-    if let Err(error) = state.core().configure_local_data_dir(effective_local_root) {
-        let sanitized_error = sanitize_stderr_text(&error.to_string());
-        eprintln!("[warn][core] Failed to configure local data directory: {sanitized_error}");
-    }
-    initialize_settings_at_path(state, settings_path)
+    initialize_settings_with_storage_roots(
+        state,
+        StorageRoots::from_override_root(effective_local_root),
+        settings_path,
+    )
 }
 
 /// Attaches `settings_path` to `state`, replacing a corrupt regular `settings.json` with a fresh
@@ -949,6 +971,49 @@ fn resolve_app_storage_root(app_handle: &AppHandle) -> PathBuf {
         .unwrap_or_else(|_| env::temp_dir().join("stratomicon"))
 }
 
+/// Resolves OS-native [`StorageRoots`] (`LOCAL_APP_DATA`, `LOCAL_CACHE`, `LOCAL_TEMP`,
+/// `LOCAL_THUMBNAILS`) from `STRATOMICON_DATA_DIR`, Tauri's `PathResolver`, and OS temp roots.
+fn resolve_app_storage_roots(app_handle: &AppHandle) -> Result<StorageRoots, CoreError> {
+    if let Some(custom_root) =
+        sanitize_data_dir_override(env::var(DATA_DIR_ENV_VAR).ok().as_deref())
+    {
+        if let Ok(roots) = StorageRoots::from_override_root(&custom_root) {
+            return Ok(roots);
+        }
+    }
+
+    let local_app_data = resolve_app_storage_root(app_handle);
+    let local_cache = if cfg!(windows) {
+        local_app_data.join("cache")
+    } else {
+        app_handle
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| local_app_data.join("cache"))
+    };
+    let local_thumbnails = local_cache.join("thumbnails");
+    let local_temp = if cfg!(target_os = "android") {
+        local_cache.join("temp")
+    } else {
+        let dir_name = if cfg!(debug_assertions) {
+            "dev.stratomicon.app"
+        } else {
+            RELEASE_STORAGE_DIRECTORY_NAME
+        };
+        StorageRoots::resolve_os_defaults(dir_name).map_or_else(
+            |_| env::temp_dir().join(dir_name),
+            |defaults| defaults.local_temp().to_path_buf(),
+        )
+    };
+    StorageRoots::new(
+        local_app_data.clone(),
+        local_cache,
+        local_temp,
+        local_thumbnails,
+    )
+    .or_else(|_| StorageRoots::from_override_root(&local_app_data))
+}
+
 /// Resolves the active device `settings.json` path from env override or platform local app data directory.
 fn resolve_settings_path(app_handle: &AppHandle) -> PathBuf {
     if let Ok(override_path) = env::var(CONFIG_PATH_ENV_VAR) {
@@ -1029,10 +1094,13 @@ fn resolve_runtime_directories_override(
     if is_android || is_debug_build {
         return None;
     }
+    let cache_dir = if cfg!(windows) {
+        format!("$LOCALDATA/{RELEASE_STORAGE_DIRECTORY_NAME}/cache")
+    } else {
+        format!("$CACHE/{RELEASE_STORAGE_DIRECTORY_NAME}")
+    };
     Some(AppDirectoriesOverride::Directories(AppDirectoryOverrides {
-        cache: Some(PathBuf::from(format!(
-            "$CACHE/{RELEASE_STORAGE_DIRECTORY_NAME}"
-        ))),
+        cache: Some(PathBuf::from(cache_dir)),
         config: Some(PathBuf::from(format!(
             "$CONFIG/{RELEASE_STORAGE_DIRECTORY_NAME}"
         ))),
@@ -1680,10 +1748,15 @@ mod tests {
     #[test]
     fn runtime_directories_override_isolates_release_from_dev_and_validates_env_override() {
         let release_override = resolve_runtime_directories_override(None, false, false);
+        let expected_cache = if cfg!(windows) {
+            PathBuf::from("$LOCALDATA/stratomicon/cache")
+        } else {
+            PathBuf::from("$CACHE/stratomicon")
+        };
         assert_eq!(
             release_override,
             Some(AppDirectoriesOverride::Directories(AppDirectoryOverrides {
-                cache: Some(PathBuf::from("$CACHE/stratomicon")),
+                cache: Some(expected_cache),
                 config: Some(PathBuf::from("$CONFIG/stratomicon")),
                 data: Some(PathBuf::from("$DATA/stratomicon")),
                 local_data: Some(PathBuf::from("$LOCALDATA/stratomicon")),

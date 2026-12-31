@@ -10,8 +10,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
-
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,14 +21,14 @@ use stratomicon_core::{
     RawNomSaveResult, Revision, RuntimeMode, INDEX_RECOVERY_LEDGER_FILE_NAME,
 };
 
-fn sqlite_path(vault_dir: &Path) -> PathBuf {
-    vault_dir.join(".stratomicon").join("index.sqlite3")
+use crate::common;
+
+fn sqlite_path(db_dir: &Path) -> PathBuf {
+    db_dir.join("index.sqlite3")
 }
 
-fn ledger_path(vault_dir: &Path) -> PathBuf {
-    vault_dir
-        .join(".stratomicon")
-        .join(INDEX_RECOVERY_LEDGER_FILE_NAME)
+fn ledger_path(db_dir: &Path) -> PathBuf {
+    db_dir.join(INDEX_RECOVERY_LEDGER_FILE_NAME)
 }
 
 fn text_block(block_id: &str, body: &str) -> BlockNode {
@@ -70,20 +68,39 @@ fn create_document(
     Ok(detail)
 }
 
-fn reopen_fresh_core(vault_dir: &Path) -> Result<(CoreApi, IndexHealthStatus), Box<dyn Error>> {
+fn open_core_with_local_data(
+    local_data_dir: &Path,
+    vault_dir: &Path,
+) -> Result<(CoreApi, IndexHealthStatus, PathBuf), Box<dyn Error>> {
     let mut core = common::core_with_app_plugins();
+    core.configure_local_data_dir(local_data_dir)?;
+    let vault_str = vault_dir.to_str().ok_or("utf8 vault path")?;
+    let snapshot = core.open_vault(vault_str, false)?;
+    let db_dir = core
+        .active_vault_db_dir()
+        .ok_or("open vault must expose active_vault_db_dir")?;
+    Ok((core, snapshot.index_health.status, db_dir))
+}
+
+fn reopen_fresh_core(
+    local_data_dir: &Path,
+    vault_dir: &Path,
+) -> Result<(CoreApi, IndexHealthStatus), Box<dyn Error>> {
+    let mut core = common::core_with_app_plugins();
+    core.configure_local_data_dir(local_data_dir)?;
     let vault_str = vault_dir.to_str().ok_or("utf8 vault path")?;
     let snapshot = core.open_vault(vault_str, false)?;
     Ok((core, snapshot.index_health.status))
 }
 
 fn write_recovery_ledger(
-    vault_dir: &Path,
+    db_dir: &Path,
     dirty_paths: &[&str],
     dirty_prefixes: &[&str],
     full_rebuild_required: bool,
     rebuilding: bool,
 ) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(db_dir)?;
     let payload = serde_json::json!({
         "schema_version": 1,
         "dirty_paths": dirty_paths,
@@ -92,17 +109,17 @@ fn write_recovery_ledger(
         "rebuilding": rebuilding,
     });
     let encoded = format!("{}\n", serde_json::to_string_pretty(&payload)?);
-    fs::write(ledger_path(vault_dir), encoded)?;
+    fs::write(ledger_path(db_dir), encoded)?;
     Ok(())
 }
 
 #[test]
 fn crash_before_stage3_premarked_ledger_with_unchanged_disk_recovers_idempotently() {
-    let vault_dir = common::unique_temp_vault("crash-before-stage3");
-    let mut core = common::core_with_app_plugins();
-    let _ = core
-        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("open vault");
+    let workspace = common::unique_temp_vault("crash-before-stage3");
+    let local_data_dir = workspace.join("app-data");
+    let vault_dir = workspace.join("vault");
+    let (mut core, _, db_dir) =
+        open_core_with_local_data(&local_data_dir, &vault_dir).expect("open vault");
 
     let target = create_document(
         &mut core,
@@ -123,13 +140,12 @@ fn crash_before_stage3_premarked_ledger_with_unchanged_disk_recovers_idempotentl
     let _ = core.close_vault();
 
     // Simulate process abort after pre-Stage-3 ledger write and before Stage 3 disk rename.
-    write_recovery_ledger(&vault_dir, &["notes/Target.nom"], &[], false, false)
-        .expect("write ledger");
+    write_recovery_ledger(&db_dir, &["notes/Target.nom"], &[], false, false).expect("write ledger");
 
-    let (reopened, status) = reopen_fresh_core(&vault_dir).expect("reopen vault");
+    let (reopened, status) = reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen vault");
     assert_eq!(status, IndexHealthStatus::Current);
     assert!(
-        !ledger_path(&vault_dir).exists(),
+        !ledger_path(&db_dir).exists(),
         "idempotent startup repair must clear pre-Stage-3 ledger"
     );
     let health = reopened.get_index_health().expect("health");
@@ -158,16 +174,16 @@ fn crash_before_stage3_premarked_ledger_with_unchanged_disk_recovers_idempotentl
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, target.file.entity.id);
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
 fn crash_between_stage3_and_stage4_repairs_create_update_delete_move_and_folder_ops() {
-    let vault_dir = common::unique_temp_vault("crash-stage3-to-stage4");
-    let mut core = common::core_with_app_plugins();
-    let _ = core
-        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("open vault");
+    let workspace = common::unique_temp_vault("crash-stage3-to-stage4");
+    let local_data_dir = workspace.join("app-data");
+    let vault_dir = workspace.join("vault");
+    let (mut core, _, db_dir) =
+        open_core_with_local_data(&local_data_dir, &vault_dir).expect("open vault");
 
     let anchor = create_document(
         &mut core,
@@ -270,7 +286,7 @@ fn crash_between_stage3_and_stage4_repairs_create_update_delete_move_and_folder_
 
     // Persist exact recovery ledger entries that pre-Stage-3 bracketing would have written.
     write_recovery_ledger(
-        &vault_dir,
+        &db_dir,
         &[
             "notes/CreatedOnDisk.nom",
             "notes/UpdateMe.nom",
@@ -287,9 +303,9 @@ fn crash_between_stage3_and_stage4_repairs_create_update_delete_move_and_folder_
     .expect("write ledger");
 
     // Reopen vault -> automatic startup targeted recovery synchronizes SQLite 100% with disk.
-    let (reopened, status) = reopen_fresh_core(&vault_dir).expect("reopen vault");
+    let (reopened, status) = reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen vault");
     assert_eq!(status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&db_dir).exists());
 
     let health = reopened.get_index_health().expect("health");
     assert_eq!(health.status, IndexHealthStatus::Current);
@@ -369,16 +385,16 @@ fn crash_between_stage3_and_stage4_repairs_create_update_delete_move_and_folder_
         .expect("list all");
     assert_eq!(all_entities.len(), 6);
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
 fn crash_during_index_rebuild_rebuilds_atomically_and_cleans_orphaned_staging_files() {
-    let vault_dir = common::unique_temp_vault("crash-during-rebuild");
-    let mut core = common::core_with_app_plugins();
-    let _ = core
-        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("open vault");
+    let workspace = common::unique_temp_vault("crash-during-rebuild");
+    let local_data_dir = workspace.join("app-data");
+    let vault_dir = workspace.join("vault");
+    let (mut core, _, db_dir) =
+        open_core_with_local_data(&local_data_dir, &vault_dir).expect("open vault");
 
     let doc_a = create_document(
         &mut core,
@@ -397,23 +413,23 @@ fn crash_during_index_rebuild_rebuilds_atomically_and_cleans_orphaned_staging_fi
     .expect("create beta");
     let _ = core.close_vault();
 
-    // Plant rebuilding=true marker AND orphaned staging/backup SQLite files in `.stratomicon/`.
-    let meta_dir = vault_dir.join(".stratomicon");
+    // Plant rebuilding=true marker AND orphaned staging/backup SQLite files in `db/`.
     let orphaned_files = [
-        meta_dir.join("rebuild-staging-99999-1.sqlite3"),
-        meta_dir.join("rebuild-staging-99999-1.sqlite3-wal"),
-        meta_dir.join("rebuild-staging-99999-1.sqlite3-shm"),
-        meta_dir.join(".index-swap-backup-99999-2.sqlite3"),
-        meta_dir.join(".index-swap-backup-99999-2.sqlite3-wal"),
+        db_dir.join("rebuild-staging-99999-1.sqlite3"),
+        db_dir.join("rebuild-staging-99999-1.sqlite3-wal"),
+        db_dir.join("rebuild-staging-99999-1.sqlite3-shm"),
+        db_dir.join(".index-swap-backup-99999-2.sqlite3"),
+        db_dir.join(".index-swap-backup-99999-2.sqlite3-wal"),
     ];
     for orphan in &orphaned_files {
         fs::write(orphan, b"half-written-staging-db").expect("plant orphan staging file");
     }
-    write_recovery_ledger(&vault_dir, &[], &[], false, true).expect("write rebuilding ledger");
+    write_recovery_ledger(&db_dir, &[], &[], false, true).expect("write rebuilding ledger");
 
-    let (mut reopened, status) = reopen_fresh_core(&vault_dir).expect("reopen after rebuild crash");
+    let (mut reopened, status) =
+        reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen after rebuild crash");
     assert_eq!(status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&db_dir).exists());
 
     for orphan in &orphaned_files {
         assert!(
@@ -434,25 +450,26 @@ fn crash_during_index_rebuild_rebuilds_atomically_and_cleans_orphaned_staging_fi
     let _ = reopened.close_vault();
 
     // Also verify orphaned staging file cleanup when no ledger file is present (clean Case A open).
-    let stray_staging = meta_dir.join("rebuild-staging-88888-7.sqlite3");
+    let stray_staging = db_dir.join("rebuild-staging-88888-7.sqlite3");
     fs::write(&stray_staging, b"stray-staging").expect("plant stray staging file");
-    let (_reopened_clean, clean_status) = reopen_fresh_core(&vault_dir).expect("reopen clean");
+    let (_reopened_clean, clean_status) =
+        reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen clean");
     assert_eq!(clean_status, IndexHealthStatus::Current);
     assert!(
         !stray_staging.exists(),
         "stray staging file must be cleaned up even during clean vault open"
     );
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
 fn corrupt_or_deleted_sqlite_database_rebuilds_completely_from_nom_files() {
-    let vault_dir = common::unique_temp_vault("crash-corrupt-or-deleted-db");
-    let mut core = common::core_with_app_plugins();
-    let _ = core
-        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("open vault");
+    let workspace = common::unique_temp_vault("crash-corrupt-or-deleted-db");
+    let local_data_dir = workspace.join("app-data");
+    let vault_dir = workspace.join("vault");
+    let (mut core, _, db_dir) =
+        open_core_with_local_data(&local_data_dir, &vault_dir).expect("open vault");
 
     let target = create_document(
         &mut core,
@@ -472,22 +489,18 @@ fn corrupt_or_deleted_sqlite_database_rebuilds_completely_from_nom_files() {
     let _ = core.close_vault();
 
     // Case 1: Overwrite index.sqlite3 and its WAL with arbitrary corrupt bytes.
-    let db_path = sqlite_path(&vault_dir);
+    let db_path = sqlite_path(&db_dir);
     fs::write(
         &db_path,
         b"NOT-A-SQLITE-DATABASE-RANDOM-GARBAGE-BYTES-0123456789",
     )
     .expect("corrupt sqlite db");
-    fs::write(
-        vault_dir.join(".stratomicon").join("index.sqlite3-wal"),
-        b"corrupt-wal-frames",
-    )
-    .expect("corrupt wal");
+    fs::write(db_dir.join("index.sqlite3-wal"), b"corrupt-wal-frames").expect("corrupt wal");
 
     let (mut after_corrupt, corrupt_status) =
-        reopen_fresh_core(&vault_dir).expect("reopen after corrupt db");
+        reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen after corrupt db");
     assert_eq!(corrupt_status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&db_dir).exists());
     assert_eq!(
         after_corrupt
             .list_entities(&EntityFilter::default())
@@ -517,13 +530,13 @@ fn corrupt_or_deleted_sqlite_database_rebuilds_completely_from_nom_files() {
 
     // Case 2: Completely delete index.sqlite3 and sidecar files while `.nom` files stay intact.
     let _ = fs::remove_file(&db_path);
-    let _ = fs::remove_file(vault_dir.join(".stratomicon").join("index.sqlite3-wal"));
-    let _ = fs::remove_file(vault_dir.join(".stratomicon").join("index.sqlite3-shm"));
+    let _ = fs::remove_file(db_dir.join("index.sqlite3-wal"));
+    let _ = fs::remove_file(db_dir.join("index.sqlite3-shm"));
 
     let (mut after_delete, delete_status) =
-        reopen_fresh_core(&vault_dir).expect("reopen after deleted db");
+        reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen after deleted db");
     assert_eq!(delete_status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&db_dir).exists());
     let restored_target = after_delete
         .get_entity(&target.file.entity.id)
         .expect("target rebuilt from nom");
@@ -545,11 +558,11 @@ fn corrupt_or_deleted_sqlite_database_rebuilds_completely_from_nom_files() {
     let _ = after_delete.close_vault();
 
     // Case 3: Corrupt recovery ledger JSON escalates cleanly to full rebuild and deletes ledger.
-    fs::write(ledger_path(&vault_dir), "{broken-recovery-json").expect("corrupt ledger");
+    fs::write(ledger_path(&db_dir), "{broken-recovery-json").expect("corrupt ledger");
     let (after_corrupt_ledger, ledger_status) =
-        reopen_fresh_core(&vault_dir).expect("reopen after corrupt ledger");
+        reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen after corrupt ledger");
     assert_eq!(ledger_status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&db_dir).exists());
     assert_eq!(
         after_corrupt_ledger
             .list_entities(&EntityFilter::default())
@@ -558,16 +571,16 @@ fn corrupt_or_deleted_sqlite_database_rebuilds_completely_from_nom_files() {
         2
     );
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
 fn orphaned_tmp_files_in_vault_do_not_disrupt_parser_rebuild_or_entity_listing() {
-    let vault_dir = common::unique_temp_vault("crash-orphaned-tmp-files");
-    let mut core = common::core_with_app_plugins();
-    let _ = core
-        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("open vault");
+    let workspace = common::unique_temp_vault("crash-orphaned-tmp-files");
+    let local_data_dir = workspace.join("app-data");
+    let vault_dir = workspace.join("vault");
+    let (mut core, _, _db_dir) =
+        open_core_with_local_data(&local_data_dir, &vault_dir).expect("open vault");
 
     let doc = create_document(
         &mut core,
@@ -595,7 +608,8 @@ fn orphaned_tmp_files_in_vault_do_not_disrupt_parser_rebuild_or_entity_listing()
     )
     .expect("plant visible nom.tmp");
 
-    let (mut reopened, status) = reopen_fresh_core(&vault_dir).expect("reopen with orphan tmps");
+    let (mut reopened, status) =
+        reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen with orphan tmps");
     assert_eq!(status, IndexHealthStatus::Current);
 
     let entities = reopened
@@ -616,16 +630,16 @@ fn orphaned_tmp_files_in_vault_do_not_disrupt_parser_rebuild_or_entity_listing()
         "dot-prefixed atomic staging temp files must remain hidden from vault listings"
     );
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
 fn repeated_unrecoverable_index_fault_stays_degraded_preserves_nom_and_recovers_after_fix() {
-    let vault_dir = common::unique_temp_vault("crash-degraded-recovery");
-    let mut core = common::core_with_app_plugins();
-    let _ = core
-        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("open vault");
+    let workspace = common::unique_temp_vault("crash-degraded-recovery");
+    let local_data_dir = workspace.join("app-data");
+    let vault_dir = workspace.join("vault");
+    let (mut core, _, db_dir) =
+        open_core_with_local_data(&local_data_dir, &vault_dir).expect("open vault");
 
     let doc = create_document(
         &mut core,
@@ -638,13 +652,14 @@ fn repeated_unrecoverable_index_fault_stays_degraded_preserves_nom_and_recovers_
     let _ = core.close_vault();
 
     // Block index.sqlite3 with a non-empty directory to trigger deterministic unrecoverable failure.
-    let db_path = sqlite_path(&vault_dir);
+    let db_path = sqlite_path(&db_dir);
     let _ = fs::remove_file(&db_path);
-    let _ = fs::remove_file(vault_dir.join(".stratomicon").join("index.sqlite3-wal"));
-    let _ = fs::remove_file(vault_dir.join(".stratomicon").join("index.sqlite3-shm"));
+    let _ = fs::remove_file(db_dir.join("index.sqlite3-wal"));
+    let _ = fs::remove_file(db_dir.join("index.sqlite3-shm"));
     fs::create_dir_all(db_path.join("lock-dir")).expect("plant blocking dir");
 
-    let (mut degraded, status) = reopen_fresh_core(&vault_dir).expect("reopen degraded vault");
+    let (mut degraded, status) =
+        reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen degraded vault");
     assert_eq!(status, IndexHealthStatus::Degraded);
     let initial_health = degraded.get_index_health().expect("degraded health");
     assert_eq!(initial_health.status, IndexHealthStatus::Degraded);
@@ -675,7 +690,7 @@ fn repeated_unrecoverable_index_fault_stays_degraded_preserves_nom_and_recovers_
     let _ = degraded
         .save_raw_text_file("attachment.txt", "updated attachment\n", &txt_rev)
         .expect("raw text save works while degraded");
-    if let Ok(ledger_raw) = fs::read_to_string(ledger_path(&vault_dir)) {
+    if let Ok(ledger_raw) = fs::read_to_string(ledger_path(&db_dir)) {
         assert!(
             !ledger_raw.contains("attachment.txt"),
             "non-.nom files must not be recorded in SQLite recovery ledger dirty_paths"
@@ -714,7 +729,7 @@ fn repeated_unrecoverable_index_fault_stays_degraded_preserves_nom_and_recovers_
     assert_eq!(report.health.status, IndexHealthStatus::Current);
     assert!(!report.health.recovery_required);
     assert!(report.health.last_error.is_none());
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&db_dir).exists());
 
     let hits = degraded
         .list_entities(&EntityFilter {
@@ -725,16 +740,16 @@ fn repeated_unrecoverable_index_fault_stays_degraded_preserves_nom_and_recovers_
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, entity_id);
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
 fn startup_case_b_dirty_ledger_also_syncs_offline_external_disk_edits() {
-    let vault_dir = common::unique_temp_vault("case-b-offline-sync");
-    let mut core = common::core_with_app_plugins();
-    let _ = core
-        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("open vault");
+    let workspace = common::unique_temp_vault("case-b-offline-sync");
+    let local_data_dir = workspace.join("app-data");
+    let vault_dir = workspace.join("vault");
+    let (mut core, _, db_dir) =
+        open_core_with_local_data(&local_data_dir, &vault_dir).expect("open vault");
 
     let doc_dirty = create_document(
         &mut core,
@@ -749,7 +764,7 @@ fn startup_case_b_dirty_ledger_also_syncs_offline_external_disk_edits() {
         .raw_nom
         .replace("Before crash", "Repaired from dirty ledger");
     fs::write(vault_dir.join("DirtyDoc.nom"), updated_dirty).expect("update dirty doc on disk");
-    write_recovery_ledger(&vault_dir, &["DirtyDoc.nom"], &[], false, false)
+    write_recovery_ledger(&db_dir, &["DirtyDoc.nom"], &[], false, false)
         .expect("write case B ledger");
 
     // Simultaneously create an UNLISTED offline .nom file on disk while closed.
@@ -757,9 +772,9 @@ fn startup_case_b_dirty_ledger_also_syncs_offline_external_disk_edits() {
     fs::write(vault_dir.join("OfflineNew.nom"), offline_raw).expect("write offline doc");
 
     // Reopening must repair DirtyDoc.nom AND sync OfflineNew.nom from disk!
-    let (reopened, status) = reopen_fresh_core(&vault_dir).expect("reopen case B");
+    let (reopened, status) = reopen_fresh_core(&local_data_dir, &vault_dir).expect("reopen case B");
     assert_eq!(status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&db_dir).exists());
 
     let dirty_hits = reopened
         .list_entities(&EntityFilter {
@@ -775,12 +790,14 @@ fn startup_case_b_dirty_ledger_also_syncs_offline_external_disk_edits() {
         .expect("offline disk file must be indexed during Case B dirty-ledger recovery");
     assert_eq!(offline_entity.relative_path, "OfflineNew.nom");
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
 fn stale_rollback_journal_does_not_wipe_freshly_rebuilt_staging_index() {
     let base = common::unique_temp_vault("hot-journal-case-c");
+    let local_data_dir = base.join("app-data");
+    let donor_local_data_dir = base.join("donor-app-data");
     let vault_root = base.join("vault");
     let donor_vault = base.join("donor_empty_vault");
     fs::create_dir_all(vault_root.join(".stratomicon")).expect("create vault metadata dir");
@@ -797,13 +814,36 @@ fn stale_rollback_journal_does_not_wipe_freshly_rebuilt_staging_index() {
     )
     .expect("write Beta.nom");
 
+    // Resolve the deterministic local db/ directory for vault_root, then clear the DB files so
+    // only the planted rollback journal and rebuilding ledger exist prior to Case C startup.
+    let mut bootstrap_core = CoreApi::new(RuntimeMode::LocalVault);
+    bootstrap_core
+        .configure_local_data_dir(&local_data_dir)
+        .expect("configure local data dir");
+    bootstrap_core
+        .open_vault(vault_root.to_str().expect("utf8 vault path"), false)
+        .expect("bootstrap vault db dir");
+    let vault_db_dir = bootstrap_core
+        .active_vault_db_dir()
+        .expect("open vault must expose active_vault_db_dir");
+    bootstrap_core.close_vault();
+    let _ = fs::remove_file(sqlite_path(&vault_db_dir));
+    let _ = fs::remove_file(vault_db_dir.join("index.sqlite3-wal"));
+    let _ = fs::remove_file(vault_db_dir.join("index.sqlite3-shm"));
+
     // Build an empty schema-v6 donor DB and spill a genuine hot rollback journal covering its pages.
     let mut donor_core = CoreApi::new(RuntimeMode::LocalVault);
     donor_core
+        .configure_local_data_dir(&donor_local_data_dir)
+        .expect("configure donor local data dir");
+    donor_core
         .open_vault(donor_vault.to_str().expect("utf8 donor path"), false)
         .expect("open empty donor vault");
+    let donor_db_dir = donor_core
+        .active_vault_db_dir()
+        .expect("donor vault must expose active_vault_db_dir");
     donor_core.close_vault();
-    let donor_database = sqlite_path(&donor_vault);
+    let donor_database = sqlite_path(&donor_db_dir);
     let donor_connection = Connection::open(&donor_database).expect("open donor sqlite");
     donor_connection
         .execute_batch(
@@ -825,26 +865,21 @@ fn stale_rollback_journal_does_not_wipe_freshly_rebuilt_staging_index() {
              INSERT INTO spill VALUES (zeroblob(500000));",
         )
         .expect("spill empty-v6 hot rollback journal");
-    let donor_journal = donor_vault
-        .join(".stratomicon")
-        .join("index.sqlite3-journal");
+    let donor_journal = donor_db_dir.join("index.sqlite3-journal");
     assert!(
         donor_journal.is_file(),
         "hot rollback journal must exist before commit"
     );
 
-    fs::copy(
-        &donor_journal,
-        vault_root
-            .join(".stratomicon")
-            .join("index.sqlite3-journal"),
-    )
-    .expect("plant stale hot rollback journal");
+    fs::copy(&donor_journal, vault_db_dir.join("index.sqlite3-journal"))
+        .expect("plant stale hot rollback journal");
     drop(donor_connection);
 
-    write_recovery_ledger(&vault_root, &[], &[], false, true).expect("write rebuilding ledger");
+    write_recovery_ledger(&vault_db_dir, &[], &[], false, true).expect("write rebuilding ledger");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_local_data_dir(&local_data_dir)
+        .expect("configure local data dir");
     let snapshot = core
         .open_vault(vault_root.to_str().expect("utf8 vault path"), false)
         .expect("Case C startup recovery must succeed");

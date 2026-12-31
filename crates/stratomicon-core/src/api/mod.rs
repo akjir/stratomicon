@@ -47,6 +47,7 @@ use crate::services::{
     PluginService, VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
 use crate::settings::SettingsService;
+use crate::storage::layout::StorageLayout;
 use crate::sync::credentials::{
     DefaultSyncCredentialProvider, HostSecretStore, OsKeyringCredentialProvider,
     SyncCredentialProvider,
@@ -81,6 +82,7 @@ pub struct CoreApi {
     webdav_config_generation: u64,
     webdav_config_in_progress: Arc<AtomicBool>,
     workspace: WorkspaceService,
+    storage_layout: StorageLayout,
 }
 
 impl CoreApi {
@@ -95,10 +97,12 @@ impl CoreApi {
     pub fn with_clock(mode: RuntimeMode, clock: Arc<dyn SyncClock>) -> Self {
         let read_handle = CoreReadHandle::new();
         let now_utc = clock.now_utc();
+        let storage_layout = StorageLayout::new_ephemeral();
         let logging = LogService::with_runtime_mode(mode);
         let deferred_logs = logging.deferred_queue();
         let plugins = PluginService::new(read_handle.clone()).with_log_queue(deferred_logs.clone());
         let thumbnails = Arc::new(ThumbnailRuntime::with_log_queue(deferred_logs));
+        thumbnails.set_cache_root(storage_layout.roots().local_thumbnails().to_path_buf());
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
@@ -122,6 +126,7 @@ impl CoreApi {
             webdav_config_generation: 0,
             webdav_config_in_progress: Arc::new(AtomicBool::new(false)),
             workspace: WorkspaceService::new(),
+            storage_layout,
         }
     }
 
@@ -134,11 +139,13 @@ impl CoreApi {
     ) -> Self {
         let read_handle = CoreReadHandle::new();
         let now_utc = clock.now_utc();
+        let storage_layout = StorageLayout::new_ephemeral();
         let logging = LogService::with_runtime_mode(mode);
         let deferred_logs = logging.deferred_queue();
         let plugins = PluginService::with_wasm_engine(read_handle.clone(), wasm_engine)
             .with_log_queue(deferred_logs.clone());
         let thumbnails = Arc::new(ThumbnailRuntime::with_log_queue(deferred_logs));
+        thumbnails.set_cache_root(storage_layout.roots().local_thumbnails().to_path_buf());
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
@@ -162,6 +169,7 @@ impl CoreApi {
             webdav_config_generation: 0,
             webdav_config_in_progress: Arc::new(AtomicBool::new(false)),
             workspace: WorkspaceService::new(),
+            storage_layout,
         }
     }
 
@@ -300,6 +308,7 @@ impl CoreApi {
             logging: &mut self.logging,
             plugins: &mut self.plugins,
             settings: &mut self.settings,
+            storage_layout: &self.storage_layout,
             workspace: &mut self.workspace,
         };
         let result = operation(&mut self.vault_session, &mut deps);

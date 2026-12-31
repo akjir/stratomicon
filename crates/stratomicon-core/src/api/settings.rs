@@ -5,17 +5,15 @@
 //! (`device` JSON, `vault_local` JSON, and synced `vault_shared` `NOM Base 1.0.0`),
 //! reactive subsystem synchronization, and device-local application data root configuration.
 
-use std::io::ErrorKind;
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use stratomicon_library::{is_forbidden_control_or_bidi, PathExclusionSet};
+use stratomicon_library::PathExclusionSet;
 use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
-use crate::fs_util::ensure_dir_not_symlinked;
 use crate::logging::{LogLevel, LogSource, LogSubsystem, SessionStartContext};
 use crate::revision::Revision;
 use crate::services::{EventLogSink, LogEventContext};
@@ -24,12 +22,30 @@ use crate::settings::{
     SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsService, SettingsSnapshot,
     SettingsValue, SettingsWriteContext, SettingsWriteOptions,
 };
+use crate::storage::layout::StorageRoots;
 use crate::sync::webdav_config::WebDavConfig;
 
 impl CoreApi {
-    /// Configures an explicit device-local application storage root for per-vault runtime state
-    /// (`index.sqlite3`, `index-recovery.json`, `history/`, `sync/`), default diagnostic logs,
-    /// and thumbnails when no `device` `settings.json` path is attached yet.
+    /// Returns the active open vault's local `db/` directory (`LOCAL_APP_DATA/vaults/<id>/db`)
+    /// when a vault is currently open.
+    #[must_use]
+    pub fn active_vault_db_dir(&self) -> Option<PathBuf> {
+        self.vault_session
+            .optional_open_vault_ref()
+            .map(|vault| vault.db_dir().to_path_buf())
+    }
+
+    /// Returns the active open vault's local state directory (`LOCAL_APP_DATA/vaults/<id>`)
+    /// hosting `db/`, `history/`, `sync/`, and `state/` when a vault is currently open.
+    #[must_use]
+    pub fn active_vault_runtime_state_dir(&self) -> Option<PathBuf> {
+        self.vault_session
+            .optional_open_vault_ref()
+            .map(|vault| vault.runtime_state_dir().to_path_buf())
+    }
+
+    /// Configures an explicit single override root deriving `LOCAL_APP_DATA`, `LOCAL_CACHE`,
+    /// `LOCAL_TEMP`, and `LOCAL_THUMBNAILS` underneath `directory`.
     ///
     /// # Errors
     ///
@@ -37,15 +53,34 @@ impl CoreApi {
     /// bytes, parent traversal (`..`), control/`BiDi` characters, or points to an existing
     /// symlink or non-directory file.
     pub fn configure_local_data_dir(&mut self, directory: &Path) -> Result<(), CoreError> {
-        validate_local_data_dir_path(directory)?;
-        self.vault_session
-            .set_local_data_dir(directory.to_path_buf());
+        let roots = StorageRoots::from_override_root(directory)?;
+        self.configure_storage_roots(roots)
+    }
+
+    /// Configures explicit OS-native [`StorageRoots`] (`LOCAL_APP_DATA`, `LOCAL_CACHE`,
+    /// `LOCAL_TEMP`, `LOCAL_THUMBNAILS`) for all core storage gateways.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVaultPathSegment`] when any root fails safety validation.
+    pub fn configure_storage_roots(&mut self, roots: StorageRoots) -> Result<(), CoreError> {
+        roots.validate()?;
+        self.storage_layout.configure(roots);
+        let active_roots = self.storage_layout.roots();
+        self.thumbnails
+            .set_cache_root(active_roots.local_thumbnails().to_path_buf());
         if self.settings.device_path().is_none() {
-            self.logging.configure_default_directory_under(directory);
-            self.thumbnails
-                .set_cache_root(directory.join("caches").join("thumbnails"));
+            self.logging
+                .configure_default_directory_under(active_roots.local_app_data());
         }
         Ok(())
+    }
+
+    /// Returns the active configured [`StorageRoots`] governing local app data, cache, temp,
+    /// and thumbnail directories.
+    #[must_use]
+    pub fn storage_roots(&self) -> &StorageRoots {
+        self.storage_layout.roots()
     }
 
     /// Attaches `<app_local_data_dir>/settings.json` (or explicit CLI path) as the `device` tier
@@ -79,9 +114,20 @@ impl CoreApi {
             );
         }
         if let Some(parent) = path.parent() {
-            self.logging.configure_default_directory_under(parent);
-            self.thumbnails
-                .set_cache_root(parent.join("caches").join("thumbnails"));
+            if self
+                .storage_layout
+                .configure_fallback_from_override_if_implicit(parent)?
+            {
+                let active_roots = self.storage_layout.roots();
+                self.logging
+                    .configure_default_directory_under(active_roots.local_app_data());
+                self.thumbnails
+                    .set_cache_root(active_roots.local_thumbnails().to_path_buf());
+            } else {
+                self.logging.configure_default_directory_under(
+                    self.storage_layout.roots().local_app_data(),
+                );
+            }
         }
         let attach_warnings = if let Some(vault_root) = self
             .vault_session
@@ -948,33 +994,5 @@ impl CoreApi {
             self.clear_active_vault_thumbnail_cache();
             self.notify_visible_sync_conflicts_if_present();
         }
-    }
-}
-
-/// Rejects empty, null-byte, traversal, control/`BiDi`, symlinked, or non-directory local data roots.
-fn validate_local_data_dir_path(directory: &Path) -> Result<(), CoreError> {
-    if directory.as_os_str().is_empty() || directory.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(CoreError::InvalidVaultPathSegment);
-    }
-    if let Some(text) = directory.to_str() {
-        if text.trim().is_empty() || text.chars().any(is_forbidden_control_or_bidi) {
-            return Err(CoreError::InvalidVaultPathSegment);
-        }
-    }
-    if directory
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(CoreError::InvalidVaultPathSegment);
-    }
-    match ensure_dir_not_symlinked(
-        directory,
-        "Local data directory must be a non-symlink directory.",
-    ) {
-        Ok(()) => Ok(()),
-        Err(CoreError::Io(error)) if error.kind() == ErrorKind::InvalidInput => {
-            Err(CoreError::InvalidVaultPathSegment)
-        }
-        Err(error) => Err(error),
     }
 }

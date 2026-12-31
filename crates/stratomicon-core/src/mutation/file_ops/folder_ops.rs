@@ -1248,12 +1248,8 @@ mod tests {
             health.dirty_prefixes
         );
 
-        let ledger = fs::read_to_string(
-            vault_dir
-                .join(".stratomicon")
-                .join(INDEX_RECOVERY_LEDGER_FILE_NAME),
-        )
-        .expect("read recovery ledger");
+        let ledger = fs::read_to_string(open_vault.db_dir().join(INDEX_RECOVERY_LEDGER_FILE_NAME))
+            .expect("read recovery ledger");
         assert!(ledger.contains("LeftoverErr"));
 
         let emitted = events_since(&events, seq_before).expect("event replay without resync");

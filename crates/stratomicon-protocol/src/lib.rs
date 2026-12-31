@@ -30,6 +30,7 @@ mod workspace_state;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::CoreError;
+pub use stratomicon_core::StorageRoots;
 
 pub use crate::bridge::{CoreBridge, CoreBridgeError};
 pub use crate::change_groups::{

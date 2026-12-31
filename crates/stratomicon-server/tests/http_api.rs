@@ -2876,7 +2876,12 @@ mod tests {
     #[tokio::test]
     async fn http_api_exposes_index_health_repair_degraded_commit_point_and_sse_events() {
         let vault_dir = unique_temp_dir("http-index-health-commit");
-        let (router, vault_str) = setup_seeded_router(&vault_dir);
+        let vault_str = vault_dir.to_str().expect("utf8 path").to_owned();
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins must load");
+        let router = build_router(state.clone());
 
         // 1. Open vault cleanly -> /health and /api/index/health report "current".
         let (open_status, opened_vault) = send_json(
@@ -2902,11 +2907,16 @@ mod tests {
         assert_eq!(index_health_body["recoveryRequired"], json!(false));
 
         // 2. Close vault, block index.sqlite3 with a directory, and reopen -> Degraded state.
+        let db_path = state
+            .core()
+            .active_vault_db_dir()
+            .expect("read active_vault_db_dir")
+            .expect("open vault has db dir")
+            .join("index.sqlite3");
         let (close_status, _) =
             send_json(&router, Method::POST, "/api/vault/close", None, &[]).await;
         assert_eq!(close_status, StatusCode::OK);
 
-        let db_path = vault_dir.join(".stratomicon").join("index.sqlite3");
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));

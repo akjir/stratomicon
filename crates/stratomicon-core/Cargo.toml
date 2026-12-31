@@ -4,7 +4,7 @@ autotests = false
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-version = "0.61.0"
+version = "0.62.0"
 
 [[test]]
 name = "integration"

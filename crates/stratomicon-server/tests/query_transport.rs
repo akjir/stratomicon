@@ -429,8 +429,13 @@ acme::task 4hTpTsK003 2026-12-13T10:00:00Z {
         }
 
         // 2. Degraded index -> HTTP 503 index_degraded & MCP isError index_degraded.
+        let db_path = state
+            .core()
+            .active_vault_db_dir()
+            .expect("read active_vault_db_dir")
+            .expect("open vault has db dir")
+            .join("index.sqlite3");
         let _ = state.close_vault().expect("close vault");
-        let db_path = vault_dir.join(".stratomicon").join("index.sqlite3");
         for suffix in ["", "-wal", "-shm"] {
             let target = PathBuf::from(format!("{}{suffix}", db_path.display()));
             let _ = fs::remove_file(&target);

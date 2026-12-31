@@ -19,6 +19,8 @@ use crate::fs_util::{
     strip_path_prefix_with_case, write_utf8_atomically,
 };
 use crate::revision::Revision;
+use crate::runtime::INTERNAL_METADATA_DIRECTORY;
+use crate::storage::layout::StorageLayout;
 
 use super::domains::{
     decode_plugin_policies_map, decode_vault_entries, encode_plugin_policies_map,
@@ -30,8 +32,8 @@ use super::registry::{default_global_document, ribbon_order_entry_plugin_id};
 use super::types::{
     McpEnabledGate, SettingsBucket, SettingsDocument, SettingsReadView, SettingsScope,
     SettingsSnapshot, SettingsValue, StoredPluginPolicy, StoredVaultRecord,
-    VaultLocalPluginPolicyRevocation, LOCAL_SETTINGS_FILE_NAME, MAX_LOCAL_SETTINGS_FILE_BYTES,
-    MAX_SYNCED_SETTINGS_FILE_BYTES, VAULT_SHARED_SETTINGS_FILE_NAME,
+    VaultLocalPluginPolicyRevocation, MAX_LOCAL_SETTINGS_FILE_BYTES,
+    MAX_SYNCED_SETTINGS_FILE_BYTES,
 };
 
 /// Result returned when applying synced `vault_shared` bytes to disk and in-memory state.
@@ -738,25 +740,19 @@ impl SettingsStore {
         self.vault_local_id.as_deref()
     }
 
-    /// Resolves `<app_local_data_dir>/vaults/<vault_id>/settings.json` when `device_path` is attached.
+    /// Resolves `<local_app_data>/vaults/<vault_id>/settings.json` when `device_path` is attached.
     #[must_use]
     pub(crate) fn resolve_vault_local_settings_path(&self, vault_id: &str) -> Option<PathBuf> {
         self.device_path
             .as_deref()
             .and_then(Path::parent)
-            .map(|root| {
-                root.join("vaults")
-                    .join(vault_id)
-                    .join(LOCAL_SETTINGS_FILE_NAME)
-            })
+            .map(|root| StorageLayout::vault_local_settings_path_under(root, vault_id))
     }
 
     /// Resolves `<vault_root>/.stratomicon/config.nom` for an open vault directory.
     #[must_use]
     pub(crate) fn resolve_vault_shared_settings_path(vault_root: &Path) -> PathBuf {
-        vault_root
-            .join(".stratomicon")
-            .join(VAULT_SHARED_SETTINGS_FILE_NAME)
+        StorageLayout::vault_shared_settings_path(vault_root)
     }
 
     /// Atomically commits `candidate` into `device` `settings.json` (when attached) and refreshes cache.
@@ -1026,7 +1022,7 @@ fn ensure_parent_dirs_safe(path: &Path) -> Result<(), CoreError> {
     if let Some(grandparent) = parent.parent() {
         let parent_name = parent.file_name().and_then(|name| name.to_str());
         let grandparent_name = grandparent.file_name().and_then(|name| name.to_str());
-        if grandparent_name == Some("vaults") || parent_name == Some(".stratomicon") {
+        if grandparent_name == Some("vaults") || parent_name == Some(INTERNAL_METADATA_DIRECTORY) {
             ensure_dir_not_symlinked(
                 grandparent,
                 "Settings parent directory must not be a symbolic link.",

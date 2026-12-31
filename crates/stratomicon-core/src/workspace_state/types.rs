@@ -29,8 +29,8 @@ pub const MAX_WORKSPACE_STATE_JSON_DEPTH: usize = 16;
 /// Maximum number of distinct plugin state entries stored inside one vault state file.
 pub const MAX_WORKSPACE_STATE_PLUGINS: usize = 128;
 
-/// Canonical filename for per-vault disposable workspace state.
-pub const WORKSPACE_STATE_FILE_NAME: &str = "workspace_state.json";
+/// Canonical filename for per-vault disposable workspace state inside `state/`.
+pub const WORKSPACE_STATE_FILE_NAME: &str = "workspace.json";
 
 /// Canonical outer envelope schema version for `workspace_state.json`.
 pub const WORKSPACE_STATE_SCHEMA_VERSION: u32 = 1;

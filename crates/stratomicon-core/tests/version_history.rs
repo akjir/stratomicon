@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Core integration tests for local device-only version history under
-//! `<vault_root>/.stratomicon/history/`:
+//! `LOCAL_APP_DATA/vaults/<id>/history/`:
 //! - Pre-write snapshot capture across structured edits, block patches with `change_group_id`,
 //!   raw `.nom` saves, raw text saves, and entity/file deletions.
 //! - OCC-protected `restore_document_version` (existing files, deleted files, `RevisionConflict`,
@@ -80,11 +80,8 @@ mod tests {
         }
     }
 
-    fn count_blob_files(vault_root: &Path) -> usize {
-        let blobs_dir = vault_root
-            .join(".stratomicon")
-            .join("history")
-            .join("blobs");
+    fn count_blob_files(state_dir: &Path) -> usize {
+        let blobs_dir = state_dir.join("history").join("blobs");
         let Ok(entries) = fs::read_dir(blobs_dir) else {
             return 0;
         };
@@ -146,7 +143,11 @@ mod tests {
                 ..HistoryListRequest::default()
             })
             .expect("list empty history");
+        let state_dir = core
+            .active_vault_runtime_state_dir()
+            .expect("active vault runtime state dir");
         assert_eq!(empty_list.total_count, 0);
+        assert!(!state_dir.join("history").exists());
         assert!(!vault.root().join(".stratomicon").join("history").exists());
 
         // Live MCP block edit inside a change group captures exact pre-write bytes + change_group_id.
@@ -434,7 +435,10 @@ mod tests {
 
     #[test]
     fn retention_limits_prune_oldest_entries_and_clean_orphan_blobs() {
-        let (vault, mut core) = open_test_core("retention-pruning");
+        let (_vault, mut core) = open_test_core("retention-pruning");
+        let state_dir = core
+            .active_vault_runtime_state_dir()
+            .expect("active vault runtime state dir");
         let history_scope = SettingsScope::global("history").expect("history scope");
 
         // Cap per-document versions to 2.
@@ -484,7 +488,7 @@ mod tests {
             "must retain at most 2 entries per document"
         );
         assert_eq!(
-            count_blob_files(vault.root()),
+            count_blob_files(&state_dir),
             2,
             "orphan blobs must be deleted"
         );
@@ -523,7 +527,7 @@ mod tests {
         );
         assert!(after_budget.total_bytes <= budget_bytes);
         assert_eq!(
-            count_blob_files(vault.root()),
+            count_blob_files(&state_dir),
             1,
             "orphan blobs after byte budget prune must be removed"
         );
@@ -532,6 +536,9 @@ mod tests {
     #[test]
     fn opt_out_excluded_paths_purge_and_vault_isolation_work_without_leakage() {
         let (vault, mut core) = open_test_core("privacy-isolation");
+        let state_dir = core
+            .active_vault_runtime_state_dir()
+            .expect("active vault runtime state dir");
         let history_scope = SettingsScope::global("history").expect("history scope");
 
         // 1. Excluded paths must never record history.
@@ -615,7 +622,9 @@ mod tests {
             "excluded path must record zero history"
         );
 
-        // 2. Isolation: .stratomicon/history/ never appears in list_entities, list_vault_files, list_folders, or rebuild_index.
+        // 2. Isolation: local history never leaks into <vault>/.stratomicon/ or list_entities,
+        //    list_vault_files, list_folders, or rebuild_index.
+        assert!(!vault.root().join(".stratomicon").join("history").exists());
         let files_before = core.list_vault_files().expect("list vault files");
         assert!(files_before
             .iter()
@@ -644,7 +653,7 @@ mod tests {
         assert_eq!(doc_purge.deleted_entries, 1);
         assert_eq!(doc_purge.deleted_blobs, 1);
         assert!(doc_purge.reclaimed_bytes > 0);
-        assert_eq!(count_blob_files(vault.root()), 1);
+        assert_eq!(count_blob_files(&state_dir), 1);
 
         let remaining = core
             .list_document_history(&HistoryListRequest::default())
@@ -659,6 +668,7 @@ mod tests {
         let vault_purge = core.purge_vault_history().expect("purge vault history");
         assert_eq!(vault_purge.deleted_entries, 1);
         assert_eq!(vault_purge.deleted_blobs, 1);
+        assert!(!state_dir.join("history").exists());
         assert!(!vault.root().join(".stratomicon").join("history").exists());
 
         // 5. Disabled history (enabled = false) writes zero history files.
@@ -680,6 +690,10 @@ mod tests {
             })
             .expect("edit while disabled");
         assert!(
+            !state_dir.join("history").exists(),
+            "disabled history must not create local history directory"
+        );
+        assert!(
             !vault.root().join(".stratomicon").join("history").exists(),
             "disabled history must not create .stratomicon/history"
         );
@@ -692,7 +706,10 @@ mod tests {
 
     #[test]
     fn history_write_failure_never_blocks_or_corrupts_committed_nom_write() {
-        let (vault, mut core) = open_test_core("fault-isolation");
+        let (_vault, mut core) = open_test_core("fault-isolation");
+        let state_dir = core
+            .active_vault_runtime_state_dir()
+            .expect("active vault runtime state dir");
         let logging_scope = SettingsScope::global("logging").expect("logging scope");
         let _ = core
             .settings_set(
@@ -715,8 +732,9 @@ mod tests {
             .expect("create entity");
         let entity_id = created.file.entity.id.clone();
 
-        // Sabotage `.stratomicon/history` by placing a regular file at the directory path.
-        let history_path = vault.root().join(".stratomicon").join("history");
+        // Sabotage `<state_dir>/history` by placing a regular file at the directory path.
+        let history_path = state_dir.join("history");
+        fs::create_dir_all(&state_dir).expect("ensure runtime state dir");
         fs::write(&history_path, b"not-a-directory").expect("block history dir");
 
         let updated = core
@@ -745,7 +763,10 @@ mod tests {
 
     #[test]
     fn purge_vault_history_recovers_corrupt_manifest_without_leaking_orphan_blobs() {
-        let (vault, mut core) = open_test_core("corrupt-manifest-recovery");
+        let (_vault, mut core) = open_test_core("corrupt-manifest-recovery");
+        let state_dir = core
+            .active_vault_runtime_state_dir()
+            .expect("active vault runtime state dir");
 
         let created = core
             .create_entity(&CreateEntityRequest {
@@ -768,14 +789,10 @@ mod tests {
                 expected_revision: created.revision,
             })
             .expect("append step one");
-        assert_eq!(count_blob_files(vault.root()), 1);
+        assert_eq!(count_blob_files(&state_dir), 1);
 
         // Corrupt manifest.json as a regular file.
-        let manifest_path = vault
-            .root()
-            .join(".stratomicon")
-            .join("history")
-            .join("manifest.json");
+        let manifest_path = state_dir.join("history").join("manifest.json");
         fs::write(&manifest_path, "{corrupt").expect("corrupt manifest");
 
         // Subsequent edit succeeds (fault isolation) without leaking a second orphan blob.
@@ -789,7 +806,7 @@ mod tests {
             })
             .expect("mutation must succeed while history manifest is corrupt");
         assert_eq!(
-            count_blob_files(vault.root()),
+            count_blob_files(&state_dir),
             1,
             "failed history capture on corrupt manifest must not leak a new orphan blob"
         );
@@ -800,7 +817,7 @@ mod tests {
             .expect("purge_vault_history must recover from corrupt manifest");
         assert_eq!(purged.deleted_blobs, 1);
         assert_eq!(purged.deleted_entries, 0);
-        assert!(!vault.root().join(".stratomicon").join("history").exists());
+        assert!(!state_dir.join("history").exists());
 
         // Subsequent edits resume capturing history normally.
         let _ = core
@@ -831,6 +848,9 @@ mod tests {
         let _ = outside_core
             .open_vault(outside.path_str(), false)
             .expect("open outside vault");
+        let outside_state_dir = outside_core
+            .active_vault_runtime_state_dir()
+            .expect("outside runtime state dir");
         let created = outside_core
             .create_entity(&CreateEntityRequest {
                 attributes: std::collections::BTreeMap::new(),
@@ -850,8 +870,9 @@ mod tests {
                 expected_revision: created.revision,
             })
             .expect("seed external history");
-        assert_eq!(count_blob_files(outside.root()), 1);
+        assert_eq!(count_blob_files(&outside_state_dir), 1);
 
+        // 1. Symlinked `<vault>/.stratomicon` must be rejected by open_vault.
         let malicious_vault = TempVaultGuard::new("vault-with-symlink-metadata");
         symlink(
             outside.root().join(".stratomicon"),
@@ -869,10 +890,99 @@ mod tests {
             "open_vault must reject symlinked .stratomicon directory"
         );
         assert_eq!(
-            count_blob_files(outside.root()),
+            count_blob_files(&outside_state_dir),
             1,
             "external history blobs must remain untouched"
         );
+
+        // 2. Symlinked `<local_app_data>/vaults/<id>/history` must be rejected on read/purge/capture
+        //    without touching external history blobs.
+        let victim_vault = TempVaultGuard::new("vault-with-symlink-history");
+        let mut victim_core = core_with_app_plugins();
+        let _ = victim_core
+            .open_vault(victim_vault.path_str(), false)
+            .expect("open victim vault");
+        let victim_state_dir = victim_core
+            .active_vault_runtime_state_dir()
+            .expect("victim runtime state dir");
+        let victim_history_link = victim_state_dir.join("history");
+        symlink(outside_state_dir.join("history"), &victim_history_link)
+            .expect("symlink local history dir");
+
+        let list_result = victim_core.list_document_history(&HistoryListRequest::default());
+        assert!(
+            matches!(
+                list_result,
+                Err(CoreError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "list_document_history must reject symlinked history dir, got {list_result:?}"
+        );
+        let purge_result = victim_core.purge_vault_history();
+        assert!(
+            matches!(
+                purge_result,
+                Err(CoreError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "purge_vault_history must reject symlinked history dir, got {purge_result:?}"
+        );
+        let victim_doc = victim_core
+            .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: None,
+                title: "VictimNote".to_owned(),
+            })
+            .expect("create victim entity");
+        let _ = victim_core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("Edit under symlinked history"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: victim_doc.file.entity.id,
+                expected_revision: victim_doc.revision,
+            })
+            .expect("fault-isolated write must commit without touching external history");
+        assert_eq!(
+            count_blob_files(&outside_state_dir),
+            1,
+            "external history blobs must remain untouched after symlinked history operations"
+        );
+        fs::remove_file(&victim_history_link).expect("remove history symlink");
+
+        // 3. Symlinked `<local_app_data>/vaults/<id>` itself must degrade the index on reopen and
+        //    reject history read/purge without touching external history blobs.
+        let _ = victim_core.close_vault();
+        fs::remove_dir_all(&victim_state_dir).expect("remove victim state dir");
+        symlink(&outside_state_dir, &victim_state_dir).expect("symlink vault runtime state dir");
+        let reopened = victim_core
+            .open_vault(victim_vault.path_str(), false)
+            .expect("open vault with symlinked runtime state dir degrades safely");
+        assert_eq!(reopened.index_health.status, IndexHealthStatus::Degraded);
+        let state_list_result = victim_core.list_document_history(&HistoryListRequest::default());
+        assert!(
+            matches!(
+                state_list_result,
+                Err(CoreError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "list_document_history must reject symlinked vault state dir, got {state_list_result:?}"
+        );
+        let state_purge_result = victim_core.purge_vault_history();
+        assert!(
+            matches!(
+                state_purge_result,
+                Err(CoreError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "purge_vault_history must reject symlinked vault state dir, got {state_purge_result:?}"
+        );
+        assert_eq!(
+            count_blob_files(&outside_state_dir),
+            1,
+            "external history blobs must remain untouched after symlinked vault state operations"
+        );
+        let _ = victim_core.close_vault();
+        fs::remove_file(&victim_state_dir).expect("remove vault state symlink");
     }
 
     #[test]
@@ -1012,7 +1122,14 @@ mod tests {
 
     #[test]
     fn restore_document_version_propagates_index_degraded_without_recreating_stale_pre_move_path() {
-        let (vault, mut core) = open_test_core("restore-degraded-moved");
+        let vault = TempVaultGuard::new("restore-degraded-moved");
+        let local_data = TempVaultGuard::new("restore-degraded-moved-data");
+        let mut core = core_with_app_plugins();
+        core.configure_local_data_dir(local_data.root())
+            .expect("configure local data dir");
+        let _ = core
+            .open_vault(vault.path_str(), false)
+            .expect("open test vault");
 
         let created = core
             .create_entity(&CreateEntityRequest {
@@ -1053,14 +1170,20 @@ mod tests {
         assert!(vault.root().join("notes/new.nom").is_file());
 
         // Close vault and block index.sqlite3 with a directory so reopen enters Degraded deterministically.
+        let db_path = core
+            .active_vault_db_dir()
+            .expect("active vault db dir before close")
+            .join("index.sqlite3");
         let _ = core.close_vault();
-        let db_path = vault.root().join(".stratomicon").join("index.sqlite3");
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
         fs::create_dir_all(db_path.join("blocker")).expect("create sqlite blocker dir");
 
         let mut degraded_core = core_with_app_plugins();
+        degraded_core
+            .configure_local_data_dir(local_data.root())
+            .expect("configure degraded local data dir");
         let snapshot = degraded_core
             .open_vault(vault.path_str(), false)
             .expect("open in degraded mode");
@@ -1237,7 +1360,14 @@ mod tests {
 
     #[test]
     fn restore_valid_nom_snapshot_with_none_metadata_entity_id_rejects_index_degraded() {
-        let (vault, mut core) = open_test_core("restore-degraded-none-entity-id");
+        let vault = TempVaultGuard::new("restore-degraded-none-entity-id");
+        let local_data = TempVaultGuard::new("restore-degraded-none-entity-id-data");
+        let mut core = core_with_app_plugins();
+        core.configure_local_data_dir(local_data.root())
+            .expect("configure local data dir");
+        let _ = core
+            .open_vault(vault.path_str(), false)
+            .expect("open test vault");
         let created = core
             .create_entity(&CreateEntityRequest {
                 attributes: std::collections::BTreeMap::new(),
@@ -1249,16 +1379,22 @@ mod tests {
             })
             .expect("create notes/old.nom");
         let entity_id = created.file.entity.id.clone();
+        let database_path = core
+            .active_vault_db_dir()
+            .expect("active vault db dir before close")
+            .join("index.sqlite3");
         let _ = core.close_vault();
 
         // Force Degraded mode by blocking index.sqlite3 with a directory.
-        let database_path = vault.root().join(".stratomicon").join("index.sqlite3");
         let _ = fs::remove_file(&database_path);
         let _ = fs::remove_file(database_path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(database_path.with_extension("sqlite3-shm"));
         fs::create_dir_all(database_path.join("blocker")).expect("create sqlite blocker dir");
 
         let mut degraded = core_with_app_plugins();
+        degraded
+            .configure_local_data_dir(local_data.root())
+            .expect("configure degraded local data dir");
         let snapshot = degraded
             .open_vault(vault.path_str(), false)
             .expect("open degraded");

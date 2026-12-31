@@ -199,6 +199,9 @@ pub use crate::storage::index::{
     MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES,
     MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
 };
+pub use crate::storage::layout::{
+    ensure_private_temp_directory, StorageRoots, DEFAULT_APP_STORAGE_DIRECTORY_NAME,
+};
 pub use crate::storage::vault::{
     BuiltIndexRebuild, PreparedIndexRebuild, VaultEntry, VaultMutationResult,
     VaultRegistrySnapshot, VaultSnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,

@@ -139,6 +139,7 @@ impl CoreApi {
             vault_session.remove_vault_from_list(vault_id, deps)
         })?;
         let _ = self.thumbnails.clear_vault(vault_id);
+        self.storage_layout.purge_vault_cache_and_temp(vault_id);
         self.plugin_secrets.wipe_vault_cache(vault_id);
         if let Err(sync_error) = self.sync_credentials.clear(vault_id) {
             let core_error = sync_error.into_core_error();

@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use serde_json::Value as JsonValue;
-use stratomicon_core::{RuntimeMode, LOCAL_SETTINGS_FILE_NAME};
+use stratomicon_core::{
+    RuntimeMode, StorageRoots, DEFAULT_APP_STORAGE_DIRECTORY_NAME, LOCAL_SETTINGS_FILE_NAME,
+};
 use stratomicon_server::config::{
     parse_loopback_bind_address, usage_text, CliParseOutcome, ServerConfig, TransportMode,
 };
@@ -155,8 +157,16 @@ async fn try_run() -> Result<(), ServerError> {
         .with_default_vault_path(config.vault_path.clone())
         .with_frontend_dir(config.frontend_dir.clone());
 
+    let mut roots_configured = false;
     if let Some(local_data_dir) = config.data_dir.as_deref() {
-        state.configure_local_data_dir(local_data_dir)?;
+        let roots = StorageRoots::from_override_root(local_data_dir)?;
+        state.configure_storage_roots(roots)?;
+        roots_configured = true;
+    } else if let Ok(os_roots) =
+        StorageRoots::resolve_os_defaults(DEFAULT_APP_STORAGE_DIRECTORY_NAME)
+    {
+        state.configure_storage_roots(os_roots)?;
+        roots_configured = true;
     }
 
     if let Some(settings_path) = config.config_path.as_deref() {
@@ -165,7 +175,7 @@ async fn try_run() -> Result<(), ServerError> {
     } else if let Some(local_data_dir) =
         resolve_standalone_local_data_dir(config.data_dir.as_deref(), |key| env::var_os(key))
     {
-        if config.data_dir.is_none() {
+        if !roots_configured {
             state.configure_local_data_dir(&local_data_dir)?;
         }
         let default_settings_path = local_data_dir.join(LOCAL_SETTINGS_FILE_NAME);

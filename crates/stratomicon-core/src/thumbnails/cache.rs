@@ -70,8 +70,8 @@ const STAGING_SUBDIRECTORY: &str = ".tmp";
 /// Relative subdirectory inside the cache root holding out-of-vault desktop `system_fs` thumbnails.
 const SYSTEM_PARTITION_SUBDIRECTORY: &str = "system";
 
-/// Relative subdirectory inside the cache root holding per-vault thumbnails.
-const VAULT_PARTITION_SUBDIRECTORY: &str = "vault";
+/// Relative subdirectory inside the cache root holding per-vault thumbnails (`vaults/<vault_id>/`).
+const VAULT_PARTITION_SUBDIRECTORY: &str = "vaults";
 
 /// Monotonic sequence counter for collision-free staging filenames.
 static STAGING_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -572,6 +572,11 @@ pub(crate) fn clear_vault_cache(
     }
     let vault_dir = cache_root.join(VAULT_PARTITION_SUBDIRECTORY).join(vault_id);
     remove_partition_files(&vault_dir, &mut report);
+    if let Ok(meta) = fs::symlink_metadata(&vault_dir) {
+        if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
+            let _ = fs::remove_dir_all(&vault_dir);
+        }
+    }
     quota_tracker.record_removed_bytes(report.removed_bytes);
     report
 }

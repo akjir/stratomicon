@@ -188,14 +188,26 @@ impl ServerState {
         Ok(self.bridge.configure_settings_path(path)?)
     }
 
-    /// Configures an explicit device-local data directory for per-vault runtime state (`index.sqlite3`,
-    /// `index-recovery.json`, `history/`, `sync/`) when no `device` `settings.json` path is attached.
+    /// Configures an explicit device-local override root deriving `LOCAL_APP_DATA`, `LOCAL_CACHE`,
+    /// `LOCAL_TEMP`, and `LOCAL_THUMBNAILS` underneath `directory`.
     ///
     /// # Errors
     ///
     /// Returns [`ServerError`] when locking or path validation fails.
     pub fn configure_local_data_dir(&self, directory: &Path) -> Result<(), ServerError> {
         Ok(self.bridge.configure_local_data_dir(directory)?)
+    }
+
+    /// Configures explicit OS-native [`stratomicon_core::StorageRoots`] across all storage gateways.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when locking or path validation fails.
+    pub fn configure_storage_roots(
+        &self,
+        roots: stratomicon_core::StorageRoots,
+    ) -> Result<(), ServerError> {
+        Ok(self.bridge.configure_storage_roots(roots)?)
     }
 
     /// Loads bundled Core plugins from `directory` into the managed core plugin registry.

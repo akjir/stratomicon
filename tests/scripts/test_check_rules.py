@@ -1600,6 +1600,53 @@ mod tests {
         self.assertIn("shell -> transport", str(parsed["message"]))
         self.assertIn("only import from", str(parsed["fix"]))
 
+    def test_storage_path_guardrail_rejects_direct_dot_stratomicon_and_legacy_paths(self) -> None:
+        explain_proc = subprocess.run(
+            [sys.executable, "-B", str(CHECK_RULES_PATH), "--explain", "STORAGE-PATH-001"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(explain_proc.returncode, 0, explain_proc.stderr)
+        self.assertIn("STORAGE-PATH-001", explain_proc.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="stratomicon-storage-guard-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            bad_file = root / "crates" / "stratomicon-core" / "src" / "rogue.rs"
+            bad_file.parent.mkdir(parents=True, exist_ok=True)
+            bad_file.write_text(
+                "\n".join(
+                    [
+                        "// SPDX-License-Identifier: GPL-3.0-or-later",
+                        "// Copyright (C) 2026 Stefan Stark",
+                        "",
+                        "fn bypass(root: &std::path::Path) {",
+                        '    let _a = root.join(".stratomicon");',
+                        '    let _b = root.join("workspace_state.json");',
+                        '    let _c = root.join("caches").join("thumbnails");',
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors: list[str] = []
+            advisories: list[str] = []
+            CHECK_RULES.check_rust_rules(
+                [bad_file],
+                errors,
+                advisories,
+                rel_map={bad_file: "crates/stratomicon-core/src/rogue.rs"},
+            )
+            joined = "\n".join(errors)
+            self.assertIn("direct '.stratomicon' path literal", joined)
+            self.assertIn("legacy workspace_state.json literal", joined)
+            self.assertIn("legacy caches/thumbnails path join", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

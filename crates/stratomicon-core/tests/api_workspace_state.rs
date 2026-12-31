@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Integration tests for per-vault `vault_local` `app.restore_workspace_state`, disposable
-//! `workspace_state.json` persistence, plugin quotas, epoch guards, and fault-tolerant recovery.
+//! `state/workspace.json` persistence, plugin quotas, epoch guards, and fault-tolerant recovery.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -101,10 +101,12 @@ fn per_vault_restore_option_persists_independently_and_deletes_only_target_vault
     let primary_state_path = root
         .join("vaults")
         .join(&primary_vault_id)
+        .join("state")
         .join(WORKSPACE_STATE_FILE_NAME);
     let secondary_state_path = root
         .join("vaults")
         .join(&secondary_vault_id)
+        .join("state")
         .join(WORKSPACE_STATE_FILE_NAME);
     assert!(primary_state_path.is_file());
     assert!(secondary_state_path.is_file());
@@ -220,6 +222,7 @@ fn workspace_state_survives_vault_rename_and_cleans_up_on_remove_from_list() {
     let state_file = root
         .join("vaults")
         .join(&vault_id)
+        .join("state")
         .join(WORKSPACE_STATE_FILE_NAME);
     assert!(state_file.is_file());
 
@@ -230,7 +233,7 @@ fn workspace_state_survives_vault_rename_and_cleans_up_on_remove_from_list() {
         .expect("remove vault from list");
     assert!(
         !state_file.exists(),
-        "removing vault from list must remove disposable workspace_state.json"
+        "removing vault from list must remove disposable state/workspace.json"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -294,11 +297,12 @@ fn workspace_state_enforces_stale_epoch_active_plugin_external_quota_and_corrupt
         Err(CoreError::WorkspaceStateTooLarge { .. })
     ));
 
-    // Corrupt workspace_state.json on disk -> reopening vault succeeds and returns clean empty state.
+    // Corrupt state/workspace.json on disk -> reopening vault succeeds and returns clean empty state.
     let vault_id = core.get_workspace_state().vault_id.expect("vault id");
     let state_file = root
         .join("vaults")
         .join(&vault_id)
+        .join("state")
         .join(WORKSPACE_STATE_FILE_NAME);
     fs::write(&state_file, "NOT VALID JSON!!!").expect("corrupt state file");
 
@@ -330,19 +334,21 @@ fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state()
         .expect("save initial shell state"));
 
     let vault_local_dir = root.join("vaults").join(&vault_id);
-    let state_file = vault_local_dir.join(WORKSPACE_STATE_FILE_NAME);
+    let state_file = vault_local_dir
+        .join("state")
+        .join(WORKSPACE_STATE_FILE_NAME);
     assert!(state_file.is_file());
 
     let _ = core
         .remove_vault_from_list(&vault_id)
         .expect("remove open vault from list");
-    assert!(!state_file.exists(), "workspace_state.json must be removed");
+    assert!(!state_file.exists(), "state/workspace.json must be removed");
     assert!(
         !vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME).exists(),
         "vault_local settings.json must be removed"
     );
     assert!(
-        vault_local_dir.join("index.sqlite3").is_file(),
+        vault_local_dir.join("db").join("index.sqlite3").is_file(),
         "still-open vault retains its active SQLite index until close_vault"
     );
 
@@ -373,7 +379,7 @@ fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state()
         .expect("detached shell save must no-op cleanly"));
     assert!(
         !state_file.exists(),
-        "detached vault saves must not recreate removed workspace_state.json"
+        "detached vault saves must not recreate removed state/workspace.json"
     );
 
     // Closing the removed open vault releases SQLite handles and removes all remaining local state.
@@ -408,9 +414,9 @@ fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
     core.open_vault(&vault_dir.to_string_lossy(), false)
         .expect("open vault");
     let vault_id = core.get_workspace_state().vault_id.expect("vault id");
-    let local_dir = root.join("vaults").join(&vault_id);
-    fs::create_dir_all(&local_dir).expect("create local dir");
-    let state_file = local_dir.join(WORKSPACE_STATE_FILE_NAME);
+    let state_dir = root.join("vaults").join(&vault_id).join("state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    let state_file = state_dir.join(WORKSPACE_STATE_FILE_NAME);
 
     // 70 KiB entry exceeds 64 KiB External cap but fits inside 256 KiB Core cap.
     let seventy_kib = "x".repeat(MAX_EXTERNAL_PLUGIN_STATE_BYTES + 4096);
@@ -441,7 +447,7 @@ fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
         "external plugin entry over 64 KiB must be dropped on load"
     );
 
-    // Enable logging, replace workspace_state.json with a directory so clear_active fails,
+    // Enable logging, replace state/workspace.json with a directory so clear_active fails,
     // and verify disabling restore_workspace_state logs workspace_state.clear_failed instead of failing silently.
     let logging_scope = SettingsScope::global("logging").expect("logging scope");
     let _ = core

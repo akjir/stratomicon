@@ -1779,9 +1779,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         assert_eq!(open_vault.index().health_status(), IndexHealthStatus::Dirty);
 
         // Block index-recovery.json with a directory so ANY unnecessary ledger write escalates to Degraded.
-        let ledger_file = vault_dir
-            .join(".stratomicon")
-            .join(INDEX_RECOVERY_LEDGER_FILE_NAME);
+        let ledger_file = open_vault.db_dir().join(INDEX_RECOVERY_LEDGER_FILE_NAME);
         fs::remove_file(&ledger_file).expect("remove ledger file");
         fs::create_dir_all(&ledger_file).expect("replace ledger file with blocker dir");
 

@@ -548,7 +548,8 @@ async fn embedded_mode_blocks_remote_vault_removal_until_config_opt_in() {
     let workspace_state_file = config_directory
         .join("vaults")
         .join(&active_vault_id)
-        .join("workspace_state.json");
+        .join("state")
+        .join("workspace.json");
     assert!(workspace_state_file.is_file());
 
     let state =
@@ -568,7 +569,7 @@ async fn embedded_mode_blocks_remote_vault_removal_until_config_opt_in() {
     assert_eq!(body["code"], json!("vault_switch_locked_by_app"));
     assert!(
         workspace_state_file.is_file(),
-        "locked embedded removal must preserve workspace_state.json"
+        "locked embedded removal must preserve state/workspace.json"
     );
     assert_eq!(
         shared_core

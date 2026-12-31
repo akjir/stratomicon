@@ -22,22 +22,20 @@ use crate::history::HistoryStore;
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::IndexStats;
-use crate::runtime::{
-    CoreSession, CoreVaultPhase, RuntimeMode, VaultPath, EXTERNAL_PLUGINS_SUBDIRECTORY,
-    INTERNAL_METADATA_DIRECTORY,
-};
+use crate::runtime::{CoreSession, CoreVaultPhase, RuntimeMode, VaultPath};
 use crate::settings::{delete_regular_file_checked, SettingsService, LOCAL_SETTINGS_FILE_NAME};
 use crate::storage::files::ensure_vault_directories;
 use crate::storage::index::{
     cleanup_index_runtime_files, sanitize_index_error, BuiltIndexRebuild, IndexRepairReport,
     PreparedIndexRebuild, StartupRecoveryOutcome,
 };
+use crate::storage::layout::{StorageLayout, VAULTS_PARTITION_SUBDIRECTORY};
 use crate::storage::vault::registry::{
     self, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
 };
 use crate::storage::vault::{OpenVault, VaultRuntimeStateTarget, VaultSnapshot};
 use crate::sync::store::SyncLocalStore;
-use crate::workspace_state::{delete_workspace_state_file, WORKSPACE_STATE_FILE_NAME};
+use crate::workspace_state::delete_workspace_state_file;
 
 use super::change_group::ChangeGroupService;
 use super::logging::{LogEventContext, LogService};
@@ -49,9 +47,6 @@ use super::workspace::WorkspaceService;
 
 /// Error message returned when vault relocation targets a symlinked source directory.
 const SYMLINK_SOURCE_DIRECTORY_MESSAGE: &str = "Source directory must not be a symbolic link.";
-
-/// Subdirectory name storing per-vault device-local state and `vault_local` overrides.
-const VAULTS_LOCAL_SUBDIRECTORY: &str = "vaults";
 
 /// Summary returned by [`crate::CoreApi::trim_memory`] reporting reclaimed runtime cache resources.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +66,7 @@ pub(crate) struct VaultLifecycleDeps<'a> {
     pub(crate) logging: &'a mut LogService,
     pub(crate) plugins: &'a mut PluginService,
     pub(crate) settings: &'a mut SettingsService,
+    pub(crate) storage_layout: &'a StorageLayout,
     pub(crate) workspace: &'a mut WorkspaceService,
 }
 
@@ -79,7 +75,6 @@ pub(crate) struct VaultSession {
     active: Option<OpenVault>,
     committed_rebuild_watermark: u64,
     in_flight_rebuilds: BTreeSet<u64>,
-    local_data_dir: Option<PathBuf>,
     next_rebuild_id: u64,
     pending_removed_vault_state_dir: Option<(String, PathBuf)>,
     read_handle: CoreReadHandle,
@@ -95,20 +90,12 @@ impl VaultSession {
             active: None,
             committed_rebuild_watermark: 0,
             in_flight_rebuilds: BTreeSet::new(),
-            local_data_dir: None,
             next_rebuild_id: 0,
             pending_removed_vault_state_dir: None,
             read_handle,
             rebuild_started_at: BTreeMap::new(),
             session: CoreSession::new(mode),
         }
-    }
-
-    /// Configures an explicit device-local application storage root used to store per-vault
-    /// runtime state (`index.sqlite3`, `index-recovery.json`, `history/`, `sync/`) outside the
-    /// vault directory even when no `device` `config.nom` path is attached.
-    pub(crate) fn set_local_data_dir(&mut self, directory: PathBuf) {
-        self.local_data_dir = Some(directory);
     }
 
     /// Marks the active vault index as [`IndexHealthStatus::Rebuilding`], writes the durable rebuild
@@ -655,14 +642,8 @@ impl VaultSession {
 
         let root_directory = PathBuf::from(validated.as_str());
         ensure_vault_directories(&root_directory)?;
-        let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
 
-        let log_root = deps
-            .settings
-            .device_path()
-            .and_then(Path::parent)
-            .or(self.local_data_dir.as_deref())
-            .unwrap_or(internal_dir.as_path());
+        let log_root = deps.storage_layout.roots().local_app_data();
         deps.logging.configure_default_directory_under(log_root);
         let mut stream_switched = deps
             .logging
@@ -1452,9 +1433,8 @@ impl VaultSession {
         seed_if_empty: bool,
         deps: &mut VaultLifecycleDeps<'_>,
     ) -> Result<(VaultSnapshot, usize, StartupRecoveryOutcome, bool), CoreError> {
-        let external_plugins_dir = PathBuf::from(validated.as_str())
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
+        let external_plugins_dir =
+            StorageLayout::vault_external_plugins_dir(Path::new(validated.as_str()));
         let pre_open_epoch = self.session.vault_epoch();
         let (settings_local_warn, settings_shared_warn) = deps
             .settings
@@ -1531,11 +1511,8 @@ impl VaultSession {
             Vec::new()
         };
         let exclusions = std::sync::Arc::new(deps.settings.vault_exclusion_rules());
-        let runtime_state_target = resolve_vault_runtime_state_target(
-            deps.settings,
-            self.local_data_dir.as_deref(),
-            vault_id,
-        );
+        let runtime_state_target =
+            resolve_vault_runtime_state_target(deps.settings, deps.storage_layout, vault_id);
         let (opened, recovery) = match OpenVault::open_with_exclusions(
             validated.as_str(),
             runtime_state_target,
@@ -1570,7 +1547,7 @@ impl VaultSession {
 
         if let Some(id) = vault_id {
             let state_path = resolve_vault_local_dir(deps.settings, id)
-                .map(|dir| dir.join(WORKSPACE_STATE_FILE_NAME));
+                .map(|dir| StorageLayout::vault_workspace_state_path_under(&dir));
             let restore_enabled = deps.settings.is_workspace_state_enabled();
             let mut sink = EventLogSink::new(
                 deps.events,
@@ -1602,14 +1579,8 @@ impl VaultSession {
         let validated = VaultPath::parse(new_vault_path)?;
         let root_directory = PathBuf::from(validated.as_str());
         ensure_vault_directories(&root_directory)?;
-        let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
 
-        let log_root = deps
-            .settings
-            .device_path()
-            .and_then(Path::parent)
-            .or(self.local_data_dir.as_deref())
-            .unwrap_or(internal_dir.as_path());
+        let log_root = deps.storage_layout.roots().local_app_data();
         deps.logging.configure_default_directory_under(log_root);
         let mut stream_switched = deps
             .logging
@@ -1765,13 +1736,14 @@ fn classify_active_vault_relocation(
     Ok(ActiveVaultRelocation::NotAffected)
 }
 
-/// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `settings.json`.
+/// Best-effort deletes disposable device-local `state/workspace.json` and `vault_local` `settings.json`.
 fn cleanup_removed_vault_config_and_workspace_files(
     local_dir: &Path,
     vault_id: &str,
     sink: &mut EventLogSink<'_>,
 ) {
-    if let Err(error) = delete_workspace_state_file(&local_dir.join(WORKSPACE_STATE_FILE_NAME)) {
+    let workspace_path = StorageLayout::vault_workspace_state_path_under(local_dir);
+    if let Err(error) = delete_workspace_state_file(&workspace_path) {
         sink.record_log_lazy(
             LogLevel::Warn,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -1783,6 +1755,7 @@ fn cleanup_removed_vault_config_and_workspace_files(
             },
         );
     }
+    let _ = fs::remove_dir(StorageLayout::vault_state_dir_under(local_dir));
     if let Err(error) = delete_regular_file_checked(&local_dir.join(LOCAL_SETTINGS_FILE_NAME)) {
         sink.record_log_lazy(
             LogLevel::Warn,
@@ -1797,14 +1770,17 @@ fn cleanup_removed_vault_config_and_workspace_files(
     }
 }
 
-/// Best-effort deletes per-vault `SQLite` index, recovery ledger, history, and sync runtime files
-/// inside a verified non-symlink `<state_root>/vaults/<vault_id>` directory.
+/// Best-effort deletes per-vault `SQLite` index (`db/`), recovery ledger, history (`history/`),
+/// and sync (`sync/`) runtime files inside a verified non-symlink `LOCAL_APP_DATA/vaults/<vault_id>`
+/// directory.
 fn cleanup_removed_vault_runtime_files(
     local_dir: &Path,
     vault_id: &str,
     sink: &mut EventLogSink<'_>,
 ) {
-    cleanup_index_runtime_files(local_dir);
+    let db_dir = StorageLayout::vault_db_dir_under(local_dir);
+    cleanup_index_runtime_files(&db_dir);
+    let _ = fs::remove_dir(&db_dir);
     let mut history_store = HistoryStore::new(local_dir);
     if let Err(error) = history_store.purge_vault() {
         sink.record_log_lazy(
@@ -1894,31 +1870,26 @@ fn remove_created_vault_dir_if_present(path: &Path) {
     }
 }
 
-/// Resolves the device-local runtime state strategy (`index.sqlite3`, `index-recovery.json`,
-/// `history/`, `sync/`) using strict precedence:
+/// Resolves the device-local runtime state strategy (`db/`, `history/`, `sync/`, `state/`)
+/// strictly under `LOCAL_APP_DATA` (never falling back inside `<vault_root>/.stratomicon`):
 /// 1. `FixedDir(<settings_parent>/vaults/<vault_id>)` when a `device` `settings.json` path is
-///    attached and `vault_id` is a valid 10-character Base62 identifier (never falls back into
-///    `<vault_root>` on symlink tampering; downstream stores fail closed).
-/// 2. `LocalDataRoot(<local_data_dir>)` when an explicit local data directory is configured
-///    without a persisted `settings.json` vault registry (keyed deterministically by `FileStore`'s
-///    verified canonical vault root).
-/// 3. `VaultInternal` (`<vault_root>/.stratomicon`) only for unconfigured in-memory test sessions.
+///    attached and `vault_id` is a valid 10-character Base62 identifier.
+/// 2. `LocalDataRoot(<storage_layout.local_app_data()>)` otherwise (explicit host root or
+///    isolated ephemeral process root for unconfigured library/test sessions).
 fn resolve_vault_runtime_state_target(
     settings: &SettingsService,
-    local_data_dir: Option<&Path>,
+    storage_layout: &StorageLayout,
     vault_id: Option<&str>,
 ) -> VaultRuntimeStateTarget {
     if let Some(settings_parent) = settings.device_path().and_then(Path::parent) {
         if let Some(id) = vault_id.filter(|candidate| is_valid_entity_id(candidate)) {
-            return VaultRuntimeStateTarget::FixedDir(
-                settings_parent.join(VAULTS_LOCAL_SUBDIRECTORY).join(id),
-            );
+            return VaultRuntimeStateTarget::FixedDir(StorageLayout::vault_app_data_dir_under(
+                settings_parent,
+                id,
+            ));
         }
     }
-    if let Some(local_root) = local_data_dir {
-        return VaultRuntimeStateTarget::LocalDataRoot(local_root.to_path_buf());
-    }
-    VaultRuntimeStateTarget::VaultInternal
+    VaultRuntimeStateTarget::LocalDataRoot(storage_layout.roots().local_app_data().to_path_buf())
 }
 
 /// Resolves `<state_root>/vaults/<vault_id>` for a validated 10-character Base62 `vault_id`,
@@ -1929,7 +1900,7 @@ fn resolve_vault_local_dir(settings: &SettingsService, vault_id: &str) -> Option
     }
     let parent = settings.device_path()?.parent()?;
     let canonical_parent = fs::canonicalize(parent).ok()?;
-    let vaults_dir = parent.join(VAULTS_LOCAL_SUBDIRECTORY);
+    let vaults_dir = parent.join(VAULTS_PARTITION_SUBDIRECTORY);
     let local_dir = vaults_dir.join(vault_id);
 
     let canonical_vaults = match verify_non_symlink_subdir(&canonical_parent, &vaults_dir) {

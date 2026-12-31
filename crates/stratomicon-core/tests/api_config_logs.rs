@@ -1921,7 +1921,7 @@ fn rate_limited_plugin_log_event_batch_and_wasm_emit_logs_updated_for_coalesced_
 #[test]
 fn configure_settings_path_and_plugin_settings_writes_sync_workspace_and_plugin_effects() {
     // Part 1: configure_settings_path while a vault is open with app.restore_workspace_state = false
-    // must immediately delete the open vault's workspace_state.json and clear in-memory state.
+    // must immediately delete the open vault's state/workspace.json and clear in-memory state.
     {
         let workspace = common::unique_temp_vault("settings-path-ws-cleanup");
         let initial_settings = workspace.join("state-a").join(LOCAL_SETTINGS_FILE_NAME);
@@ -1953,10 +1953,11 @@ fn configure_settings_path_and_plugin_settings_writes_sync_workspace_and_plugin_
             .join("state-a")
             .join("vaults")
             .join(&vault_id)
+            .join("state")
             .join(WORKSPACE_STATE_FILE_NAME);
         assert!(
             state_file.is_file(),
-            "workspace_state.json must exist before switching settings"
+            "state/workspace.json must exist before switching settings"
         );
 
         let disabled_json = serde_json::to_string_pretty(&serde_json::json!({
@@ -1979,7 +1980,7 @@ fn configure_settings_path_and_plugin_settings_writes_sync_workspace_and_plugin_
             .expect("attach settings with restore_workspace_state=false");
         assert!(
             !state_file.exists(),
-            "configure_settings_path with restore_workspace_state=false must immediately delete workspace_state.json"
+            "configure_settings_path with restore_workspace_state=false must immediately delete state/workspace.json"
         );
         let _ = core
             .settings_set(

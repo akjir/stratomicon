@@ -335,7 +335,7 @@ fn parallel_readers_handle_close_vault_switch_and_degraded_index_cleanly() {
 
     let shared_core = Arc::new(Mutex::new(common::core_with_app_plugins()));
     let read_handle = shared_core.lock().expect("lock core").read_handle();
-    let (id_a, id_b) = {
+    let (id_a, id_b, vault_a_db_dir) = {
         let mut core = shared_core.lock().expect("lock core");
         core.open_vault(vault_a.to_str().expect("utf8 a"), false)
             .expect("open vault a");
@@ -345,7 +345,10 @@ fn parallel_readers_handle_close_vault_switch_and_degraded_index_cleanly() {
         let b = create_doc(&mut core, "Beta.nom", "Vault B body").expect("seed b");
         core.open_vault(vault_a.to_str().expect("utf8 a"), false)
             .expect("reopen vault a");
-        (a.file.entity.id, b.file.entity.id)
+        let db_dir = core
+            .active_vault_db_dir()
+            .expect("vault a db dir must exist");
+        (a.file.entity.id, b.file.entity.id, db_dir)
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -405,8 +408,10 @@ fn parallel_readers_handle_close_vault_switch_and_degraded_index_cleanly() {
     {
         let mut core = shared_core.lock().expect("lock core for degraded test");
         assert!(core.close_vault());
-        let db_path = vault_a.join(".stratomicon").join("index.sqlite3");
+        let db_path = vault_a_db_dir.join("index.sqlite3");
         let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
         fs::create_dir_all(&db_path).expect("obstruct index.sqlite3 with directory");
         let snapshot = core
             .open_vault(vault_a.to_str().expect("utf8 a"), false)
@@ -469,7 +474,7 @@ fn parallel_readers_handle_close_vault_switch_and_degraded_index_cleanly() {
     ));
 
     // Remove obstruction and recover via repair_index(true) -> CoreReadHandle immediately resumes.
-    let db_path = vault_a.join(".stratomicon").join("index.sqlite3");
+    let db_path = vault_a_db_dir.join("index.sqlite3");
     fs::remove_dir(&db_path).expect("remove obstructing directory");
     {
         let mut core = shared_core.lock().expect("lock core for recovery");

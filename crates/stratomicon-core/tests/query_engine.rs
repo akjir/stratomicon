@@ -1265,8 +1265,11 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
         );
 
         // 3. Simulate legacy SQLite v5 database -> reopening automatically migrates & rebuilds to v6.
+        let db_path = core
+            .active_vault_db_dir()
+            .expect("active vault db dir before close")
+            .join("index.sqlite3");
         assert!(core.close_vault(), "close vault must return true");
-        let db_path = vault_dir.join(".stratomicon").join("index.sqlite3");
         {
             let conn = Connection::open(&db_path).expect("open sqlite for v5 downgrade sim");
             conn.pragma_update(None, "user_version", 5_i64)

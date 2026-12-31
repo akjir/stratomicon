@@ -165,6 +165,19 @@ RULE_EXPLANATIONS: dict[str, dict[str, str]] = {
             "docs/spec-governance.md."
         ),
     },
+    "STORAGE-PATH-001": {
+        "title": "Centralized StorageLayout authority and banned direct/legacy storage paths",
+        "rationale": (
+            "All storage access must flow through StorageLayout, Config API, Thumbnail API, "
+            "and Cache API. Production Rust modules outside the explicit StorageLayout and "
+            "protocol/watcher allowlist must not construct raw '.stratomicon' path joins or "
+            "legacy 'caches/thumbnails' and 'workspace_state.json' paths."
+        ),
+        "fix": (
+            "Route storage path construction through stratomicon-core::storage::layout "
+            "(StorageRoots / StorageLayout) and the public Config, Thumbnail, or Cache APIs."
+        ),
+    },
 }
 
 _PATH_LINE_RE = re.compile(r"^([^\s:]+):(\d+):\s*(.*)$")
@@ -174,6 +187,8 @@ _CODE_PREFIX_RE = re.compile(r"^\[([A-Z0-9-]+)\]\s*(.*)$")
 
 def _infer_rule_code(raw_error: str, path: str | None) -> str:
     """Infers a canonical rule code for diagnostic strings lacking an explicit [CODE] prefix."""
+    if "STORAGE-PATH-" in raw_error:
+        return "STORAGE-PATH-001"
     if "CROSS-OS-" in raw_error:
         return "CROSS-OS-001"
     if "P-SPEC-VERSION" in raw_error:

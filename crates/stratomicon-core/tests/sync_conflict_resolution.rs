@@ -1290,7 +1290,7 @@ mod tests {
             .expect("device-b")
             .core_mut()
             .close_vault();
-        let db_path = device_b_state_dir.join("index.sqlite3");
+        let db_path = device_b_state_dir.join("db").join("index.sqlite3");
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
@@ -1367,7 +1367,7 @@ mod tests {
             .expect("device-b")
             .vault_state_dir()
             .to_path_buf();
-        let dirty_db = dirty_state_dir.join("index.sqlite3");
+        let dirty_db = dirty_state_dir.join("db").join("index.sqlite3");
         {
             let connection = Connection::open(&dirty_db).expect("open dirty sqlite");
             connection

@@ -13,7 +13,7 @@ use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    ensure_dir_not_symlinked, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
+    ensure_vault_state_dir_safe, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
     write_utf8_atomically,
 };
 
@@ -84,7 +84,7 @@ impl WorkspaceStateStore {
         let Some(path) = self.file_path.as_deref() else {
             return WorkspaceStateLoadOutcome::Empty;
         };
-        if ensure_workspace_state_parent_dirs_safe(path).is_err() {
+        if ensure_workspace_state_parent_dirs_safe(path, false).is_err() {
             return WorkspaceStateLoadOutcome::Corrupt {
                 reason: "io_or_symlink_error",
             };
@@ -325,7 +325,7 @@ impl WorkspaceStateStore {
         let serialized = candidate.to_bounded_json()?;
         let byte_len = serialized.len();
         if let Some(path) = self.file_path.as_deref() {
-            ensure_workspace_state_parent_dirs_safe(path)?;
+            ensure_workspace_state_parent_dirs_safe(path, true)?;
             write_utf8_atomically(
                 path,
                 WORKSPACE_STATE_FILE_NAME,
@@ -352,7 +352,7 @@ impl Default for WorkspaceStateStore {
 ///
 /// Returns [`CoreError`] when removing an existing regular file fails.
 pub(crate) fn delete_workspace_state_file(path: &Path) -> Result<bool, CoreError> {
-    ensure_workspace_state_parent_dirs_safe(path)?;
+    ensure_workspace_state_parent_dirs_safe(path, false)?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -362,7 +362,14 @@ pub(crate) fn delete_workspace_state_file(path: &Path) -> Result<bool, CoreError
         return Err(CoreError::InvalidVaultPathSegment);
     }
     match fs::remove_file(path) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                if parent.file_name().and_then(|name| name.to_str()) == Some("state") {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+            Ok(true)
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(CoreError::Io(error)),
     }
@@ -405,25 +412,26 @@ fn apply_plugin_batch_updates(
     Ok(())
 }
 
-/// Verifies that the immediate `<vault_id>` parent directory (and enclosing `vaults` directory,
-/// when present) of a `workspace_state.json` path are real non-symlink directories.
-fn ensure_workspace_state_parent_dirs_safe(path: &Path) -> Result<(), CoreError> {
-    let Some(local_dir) = path.parent() else {
+/// Verifies (and optionally creates) the enclosing `<vault_id>/state` parent directory chain of
+/// a per-vault `workspace.json` path without following symlinks or escaping containment.
+fn ensure_workspace_state_parent_dirs_safe(
+    path: &Path,
+    allow_create: bool,
+) -> Result<(), CoreError> {
+    let Some(state_dir) = path.parent() else {
         return Ok(());
     };
-    if let Some(vaults_dir) = local_dir
-        .parent()
-        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("vaults"))
-    {
-        ensure_dir_not_symlinked(
-            vaults_dir,
-            "Vault workspace-state root must be a non-symlink directory.",
-        )?;
-    }
-    ensure_dir_not_symlinked(
-        local_dir,
+    match ensure_vault_state_dir_safe(
+        state_dir,
+        allow_create,
         "Vault workspace-state directory must be a non-symlink directory.",
-    )
+    ) {
+        Ok(()) => Ok(()),
+        Err(CoreError::Io(error)) if error.kind() == ErrorKind::InvalidInput => {
+            Err(CoreError::InvalidVaultPathSegment)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

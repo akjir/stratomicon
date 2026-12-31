@@ -383,14 +383,24 @@ pub(crate) fn ensure_vault_state_dir_safe(
         .parent()
         .filter(|path| !path.as_os_str().is_empty());
 
+    let grandparent = parent
+        .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty());
+
     if let Some(vaults_dir) =
+        grandparent.filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("vaults"))
+    {
+        if let Some(vault_dir) = parent {
+            ensure_vaults_and_child_safe(vaults_dir, vault_dir, allow_create, message)?;
+        }
+    } else if let Some(vaults_dir) =
         parent.filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("vaults"))
     {
-        let grandparent = vaults_dir
+        let root_parent = vaults_dir
             .parent()
             .filter(|path| !path.as_os_str().is_empty());
-        if let Some(gp) = grandparent {
-            let _ = ensure_ancestor_dir_ready(gp, allow_create, message)?;
+        if let Some(root) = root_parent {
+            let _ = ensure_ancestor_dir_ready(root, allow_create, message)?;
         }
         ensure_dir_not_symlinked(vaults_dir, message)?;
         let vaults_present = match retry_windows_transient_io(|| fs::symlink_metadata(vaults_dir)) {
@@ -406,8 +416,8 @@ pub(crate) fn ensure_vault_state_dir_safe(
             Err(error) => return Err(CoreError::Io(error)),
         };
         if vaults_present {
-            if let Some(gp) = grandparent {
-                verify_canonical_child_containment(gp, vaults_dir, message)?;
+            if let Some(root) = root_parent {
+                verify_canonical_child_containment(root, vaults_dir, message)?;
             }
         }
     } else if let Some(parent_dir) = parent {
@@ -428,6 +438,59 @@ pub(crate) fn ensure_vault_state_dir_safe(
 
     if let Some(parent_dir) = parent {
         verify_canonical_child_containment(parent_dir, &normalized, message)?;
+    }
+    Ok(())
+}
+
+/// Verifies and optionally creates `<root>/vaults/<vault_id>` safely for nested per-vault state
+/// subdirectories (`db`, `state`, `sync`, `history`).
+fn ensure_vaults_and_child_safe(
+    parent_vaults_dir: &Path,
+    child_vault_dir: &Path,
+    allow_create: bool,
+    message: &str,
+) -> Result<(), CoreError> {
+    let root_parent = parent_vaults_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty());
+    if let Some(root) = root_parent {
+        let _ = ensure_ancestor_dir_ready(root, allow_create, message)?;
+    }
+    ensure_dir_not_symlinked(parent_vaults_dir, message)?;
+    let parent_vaults_present =
+        match retry_windows_transient_io(|| fs::symlink_metadata(parent_vaults_dir)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if allow_create {
+                    ensure_non_symlink_directory(parent_vaults_dir, message)?;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+    if parent_vaults_present {
+        if let Some(root) = root_parent {
+            verify_canonical_child_containment(root, parent_vaults_dir, message)?;
+        }
+    }
+    ensure_dir_not_symlinked(child_vault_dir, message)?;
+    let child_vault_present =
+        match retry_windows_transient_io(|| fs::symlink_metadata(child_vault_dir)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if allow_create {
+                    ensure_non_symlink_directory(child_vault_dir, message)?;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+    if child_vault_present {
+        verify_canonical_child_containment(parent_vaults_dir, child_vault_dir, message)?;
     }
     Ok(())
 }

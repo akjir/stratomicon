@@ -6,4 +6,5 @@
 pub(crate) mod file_tags;
 pub(crate) mod files;
 pub(crate) mod index;
+pub(crate) mod layout;
 pub(crate) mod vault;

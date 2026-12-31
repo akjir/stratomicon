@@ -23,12 +23,22 @@ use crate::common;
 
 type CapturedEvents = Arc<Mutex<Vec<CoreEventEnvelope>>>;
 
+struct TestVaultPaths {
+    db_dir: PathBuf,
+    local_data_dir: PathBuf,
+    vault_dir: PathBuf,
+    workspace_root: PathBuf,
+}
+
 fn open_test_vault(
     label: &str,
-) -> Result<(PathBuf, CoreApi, CapturedEvents), Box<dyn std::error::Error>> {
-    let vault_dir = common::unique_temp_vault(label);
+) -> Result<(TestVaultPaths, CoreApi, CapturedEvents), Box<dyn std::error::Error>> {
+    let workspace_root = common::unique_temp_vault(label);
+    let local_data_dir = workspace_root.join("app-data");
+    let vault_dir = workspace_root.join("vault");
     fs::create_dir_all(&vault_dir)?;
     let mut core = common::core_with_app_plugins();
+    core.configure_local_data_dir(&local_data_dir)?;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let captured_ref = Arc::clone(&captured);
     let _ = core.subscribe_events(Arc::new(move |envelope: &CoreEventEnvelope| {
@@ -38,12 +48,24 @@ fn open_test_vault(
     }))?;
     let vault_str = vault_dir.to_str().ok_or("vault path must be valid utf8")?;
     let snapshot = core.open_vault(vault_str, true)?;
+    let db_dir = core
+        .active_vault_db_dir()
+        .ok_or("open vault must expose active_vault_db_dir")?;
     assert_eq!(snapshot.index_health.status, IndexHealthStatus::Current);
     assert!(!snapshot.index_health.recovery_required);
     assert_eq!(snapshot.index_health.dirty_paths, Vec::<String>::new());
     assert!(snapshot.index_health.last_error.is_none());
     clear_events(&captured);
-    Ok((vault_dir, core, captured))
+    Ok((
+        TestVaultPaths {
+            db_dir,
+            local_data_dir,
+            vault_dir,
+            workspace_root,
+        },
+        core,
+        captured,
+    ))
 }
 
 fn clear_events(captured: &Arc<Mutex<Vec<CoreEventEnvelope>>>) {
@@ -58,18 +80,16 @@ fn take_events(captured: &Arc<Mutex<Vec<CoreEventEnvelope>>>) -> Vec<CoreEvent> 
         .map_or_default(|mut list| list.drain(..).map(|envelope| envelope.event).collect())
 }
 
-fn sqlite_path(vault_dir: &Path) -> PathBuf {
-    vault_dir.join(".stratomicon").join("index.sqlite3")
+fn sqlite_path(db_dir: &Path) -> PathBuf {
+    db_dir.join("index.sqlite3")
 }
 
-fn ledger_path(vault_dir: &Path) -> PathBuf {
-    vault_dir
-        .join(".stratomicon")
-        .join(INDEX_RECOVERY_LEDGER_FILE_NAME)
+fn ledger_path(db_dir: &Path) -> PathBuf {
+    db_dir.join(INDEX_RECOVERY_LEDGER_FILE_NAME)
 }
 
-fn exec_sqlite_batch(vault_dir: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
-    exec_sqlite_batch_at(&sqlite_path(vault_dir), sql)
+fn exec_sqlite_batch(db_dir: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
+    exec_sqlite_batch_at(&sqlite_path(db_dir), sql)
 }
 
 fn exec_sqlite_batch_at(database_path: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -117,7 +137,7 @@ fn append_text_block(file: &mut FileNode, id: &str, body: &str) {
 #[test]
 fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, events) = open_test_vault("stage4-save-create-repair")?;
+    let (paths, mut core, events) = open_test_vault("stage4-save-create-repair")?;
 
     let initial = create_document(&mut core, "Alpha.nom")?;
     assert_eq!(initial.index_status, IndexHealthStatus::Current);
@@ -125,7 +145,7 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
 
     // Inject deterministic Stage 4 SQLite write failure after Stage 3 disk commit.
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_stage4_insert BEFORE INSERT ON entities \
          BEGIN SELECT RAISE(ABORT, 'injected_stage4_insert_failure'); END; \
          CREATE TRIGGER fail_stage4_insert_upd BEFORE UPDATE ON entities \
@@ -144,7 +164,7 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
     assert_eq!(saved.index_status, IndexHealthStatus::Dirty);
 
     // Disk file MUST contain the committed change with matching SHA-256 revision.
-    let disk_raw = fs::read_to_string(vault_dir.join("Alpha.nom"))?;
+    let disk_raw = fs::read_to_string(paths.vault_dir.join("Alpha.nom"))?;
     assert!(disk_raw.contains("Committed on disk despite Stage 4 error"));
     assert_eq!(
         Revision::from_bytes(disk_raw.as_bytes()).as_str(),
@@ -174,13 +194,13 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
     )));
 
     // Durable recovery ledger outside SQLite MUST persist Alpha.nom.
-    let ledger_raw = fs::read_to_string(ledger_path(&vault_dir))?;
+    let ledger_raw = fs::read_to_string(ledger_path(&paths.db_dir))?;
     assert!(ledger_raw.contains("Alpha.nom"));
 
     // Create a second file while Stage 4 still fails -> commits to disk and appends to ledger.
     let created = create_document(&mut core, "Beta.nom")?;
     assert_eq!(created.index_status, IndexHealthStatus::Dirty);
-    assert!(vault_dir.join("Beta.nom").is_file());
+    assert!(paths.vault_dir.join("Beta.nom").is_file());
     let create_events = take_events(&events);
     assert!(create_events.iter().any(|event| matches!(
         event,
@@ -202,7 +222,7 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
 
     // Remove injected fault and run targeted single-file repair (no full rebuild).
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "DROP TRIGGER fail_stage4_insert; DROP TRIGGER fail_stage4_insert_upd;",
     )?;
     let report = core.repair_index(false)?;
@@ -215,7 +235,7 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
         report.repaired_paths,
         vec!["Alpha.nom".to_owned(), "Beta.nom".to_owned()]
     );
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
 
     // SQLite index MUST now contain the updated Alpha block and newly created Beta entity.
     let searched = core.list_entities(&EntityFilter {
@@ -234,20 +254,20 @@ fn stage4_failure_on_save_and_create_preserves_disk_commit_and_repairs_single_fi
         CoreEvent::IndexHealthChanged { health } if health.status == IndexHealthStatus::Current
     )));
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn subsequent_successful_save_opportunistically_self_heals_dirty_path(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, events) = open_test_vault("opportunistic-self-heal")?;
+    let (paths, mut core, events) = open_test_vault("opportunistic-self-heal")?;
 
     let initial = create_document(&mut core, "SelfHeal.nom")?;
     clear_events(&events);
 
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_once_insert BEFORE INSERT ON entities \
          BEGIN SELECT RAISE(ABORT, 'transient_stage4_failure'); END; \
          CREATE TRIGGER fail_once_insert_upd BEFORE UPDATE ON entities \
@@ -262,19 +282,19 @@ fn subsequent_successful_save_opportunistically_self_heals_dirty_path(
     );
     let dirty_save = core.save_entity(&first_edit, &initial.revision)?;
     assert_eq!(dirty_save.index_status, IndexHealthStatus::Dirty);
-    assert!(ledger_path(&vault_dir).exists());
+    assert!(ledger_path(&paths.db_dir).exists());
     clear_events(&events);
 
     // Clear the transient SQLite fault; the next write to the same path must self-heal back to Current.
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "DROP TRIGGER fail_once_insert; DROP TRIGGER fail_once_insert_upd;",
     )?;
     let mut second_edit = dirty_save.file.clone();
     append_text_block(&mut second_edit, "b2Hea2", "Second edit heals dirty ledger");
     let healed_save = core.save_entity(&second_edit, &dirty_save.revision)?;
     assert_eq!(healed_save.index_status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
 
     let heal_events = take_events(&events);
@@ -286,31 +306,31 @@ fn subsequent_successful_save_opportunistically_self_heals_dirty_path(
                 && health.last_error.is_none()
     )));
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn stage4_failure_on_delete_preserves_disk_delete_and_single_file_repair_removes_orphan(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, events) = open_test_vault("stage4-delete-repair")?;
+    let (paths, mut core, events) = open_test_vault("stage4-delete-repair")?;
 
     let first = create_document(&mut core, "DeleteByEntity.nom")?;
     let second = create_document(&mut core, "DeleteByFile.nom")?;
     clear_events(&events);
 
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_stage4_delete BEFORE DELETE ON entities \
          BEGIN SELECT RAISE(ABORT, 'injected_stage4_delete_failure'); END;",
     )?;
 
     let delete_stats = core.delete_entity(&first.file.entity.id, Some(&first.revision))?;
     assert_eq!(delete_stats.index_status, IndexHealthStatus::Dirty);
-    assert!(!vault_dir.join("DeleteByEntity.nom").exists());
+    assert!(!paths.vault_dir.join("DeleteByEntity.nom").exists());
 
     core.delete_vault_file("DeleteByFile.nom", Some(&second.revision))?;
-    assert!(!vault_dir.join("DeleteByFile.nom").exists());
+    assert!(!paths.vault_dir.join("DeleteByFile.nom").exists());
 
     let delete_events = take_events(&events);
     assert!(delete_events.iter().any(|event| matches!(
@@ -332,11 +352,11 @@ fn stage4_failure_on_delete_preserves_disk_delete_and_single_file_repair_removes
         .iter()
         .any(|item| item.id == second.file.entity.id));
 
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_stage4_delete;")?;
+    exec_sqlite_batch(&paths.db_dir, "DROP TRIGGER fail_stage4_delete;")?;
     let report = core.repair_index(false)?;
     assert_eq!(report.action, IndexRepairAction::SingleFileRepair);
     assert_eq!(report.health.status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
 
     let remaining = core.list_entities(&EntityFilter::default())?;
     assert!(!remaining.iter().any(|item| item.id == first.file.entity.id));
@@ -344,20 +364,20 @@ fn stage4_failure_on_delete_preserves_disk_delete_and_single_file_repair_removes
         .iter()
         .any(|item| item.id == second.file.entity.id));
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn stage4_failure_on_folder_rename_preserves_disk_commit_and_repairs_prefixes(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, events) = open_test_vault("stage4-folder-rename")?;
+    let (paths, mut core, events) = open_test_vault("stage4-folder-rename")?;
 
     let nested = create_document(&mut core, "projects/Plan.nom")?;
     clear_events(&events);
 
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_stage4_update BEFORE UPDATE ON entities \
          BEGIN SELECT RAISE(ABORT, 'injected_stage4_folder_update_failure'); END;",
     )?;
@@ -367,8 +387,12 @@ fn stage4_failure_on_folder_rename_preserves_disk_commit_and_repairs_prefixes(
     assert_eq!(renamed.old_relative_path, "projects");
     assert_eq!(renamed.new_relative_path, "initiatives");
     assert_eq!(renamed.index_status, IndexHealthStatus::Dirty);
-    assert!(!vault_dir.join("projects").exists());
-    assert!(vault_dir.join("initiatives").join("Plan.nom").is_file());
+    assert!(!paths.vault_dir.join("projects").exists());
+    assert!(paths
+        .vault_dir
+        .join("initiatives")
+        .join("Plan.nom")
+        .is_file());
 
     let health = core.get_index_health()?;
     assert_eq!(health.status, IndexHealthStatus::Dirty);
@@ -391,29 +415,29 @@ fn stage4_failure_on_folder_rename_preserves_disk_commit_and_repairs_prefixes(
     )));
 
     // Dropping trigger and running targeted repair reconciles both prefixes cleanly.
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_stage4_update;")?;
+    exec_sqlite_batch(&paths.db_dir, "DROP TRIGGER fail_stage4_update;")?;
     let report = core.repair_index(false)?;
     assert_eq!(report.action, IndexRepairAction::SingleFileRepair);
     assert_eq!(report.health.status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
 
     let resolved = core.get_entity(&nested.file.entity.id)?;
     assert_eq!(resolved.relative_path, "initiatives/Plan.nom");
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn failed_single_file_repair_escalates_through_rebuilding_to_current(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, events) = open_test_vault("repair-escalates-rebuild")?;
+    let (paths, mut core, events) = open_test_vault("repair-escalates-rebuild")?;
 
     let initial = create_document(&mut core, "Escalate.nom")?;
     clear_events(&events);
 
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER persistent_stage4_fail BEFORE INSERT ON entities \
          BEGIN SELECT RAISE(ABORT, 'persistent_sqlite_trigger'); END; \
          CREATE TRIGGER persistent_stage4_fail_upd BEFORE UPDATE ON entities \
@@ -435,7 +459,7 @@ fn failed_single_file_repair_escalates_through_rebuilding_to_current(
     let report = core.repair_index(false)?;
     assert_eq!(report.action, IndexRepairAction::FullRebuild);
     assert_eq!(report.health.status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
 
     let transition_statuses: Vec<IndexHealthStatus> = take_events(&events)
         .into_iter()
@@ -456,14 +480,14 @@ fn failed_single_file_repair_escalates_through_rebuilding_to_current(
     assert_eq!(searched.len(), 1);
     assert_eq!(searched[0].relative_path, "Escalate.nom");
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn startup_crash_recovery_repairs_stage3_to_stage4_crash_and_interrupted_or_corrupt_rebuild(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("startup-crash-recovery")?;
+    let (paths, mut core, _events) = open_test_vault("startup-crash-recovery")?;
 
     let created = create_document(&mut core, "CrashNote.nom")?;
     let entity_id = created.file.entity.id.clone();
@@ -473,14 +497,15 @@ fn startup_crash_recovery_repairs_stage3_to_stage4_crash_and_interrupted_or_corr
     let updated_raw = format!(
         "NOM 1.0.0\n\ndocument {entity_id} 2026-12-23T08:00:00Z {{\n    doc_spec 0.1.0\n\n    text b1CrSh 2026-12-23T08:00:00Z {{\n        body \"Recovered after Stage 3 crash\"\n    }}\n}}\n"
     );
-    fs::write(vault_dir.join("CrashNote.nom"), &updated_raw)?;
+    fs::write(paths.vault_dir.join("CrashNote.nom"), &updated_raw)?;
     fs::write(
-        ledger_path(&vault_dir),
+        ledger_path(&paths.db_dir),
         "{\n  \"schema_version\": 1,\n  \"dirty_paths\": [\"CrashNote.nom\"],\n  \"dirty_prefixes\": [],\n  \"full_rebuild_required\": false,\n  \"rebuilding\": false\n}\n",
     )?;
 
-    let vault_str = vault_dir.to_str().ok_or("vault path utf8")?;
+    let vault_str = paths.vault_dir.to_str().ok_or("vault path utf8")?;
     let mut reopened = common::core_with_app_plugins();
+    reopened.configure_local_data_dir(&paths.local_data_dir)?;
     let reopened_events = Arc::new(Mutex::new(Vec::new()));
     let reopened_events_ref = Arc::clone(&reopened_events);
     let _ = reopened.subscribe_events(Arc::new(move |envelope: &CoreEventEnvelope| {
@@ -491,7 +516,7 @@ fn startup_crash_recovery_repairs_stage3_to_stage4_crash_and_interrupted_or_corr
 
     let snapshot_b = reopened.open_vault(vault_str, false)?;
     assert_eq!(snapshot_b.index_health.status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
     let hits = reopened.list_entities(&EntityFilter {
         search_query: Some("Recovered after Stage 3 crash".to_owned()),
         ..EntityFilter::default()
@@ -506,12 +531,12 @@ fn startup_crash_recovery_repairs_stage3_to_stage4_crash_and_interrupted_or_corr
 
     // Case C1: Simulate crash mid-rebuild (rebuilding: true marker in recovery ledger).
     fs::write(
-        ledger_path(&vault_dir),
+        ledger_path(&paths.db_dir),
         "{\n  \"schema_version\": 1,\n  \"dirty_paths\": [],\n  \"dirty_prefixes\": [],\n  \"full_rebuild_required\": false,\n  \"rebuilding\": true\n}\n",
     )?;
     let snapshot_c1 = reopened.open_vault(vault_str, false)?;
     assert_eq!(snapshot_c1.index_health.status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
     assert_eq!(
         reopened.get_entity(&entity_id)?.relative_path,
         "CrashNote.nom"
@@ -519,23 +544,23 @@ fn startup_crash_recovery_repairs_stage3_to_stage4_crash_and_interrupted_or_corr
     let _ = reopened.close_vault();
 
     // Case C2: Corrupt SQLite database header on disk -> startup rebuilds automatically from .nom.
-    fs::write(sqlite_path(&vault_dir), b"corrupt-sqlite-header-bytes")?;
+    fs::write(sqlite_path(&paths.db_dir), b"corrupt-sqlite-header-bytes")?;
     let snapshot_c2 = reopened.open_vault(vault_str, false)?;
     assert_eq!(snapshot_c2.index_health.status, IndexHealthStatus::Current);
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
     assert_eq!(
         reopened.get_entity(&entity_id)?.relative_path,
         "CrashNote.nom"
     );
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn unrecoverable_index_error_enters_degraded_without_panic_preserving_nom_files(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("unrecoverable-degraded")?;
+    let (paths, mut core, _events) = open_test_vault("unrecoverable-degraded")?;
 
     let created = create_document(&mut core, "Resilient.nom")?;
     let entity_id = created.file.entity.id.clone();
@@ -543,14 +568,15 @@ fn unrecoverable_index_error_enters_degraded_without_panic_preserving_nom_files(
 
     // Replace index.sqlite3 with a non-empty directory so SQLite open and atomic rename both fail
     // deterministically across Linux, Windows, and Android regardless of privilege level.
-    let db_path = sqlite_path(&vault_dir);
+    let db_path = sqlite_path(&paths.db_dir);
     let _ = fs::remove_file(&db_path);
     let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
     let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
     fs::create_dir_all(db_path.join("blocker"))?;
 
-    let vault_str = vault_dir.to_str().ok_or("vault path utf8")?;
+    let vault_str = paths.vault_dir.to_str().ok_or("vault path utf8")?;
     let mut degraded_core = common::core_with_app_plugins();
+    degraded_core.configure_local_data_dir(&paths.local_data_dir)?;
     let degraded_events = Arc::new(Mutex::new(Vec::new()));
     let degraded_events_ref = Arc::clone(&degraded_events);
     let _ = degraded_core.subscribe_events(Arc::new(move |envelope: &CoreEventEnvelope| {
@@ -604,7 +630,7 @@ fn unrecoverable_index_error_enters_degraded_without_panic_preserving_nom_files(
             return Err(format!("expected Valid raw save in degraded mode, got {other:?}").into())
         }
     }
-    assert!(fs::read_to_string(vault_dir.join("Resilient.nom"))?
+    assert!(fs::read_to_string(paths.vault_dir.join("Resilient.nom"))?
         .contains("Written safely while SQLite is degraded"));
 
     // Remove the blocking directory and run explicit repair -> full rebuild restores Current.
@@ -614,7 +640,7 @@ fn unrecoverable_index_error_enters_degraded_without_panic_preserving_nom_files(
     assert_eq!(report.health.status, IndexHealthStatus::Current);
     assert!(!report.health.recovery_required);
     assert!(report.health.last_error.is_none());
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
 
     let indexed_after_recovery = degraded_core.list_entities(&EntityFilter {
         search_query: Some("Written safely while SQLite is degraded".to_owned()),
@@ -623,14 +649,14 @@ fn unrecoverable_index_error_enters_degraded_without_panic_preserving_nom_files(
     assert_eq!(indexed_after_recovery.len(), 1);
     assert_eq!(indexed_after_recovery[0].id, entity_id);
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn concurrent_mutation_during_off_lock_rebuild_preserves_rebuilding_status_and_query_barriers(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("rebuilding-clobber")?;
+    let (paths, mut core, _events) = open_test_vault("rebuilding-clobber")?;
     let read_handle = core.read_handle();
     let query = VaultQuery::default();
 
@@ -673,7 +699,7 @@ fn concurrent_mutation_during_off_lock_rebuild_preserves_rebuilding_status_and_q
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
     assert!(core.query_vault(&query).is_ok());
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
@@ -700,7 +726,10 @@ fn aborted_rebuild_does_not_downgrade_degraded_index_to_dirty_or_unblock_queries
     // Start a second rebuild and remove its staging file so commit_index_rebuild fails during swap.
     let second_prepared = core.begin_index_rebuild()?;
     let built = second_prepared.build_staging()?;
-    for entry in fs::read_dir(vault_dir.join(".stratomicon"))? {
+    let db_dir = core
+        .active_vault_db_dir()
+        .ok_or("open vault must expose active_vault_db_dir")?;
+    for entry in fs::read_dir(&db_dir)? {
         let path = entry?.path();
         if path
             .file_name()
@@ -729,20 +758,21 @@ fn aborted_rebuild_does_not_downgrade_degraded_index_to_dirty_or_unblock_queries
 #[test]
 fn commit_index_rebuild_recovers_from_degraded_when_concurrent_write_occurs_during_staging(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("degraded-concurrent-write-rebuild")?;
+    let (paths, mut core, _events) = open_test_vault("degraded-concurrent-write-rebuild")?;
     let created = create_document(&mut core, "Resilient.nom")?;
     let entity_id = created.file.entity.id.clone();
     let _ = core.close_vault();
 
     // Force Degraded with self.index = None by obstructing index.sqlite3 with a directory.
-    let db_path = sqlite_path(&vault_dir);
+    let db_path = sqlite_path(&paths.db_dir);
     let _ = fs::remove_file(&db_path);
     let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
     let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
     fs::create_dir_all(db_path.join("blocker"))?;
 
-    let vault_str = vault_dir.to_str().ok_or("utf8 path")?;
+    let vault_str = paths.vault_dir.to_str().ok_or("utf8 path")?;
     let mut degraded_core = common::core_with_app_plugins();
+    degraded_core.configure_local_data_dir(&paths.local_data_dir)?;
     let snapshot = degraded_core.open_vault(vault_str, false)?;
     assert_eq!(snapshot.index_health.status, IndexHealthStatus::Degraded);
 
@@ -778,7 +808,7 @@ fn commit_index_rebuild_recovers_from_degraded_when_concurrent_write_occurs_duri
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, entity_id);
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
@@ -835,22 +865,21 @@ fn degraded_index_blocks_queries_across_writer_and_readers_when_rebuild_begins(
 fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning_entities(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Case 1: Dirty source prefix (`projects -> initiatives` fails Stage 4, then `initiatives -> shipped`).
-    let (source_vault_dir, mut source_core, _source_events) =
-        open_test_vault("relocate-dirty-source")?;
+    let (source_paths, mut source_core, _source_events) = open_test_vault("relocate-dirty-source")?;
     let plan_document = create_document(&mut source_core, "projects/Plan.nom")?;
     let plan_entity_id = plan_document.file.entity.id.clone();
 
     exec_sqlite_batch(
-        &source_vault_dir,
+        &source_paths.db_dir,
         "CREATE TRIGGER fail_upd BEFORE UPDATE ON entities \
          BEGIN SELECT RAISE(ABORT, 'fail'); END;",
     )?;
     let first_rename = source_core.rename_folder("projects", "initiatives")?;
     assert_eq!(first_rename.index_status, IndexHealthStatus::Dirty);
 
-    exec_sqlite_batch(&source_vault_dir, "DROP TRIGGER fail_upd;")?;
+    exec_sqlite_batch(&source_paths.db_dir, "DROP TRIGGER fail_upd;")?;
     let _second_rename = source_core.rename_folder("initiatives", "shipped")?;
-    assert!(source_vault_dir.join("shipped/Plan.nom").is_file());
+    assert!(source_paths.vault_dir.join("shipped/Plan.nom").is_file());
 
     let source_repair = source_core.repair_index(false)?;
     assert_eq!(source_repair.health.status, IndexHealthStatus::Current);
@@ -858,21 +887,21 @@ fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning
         .get_entity(&plan_entity_id)
         .expect("moved entity must survive targeted repair after dirty source rename");
     assert_eq!(resolved_plan.relative_path, "shipped/Plan.nom");
-    let _ = fs::remove_dir_all(&source_vault_dir);
+    let _ = fs::remove_dir_all(&source_paths.workspace_root);
 
     // Case 2: Dirty target prefix (`delete_folder("archive")` fails Stage 4, then `rename_folder("drafts", "archive")`).
-    let (vault_dir_2, mut core_2, _events_2) = open_test_vault("relocate-dirty-target")?;
+    let (paths_2, mut core_2, _events_2) = open_test_vault("relocate-dirty-target")?;
     let ghost_doc = create_document(&mut core_2, "archive/Ghost.nom")?;
     let keep_doc = create_document(&mut core_2, "drafts/Keep.nom")?;
     exec_sqlite_batch(
-        &vault_dir_2,
+        &paths_2.db_dir,
         "CREATE TRIGGER fail_del BEFORE DELETE ON entities \
          BEGIN SELECT RAISE(ABORT, 'fail'); END;",
     )?;
     let deleted_archive = core_2.delete_folder("archive", true)?;
     assert_eq!(deleted_archive.index_status, IndexHealthStatus::Dirty);
 
-    exec_sqlite_batch(&vault_dir_2, "DROP TRIGGER fail_del;")?;
+    exec_sqlite_batch(&paths_2.db_dir, "DROP TRIGGER fail_del;")?;
     let renamed_into_archive = core_2.rename_folder("drafts", "archive")?;
     if renamed_into_archive.index_status != IndexHealthStatus::Current {
         let _ = core_2.repair_index(false)?;
@@ -892,14 +921,14 @@ fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning
         core_2.get_entity(&keep_doc.file.entity.id)?.relative_path,
         "archive/Keep.nom"
     );
-    let _ = fs::remove_dir_all(&vault_dir_2);
+    let _ = fs::remove_dir_all(&paths_2.workspace_root);
 
     // Case 3: Dirty descendant dirty_paths (`projects/Alpha.nom` stale + `projects/Beta.nom` unindexed)
     // before `rename_folder("projects", "archive")`.
-    let (vault_dir_3, mut core_3, _events_3) = open_test_vault("relocate-dirty-descendants")?;
+    let (paths_3, mut core_3, _events_3) = open_test_vault("relocate-dirty-descendants")?;
     let alpha = create_document(&mut core_3, "projects/Alpha.nom")?;
     exec_sqlite_batch(
-        &vault_dir_3,
+        &paths_3.db_dir,
         "CREATE TRIGGER fail_ins BEFORE INSERT ON entities \
          BEGIN SELECT RAISE(ABORT, 'fail'); END; \
          CREATE TRIGGER fail_ins_upd BEFORE UPDATE ON entities \
@@ -913,7 +942,7 @@ fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning
     assert_eq!(beta.index_status, IndexHealthStatus::Dirty);
 
     exec_sqlite_batch(
-        &vault_dir_3,
+        &paths_3.db_dir,
         "DROP TRIGGER fail_ins; DROP TRIGGER fail_ins_upd;",
     )?;
     let renamed_3 = core_3.rename_folder("projects", "archive")?;
@@ -940,19 +969,19 @@ fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning
         "renamed unindexed dirty descendant Beta.nom must be indexed"
     );
 
-    let _ = fs::remove_dir_all(&vault_dir_3);
+    let _ = fs::remove_dir_all(&paths_3.workspace_root);
     Ok(())
 }
 
 #[test]
 fn move_vault_file_on_dirty_unindexed_nom_reconciles_sqlite_and_clears_target_ghost(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("move-dirty-unindexed-nom")?;
+    let (paths, mut core, _events) = open_test_vault("move-dirty-unindexed-nom")?;
 
     // Inject transient Stage 4 failure during create_entity so notes/Alpha.nom is on disk,
     // missing from SQLite, and tracked in dirty_paths.
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_ins BEFORE INSERT ON entities \
          BEGIN SELECT RAISE(ABORT, 'fail'); END;",
     )?;
@@ -965,9 +994,9 @@ fn move_vault_file_on_dirty_unindexed_nom_reconciles_sqlite_and_clears_target_gh
     );
 
     // Transient fault clears; move notes/Alpha.nom -> notes/Beta.nom via move_vault_file.
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_ins;")?;
+    exec_sqlite_batch(&paths.db_dir, "DROP TRIGGER fail_ins;")?;
     let moved = core.move_vault_file("notes/Alpha.nom", "notes/Beta.nom", None)?;
-    assert!(vault_dir.join("notes/Beta.nom").is_file());
+    assert!(paths.vault_dir.join("notes/Beta.nom").is_file());
     if moved.index_status != IndexHealthStatus::Current {
         let report = core.repair_index(false)?;
         assert_eq!(report.health.status, IndexHealthStatus::Current);
@@ -981,16 +1010,16 @@ fn move_vault_file_on_dirty_unindexed_nom_reconciles_sqlite_and_clears_target_gh
     // file onto that target must delete the stale ghost row instead of leaving it under Current.
     let ghost = create_document(&mut core, "notes/Ghost.nom")?;
     let ghost_id = ghost.file.entity.id.clone();
-    fs::write(vault_dir.join("notes/broken.nom"), "BROKEN SYNTAX\n")?;
+    fs::write(paths.vault_dir.join("notes/broken.nom"), "BROKEN SYNTAX\n")?;
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_del BEFORE DELETE ON entities \
          BEGIN SELECT RAISE(ABORT, 'fail'); END;",
     )?;
     let deleted_ghost = core.delete_entity(&ghost_id, None)?;
     assert_eq!(deleted_ghost.index_status, IndexHealthStatus::Dirty);
 
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_del;")?;
+    exec_sqlite_batch(&paths.db_dir, "DROP TRIGGER fail_del;")?;
     let moved_broken = core.move_vault_file("notes/broken.nom", "notes/Ghost.nom", None)?;
     assert_eq!(moved_broken.index_status, IndexHealthStatus::Current);
     assert!(
@@ -998,7 +1027,7 @@ fn move_vault_file_on_dirty_unindexed_nom_reconciles_sqlite_and_clears_target_gh
         "stale ghost row at destination must be removed when moving invalid .nom onto it"
     );
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
@@ -1008,15 +1037,15 @@ fn folder_delete_and_create_do_not_fail_or_poison_index_on_unrelated_unreadable_
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::PermissionsExt;
 
-    let (vault_dir, mut core, _events) = open_test_vault("stage4-discover-folders")?;
+    let (paths, mut core, _events) = open_test_vault("stage4-discover-folders")?;
     let doc = create_document(&mut core, "target/Doc.nom")?;
-    let locked_dir = vault_dir.join("unrelated_locked");
+    let locked_dir = paths.vault_dir.join("unrelated_locked");
     fs::create_dir_all(&locked_dir)?;
     fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))?;
 
     let delete_result = core.delete_folder("target", true);
     fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))?;
-    assert!(!vault_dir.join("target").exists());
+    assert!(!paths.vault_dir.join("target").exists());
     assert!(
         delete_result.is_ok(),
         "committed Stage 3 folder delete must not return Err: {delete_result:?}"
@@ -1030,7 +1059,7 @@ fn folder_delete_and_create_do_not_fail_or_poison_index_on_unrelated_unreadable_
     fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))?;
     let create_result = core.create_folder("created_dir");
     fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))?;
-    assert!(vault_dir.join("created_dir").is_dir());
+    assert!(paths.vault_dir.join("created_dir").is_dir());
     assert_eq!(
         core.get_index_health()?.status,
         IndexHealthStatus::Current,
@@ -1040,7 +1069,7 @@ fn folder_delete_and_create_do_not_fail_or_poison_index_on_unrelated_unreadable_
         .expect("committed Stage 3 folder create must not return Err on unrelated unreadable dir");
     assert!(created_folders.contains(&"created_dir".to_owned()));
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
@@ -1048,12 +1077,12 @@ fn folder_delete_and_create_do_not_fail_or_poison_index_on_unrelated_unreadable_
 #[test]
 fn case_mismatched_delete_move_and_sync_write_keep_sqlite_synced_on_windows(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("case-mismatch-file-ops")?;
+    let (paths, mut core, _events) = open_test_vault("case-mismatch-file-ops")?;
     let created = create_document(&mut core, "Notes/Alpha.nom")?;
     let entity_id = created.file.entity.id.clone();
 
     let _ = core.delete_vault_file("notes/alpha.nom", None)?;
-    assert!(!vault_dir.join("Notes/Alpha.nom").exists());
+    assert!(!paths.vault_dir.join("Notes/Alpha.nom").exists());
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
     assert!(
         matches!(core.get_entity(&entity_id), Err(CoreError::EntityNotFound)),
@@ -1066,19 +1095,19 @@ fn case_mismatched_delete_move_and_sync_write_keep_sqlite_synced_on_windows(
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
     assert_eq!(core.get_entity(&move_id)?.relative_path, "Notes/gamma.nom");
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
 #[test]
 fn delete_folder_heals_dirty_descendant_entries_to_current(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("delete-folder-heals-dirty-descendants")?;
+    let (paths, mut core, _events) = open_test_vault("delete-folder-heals-dirty-descendants")?;
     let mut created = create_document(&mut core, "notes/sub/Alpha.nom")?;
     append_text_block(&mut created.file, "b1", "Updated before Stage 4 failure");
 
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_upsert_notes BEFORE INSERT ON entities BEGIN SELECT RAISE(FAIL, 'simulated busy'); END; \
          CREATE TRIGGER fail_upsert_notes_upd BEFORE UPDATE ON entities BEGIN SELECT RAISE(FAIL, 'simulated busy'); END;",
     )?;
@@ -1090,10 +1119,10 @@ fn delete_folder_heals_dirty_descendant_entries_to_current(
         dirty_health.dirty_paths,
         vec!["notes/sub/Alpha.nom".to_owned()]
     );
-    assert!(ledger_path(&vault_dir).is_file());
+    assert!(ledger_path(&paths.db_dir).is_file());
 
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "DROP TRIGGER fail_upsert_notes; DROP TRIGGER fail_upsert_notes_upd;",
     )?;
     let deleted = core.delete_folder("notes", true)?;
@@ -1106,9 +1135,9 @@ fn delete_folder_heals_dirty_descendant_entries_to_current(
     assert_eq!(healed_health.status, IndexHealthStatus::Current);
     assert_eq!(healed_health.dirty_paths, Vec::<String>::new());
     assert_eq!(healed_health.dirty_prefixes, Vec::<String>::new());
-    assert!(!ledger_path(&vault_dir).exists());
+    assert!(!ledger_path(&paths.db_dir).exists());
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }
 
@@ -1166,6 +1195,7 @@ fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_
     let recovery_ledger = workspace
         .join("vaults")
         .join(&vault_id)
+        .join("db")
         .join(INDEX_RECOVERY_LEDGER_FILE_NAME);
     assert_eq!(
         core.get_index_health().expect("health").status,
@@ -1176,8 +1206,19 @@ fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_
         "rebuilding crash marker must exist on disk"
     );
     assert!(
-        !ledger_path(&vault_dir).exists(),
+        !vault_dir
+            .join(".stratomicon")
+            .join(INDEX_RECOVERY_LEDGER_FILE_NAME)
+            .exists(),
         "rebuilding crash marker must not be written inside <vault_root>/.stratomicon/"
+    );
+    assert!(
+        !workspace
+            .join("vaults")
+            .join(&vault_id)
+            .join(INDEX_RECOVERY_LEDGER_FILE_NAME)
+            .exists(),
+        "rebuilding crash marker must live under vaults/<id>/db/ rather than vaults/<id>/"
     );
     let cursor = core.current_event_seq();
 
@@ -1319,6 +1360,7 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
     let state_sqlite = workspace
         .join("vaults")
         .join(&vault_id)
+        .join("db")
         .join("index.sqlite3");
     let created = core.create_entity(&CreateEntityRequest {
         attributes: std::collections::BTreeMap::new(),
@@ -1363,7 +1405,7 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
 #[test]
 fn dirty_folder_rename_atomically_reconciles_entities_and_media_tags(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (vault_dir, mut core, _events) = open_test_vault("dirty-folder-rename-media-tags")?;
+    let (paths, mut core, _events) = open_test_vault("dirty-folder-rename-media-tags")?;
     let _ = core.create_folder("album")?;
     let note = create_document(&mut core, "album/Note.nom")?;
 
@@ -1376,14 +1418,14 @@ fn dirty_folder_rename_atomically_reconciles_entities_and_media_tags(
         "</rdf:Description></rdf:RDF></x:xmpmeta>",
         "<?xpacket end=\"w\"?>",
     );
-    fs::write(vault_dir.join("album/old.jpg"), b"\xFF\xD8\xFF\xD9")?;
-    fs::write(vault_dir.join("album/old.jpg.xmp"), xmp_sidecar)?;
+    fs::write(paths.vault_dir.join("album/old.jpg"), b"\xFF\xD8\xFF\xD9")?;
+    fs::write(paths.vault_dir.join("album/old.jpg.xmp"), xmp_sidecar)?;
     let _ = core.rebuild_index()?;
 
     // Dirty album/Note.nom via injected Stage 4 failure so renaming album -> trips takes the
     // atomic `reconcile_folder_relocation` path in `folder_ops.rs`.
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "CREATE TRIGGER fail_album_upsert BEFORE INSERT ON entities \
          BEGIN SELECT RAISE(ABORT, 'injected_album_dirty'); END; \
          CREATE TRIGGER fail_album_upsert_upd BEFORE UPDATE ON entities \
@@ -1394,13 +1436,16 @@ fn dirty_folder_rename_atomically_reconciles_entities_and_media_tags(
     let dirty_save = core.save_entity(&edited, &note.revision)?;
     assert_eq!(dirty_save.index_status, IndexHealthStatus::Dirty);
     exec_sqlite_batch(
-        &vault_dir,
+        &paths.db_dir,
         "DROP TRIGGER fail_album_upsert; DROP TRIGGER fail_album_upsert_upd;",
     )?;
 
     // Plant an unindexed media + sidecar pair inside album/ prior to rename.
-    fs::write(vault_dir.join("album/unindexed.jpg"), b"\xFF\xD8\xFF\xD9")?;
-    fs::write(vault_dir.join("album/unindexed.jpg.xmp"), xmp_sidecar)?;
+    fs::write(
+        paths.vault_dir.join("album/unindexed.jpg"),
+        b"\xFF\xD8\xFF\xD9",
+    )?;
+    fs::write(paths.vault_dir.join("album/unindexed.jpg.xmp"), xmp_sidecar)?;
 
     let renamed = core.rename_folder("album", "trips")?;
     assert_eq!(renamed.index_status, IndexHealthStatus::Current);
@@ -1425,16 +1470,16 @@ fn dirty_folder_rename_atomically_reconciles_entities_and_media_tags(
         include_untagged: true,
         tag_prefix: None,
     })?;
-    let paths: Vec<&str> = new_listing
+    let paths_listed: Vec<&str> = new_listing
         .files
         .iter()
         .map(|item| item.relative_path.as_str())
         .collect();
-    assert_eq!(paths, vec!["trips/old.jpg", "trips/unindexed.jpg"]);
+    assert_eq!(paths_listed, vec!["trips/old.jpg", "trips/unindexed.jpg"]);
     for item in &new_listing.files {
         assert_eq!(item.tags, vec!["Travel/Alps".to_owned()]);
     }
 
-    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&paths.workspace_root);
     Ok(())
 }

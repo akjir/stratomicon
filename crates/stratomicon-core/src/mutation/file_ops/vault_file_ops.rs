@@ -1477,8 +1477,8 @@ mod tests {
         .expect("create Notes/Source.nom");
         let seq_before = events.current_seq();
 
-        let connection = Connection::open(vault_dir.join(".stratomicon").join("index.sqlite3"))
-            .expect("open sqlite");
+        let connection =
+            Connection::open(open_vault.db_dir().join("index.sqlite3")).expect("open sqlite");
         connection
             .execute_batch(
                 "CREATE TRIGGER fail_copy_stage4 BEFORE INSERT ON entities \
@@ -1515,12 +1515,8 @@ mod tests {
             .iter()
             .any(|path| path == "Notes/Copied.nom"));
 
-        let ledger = fs::read_to_string(
-            vault_dir
-                .join(".stratomicon")
-                .join(INDEX_RECOVERY_LEDGER_FILE_NAME),
-        )
-        .expect("read recovery ledger");
+        let ledger = fs::read_to_string(open_vault.db_dir().join(INDEX_RECOVERY_LEDGER_FILE_NAME))
+            .expect("read recovery ledger");
         assert!(ledger.contains("Notes/Copied.nom"));
 
         let emitted = events_since(&events, seq_before).expect("event replay without resync");

@@ -17,6 +17,7 @@ use stratomicon_core::{
     Revision, RuntimeHealth, RuntimeMode, RuntimeStatus, SettingsBucket, SettingsScope,
     SettingsValue, SettingsWriteOptions, SimulatedClock, SimulatedRemote, SyncEngine,
     VaultMutationResult, LOCAL_SETTINGS_FILE_NAME, VAULT_SHARED_SETTINGS_FILE_NAME,
+    WORKSPACE_STATE_FILE_NAME,
 };
 
 use crate::common;
@@ -444,8 +445,12 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
         "create_vault must not place SQLite index inside <vault_root>/.stratomicon/"
     );
     assert!(
-        created_state_dir.join("index.sqlite3").is_file(),
-        "create_vault must initialize disposable SQLite index under <app_local_data_dir>/vaults/<vault_id>/"
+        created_state_dir.join("db").join("index.sqlite3").is_file(),
+        "create_vault must initialize disposable SQLite index under <app_local_data_dir>/vaults/<vault_id>/db/"
+    );
+    assert!(
+        !created_state_dir.join("index.sqlite3").exists(),
+        "create_vault must not place SQLite index directly under <app_local_data_dir>/vaults/<vault_id>/"
     );
     assert!(
         !created_root
@@ -480,9 +485,18 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
         workspace
             .join("vaults")
             .join(&opened_id)
+            .join("db")
             .join("index.sqlite3")
             .is_file(),
-        "open_existing_vault must place disposable SQLite index under <app_local_data_dir>/vaults/<vault_id>/"
+        "open_existing_vault must place disposable SQLite index under <app_local_data_dir>/vaults/<vault_id>/db/"
+    );
+    assert!(
+        !workspace
+            .join("vaults")
+            .join(&opened_id)
+            .join("index.sqlite3")
+            .exists(),
+        "open_existing_vault must not place SQLite index directly under <app_local_data_dir>/vaults/<vault_id>/"
     );
     assert!(
         !opened_root.join(".stratomicon").join("config.nom").exists(),
@@ -841,7 +855,10 @@ fn core_api_trim_memory_clears_wasm_cache_and_trims_open_index() {
             title: "CloseWal".into(),
         })
         .expect("create entity");
-    let wal_path = vault_dir.join(".stratomicon").join("index.sqlite3-wal");
+    let wal_path = core
+        .active_vault_db_dir()
+        .expect("open vault must expose active_vault_db_dir")
+        .join("index.sqlite3-wal");
     assert!(
         fs::metadata(&wal_path).map_or(0, |meta| meta.len()) > 0,
         "WAL file should be populated after entity mutation"
@@ -907,8 +924,10 @@ fn corrupt_staging_rebuild_swap_restores_live_index_cleanly() {
     let prepared = core.prepare_index_rebuild().expect("prepare rebuild");
     let built = prepared.build_staging().expect("build staging");
     // Delete the staging database file before commit to force swap failure.
-    let meta_dir = vault_dir.join(".stratomicon");
-    for entry in fs::read_dir(&meta_dir).expect("read .stratomicon") {
+    let db_dir = core
+        .active_vault_db_dir()
+        .expect("open vault must expose active_vault_db_dir");
+    for entry in fs::read_dir(&db_dir).expect("read active vault db dir") {
         let entry = entry.expect("dir entry");
         let name = entry.file_name();
         if name
@@ -1554,9 +1573,11 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
         .expect("registered vault id");
     assert!(core.close_vault());
 
-    // Write valid vault_local settings.json and workspace_state.json inside external victim_dir.
+    // Write valid vault_local settings.json and state/workspace.json inside external victim_dir.
     let victim_settings = victim_dir.join(LOCAL_SETTINGS_FILE_NAME);
-    let victim_workspace = victim_dir.join("workspace_state.json");
+    let victim_state_dir = victim_dir.join("state");
+    fs::create_dir_all(&victim_state_dir).expect("create victim state dir");
+    let victim_workspace = victim_state_dir.join(WORKSPACE_STATE_FILE_NAME);
     let victim_settings_contents = serde_json::to_string_pretty(&serde_json::json!({
         "schemaVersion": 1,
         "tier": "vault_local",
@@ -1603,6 +1624,10 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
         "symlinked <vault_id> state dir must never create index.sqlite3 inside victim_dir"
     );
     assert!(
+        !victim_dir.join("db").join("index.sqlite3").exists(),
+        "symlinked <vault_id> state dir must never create db/index.sqlite3 inside victim_dir"
+    );
+    assert!(
         core.get_sync_status().is_err(),
         "sync store must fail closed when <vault_id> state dir is symlinked"
     );
@@ -1641,7 +1666,7 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
     );
     assert!(
         victim_workspace.exists(),
-        "must not delete external workspace_state.json through symlinked <vault_id> directory"
+        "must not delete external state/workspace.json through symlinked <vault_id> directory"
     );
 
     // Case 2: Symlinked `<state_dir>/vaults` -> external parent containing `<vault_id>`.
@@ -1658,11 +1683,12 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
     assert!(core.close_vault());
 
     let external_local_dir = external_vaults_root.join(&vault_id_2);
-    fs::create_dir_all(&external_local_dir).expect("create external local dir");
+    let external_state_dir = external_local_dir.join("state");
+    fs::create_dir_all(&external_state_dir).expect("create external local state dir");
     let external_settings = external_local_dir.join(LOCAL_SETTINGS_FILE_NAME);
-    let external_ws = external_local_dir.join("workspace_state.json");
+    let external_workspace = external_state_dir.join(WORKSPACE_STATE_FILE_NAME);
     fs::write(&external_settings, "external settings").expect("write external settings");
-    fs::write(&external_ws, "external workspace").expect("write external workspace");
+    fs::write(&external_workspace, "external workspace").expect("write external workspace");
     if local_vaults_root.exists() {
         fs::remove_dir_all(&local_vaults_root)
             .expect("remove re-created vaults dir before symlink attack");
@@ -1677,8 +1703,8 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
         "must not delete external settings.json through symlinked vaults/ directory"
     );
     assert!(
-        external_ws.exists(),
-        "must not delete external workspace_state.json through symlinked vaults/ directory"
+        external_workspace.exists(),
+        "must not delete external state/workspace.json through symlinked vaults/ directory"
     );
 
     let _ = fs::remove_dir_all(&workspace);
@@ -2247,7 +2273,10 @@ fn overlapping_rebuild_swap_failure_keeps_rebuilding_while_peer_in_flight() {
 
     let built_first = prepared_first.build_staging().expect("build staging A");
     // Delete rebuild A's staging file so commit_index_rebuild fails during swap while B is in flight.
-    for entry in fs::read_dir(vault_dir.join(".stratomicon")).expect("read metadata dir") {
+    let db_dir = core
+        .active_vault_db_dir()
+        .expect("open vault must expose active_vault_db_dir");
+    for entry in fs::read_dir(&db_dir).expect("read active vault db dir") {
         let path = entry.expect("dir entry").path();
         if path
             .file_name()
@@ -2349,8 +2378,11 @@ fn stale_rebuild_below_committed_watermark_is_discarded_even_when_content_change
     }
 
     // Staging file from discarded rebuild A must have been cleaned up on drop.
-    let remaining_staging = fs::read_dir(vault_dir.join(".stratomicon"))
-        .expect("read metadata dir")
+    let db_dir = core
+        .active_vault_db_dir()
+        .expect("open vault must expose active_vault_db_dir");
+    let remaining_staging = fs::read_dir(&db_dir)
+        .expect("read active vault db dir")
         .filter_map(Result::ok)
         .filter(|entry| {
             entry
@@ -2911,10 +2943,30 @@ fn configured_app_data_dir_isolates_index_history_and_sync_out_of_vault_and_surv
         .sync_once(&mut core, &device_remote)
         .expect("sync once");
 
+    // Persist disposable workspace state so state/workspace.json isolation is also verified.
+    assert!(core
+        .save_shell_workspace_state(
+            1,
+            serde_json::json!({ "activeViewportId": "nom-workspace" }),
+            None,
+        )
+        .expect("save shell workspace state"));
+
     // Verify ALL device-local runtime artifacts live strictly under <app_local_data_dir>/vaults/<vault_id>/.
     assert!(
-        state_dir.join("index.sqlite3").is_file(),
-        "index.sqlite3 must reside under <app_local_data_dir>/vaults/<vault_id>/"
+        state_dir.join("db").join("index.sqlite3").is_file(),
+        "index.sqlite3 must reside under <app_local_data_dir>/vaults/<vault_id>/db/"
+    );
+    assert!(
+        !state_dir.join("index.sqlite3").exists(),
+        "index.sqlite3 must not reside directly under <app_local_data_dir>/vaults/<vault_id>/"
+    );
+    assert!(
+        state_dir
+            .join("state")
+            .join(WORKSPACE_STATE_FILE_NAME)
+            .is_file(),
+        "state/workspace.json must reside under <app_local_data_dir>/vaults/<vault_id>/state/"
     );
     assert!(
         state_dir.join("history").join("manifest.json").is_file(),
@@ -2981,8 +3033,8 @@ fn configured_app_data_dir_isolates_index_history_and_sync_out_of_vault_and_surv
         .remove_vault_from_list(&vault_id)
         .expect("remove active vault from list");
     assert!(
-        state_dir.join("index.sqlite3").is_file(),
-        "active vault index.sqlite3 must stay intact while still open"
+        state_dir.join("db").join("index.sqlite3").is_file(),
+        "active vault db/index.sqlite3 must stay intact while still open"
     );
     assert!(core.close_vault(), "close removed active vault");
     assert!(
@@ -3000,7 +3052,7 @@ fn configured_app_data_dir_isolates_index_history_and_sync_out_of_vault_and_surv
         .active_vault_id
         .expect("second registered vault id");
     let second_state_dir = app_data_dir.join("vaults").join(&second_id);
-    assert!(second_state_dir.join("index.sqlite3").is_file());
+    assert!(second_state_dir.join("db").join("index.sqlite3").is_file());
     assert!(core.close_vault());
     let _ = core
         .remove_vault_from_list(&second_id)
@@ -3142,6 +3194,96 @@ fn configure_local_data_dir_rejects_symlink_dangling_symlink_and_regular_file() 
         core.configure_local_data_dir(&dangling_symlink),
         Err(CoreError::InvalidVaultPathSegment)
     ));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn explicit_storage_roots_survive_settings_attach_and_clean_all_four_local_roots_on_vault_remove() {
+    use stratomicon_core::StorageRoots;
+
+    let workspace = common::unique_temp_vault("explicit-storage-roots-lifecycle");
+    let app_data = workspace.join("xdg-data");
+    let cache_dir = workspace.join("xdg-cache");
+    let temp_dir = workspace.join("xdg-runtime");
+    let thumbs_dir = cache_dir.join("thumbnails");
+    let vault_dir = workspace.join("vault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let roots = StorageRoots::new(
+        app_data.clone(),
+        cache_dir.clone(),
+        temp_dir.clone(),
+        thumbs_dir.clone(),
+    )
+    .expect("construct explicit storage roots");
+    core.configure_storage_roots(roots.clone())
+        .expect("configure explicit storage roots");
+    let _ = core
+        .configure_settings_path(&app_data.join("settings.json"))
+        .expect("configure settings path after storage roots");
+    assert_eq!(
+        core.storage_roots(),
+        &roots,
+        "configure_settings_path must preserve explicit OS-separated cache, temp, and thumbnail roots"
+    );
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open vault");
+    let vault_id = core
+        .list_vaults()
+        .active_vault_id
+        .expect("registered vault id");
+    assert!(
+        app_data
+            .join("vaults")
+            .join(&vault_id)
+            .join("db")
+            .join("index.sqlite3")
+            .is_file(),
+        "index.sqlite3 must live under LOCAL_APP_DATA/vaults/<id>/db/"
+    );
+    assert!(
+        !vault_dir
+            .join(".stratomicon")
+            .join("index.sqlite3")
+            .exists(),
+        "index.sqlite3 must never live inside <vault>/.stratomicon/"
+    );
+
+    let vault_cache = cache_dir.join("vaults").join(&vault_id);
+    let vault_temp = temp_dir.join("session-a").join("vaults").join(&vault_id);
+    let vault_thumbs = thumbs_dir.join("vaults").join(&vault_id);
+    fs::create_dir_all(&vault_cache).expect("seed vault cache dir");
+    fs::create_dir_all(&vault_temp).expect("seed vault temp dir");
+    fs::create_dir_all(&vault_thumbs).expect("seed vault thumb dir");
+    fs::write(vault_cache.join("entry.bin"), b"cache").expect("write cache entry");
+    fs::write(vault_temp.join("scratch.bin"), b"temp").expect("write temp entry");
+    fs::write(vault_thumbs.join("aa").with_extension("png"), b"png").expect("write thumb");
+
+    let _ = core.close_vault();
+    let _ = core
+        .remove_vault_from_list(&vault_id)
+        .expect("remove vault from list");
+
+    assert!(
+        !app_data.join("vaults").join(&vault_id).exists(),
+        "remove_vault_from_list must remove LOCAL_APP_DATA/vaults/<id>"
+    );
+    assert!(
+        !vault_cache.exists(),
+        "remove_vault_from_list must remove LOCAL_CACHE/vaults/<id>"
+    );
+    assert!(
+        !vault_temp.exists(),
+        "remove_vault_from_list must remove LOCAL_TEMP/*/vaults/<id>"
+    );
+    assert!(
+        !vault_thumbs.exists(),
+        "remove_vault_from_list must remove LOCAL_THUMBNAILS/vaults/<id>"
+    );
 
     let _ = fs::remove_dir_all(&workspace);
 }

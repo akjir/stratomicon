@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
     CoreApi, CoreError, LogLevel, LogSubsystem, McpEnabledGate, PluginLogBatchEntry,
-    SettingsWriteOptions, MAX_PLUGIN_LOG_BATCH_SIZE,
+    SettingsWriteOptions, StorageRoots, MAX_PLUGIN_LOG_BATCH_SIZE,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -27,6 +27,16 @@ use crate::settings::{
 use crate::telemetry::LockTelemetrySnapshotDto;
 
 impl CoreBridge {
+    /// Returns the active open vault's local `db/` directory (`LOCAL_APP_DATA/vaults/<id>/db`)
+    /// when a vault is currently open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn active_vault_db_dir(&self) -> Result<Option<PathBuf>, CoreBridgeError> {
+        self.read_core("active_vault_db_dir", |core| Ok(core.active_vault_db_dir()))
+    }
+
     /// Clears buffered diagnostic logs and deletes local log files for the active stream.
     ///
     /// # Errors
@@ -37,9 +47,8 @@ impl CoreBridge {
             .map(LogSnapshotDto::from)
     }
 
-    /// Configures an explicit device-local application storage root for per-vault runtime state
-    /// (`index.sqlite3`, `index-recovery.json`, `history/`, `sync/`) when no `device`
-    /// `settings.json` path is attached.
+    /// Configures an explicit single override root deriving `LOCAL_APP_DATA`, `LOCAL_CACHE`,
+    /// `LOCAL_TEMP`, and `LOCAL_THUMBNAILS` underneath `directory`.
     ///
     /// # Errors
     ///
@@ -48,6 +57,27 @@ impl CoreBridge {
         self.mutate_core("configure_local_data_dir", |api| {
             api.configure_local_data_dir(directory)
         })
+    }
+
+    /// Configures explicit OS-native [`StorageRoots`] (`LOCAL_APP_DATA`, `LOCAL_CACHE`,
+    /// `LOCAL_TEMP`, `LOCAL_THUMBNAILS`) across all core storage gateways.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking or path validation fails.
+    pub fn configure_storage_roots(&self, roots: StorageRoots) -> Result<(), CoreBridgeError> {
+        self.mutate_core("configure_storage_roots", |api| {
+            api.configure_storage_roots(roots)
+        })
+    }
+
+    /// Returns the active configured [`StorageRoots`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn storage_roots(&self) -> Result<StorageRoots, CoreBridgeError> {
+        self.read_core("storage_roots", |core| Ok(core.storage_roots().clone()))
     }
 
     /// Attaches an explicit on-disk `device` `settings.json` path, loading existing options or
