@@ -13,11 +13,14 @@
  * metadata readout, and safe `<img>` loading with `trimPluginMemory`.
  */
 
+import { createImageAnnotatorController } from "./image_annotator_controller.js";
 import { createManagedImageLoader } from "./image_source_loader.js";
 import { createMediaIcon } from "./media_icons.js";
 import {
     DEFAULT_ZOOM_PERCENT,
     buildTransformCss,
+    decodeBase64ToBytes,
+    encodeUint8ArrayToBase64,
     extractFileName,
     extractLowercaseExtension,
     formatByteSize,
@@ -78,11 +81,15 @@ const BACKDROP_LABELS = Object.freeze({
  *     sourceKind?: "vault" | "system",
  *   },
  *   files?: Readonly<PluginFilesApi> | null,
+ *   getExistingVaultPaths?: (() => Iterable<string>) | null,
  *   globalObject?: StratomiconGlobalObject,
+ *   initialEditMode?: boolean,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
  *   log?: Readonly<PluginLogApi> | null,
+ *   onAnnotatedCopySaved?: ((createdRelativePath: string) => void) | null,
  *   onDimensionsLoaded?: ((metrics: { naturalHeight: number, naturalWidth: number, relativePath: string }) => void) | null,
+ *   onDirtyChange?: ((dirty: boolean) => void) | null,
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
@@ -111,6 +118,9 @@ export function createImageViewportController(options) {
     let systemNavigationToken = 0;
     /** @type {{ close: () => void } | null} */
     let activePopover = null;
+    /** @type {ReturnType<typeof createImageAnnotatorController> | null} */
+    let annotatorController = null;
+    let pendingEditMode = Boolean(options.initialEditMode);
 
     const overlayService =
         typeof ui?.overlays?.createOverlayService === "function"
@@ -184,6 +194,11 @@ export function createImageViewportController(options) {
             setStatusError("");
             applyImagePresentation();
             updateMetadataBar();
+            if (pendingEditMode) {
+                enterAnnotateMode();
+            } else if (annotatorController !== null) {
+                annotatorController.refreshLayout();
+            }
             options.onDimensionsLoaded?.({
                 naturalHeight,
                 naturalWidth,
@@ -347,6 +362,93 @@ export function createImageViewportController(options) {
         dom.infoButton.setAttribute("aria-pressed", state.showMeta ? "true" : "false");
         dom.fullscreenButton.classList?.toggle("is-active", state.isFullscreen);
         dom.fullscreenButton.setAttribute("aria-pressed", state.isFullscreen ? "true" : "false");
+        if (annotatorController !== null) {
+            annotatorController.refreshLayout();
+        }
+    };
+
+    const syncAnnotateButtonState = () => {
+        const annotating = annotatorController !== null;
+        dom.annotateButton.classList?.toggle("is-active", annotating);
+        dom.annotateButton.setAttribute("aria-pressed", annotating ? "true" : "false");
+        dom.rotateCwButton.disabled = annotating;
+        dom.stage.setAttribute("data-annotating", annotating ? "true" : "false");
+    };
+
+    const exitAnnotateMode = () => {
+        pendingEditMode = false;
+        if (annotatorController !== null) {
+            const controller = annotatorController;
+            annotatorController = null;
+            controller.dispose();
+        }
+        syncAnnotateButtonState();
+        applyImagePresentation();
+    };
+
+    const enterAnnotateMode = () => {
+        if (disposed) {
+            return false;
+        }
+        if (annotatorController !== null) {
+            annotatorController.refreshLayout();
+            return true;
+        }
+        const naturalWidth = Math.round(Number(dom.image.naturalWidth ?? state.naturalWidth));
+        const naturalHeight = Math.round(Number(dom.image.naturalHeight ?? state.naturalHeight));
+        if (naturalWidth <= 0 || naturalHeight <= 0) {
+            pendingEditMode = true;
+            return false;
+        }
+        pendingEditMode = false;
+        closeActivePopover();
+        cancelActivePan();
+        if (state.rotationDegrees !== 0 || state.flipHorizontal || state.flipVertical) {
+            state.rotationDegrees = 0;
+            state.flipHorizontal = false;
+            state.flipVertical = false;
+            applyImagePresentation();
+        }
+        annotatorController = createImageAnnotatorController({
+            canvasWrapper: dom.canvas,
+            documentObject,
+            files: options.files ?? null,
+            getCurrentFile: () => currentFile,
+            getExistingVaultPaths: options.getExistingVaultPaths ?? null,
+            globalObject,
+            imageElement: dom.image,
+            isInteractionBlocked: options.isInteractionBlocked ?? null,
+            log,
+            onAnnotatedCopySaved: options.onAnnotatedCopySaved ?? null,
+            onDirtyChange: options.onDirtyChange ?? null,
+            onExit: () => {
+                exitAnnotateMode();
+            },
+            shell,
+            shellRoot: dom.shell,
+            toolbarHost: dom.annotatorToolbarHost,
+            ui,
+        });
+        syncAnnotateButtonState();
+        return true;
+    };
+
+    const confirmDiscardAnnotationsIfDirty = async () => {
+        if (annotatorController === null) {
+            return true;
+        }
+        return annotatorController.confirmDiscardIfDirty();
+    };
+
+    const toggleAnnotateMode = async () => {
+        if (annotatorController !== null) {
+            const confirmed = await confirmDiscardAnnotationsIfDirty();
+            if (confirmed && !disposed) {
+                exitAnnotateMode();
+            }
+            return;
+        }
+        enterAnnotateMode();
     };
 
     const setManualZoom = (nextPercent, anchorPoint = null) => {
@@ -412,6 +514,9 @@ export function createImageViewportController(options) {
         if (disposed || options.signal?.aborted) {
             return false;
         }
+        if (annotatorController !== null) {
+            return annotatorController.copyAnnotatedPng();
+        }
         const capturedSourceKey = getCurrentSourceKey();
         const capturedVaultEpoch = readVaultEpoch();
         const isStaleCopy = () =>
@@ -425,30 +530,43 @@ export function createImageViewportController(options) {
         const ClipboardItemCtor = /** @type {any} */ (
             globalObject?.ClipboardItem ?? globalThis.ClipboardItem
         );
-        if (
-            width > 0 &&
-            height > 0 &&
+        const canWriteNativeImage = typeof shell?.clipboard?.writeImage === "function";
+        const canWriteBrowserImage =
             typeof ClipboardItemCtor === "function" &&
-            typeof globalObject?.navigator?.clipboard?.write === "function"
-        ) {
+            typeof globalObject?.navigator?.clipboard?.write === "function";
+
+        if (width > 0 && height > 0 && (canWriteNativeImage || canWriteBrowserImage)) {
             try {
                 /** @type {Blob | null} */
                 let blob = null;
+                /** @type {Uint8Array | null} */
+                let pngBytes = null;
                 const canvas = documentObject.createElement("canvas");
                 try {
                     canvas.width = width;
                     canvas.height = height;
                     const canvasContext =
                         typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-                    if (
-                        canvasContext &&
-                        typeof canvasContext.drawImage === "function" &&
-                        typeof canvas.toBlob === "function"
-                    ) {
+                    if (canvasContext && typeof canvasContext.drawImage === "function") {
                         canvasContext.drawImage(dom.image, 0, 0, width, height);
-                        blob = await new Promise((resolve) => {
-                            canvas.toBlob((result) => resolve(result), "image/png");
-                        });
+                        if (typeof canvas.toBlob === "function") {
+                            blob = await new Promise((resolve) => {
+                                canvas.toBlob((result) => resolve(result), "image/png");
+                            });
+                            if (blob && typeof blob.arrayBuffer === "function") {
+                                pngBytes = new Uint8Array(await blob.arrayBuffer());
+                            }
+                        }
+                        if (pngBytes === null && typeof canvas.toDataURL === "function") {
+                            const dataUrl = canvas.toDataURL("image/png");
+                            const prefix = "data:image/png;base64,";
+                            if (typeof dataUrl === "string" && dataUrl.startsWith(prefix)) {
+                                pngBytes = decodeBase64ToBytes(
+                                    dataUrl.slice(prefix.length),
+                                    globalObject
+                                );
+                            }
+                        }
                     }
                 } finally {
                     canvas.width = 0;
@@ -457,7 +575,18 @@ export function createImageViewportController(options) {
                 if (isStaleCopy()) {
                     return false;
                 }
-                if (blob) {
+                if (canWriteNativeImage && pngBytes !== null && pngBytes.length > 0) {
+                    const pngBase64 = encodeUint8ArrayToBase64(pngBytes, globalObject);
+                    const nativeCopied = Boolean(await shell?.clipboard?.writeImage?.(pngBase64));
+                    if (isStaleCopy()) {
+                        return false;
+                    }
+                    if (nativeCopied) {
+                        shell?.notify?.("Copied image to clipboard.", "info");
+                        return true;
+                    }
+                }
+                if (canWriteBrowserImage && blob) {
                     await globalObject.navigator.clipboard.write([
                         new ClipboardItemCtor({ "image/png": blob }),
                     ]);
@@ -585,7 +714,7 @@ export function createImageViewportController(options) {
         }
     };
 
-    const navigateSiblingByOffset = (offset) => {
+    const performSiblingNavigation = (offset) => {
         if (currentFile.sourceKind === "system") {
             if (
                 systemNavigationPending ||
@@ -623,6 +752,24 @@ export function createImageViewportController(options) {
         }
     };
 
+    const navigateSiblingByOffset = (offset) => {
+        if (annotatorController !== null && annotatorController.isDirty()) {
+            const capturedSourceKey = getCurrentSourceKey();
+            void confirmDiscardAnnotationsIfDirty().then((confirmed) => {
+                if (!confirmed || disposed || getCurrentSourceKey() !== capturedSourceKey) {
+                    return;
+                }
+                exitAnnotateMode();
+                performSiblingNavigation(offset);
+            });
+            return;
+        }
+        if (annotatorController !== null) {
+            exitAnnotateMode();
+        }
+        performSiblingNavigation(offset);
+    };
+
     const openMoreMenu = () => {
         if (activePopover !== null) {
             closeActivePopover();
@@ -650,10 +797,16 @@ export function createImageViewportController(options) {
                             applyImagePresentation();
                         },
                         flipHorizontal: () => {
+                            if (annotatorController !== null) {
+                                return;
+                            }
                             state.flipHorizontal = !state.flipHorizontal;
                             applyImagePresentation();
                         },
                         flipVertical: () => {
+                            if (annotatorController !== null) {
+                                return;
+                            }
                             state.flipVertical = !state.flipVertical;
                             applyImagePresentation();
                         },
@@ -664,6 +817,9 @@ export function createImageViewportController(options) {
                             void revealCurrentInExplorer();
                         },
                         rotateCcw: () => {
+                            if (annotatorController !== null) {
+                                return;
+                            }
                             state.rotationDegrees = normalizeRotationDegrees(
                                 state.rotationDegrees - 90
                             );
@@ -675,6 +831,7 @@ export function createImageViewportController(options) {
                             applyImagePresentation();
                         },
                     },
+                    isAnnotating: annotatorController !== null,
                     isSystemFile: currentFile.sourceKind === "system",
                     state,
                     ui,
@@ -695,6 +852,7 @@ export function createImageViewportController(options) {
         disposers,
         documentObject,
         dom,
+        isAnnotating: () => annotatorController !== null,
         isInteractionBlocked: options.isInteractionBlocked ?? null,
         navigateSiblingByOffset,
         onOpenInWindow: options.onOpenInWindow
@@ -703,6 +861,9 @@ export function createImageViewportController(options) {
         openMoreMenu,
         resetView,
         rotateBy: (deltaDegrees) => {
+            if (annotatorController !== null) {
+                return;
+            }
             state.rotationDegrees = normalizeRotationDegrees(state.rotationDegrees + deltaDegrees);
             applyImagePresentation();
         },
@@ -717,16 +878,25 @@ export function createImageViewportController(options) {
         setManualZoom,
         state,
         stepZoom,
+        toggleAnnotate: () => {
+            void toggleAnnotateMode();
+        },
         toggleBackdrop: () => {
             userOverrides.backdrop = true;
             state.backdrop = nextBackdropMode(state.backdrop);
             applyImagePresentation();
         },
         toggleFlipHorizontal: () => {
+            if (annotatorController !== null) {
+                return;
+            }
             state.flipHorizontal = !state.flipHorizontal;
             applyImagePresentation();
         },
         toggleFlipVertical: () => {
+            if (annotatorController !== null) {
+                return;
+            }
             state.flipVertical = !state.flipVertical;
             applyImagePresentation();
         },
@@ -747,6 +917,8 @@ export function createImageViewportController(options) {
         if (disposed) {
             return;
         }
+        exitAnnotateMode();
+        pendingEditMode = Boolean(loadOptions?.initialEditMode);
         closeActivePopover();
         cancelActivePan();
         systemNavigationToken += 1;
@@ -801,7 +973,7 @@ export function createImageViewportController(options) {
         disposers.push(() => stageResizeObserver.disconnect());
     }
 
-    loadFile(currentFile);
+    loadFile(currentFile, { initialEditMode: Boolean(options.initialEditMode) });
 
     return {
         applyPreferences(nextPreferences) {
@@ -825,11 +997,13 @@ export function createImageViewportController(options) {
                 applyImagePresentation();
             }
         },
+        confirmDiscardAnnotationsIfDirty,
         dispose() {
             if (disposed) {
                 return;
             }
             disposed = true;
+            exitAnnotateMode();
             closeActivePopover();
             cancelActivePan();
             for (const dispose of disposers) {
@@ -839,6 +1013,9 @@ export function createImageViewportController(options) {
             loader.dispose();
         },
         elements: dom,
+        enterAnnotateMode,
+        exitAnnotateMode,
+        getAnnotatorController: () => annotatorController,
         getCurrentRelativePath: () => currentFile.relativePath,
         getCurrentSourceKey,
         getState: () => ({ ...state }),
@@ -860,6 +1037,7 @@ export function createImageViewportController(options) {
             }
             updateSiblingControls();
         },
+        isAnnotating: () => annotatorController !== null,
         loadFile,
         openMoreMenu,
         reload(cacheBustToken = Date.now()) {
@@ -899,6 +1077,7 @@ function bindViewportInteractions(config) {
     on(dom.actualButton, "click", () => config.setManualZoom(100));
     on(dom.rotateCwButton, "click", () => config.rotateBy(90));
     on(dom.resetButton, "click", () => config.resetView());
+    on(dom.annotateButton, "click", () => config.toggleAnnotate());
     on(dom.copyImageButton, "click", () => {
         void config.copyCurrentImage();
     });
@@ -916,6 +1095,9 @@ function bindViewportInteractions(config) {
     });
 
     on(dom.image, "dblclick", (event) => {
+        if (config.isAnnotating?.() === true) {
+            return;
+        }
         const mouseEvent = /** @type {MouseEvent} */ (event);
         if (state.fitMode === "fit" || state.fitMode === "width") {
             const rect =
@@ -985,6 +1167,9 @@ function bindViewportInteractions(config) {
     };
 
     on(dom.stage, "pointerdown", (event) => {
+        if (config.isAnnotating?.() === true) {
+            return;
+        }
         const pointerEvent = /** @type {PointerEvent} */ (event);
         if (pointerEvent.pointerType === "touch" && pointerEvent.pointerId !== undefined) {
             activeTouchPointers.set(pointerEvent.pointerId, {
@@ -1134,6 +1319,19 @@ function bindViewportInteractions(config) {
         if (keyboardEvent.altKey) {
             return;
         }
+        if (config.isAnnotating?.() === true) {
+            if (key === "+" || key === "=") {
+                keyboardEvent.preventDefault();
+                config.stepZoom(1);
+            } else if (key === "-") {
+                keyboardEvent.preventDefault();
+                config.stepZoom(-1);
+            } else if (key === "0") {
+                keyboardEvent.preventDefault();
+                config.setFitMode("fit");
+            }
+            return;
+        }
         const isZoomed = state.fitMode === "actual" || state.fitMode === "custom";
         if (key === "+" || key === "=") {
             keyboardEvent.preventDefault();
@@ -1147,6 +1345,9 @@ function bindViewportInteractions(config) {
         } else if (key === "1") {
             keyboardEvent.preventDefault();
             config.setManualZoom(100);
+        } else if (key === "a" || key === "A") {
+            keyboardEvent.preventDefault();
+            config.toggleAnnotate();
         } else if (key === "r" || key === "R") {
             keyboardEvent.preventDefault();
             config.rotateBy(keyboardEvent.shiftKey ? -90 : 90);
@@ -1270,6 +1471,12 @@ function buildImageViewportDom(documentObject, options) {
     );
 
     const rightControls = [];
+    const annotateButton = makeIconBtn(documentObject, ui, {
+        action: "annotate",
+        ariaLabel: "Annotate image (A)",
+        icon: "annotate",
+        pressed: false,
+    });
     const copyImageButton = makeIconBtn(documentObject, ui, {
         action: "copy-image",
         ariaLabel: "Copy image (Ctrl+C)",
@@ -1287,7 +1494,7 @@ function buildImageViewportDom(documentObject, options) {
         icon: "info",
         pressed: true,
     });
-    rightControls.push(copyImageButton, fullscreenButton, infoButton);
+    rightControls.push(annotateButton, copyImageButton, fullscreenButton, infoButton);
 
     let openInWindowButton = null;
     if (options.hasOpenInWindow) {
@@ -1320,6 +1527,10 @@ function buildImageViewportDom(documentObject, options) {
               })
             : createFallbackToolbar(documentObject, navGroup, centerGroup, rightControls);
 
+    const annotatorToolbarHost = documentObject.createElement("div");
+    annotatorToolbarHost.className = "media-annotator-toolbar-host";
+    annotatorToolbarHost.hidden = true;
+
     const statusBanner = documentObject.createElement("div");
     statusBanner.className = "media-viewer-status";
     statusBanner.setAttribute("role", "alert");
@@ -1343,10 +1554,12 @@ function buildImageViewportDom(documentObject, options) {
     const metaBar = documentObject.createElement("div");
     metaBar.className = "media-viewer-meta-bar media-viewer-meta";
 
-    shell.append(toolbar, statusBanner, stage, metaBar);
+    shell.append(toolbar, annotatorToolbarHost, statusBanner, stage, metaBar);
 
     return {
         actualButton,
+        annotateButton,
+        annotatorToolbarHost,
         canvas,
         copyImageButton,
         fitButton,
@@ -1379,13 +1592,14 @@ function buildImageViewportDom(documentObject, options) {
  * @param {() => void} closePopover Closes the popover.
  * @param {{
  *   actions: Record<string, () => void>,
+ *   isAnnotating?: boolean,
  *   isSystemFile: boolean,
  *   state: ImageViewportState,
  *   ui?: Readonly<StratomiconUiApi> | null,
  * }} config Menu actions and state.
  */
 function mountImageMoreMenu(documentObject, container, closePopover, config) {
-    const { actions, isSystemFile, state, ui = null } = config;
+    const { actions, isAnnotating = false, isSystemFile, state, ui = null } = config;
     const menu = documentObject.createElement("div");
     menu.className = "media-overflow-menu";
     menu.setAttribute("role", "menu");
@@ -1441,6 +1655,7 @@ function mountImageMoreMenu(documentObject, container, closePopover, config) {
     });
     addItem({
         action: "rotate-ccw",
+        disabled: isAnnotating,
         icon: "rotate-ccw",
         label: "Rotate left 90°",
         onSelect: actions.rotateCcw,
@@ -1449,6 +1664,7 @@ function mountImageMoreMenu(documentObject, container, closePopover, config) {
     addItem({
         action: "flip-h",
         active: state.flipHorizontal,
+        disabled: isAnnotating,
         icon: "flip-h",
         label: "Flip horizontal",
         onSelect: actions.flipHorizontal,
@@ -1457,6 +1673,7 @@ function mountImageMoreMenu(documentObject, container, closePopover, config) {
     addItem({
         action: "flip-v",
         active: state.flipVertical,
+        disabled: isAnnotating,
         icon: "flip-v",
         label: "Flip vertical",
         onSelect: actions.flipVertical,
@@ -1627,6 +1844,7 @@ function makeIconBtn(documentObject, ui, config) {
  * @param {any} file Candidate file metadata.
  */
 function normalizeFileDescriptor(file) {
+    /** @type {"vault" | "system"} */
     const sourceKind = file?.sourceKind === "system" ? "system" : "vault";
     const relativePath = String(file?.relativePath ?? "").trim();
     const displayPath =

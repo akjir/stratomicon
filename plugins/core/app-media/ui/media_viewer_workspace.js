@@ -44,6 +44,7 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   modifiedAtMs: number | null,
  *   naturalHeight: number,
  *   naturalWidth: number,
+ *   pendingEditMode: boolean,
  *   relativePath: string | null,
  *   scope: {
  *     add: (disposer: (() => void) | null | undefined) => () => void,
@@ -529,6 +530,8 @@ export function createMediaViewerWorkspaceController(options) {
     };
 
     const renderEmptySurface = (pane, message) => {
+        pane.pendingEditMode = false;
+        pane.windowShell.setDirty?.(false);
         disposeViewport(pane);
         const root = documentObject.createElement("div");
         root.className = "app-media-viewer-root";
@@ -631,11 +634,15 @@ export function createMediaViewerWorkspaceController(options) {
             files: context.files ?? null,
             getExistingVaultPaths: () => allVaultFiles.map((entry) => entry.relativePath),
             globalObject,
+            initialEditMode: mediaKind === "image" ? pane.pendingEditMode : false,
             initialResumeTimeSeconds,
             isInteractionBlocked: () =>
                 Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
             loaderScope: /** @type {"workspace"} */ ("workspace"),
             log: context.log ?? null,
+            onAnnotatedCopySaved: () => {
+                scheduleVaultRefresh();
+            },
             onDimensionsLoaded: (metrics) => {
                 const expectedPath =
                     pane.systemFile !== null ? pane.systemFile.displayPath : pane.relativePath;
@@ -649,6 +656,9 @@ export function createMediaViewerWorkspaceController(options) {
                             : 0;
                     syncInspectorDrawer(pane);
                 }
+            },
+            onDirtyChange: (dirty) => {
+                pane.windowShell.setDirty?.(Boolean(dirty));
             },
             onNavigateSibling: (nextRelativePath) => {
                 const matched =
@@ -678,6 +688,8 @@ export function createMediaViewerWorkspaceController(options) {
             transport,
             ui: context.ui ?? null,
         };
+        pane.pendingEditMode = false;
+        pane.windowShell.setDirty?.(false);
         pane.viewportKind = mediaKind;
         pane.viewportController =
             mediaKind === "audio"
@@ -772,9 +784,16 @@ export function createMediaViewerWorkspaceController(options) {
                                     ? (resumedPositions.get(activeEntry.relativePath) ?? 0)
                                     : 0,
                             }
-                          : undefined;
+                          : { initialEditMode: pane.pendingEditMode };
+                pane.pendingEditMode = false;
                 pane.viewportController.loadFile(activeEntry, nextLoadOptions);
             } else {
+                if (targetMediaKind === "image" && pane.pendingEditMode) {
+                    pane.pendingEditMode = false;
+                    /** @type {ReturnType<typeof createImageViewportController>} */ (
+                        pane.viewportController
+                    ).enterAnnotateMode?.();
+                }
                 if (targetMediaKind === "video") {
                     /** @type {{ setSubtitleTracks?: (tracks: Array<any>) => void }} */ (
                         pane.viewportController
@@ -924,6 +943,7 @@ export function createMediaViewerWorkspaceController(options) {
             modifiedAtMs: null,
             naturalHeight: 0,
             naturalWidth: 0,
+            pendingEditMode: launch?.mode === "edit",
             relativePath: seededPath,
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             sizeBytes: seededSizeBytes,
@@ -961,6 +981,23 @@ export function createMediaViewerWorkspaceController(options) {
                     },
                     order: 10,
                     title: "Inspector",
+                })
+            );
+        }
+
+        if (typeof windowShell.onBeforeClose === "function") {
+            pane.scope.add(
+                windowShell.onBeforeClose(() => {
+                    if (pane.viewportKind === "image" && pane.viewportController !== null) {
+                        const imageController =
+                            /** @type {ReturnType<typeof createImageViewportController>} */ (
+                                pane.viewportController
+                            );
+                        if (typeof imageController.confirmDiscardAnnotationsIfDirty === "function") {
+                            return imageController.confirmDiscardAnnotationsIfDirty();
+                        }
+                    }
+                    return true;
                 })
             );
         }
@@ -1359,6 +1396,11 @@ export function createMediaViewerWorkspaceController(options) {
                     : null;
             const unchangedPath =
                 pane.relativePath === normalized && pane.viewportController !== null;
+            if (payload?.mode === "edit") {
+                pane.pendingEditMode = true;
+            } else if (!unchangedPath) {
+                pane.pendingEditMode = false;
+            }
             pane.relativePath = normalized;
             pane.fileName = nextFileName;
             pane.sizeBytes = nextSizeBytes;

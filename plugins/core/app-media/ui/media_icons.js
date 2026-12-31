@@ -16,6 +16,14 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["path", Object.freeze({ d: "M14 8h3a2 2 0 0 1 0 4h-3V8Z" })]),
         Object.freeze(["path", Object.freeze({ d: "M14 12h3.5a2 2 0 0 1 0 4H14v-4Z" })]),
     ]),
+    annotate: Object.freeze([
+        Object.freeze(["path", Object.freeze({ d: "M12 20h9" })]),
+        Object.freeze(["path", Object.freeze({ d: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" })]),
+    ]),
+    arrow: Object.freeze([
+        Object.freeze(["line", Object.freeze({ x1: "5", x2: "19", y1: "19", y2: "5" })]),
+        Object.freeze(["polyline", Object.freeze({ points: "9 5 19 5 19 15" })]),
+    ]),
     audio: Object.freeze([
         Object.freeze(["path", Object.freeze({ d: "M9 18V5l12-2v13" })]),
         Object.freeze(["circle", Object.freeze({ cx: "6", cy: "18", r: "3" })]),
@@ -58,6 +66,13 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["polyline", Object.freeze({ points: "8 9 5 12 8 15" })]),
         Object.freeze(["polyline", Object.freeze({ points: "16 9 19 12 16 15" })]),
     ]),
+    crop: Object.freeze([
+        Object.freeze(["path", Object.freeze({ d: "M6 2v14a2 2 0 0 0 2 2h14" })]),
+        Object.freeze(["path", Object.freeze({ d: "M18 22V8a2 2 0 0 0-2-2H2" })]),
+    ]),
+    ellipse: Object.freeze([
+        Object.freeze(["ellipse", Object.freeze({ cx: "12", cy: "12", rx: "8.5", ry: "6" })]),
+    ]),
     external: Object.freeze([
         Object.freeze(["path", Object.freeze({ d: "M14 4h6v6" })]),
         Object.freeze(["line", Object.freeze({ x1: "10", x2: "20", y1: "14", y2: "4" })]),
@@ -96,6 +111,9 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
             }),
         ]),
     ]),
+    freehand: Object.freeze([
+        Object.freeze(["path", Object.freeze({ d: "M4 18c2-6 5-10 8-4s6 2 8-8" })]),
+    ]),
     fullscreen: Object.freeze([
         Object.freeze(["polyline", Object.freeze({ points: "4 9 4 4 9 4" })]),
         Object.freeze(["polyline", Object.freeze({ points: "15 4 20 4 20 9" })]),
@@ -108,16 +126,27 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["polyline", Object.freeze({ points: "15 20 15 15 20 15" })]),
         Object.freeze(["polyline", Object.freeze({ points: "4 15 9 15 9 20" })]),
     ]),
+    highlighter: Object.freeze([
+        Object.freeze(["path", Object.freeze({ d: "M9 11 15 5l4 4-6 6-5 1 1-5Z" })]),
+        Object.freeze(["line", Object.freeze({ x1: "4", x2: "15", y1: "19", y2: "19" })]),
+    ]),
     info: Object.freeze([
         Object.freeze(["circle", Object.freeze({ cx: "12", cy: "12", r: "9" })]),
         Object.freeze(["line", Object.freeze({ x1: "12", x2: "12", y1: "11", y2: "16" })]),
         Object.freeze(["circle", Object.freeze({ cx: "12", cy: "8", r: "0.7" })]),
+    ]),
+    line: Object.freeze([
+        Object.freeze(["line", Object.freeze({ x1: "5", x2: "19", y1: "19", y2: "5" })]),
     ]),
     loop: Object.freeze([
         Object.freeze(["polyline", Object.freeze({ points: "17 2 21 6 17 10" })]),
         Object.freeze(["path", Object.freeze({ d: "M3 11V9a3 3 0 0 1 3-3h15" })]),
         Object.freeze(["polyline", Object.freeze({ points: "7 22 3 18 7 14" })]),
         Object.freeze(["path", Object.freeze({ d: "M21 13v2a3 3 0 0 1-3 3H3" })]),
+    ]),
+    marker: Object.freeze([
+        Object.freeze(["circle", Object.freeze({ cx: "12", cy: "12", r: "8.5" })]),
+        Object.freeze(["path", Object.freeze({ d: "M10.5 9.5 12 8v8" })]),
     ]),
     more: Object.freeze([
         Object.freeze(["circle", Object.freeze({ cx: "5", cy: "12", r: "1.4" })]),
@@ -148,6 +177,19 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
     prev: Object.freeze([
         Object.freeze(["polyline", Object.freeze({ points: "15 6 9 12 15 18" })]),
     ]),
+    rect: Object.freeze([
+        Object.freeze(["rect", Object.freeze({ height: "14", rx: "2", width: "16", x: "4", y: "5" })]),
+    ]),
+    redact: Object.freeze([
+        Object.freeze(["rect", Object.freeze({ height: "14", rx: "1.5", width: "16", x: "4", y: "5" })]),
+        Object.freeze(["line", Object.freeze({ x1: "9.5", x2: "9.5", y1: "5", y2: "19" })]),
+        Object.freeze(["line", Object.freeze({ x1: "14.5", x2: "14.5", y1: "5", y2: "19" })]),
+        Object.freeze(["line", Object.freeze({ x1: "4", x2: "20", y1: "12", y2: "12" })]),
+    ]),
+    redo: Object.freeze([
+        Object.freeze(["polyline", Object.freeze({ points: "15 14 20 9 15 4" })]),
+        Object.freeze(["path", Object.freeze({ d: "M4 20v-7a4 4 0 0 1 4-4h12" })]),
+    ]),
     reset: Object.freeze([
         Object.freeze(["path", Object.freeze({ d: "M3 12a9 9 0 1 0 3-6.7L3 8" })]),
         Object.freeze(["polyline", Object.freeze({ points: "3 3 3 8 8 8" })]),
@@ -159,6 +201,9 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
     "rotate-cw": Object.freeze([
         Object.freeze(["path", Object.freeze({ d: "M21 12a9 9 0 1 1-3-6.7L21 8" })]),
         Object.freeze(["polyline", Object.freeze({ points: "21 3 21 8 16 8" })]),
+    ]),
+    select: Object.freeze([
+        Object.freeze(["polygon", Object.freeze({ points: "5 3 19 11 12 13 9 20 5 3" })]),
     ]),
     "skip-back": Object.freeze([
         Object.freeze(["polygon", Object.freeze({ points: "11 19 2 12 11 5" })]),
@@ -175,6 +220,19 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
     "step-forward": Object.freeze([
         Object.freeze(["polygon", Object.freeze({ points: "6 6 14 12 6 18" })]),
         Object.freeze(["line", Object.freeze({ x1: "18", x2: "18", y1: "6", y2: "18" })]),
+    ]),
+    text: Object.freeze([
+        Object.freeze(["polyline", Object.freeze({ points: "5 7 5 5 19 5 19 7" })]),
+        Object.freeze(["line", Object.freeze({ x1: "12", x2: "12", y1: "5", y2: "19" })]),
+        Object.freeze(["line", Object.freeze({ x1: "9", x2: "15", y1: "19", y2: "19" })]),
+    ]),
+    trash: Object.freeze([
+        Object.freeze(["polyline", Object.freeze({ points: "3 6 5 6 21 6" })]),
+        Object.freeze(["path", Object.freeze({ d: "M8 6V4h8v2M19 6l-1 14H6L5 6" })]),
+    ]),
+    undo: Object.freeze([
+        Object.freeze(["polyline", Object.freeze({ points: "9 14 4 9 9 4" })]),
+        Object.freeze(["path", Object.freeze({ d: "M20 20v-7a4 4 0 0 0-4-4H4" })]),
     ]),
     volume: Object.freeze([
         Object.freeze(["polygon", Object.freeze({ points: "4 9 9 9 14 5 14 19 9 15 4 15" })]),
