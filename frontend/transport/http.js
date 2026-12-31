@@ -261,6 +261,7 @@ function createHttpCoreExecutors(sendJson) {
         batchUpdateVaultFileTags: (args) => sendJson("POST", "/api/files/tags/batch-update", args),
         beginChangeGroup: (args) => sendJson("POST", "/api/change-groups/begin", args),
         cancelChangeGroup: (args) => sendJson("POST", "/api/change-groups/cancel", args),
+        clearCache: (args) => sendJson("POST", "/api/cache/clear", args),
         clearLogs: () => sendJson("POST", "/api/logs/clear", {}),
         clearThumbnailCache: () => sendJson("POST", "/api/thumbnails/clear", {}),
         clearWorkspaceState: () => sendJson("POST", "/api/workspace-state/clear", {}),
@@ -282,6 +283,7 @@ function createHttpCoreExecutors(sendJson) {
         deleteVaultFile: (args) => sendJson("POST", "/api/files/delete", args),
         finishChangeGroup: (args) => sendJson("POST", "/api/change-groups/finish", args),
         getActiveSchema: () => sendJson("GET", "/api/schema"),
+        getCacheStats: () => sendJson("GET", "/api/cache/stats"),
         getChangeGroup: (args) => sendJson("POST", "/api/change-groups/get", args),
         getEntity: (args) =>
             sendJson("GET", `/api/entities/${encodeURIComponent(String(args.entityId ?? ""))}`),
@@ -328,6 +330,15 @@ function createHttpCoreExecutors(sendJson) {
         openVaultFile: (args) => sendJson("POST", "/api/files/open", args),
         pluginBatchUpdateVaultFileTags: (args) =>
             sendJson("POST", "/api/plugins/files/tags/batch-update", args),
+        pluginCacheClear: (args) => sendJson("POST", "/api/plugins/cache/clear", args),
+        pluginCacheDelete: (args) => sendJson("POST", "/api/plugins/cache/delete", args),
+        pluginCacheGet: (args) => sendJson("POST", "/api/plugins/cache/get", args),
+        pluginCacheList: (args) => sendJson("POST", "/api/plugins/cache/list", args),
+        pluginCachePut: (args) =>
+            sendJson("POST", "/api/plugins/cache/put", args, {
+                minTimeoutMs: BINARY_UPLOAD_DEFAULT_TIMEOUT_MS,
+            }),
+        pluginCacheStats: (args) => sendJson("POST", "/api/plugins/cache/stats", args),
         pluginClearLogs: (args) => sendJson("POST", "/api/plugins/logs/clear", args),
         pluginClearWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/clear", args),

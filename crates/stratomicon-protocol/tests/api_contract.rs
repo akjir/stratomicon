@@ -54,6 +54,15 @@ mod tests {
                 max_length: 1,
             },
             CoreError::BlockNotFound,
+            CoreError::CacheEntryTooLarge {
+                length: 2,
+                max_length: 1,
+            },
+            CoreError::CacheInvalidInput,
+            CoreError::CacheQuotaExceeded {
+                current_bytes: 2,
+                max_bytes: 1,
+            },
             CoreError::ChangeGroupAlreadyFinished,
             CoreError::ChangeGroupCancelled,
             CoreError::ChangeGroupInvalidInput,

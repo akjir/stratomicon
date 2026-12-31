@@ -37,6 +37,7 @@ pub(crate) use self::document::DocumentService;
 pub(crate) use self::logging::{LogEventContext, LogService};
 pub(crate) use self::plugin::PluginService;
 pub(crate) use self::plugin_secrets::PluginSecretService;
+pub(crate) use self::plugin_wasm::PluginCommandCacheContext;
 pub(crate) use self::query::QueryService;
 pub(crate) use self::telemetry::EventLogSink;
 pub(crate) use self::vault_session::{VaultLifecycleDeps, VaultSession};

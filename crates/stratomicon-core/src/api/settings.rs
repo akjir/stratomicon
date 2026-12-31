@@ -68,6 +68,10 @@ impl CoreApi {
         roots.validate()?;
         self.storage_layout.configure(roots);
         let active_roots = self.storage_layout.roots();
+        self.cache.set_roots(
+            active_roots.local_cache().to_path_buf(),
+            active_roots.local_temp().to_path_buf(),
+        );
         self.thumbnails
             .set_cache_root(active_roots.local_thumbnails().to_path_buf());
         if self.settings.device_path().is_none() {
@@ -122,6 +126,10 @@ impl CoreApi {
                 let active_roots = self.storage_layout.roots();
                 self.logging
                     .configure_default_directory_under(active_roots.local_app_data());
+                self.cache.set_roots(
+                    active_roots.local_cache().to_path_buf(),
+                    active_roots.local_temp().to_path_buf(),
+                );
                 self.thumbnails
                     .set_cache_root(active_roots.local_thumbnails().to_path_buf());
             } else {

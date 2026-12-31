@@ -377,6 +377,8 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
 const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusCode> {
     match error {
         CoreError::BinaryFileTooLarge { .. }
+        | CoreError::CacheEntryTooLarge { .. }
+        | CoreError::CacheQuotaExceeded { .. }
         | CoreError::ConfigFileTooLarge { .. }
         | CoreError::ConfigValueTooLarge { .. }
         | CoreError::ContextMenusTooLarge { .. }
@@ -506,6 +508,8 @@ mod tests {
             | CoreError::TargetPathExists
             | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
             CoreError::BinaryFileTooLarge { .. }
+            | CoreError::CacheEntryTooLarge { .. }
+            | CoreError::CacheQuotaExceeded { .. }
             | CoreError::ConfigFileTooLarge { .. }
             | CoreError::ConfigValueTooLarge { .. }
             | CoreError::ContextMenusTooLarge { .. }
@@ -537,7 +541,8 @@ mod tests {
             CoreError::Plugin(plugin_error) => {
                 assert_plugin_error_variants_classified(plugin_error)
             }
-            CoreError::ChangeGroupInvalidInput
+            CoreError::CacheInvalidInput
+            | CoreError::ChangeGroupInvalidInput
             | CoreError::ConfigControlCharacter { .. }
             | CoreError::ConfigInvalidEscape { .. }
             | CoreError::ConfigInvalidKey

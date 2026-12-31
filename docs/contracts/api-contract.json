@@ -277,6 +277,46 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "clear_cache"
+      },
+      "errorCodes": [
+        "cache_invalid_input",
+        "invalid_vault_path_segment",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "clearCache",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "clear_cache",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "CacheClearRequestDto",
+      "responseType": "CacheClearReportDto",
+      "securityBoundary": "runtime_maintenance",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/cache/clear"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "clear_cache",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "logging",
       "coreBridge": {
         "exposed": true,
@@ -1054,6 +1094,43 @@
         },
         "tauri": {
           "command": "get_active_schema",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_cache_stats"
+      },
+      "errorCodes": [
+        "invalid_vault_path_segment",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getCacheStats",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_cache_stats",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "CacheStatsDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/cache/stats"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_cache_stats",
           "enabled": true
         }
       }
@@ -3177,6 +3254,271 @@
         },
         "tauri": {
           "command": "plugin_batch_update_vault_file_tags",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_cache_clear"
+      },
+      "errorCodes": [
+        "cache_invalid_input",
+        "invalid_vault_path_segment",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCacheClear",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_cache_clear",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "PluginCacheClearRequestDto",
+      "responseType": "CacheClearReportDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/cache/clear"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_cache_clear",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_cache_delete"
+      },
+      "errorCodes": [
+        "cache_invalid_input",
+        "invalid_vault_path_segment",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCacheDelete",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_cache_delete",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "PluginCacheDeleteRequestDto",
+      "responseType": "CacheDeleteReportDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/cache/delete"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_cache_delete",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_cache_get"
+      },
+      "errorCodes": [
+        "cache_invalid_input",
+        "invalid_vault_path_segment",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCacheGet",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_cache_get",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "PluginCacheGetRequestDto",
+      "responseType": "CacheGetResponseDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/cache/get"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_cache_get",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_cache_list"
+      },
+      "errorCodes": [
+        "cache_invalid_input",
+        "invalid_vault_path_segment",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCacheList",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_cache_list",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "PluginCacheListRequestDto",
+      "responseType": "CacheListDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/cache/list"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_cache_list",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_cache_put"
+      },
+      "errorCodes": [
+        "cache_entry_too_large",
+        "cache_invalid_input",
+        "cache_quota_exceeded",
+        "invalid_binary_content",
+        "invalid_vault_path_segment",
+        "io_error",
+        "payload_too_large",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCachePut",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_cache_put",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "PluginCachePutRequestDto",
+      "responseType": "CacheEntryMetaDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/cache/put"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_cache_put",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_cache_stats"
+      },
+      "errorCodes": [
+        "cache_invalid_input",
+        "invalid_vault_path_segment",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCacheStats",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_cache_stats",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "PluginCacheStatsRequestDto",
+      "responseType": "PluginCacheStatsDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/cache/stats"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_cache_stats",
           "enabled": true
         }
       }
@@ -9252,6 +9594,24 @@
       "code": "block_not_found",
       "description": "Target block ID was not found in the entity.",
       "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "cache_entry_too_large",
+      "description": "Cache entry payload exceeded the maximum permitted single-entry byte limit.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "cache_invalid_input",
+      "description": "Cache scope, key, content type, prefix, or namespace failed validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "cache_quota_exceeded",
+      "description": "Cache entry exceeded the caller's configured per-namespace storage quota.",
+      "httpStatus": 413,
       "source": "core"
     },
     {

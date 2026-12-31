@@ -567,6 +567,87 @@ type ResolvedSystemThumbnailToken =
           status: "vault_file";
       };
 
+/** Cache storage lifetime partition (`persistent` or session-ephemeral `temp`). */
+type CacheScope = "persistent" | "temp";
+
+/** Target scope accepted when clearing cache partitions (`persistent`, `temp`, or `all`). */
+type CacheClearScope = "all" | "persistent" | "temp";
+
+/** Summary returned by `clearCache` and `pluginCacheClear`. */
+interface CacheClearReport {
+    removedBytes: number;
+    removedEntries: number;
+    scope: CacheClearScope;
+}
+
+/** Outcome returned by `pluginCacheDelete`. */
+interface CacheDeleteReport {
+    deleted: boolean;
+    key: string;
+}
+
+/** Full cached entry returned inside `CacheGetResponse`. */
+interface CacheEntry {
+    contentType: string;
+    dataBase64: string;
+    key: string;
+    sizeBytes: number;
+    updatedAtMs: number;
+}
+
+/** Lightweight header metadata returned by `pluginCachePut` and `pluginCacheList`. */
+interface CacheEntryMeta {
+    contentType: string;
+    key: string;
+    sizeBytes: number;
+    updatedAtMs: number;
+}
+
+/** Envelope returned by `pluginCacheGet` (`entry: null` on miss). */
+interface CacheGetResponse {
+    entry: CacheEntry | null;
+}
+
+/** Metadata listing returned by `pluginCacheList`. */
+interface CacheListResult {
+    entries: CacheEntryMeta[];
+    totalBytes: number;
+}
+
+/** Per-plugin cache usage breakdown inside `CacheStats`. */
+interface PluginCachePartitionStats {
+    persistentBytes: number;
+    persistentEntries: number;
+    pluginId: string;
+    tempBytes: number;
+    tempEntries: number;
+}
+
+/** Host-wide and active-vault cache disk telemetry returned by `getCacheStats`. */
+interface CacheStats {
+    persistentBytes: number;
+    persistentEntries: number;
+    persistentQuotaBytes: number;
+    pluginPartitions: PluginCachePartitionStats[];
+    tempBytes: number;
+    tempEntries: number;
+    vaultPersistentBytes: number;
+    vaultPersistentEntries: number;
+    vaultTempBytes: number;
+    vaultTempEntries: number;
+}
+
+/** Isolated per-plugin cache disk usage telemetry returned by `pluginCacheStats`. */
+interface PluginCacheStats {
+    persistentBytes: number;
+    persistentEntries: number;
+    persistentQuotaBytes: number;
+    pluginId: string;
+    tempBytes: number;
+    tempEntries: number;
+    tempQuotaBytes: number;
+}
+
 /** Observable disk usage statistics across both segregated thumbnail cache partitions. */
 interface ThumbnailCacheStats {
     maxCacheBytes: number;

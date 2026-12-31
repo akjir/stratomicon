@@ -311,6 +311,7 @@ interface StratomiconTransport {
         changeGroupId: string,
         reason?: string | null
     ) => Promise<ChangeGroupSummary>;
+    clearCache?: (scope?: CacheClearScope, vaultOnly?: boolean) => Promise<CacheClearReport>;
     clearLogs: () => Promise<LogSnapshot>;
     clearThumbnailCache?: () => Promise<ThumbnailClearReport>;
     clearWorkspaceState?: () => Promise<WorkspaceStateMutation>;
@@ -343,6 +344,7 @@ interface StratomiconTransport {
     ) => Promise<IndexStats>;
     finishChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getActiveSchema: () => Promise<ActiveSchema>;
+    getCacheStats?: () => Promise<CacheStats>;
     getChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
     getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
@@ -427,6 +429,36 @@ interface StratomiconTransport {
         addTags?: string[],
         removeTags?: string[]
     ) => Promise<BatchUpdateVaultFileTagsResult>;
+    pluginCacheClear?: (
+        pluginId: string,
+        scope?: CacheClearScope,
+        expectedVaultEpoch?: number | null
+    ) => Promise<CacheClearReport>;
+    pluginCacheDelete?: (
+        pluginId: string,
+        scope: CacheScope,
+        key: string,
+        expectedVaultEpoch?: number | null
+    ) => Promise<CacheDeleteReport>;
+    pluginCacheGet?: (
+        pluginId: string,
+        scope: CacheScope,
+        key: string
+    ) => Promise<CacheGetResponse>;
+    pluginCacheList?: (
+        pluginId: string,
+        scope: CacheScope,
+        prefix?: string | null
+    ) => Promise<CacheListResult>;
+    pluginCachePut?: (
+        pluginId: string,
+        scope: CacheScope,
+        key: string,
+        dataBase64: string,
+        contentType?: string | null,
+        expectedVaultEpoch?: number | null
+    ) => Promise<CacheEntryMeta>;
+    pluginCacheStats?: (pluginId: string) => Promise<PluginCacheStats>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginClearWorkspaceState?: (
         pluginId: string,

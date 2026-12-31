@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `212` |
-| Tauri IPC commands (`tauri.enabled`) | `212` |
-| HTTP RPC commands (`http.enabled`) | `144` |
+| Total public RPC commands | `220` |
+| Tauri IPC commands (`tauri.enabled`) | `220` |
+| HTTP RPC commands (`http.enabled`) | `152` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `215` |
+| Registered wire error codes | `218` |
 
 ## 2. Auxiliary Endpoints
 
@@ -40,6 +40,7 @@
 | `begin_change_group` | `change_groups` | `write` | `none` | `begin_change_group` | `POST /api/change-groups/begin` | `begin_change_group` | `beginChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `cancel_change_group` | `change_groups` | `write` | `none` | `cancel_change_group` | `POST /api/change-groups/cancel` | `cancel_change_group` | `cancelChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `capture_window_screenshot` | `platform` | `read` | `none` | `capture_window_screenshot` | off | off | `captureWindowScreenshot` | `WindowScreenshotDto` | `native_platform_ui` |
+| `clear_cache` | `files` | `write` | `none` | `clear_cache` | `POST /api/cache/clear` | off | `clearCache` | `CacheClearReportDto` | `runtime_maintenance` |
 | `clear_logs` | `logging` | `write` | `none` | `clear_logs` | `POST /api/logs/clear` | off | `clearLogs` | `LogSnapshotDto` | `diagnostics_only` |
 | `clear_thumbnail_cache` | `files` | `write` | `none` | `clear_thumbnail_cache` | `POST /api/thumbnails/clear` | off | `clearThumbnailCache` | `ThumbnailClearReportDto` | `runtime_maintenance` |
 | `clear_workspace_state` | `workspace` | `write` | `none` | `clear_workspace_state` | `POST /api/workspace-state/clear` | off | `clearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
@@ -58,6 +59,7 @@
 | `delete_vault_file` | `files` | `write` | `optional` | `delete_vault_file` | `POST /api/files/delete` | off | `deleteVaultFile` | `IndexStatsDto` | `core_write` |
 | `finish_change_group` | `change_groups` | `write` | `none` | `finish_change_group` | `POST /api/change-groups/finish` | `finish_change_group` | `finishChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `get_active_schema` | `entities` | `read` | `none` | `get_active_schema` | `GET /api/schema` | `get_active_schema` | `getActiveSchema` | `ActiveSchemaDto` | `core_read` |
+| `get_cache_stats` | `files` | `read` | `none` | `get_cache_stats` | `GET /api/cache/stats` | off | `getCacheStats` | `CacheStatsDto` | `core_read` |
 | `get_change_group` | `change_groups` | `read` | `none` | `get_change_group` | `POST /api/change-groups/get` | `get_change_group` | `getChangeGroup` | `ChangeGroupSummaryDto` | `core_read` |
 | `get_entity` | `entities` | `read` | `none` | `get_entity` | `GET /api/entities/{entity_id}` | `get_entity` | `getEntity` | `EntityDetailDto` | `core_read` |
 | `get_history_snapshot` | `history` | `read` | `none` | `get_history_snapshot` | `POST /api/history/snapshot` | `get_history_snapshot` | `getHistorySnapshot` | `HistorySnapshotDto` | `core_read` |
@@ -109,6 +111,12 @@
 | `pick_files` | `platform` | `read` | `none` | `pick_files` | off | off | `pickFiles` | `Vec<String>` | `native_platform_ui` |
 | `pick_folder` | `platform` | `read` | `none` | `pick_folder` | off | off | `pickFolder` | `Option<String>` | `native_platform_ui` |
 | `plugin_batch_update_vault_file_tags` | `files` | `write` | `none` | `plugin_batch_update_vault_file_tags` | `POST /api/plugins/files/tags/batch-update` | off | `pluginBatchUpdateVaultFileTags` | `BatchUpdateVaultFileTagsResultDto` | `plugin_capability_gated` |
+| `plugin_cache_clear` | `plugins` | `write` | `none` | `plugin_cache_clear` | `POST /api/plugins/cache/clear` | off | `pluginCacheClear` | `CacheClearReportDto` | `plugin_capability_gated` |
+| `plugin_cache_delete` | `plugins` | `write` | `none` | `plugin_cache_delete` | `POST /api/plugins/cache/delete` | off | `pluginCacheDelete` | `CacheDeleteReportDto` | `plugin_capability_gated` |
+| `plugin_cache_get` | `plugins` | `read` | `none` | `plugin_cache_get` | `POST /api/plugins/cache/get` | off | `pluginCacheGet` | `CacheGetResponseDto` | `plugin_capability_gated` |
+| `plugin_cache_list` | `plugins` | `read` | `none` | `plugin_cache_list` | `POST /api/plugins/cache/list` | off | `pluginCacheList` | `CacheListDto` | `plugin_capability_gated` |
+| `plugin_cache_put` | `plugins` | `write` | `none` | `plugin_cache_put` | `POST /api/plugins/cache/put` | off | `pluginCachePut` | `CacheEntryMetaDto` | `plugin_capability_gated` |
+| `plugin_cache_stats` | `plugins` | `read` | `none` | `plugin_cache_stats` | `POST /api/plugins/cache/stats` | off | `pluginCacheStats` | `PluginCacheStatsDto` | `plugin_capability_gated` |
 | `plugin_clear_logs` | `logging` | `write` | `none` | `plugin_clear_logs` | `POST /api/plugins/logs/clear` | off | `pluginClearLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
 | `plugin_clear_workspace_state` | `workspace` | `write` | `none` | `plugin_clear_workspace_state` | `POST /api/plugins/workspace-state/clear` | off | `pluginClearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `plugin_copy_folder` | `folders` | `write` | `none` | `plugin_copy_folder` | `POST /api/plugins/folders/copy` | off | `pluginCopyFolder` | `CopiedFolderDto` | `plugin_capability_gated` |

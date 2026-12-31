@@ -6,6 +6,7 @@
 //! `WorkspaceService`, `LogService`) and routing all vault content writes through
 //! [`crate::mutation::MutationCoordinator`].
 
+mod cache;
 mod change_groups;
 mod entities;
 mod events;
@@ -32,6 +33,7 @@ use std::time::Instant;
 use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::{PluginPermission, SkippedPluginCandidate, WasmEngine};
 
+use crate::cache::CacheRuntime;
 use crate::clock::{SyncClock, SystemClock};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
@@ -64,6 +66,7 @@ pub struct CoreApi {
     active_sync_run_id: Option<u64>,
     active_sync_started_at: Option<Instant>,
     active_sync_trigger: Option<String>,
+    cache: Arc<CacheRuntime>,
     change_groups: ChangeGroupService,
     clock: Arc<dyn SyncClock>,
     events: EventBus,
@@ -101,6 +104,11 @@ impl CoreApi {
         let logging = LogService::with_runtime_mode(mode);
         let deferred_logs = logging.deferred_queue();
         let plugins = PluginService::new(read_handle.clone()).with_log_queue(deferred_logs.clone());
+        let cache = Arc::new(CacheRuntime::with_log_queue(deferred_logs.clone()));
+        cache.set_roots(
+            storage_layout.roots().local_cache().to_path_buf(),
+            storage_layout.roots().local_temp().to_path_buf(),
+        );
         let thumbnails = Arc::new(ThumbnailRuntime::with_log_queue(deferred_logs));
         thumbnails.set_cache_root(storage_layout.roots().local_thumbnails().to_path_buf());
         Self {
@@ -108,6 +116,7 @@ impl CoreApi {
             active_sync_run_id: None,
             active_sync_started_at: None,
             active_sync_trigger: None,
+            cache,
             change_groups: ChangeGroupService::new(),
             clock,
             events: EventBus::new(),
@@ -144,6 +153,11 @@ impl CoreApi {
         let deferred_logs = logging.deferred_queue();
         let plugins = PluginService::with_wasm_engine(read_handle.clone(), wasm_engine)
             .with_log_queue(deferred_logs.clone());
+        let cache = Arc::new(CacheRuntime::with_log_queue(deferred_logs.clone()));
+        cache.set_roots(
+            storage_layout.roots().local_cache().to_path_buf(),
+            storage_layout.roots().local_temp().to_path_buf(),
+        );
         let thumbnails = Arc::new(ThumbnailRuntime::with_log_queue(deferred_logs));
         thumbnails.set_cache_root(storage_layout.roots().local_thumbnails().to_path_buf());
         Self {
@@ -151,6 +165,7 @@ impl CoreApi {
             active_sync_run_id: None,
             active_sync_started_at: None,
             active_sync_trigger: None,
+            cache,
             change_groups: ChangeGroupService::new(),
             clock,
             events: EventBus::new(),

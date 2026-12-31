@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod api_cache;
 mod api_config_logs;
 mod api_entities;
 mod api_files;

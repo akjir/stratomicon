@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod bridge;
+mod cache;
 mod change_groups;
 mod contract;
 mod entities;
@@ -33,6 +34,13 @@ use stratomicon_core::CoreError;
 pub use stratomicon_core::StorageRoots;
 
 pub use crate::bridge::{CoreBridge, CoreBridgeError};
+pub use crate::cache::{
+    parse_cache_clear_scope, parse_cache_scope, CacheClearReportDto, CacheClearRequestDto,
+    CacheDeleteReportDto, CacheEntryDto, CacheEntryMetaDto, CacheGetResponseDto, CacheListDto,
+    CacheStatsDto, PluginCacheClearRequestDto, PluginCacheDeleteRequestDto,
+    PluginCacheGetRequestDto, PluginCacheListRequestDto, PluginCachePartitionStatsDto,
+    PluginCachePutRequestDto, PluginCacheStatsDto, PluginCacheStatsRequestDto,
+};
 pub use crate::change_groups::{
     BeginChangeGroupRequestDto, ChangeGroupEntryDto, ChangeGroupSummaryDto,
 };

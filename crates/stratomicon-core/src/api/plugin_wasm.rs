@@ -9,7 +9,7 @@ use stratomicon_plugin::{PluginPermission, ResolvedPluginAsset};
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
-use crate::services::{EventLogSink, PreparedCorePluginCommand};
+use crate::services::{EventLogSink, PluginCommandCacheContext, PreparedCorePluginCommand};
 
 impl CoreApi {
     /// Returns all declared and hash-pinned approved desktop host permissions for active `plugin_id`.
@@ -39,6 +39,12 @@ impl CoreApi {
     ) -> Result<(), CoreError> {
         let now = self.now_utc();
         let vault_epoch = self.vault_session.vault_epoch();
+        let active_vault_cache_key = self.active_vault_cache_partition_key().ok();
+        let cache_ctx = PluginCommandCacheContext {
+            active_vault_cache_key: active_vault_cache_key.as_deref(),
+            cache: &self.cache,
+            vault_epoch,
+        };
         let mut sink = EventLogSink::new(
             &mut self.events,
             self.logging.store_mut(),
@@ -46,10 +52,10 @@ impl CoreApi {
             self.active_source,
         );
         self.plugins.commit_plugin_command(
-            vault_epoch,
             prepared,
             response,
             &mut self.settings,
+            cache_ctx,
             now,
             &mut sink,
         )
@@ -96,12 +102,18 @@ impl CoreApi {
             .vault_session
             .optional_open_vault_ref()
             .map(crate::storage::vault::OpenVault::files);
+        let active_vault_cache_key = self.active_vault_cache_partition_key().ok();
+        let cache_ctx = PluginCommandCacheContext {
+            active_vault_cache_key: active_vault_cache_key.as_deref(),
+            cache: &self.cache,
+            vault_epoch: self.vault_session.vault_epoch(),
+        };
         self.plugins.prepare_plugin_command(
             plugin_id,
             command,
             payload,
-            self.vault_session.vault_epoch(),
             &self.settings,
+            cache_ctx,
             files,
         )
     }

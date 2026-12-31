@@ -24,6 +24,15 @@ export {
     validatePluginIdForUrl,
 } from "./errors.js";
 export {
+    normalizeCacheClearReport,
+    normalizeCacheDeleteReport,
+    normalizeCacheEntryMeta,
+    normalizeCacheGetResponse,
+    normalizeCacheList,
+    normalizeCacheStats,
+    normalizePluginCacheStats,
+} from "./norm_cache.js";
+export {
     normalizePluginDescriptor,
     normalizePluginList,
     normalizeSettingsReadResult,

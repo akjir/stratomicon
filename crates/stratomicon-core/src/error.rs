@@ -84,6 +84,22 @@ pub enum CoreError {
     },
     /// Target Top-Level `<block_id>` was not found in the entity.
     BlockNotFound,
+    /// Cache entry payload exceeded the maximum permitted single-entry byte limit.
+    CacheEntryTooLarge {
+        /// Byte length of the rejected cache payload.
+        length: usize,
+        /// Maximum permitted payload byte length for this caller.
+        max_length: usize,
+    },
+    /// Cache scope, key, content type, prefix, or namespace failed validation.
+    CacheInvalidInput,
+    /// Cache entry exceeded the caller's configured per-namespace byte quota.
+    CacheQuotaExceeded {
+        /// Byte size that exceeded the quota.
+        current_bytes: u64,
+        /// Maximum permitted byte quota for this namespace.
+        max_bytes: u64,
+    },
     /// Change group already finished and cannot accept further mutations.
     ChangeGroupAlreadyFinished,
     /// Change group was cancelled and rejects subsequent mutations.
@@ -459,6 +475,7 @@ impl Display for CoreError {
                 ),
             },
             Self::BinaryFileTooLarge { length, max_length }
+            | Self::CacheEntryTooLarge { length, max_length }
             | Self::ConfigFileTooLarge { length, max_length }
             | Self::NomFileTooLarge { length, max_length }
             | Self::RawTextFileTooLarge { length, max_length }
@@ -467,6 +484,16 @@ impl Display for CoreError {
                 write!(
                     formatter,
                     "{} ({length} > {max_length} bytes)",
+                    self.public_message()
+                )
+            }
+            Self::CacheQuotaExceeded {
+                current_bytes,
+                max_bytes,
+            } => {
+                write!(
+                    formatter,
+                    "{} ({current_bytes} > {max_bytes} bytes)",
                     self.public_message()
                 )
             }
@@ -886,6 +913,18 @@ const fn vault_and_file_error_presentation(error: &CoreError) -> Option<ErrorPre
             "binary_file_too_large",
             "Binary file exceeds the maximum allowed size.",
         ),
+        CoreError::CacheEntryTooLarge { .. } => ErrorPresentation::new(
+            "cache_entry_too_large",
+            "Cache entry exceeds the maximum allowed size.",
+        ),
+        CoreError::CacheInvalidInput => ErrorPresentation::new(
+            "cache_invalid_input",
+            "Cache scope, key, content type, prefix, or namespace is invalid.",
+        ),
+        CoreError::CacheQuotaExceeded { .. } => ErrorPresentation::new(
+            "cache_quota_exceeded",
+            "Cache entry exceeds the allowed namespace storage quota.",
+        ),
         CoreError::EmptyVaultPath => {
             ErrorPresentation::new("empty_vault_path", "Vault path must not be empty.")
         }
@@ -1013,6 +1052,9 @@ mod tests {
         match error {
             CoreError::BinaryFileTooLarge { .. } => "binary_file_too_large",
             CoreError::BlockNotFound => "block_not_found",
+            CoreError::CacheEntryTooLarge { .. } => "cache_entry_too_large",
+            CoreError::CacheInvalidInput => "cache_invalid_input",
+            CoreError::CacheQuotaExceeded { .. } => "cache_quota_exceeded",
             CoreError::ChangeGroupAlreadyFinished => "change_group_already_finished",
             CoreError::ChangeGroupCancelled => "change_group_cancelled",
             CoreError::ChangeGroupInvalidInput => "change_group_invalid_input",
@@ -1121,6 +1163,15 @@ mod tests {
                 "Binary file exceeds the maximum allowed size."
             }
             CoreError::BlockNotFound => "Target block was not found in the entity.",
+            CoreError::CacheEntryTooLarge { .. } => {
+                "Cache entry exceeds the maximum allowed size."
+            }
+            CoreError::CacheInvalidInput => {
+                "Cache scope, key, content type, prefix, or namespace is invalid."
+            }
+            CoreError::CacheQuotaExceeded { .. } => {
+                "Cache entry exceeds the allowed namespace storage quota."
+            }
             CoreError::ChangeGroupAlreadyFinished => {
                 "Change group has already finished and cannot accept mutations."
             }
@@ -1309,6 +1360,15 @@ mod tests {
                 max_length: 1,
             },
             CoreError::BlockNotFound,
+            CoreError::CacheEntryTooLarge {
+                length: 2,
+                max_length: 1,
+            },
+            CoreError::CacheInvalidInput,
+            CoreError::CacheQuotaExceeded {
+                current_bytes: 2,
+                max_bytes: 1,
+            },
             CoreError::ChangeGroupAlreadyFinished,
             CoreError::ChangeGroupCancelled,
             CoreError::ChangeGroupInvalidInput,

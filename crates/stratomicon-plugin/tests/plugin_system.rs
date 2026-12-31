@@ -580,6 +580,72 @@ plugin 5rEaDeR002 2026-12-06T00:00:00Z {
     ));
 }
 
+#[test]
+fn cache_permissions_parse_deduplicate_and_are_sandboxed_non_host_capabilities() {
+    let manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 5cAcHeP001 2026-12-31T00:00:00Z {
+    plugin_spec 0.5.0
+    id cache-user
+    name "Cache user"
+    version 0.1.0
+    origin external
+    permissions cache:read cache:write
+}
+"#,
+    )
+    .expect("manifest with cache:read and cache:write must parse");
+    assert_eq!(
+        manifest.permissions,
+        vec![PluginPermission::CacheRead, PluginPermission::CacheWrite]
+    );
+    assert!(!PluginPermission::CacheRead.is_core_only());
+    assert!(!PluginPermission::CacheWrite.is_core_only());
+    assert!(!PluginPermission::CacheRead.is_host_privileged());
+    assert!(!PluginPermission::CacheWrite.is_host_privileged());
+    assert_eq!(PluginPermission::CacheRead.as_str(), "cache:read");
+    assert_eq!(PluginPermission::CacheWrite.as_str(), "cache:write");
+    assert_eq!(
+        PluginPermission::from_str_name("cache:read"),
+        Some(PluginPermission::CacheRead)
+    );
+    assert_eq!(
+        PluginPermission::from_str_name("cache:write"),
+        Some(PluginPermission::CacheWrite)
+    );
+
+    let duplicate = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 5cAcHeP002 2026-12-31T00:00:00Z {
+    plugin_spec 0.5.0
+    id cache-dup
+    name "Cache dup"
+    version 0.1.0
+    origin external
+    permissions cache:read cache:read
+}
+"#,
+    );
+    assert!(matches!(
+        duplicate,
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .register_plugin(manifest, PluginOrigin::External, None, None)
+        .expect("register cache-user");
+    assert!(registry
+        .require_permission("cache-user", PluginPermission::CacheRead)
+        .is_ok());
+    assert!(registry
+        .require_permission("cache-user", PluginPermission::CacheWrite)
+        .is_ok());
+}
+
 const ALL_UI_SLOT_REGIONS_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 6aPpBaSe01 2026-12-24T00:00:00Z {

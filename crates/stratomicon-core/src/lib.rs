@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod cache;
 mod change_group;
 mod clock;
 mod error;
@@ -52,8 +53,9 @@ mod workspace_state;
 
 pub use serde_json::Value as JsonValue;
 pub use stratomicon_library::{
-    encode_base64, if_none_match_matches, parse_single_byte_range, ByteRangeResult, NomBaseError,
-    NomBaseErrorCode, NomUtcTimestamp, ThumbnailBucket, MAX_HTTP_RANGE_CHUNK_BYTES,
+    decode_base64_strict, encode_base64, if_none_match_matches, parse_single_byte_range,
+    Base64DecodeError, ByteRangeResult, NomBaseError, NomBaseErrorCode, NomUtcTimestamp,
+    ThumbnailBucket, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 pub use stratomicon_plugin::{
     is_builtin_view_field, parse_declarative_view, verify_dev_plugin_root, ActiveCoreVaultSeed,
@@ -101,6 +103,16 @@ pub use stratomicon_ruleset::{
 };
 
 pub use crate::api::{CoreApi, RuntimeStatus};
+pub use crate::cache::{
+    validate_cache_content_type, validate_cache_key, validate_cache_prefix, CacheClearReport,
+    CacheClearScope, CacheDeleteReport, CacheEntry, CacheEntryMeta, CacheListResult,
+    CacheNamespace, CacheRuntime, CacheScope, CacheStats, CacheWriteParams,
+    PluginCachePartitionStats, PluginCacheStats, PreparedPluginCacheAccess,
+    DEFAULT_CACHE_CONTENT_TYPE, MAX_CACHE_CONTENT_TYPE_BYTES, MAX_CACHE_ENTRIES_PER_NAMESPACE,
+    MAX_CACHE_ENTRY_BYTES_CORE, MAX_CACHE_ENTRY_BYTES_EXTERNAL, MAX_CACHE_KEY_BYTES,
+    MAX_CACHE_LIST_PREFIX_BYTES, MAX_PLUGIN_CACHE_BYTES_CORE, MAX_PLUGIN_CACHE_BYTES_EXTERNAL,
+    MAX_VAULT_CACHE_TOTAL_BYTES,
+};
 pub use crate::change_group::{
     BeginChangeGroupRequest, ChangeGroupEntry, ChangeGroupStatus, ChangeGroupStepOutcome,
     ChangeGroupSummary, MAX_CHANGE_GROUP_CANCEL_REASON_BYTES, MAX_CHANGE_GROUP_DESCRIPTION_BYTES,

@@ -414,6 +414,12 @@ impl PluginOrigin {
 /// Explicit capability permission declared in a plugin manifest.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum PluginPermission {
+    /// Read, list, and inspect isolated cache entries within this plugin's sandboxed cache/temp partitions.
+    #[serde(rename = "cache:read")]
+    CacheRead,
+    /// Write, delete, and clear isolated cache entries within this plugin's sandboxed cache/temp partitions.
+    #[serde(rename = "cache:write")]
+    CacheWrite,
     /// Read Stratomicon and synchronized OS clipboard items and register paste targets or actions.
     #[serde(rename = "clipboard:read")]
     ClipboardRead,
@@ -478,6 +484,8 @@ impl PluginPermission {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::CacheRead => "cache:read",
+            Self::CacheWrite => "cache:write",
             Self::ClipboardRead => "clipboard:read",
             Self::ClipboardWrite => "clipboard:write",
             Self::FileRead => "file:read",
@@ -504,6 +512,8 @@ impl PluginPermission {
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
+            "cache:read" => Some(Self::CacheRead),
+            "cache:write" => Some(Self::CacheWrite),
             "clipboard:read" => Some(Self::ClipboardRead),
             "clipboard:write" => Some(Self::ClipboardWrite),
             "file:read" => Some(Self::FileRead),

@@ -19,6 +19,15 @@ import {
     validatePluginIdForUrl,
 } from "./errors.js";
 import {
+    normalizeCacheClearReport,
+    normalizeCacheDeleteReport,
+    normalizeCacheEntryMeta,
+    normalizeCacheGetResponse,
+    normalizeCacheList,
+    normalizeCacheStats,
+    normalizePluginCacheStats,
+} from "./norm_cache.js";
+import {
     normalizeActiveSchema,
     normalizeChangeGroupSummary,
     normalizeDocumentHistoryList,
@@ -131,6 +140,13 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (changeGroupId, reason = null) => ({ changeGroupId, reason }),
         normalize: normalizeChangeGroupSummary,
     },
+    clearCache: {
+        buildArgs: (scope = "persistent", vaultOnly = false) => ({
+            scope,
+            vaultOnly: Boolean(vaultOnly),
+        }),
+        normalize: normalizeCacheClearReport,
+    },
     clearLogs: { normalize: normalizeLogSnapshot },
     clearThumbnailCache: { normalize: normalizeThumbnailClearReport },
     clearWorkspaceState: { normalize: normalizeWorkspaceStateMutation },
@@ -204,6 +220,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeChangeGroupSummary,
     },
     getActiveSchema: { normalize: normalizeActiveSchema },
+    getCacheStats: { normalize: normalizeCacheStats },
     getChangeGroup: {
         buildArgs: (changeGroupId) => ({ changeGroupId }),
         normalize: normalizeChangeGroupSummary,
@@ -347,6 +364,53 @@ const SHARED_RPC_SPECS = Object.freeze({
             removeTags: Array.isArray(removeTags) ? removeTags : [],
         }),
         normalize: normalizeBatchUpdateVaultFileTagsResult,
+    },
+    pluginCacheClear: {
+        buildArgs: (pluginId, scope = "persistent", expectedVaultEpoch = null) => ({
+            expectedVaultEpoch,
+            pluginId,
+            scope,
+        }),
+        normalize: normalizeCacheClearReport,
+    },
+    pluginCacheDelete: {
+        buildArgs: (pluginId, scope, key, expectedVaultEpoch = null) => ({
+            expectedVaultEpoch,
+            key,
+            pluginId,
+            scope,
+        }),
+        normalize: normalizeCacheDeleteReport,
+    },
+    pluginCacheGet: {
+        buildArgs: (pluginId, scope, key) => ({ key, pluginId, scope }),
+        normalize: normalizeCacheGetResponse,
+    },
+    pluginCacheList: {
+        buildArgs: (pluginId, scope, prefix = null) => ({ pluginId, prefix, scope }),
+        normalize: normalizeCacheList,
+    },
+    pluginCachePut: {
+        buildArgs: (
+            pluginId,
+            scope,
+            key,
+            dataBase64,
+            contentType = null,
+            expectedVaultEpoch = null
+        ) => ({
+            contentType,
+            dataBase64,
+            expectedVaultEpoch,
+            key,
+            pluginId,
+            scope,
+        }),
+        normalize: normalizeCacheEntryMeta,
+    },
+    pluginCacheStats: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: normalizePluginCacheStats,
     },
     pluginClearLogs: {
         buildArgs: (pluginId) => ({ pluginId }),

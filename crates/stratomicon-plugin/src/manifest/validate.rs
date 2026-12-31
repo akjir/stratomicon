@@ -205,6 +205,8 @@ pub(crate) fn normalize_mime_type(raw: &str, line: usize) -> Result<String, Plug
 /// Maps each [`PluginPermission`] variant to its unique deduplication bit.
 pub(crate) const fn permission_bit(permission: PluginPermission) -> u32 {
     match permission {
+        PluginPermission::CacheRead => 1 << 19,
+        PluginPermission::CacheWrite => 1 << 20,
         PluginPermission::ClipboardRead => 1 << 13,
         PluginPermission::ClipboardWrite => 1 << 14,
         PluginPermission::FileRead => 1 << 2,

@@ -5853,4 +5853,132 @@ mod tests {
 
         let _ = fs::remove_dir_all(&frontend_dir);
     }
+
+    #[tokio::test]
+    async fn http_cache_api_routes_enforce_permissions_isolation_and_host_clear() {
+        let workspace = unique_temp_dir("cache-api-http");
+        let vault_dir = workspace.join("vault");
+        let plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("http-cache-ext");
+        fs::create_dir_all(&plugin_dir).expect("create external plugin dir");
+        fs::write(
+            plugin_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7hTtPcAc01 2026-12-31T00:00:00Z {\n",
+                "    plugin_spec 0.5.0\n",
+                "    id http-cache-ext\n",
+                "    name \"HTTP cache ext\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n",
+                "    permissions cache:read cache:write\n",
+                "}\n",
+            ),
+        )
+        .expect("write plugin manifest");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .core()
+            .configure_local_data_dir(&workspace.join("app-data"))
+            .expect("configure local data");
+        state
+            .core()
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("configure core plugins");
+        let _ = state
+            .core()
+            .set_allow_external_plugins(true)
+            .expect("enable external plugins");
+        let _ = state
+            .core()
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+
+        let router = build_router(state);
+        let host = [("host", "127.0.0.1:3847")];
+
+        let (put_status, put_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/cache/put",
+            Some(json!({
+                "pluginId": "http-cache-ext",
+                "scope": "persistent",
+                "key": "page:01",
+                "contentType": "text/plain",
+                "dataBase64": "aGVsbG8="
+            })),
+            &host,
+        )
+        .await;
+        assert_eq!(put_status, StatusCode::OK, "put response: {put_body}");
+        assert_eq!(put_body["key"], "page:01");
+        assert_eq!(put_body["sizeBytes"], 5);
+
+        let (get_status, get_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/cache/get",
+            Some(json!({
+                "pluginId": "http-cache-ext",
+                "scope": "persistent",
+                "key": "page:01"
+            })),
+            &host,
+        )
+        .await;
+        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(get_body["entry"]["dataBase64"], "aGVsbG8=");
+
+        let (list_status, list_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/cache/list",
+            Some(json!({
+                "pluginId": "http-cache-ext",
+                "scope": "persistent",
+                "prefix": "page:"
+            })),
+            &host,
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(list_body["entries"].as_array().map(Vec::len), Some(1));
+
+        let (denied_status, denied_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/cache/get",
+            Some(json!({
+                "pluginId": "app-docs",
+                "scope": "persistent",
+                "key": "page:01"
+            })),
+            &host,
+        )
+        .await;
+        assert_eq!(denied_status, StatusCode::FORBIDDEN);
+        assert_eq!(denied_body["code"], "plugin_permission_denied");
+
+        let (stats_status, stats_body) =
+            send_json(&router, Method::GET, "/api/cache/stats", None, &host).await;
+        assert_eq!(stats_status, StatusCode::OK);
+        assert_eq!(stats_body["vaultPersistentEntries"], 1);
+
+        let (clear_status, clear_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/cache/clear",
+            Some(json!({ "scope": "persistent", "vaultOnly": true })),
+            &host,
+        )
+        .await;
+        assert_eq!(clear_status, StatusCode::OK);
+        assert_eq!(clear_body["removedEntries"], 1);
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }
