@@ -1,6 +1,6 @@
 # Stratomicon Server HTTP API and MCP Specification
 
-**Version:** 0.18.0
+**Version:** 0.19.0
 **Status:** Active (HTTP/SSE REST API and stateless MCP `2026-07-28`)
 
 Defines `stratomicon-server`, Stratomicon's local-first `axum` HTTP/SSE REST API and stateless Model Context Protocol (MCP) `2026-07-28` JSON-RPC 2.0 server wrapping `CoreApi` via `CoreBridge`.
@@ -25,7 +25,7 @@ Defines `stratomicon-server`, Stratomicon's local-first `axum` HTTP/SSE REST API
 - **Epoch safety:** Off-lock HTTP operations racing a vault switch fail deterministically with HTTP `409 Conflict` (`stale_vault_epoch`).
 - **Tauri-only exclusions (never exposed over HTTP):** Desktop `context.systemFs` OS filesystem/device/process operations (HTTP reports all-false capabilities) and per-plugin OS secret storage (`plugin_*_secret*`, returning `transport_unavailable`).
 - **Embedded desktop mode (`ServerHostMode::Embedded`):** Runs in-process on Linux and Windows sharing live `CoreBridge` and lock telemetry (`ServerState::from_shared_bridge`, manual or `global:server.auto_start`; excluded on Android). Remote vault switches, exclusions, and plugin policies are locked by default (Section 1.6).
-- **Standalone mode (`ServerHostMode::Standalone`):** Headless CLI honoring `--config` / `STRATOMICON_CONFIG_PATH` (`device` `settings.json`) and security-filtered `<vault>/.stratomicon/config.nom`. Remote active-vault switching is permitted.
+- **Standalone mode (`ServerHostMode::Standalone`):** Headless CLI honoring `--config` / `STRATOMICON_CONFIG_PATH` (`device` `settings.json`) and security-filtered `<vault>/.stratomicon/settings.nom` (+ `settings/plugins/<plugin_id>.nom`). Remote active-vault switching is permitted.
 - **Optional local browser debugging:** `--frontend-dir frontend` (`STRATOMICON_FRONTEND_DIR`) serves the vanilla frontend from the same loopback origin (`frontend/app.js` detects HTTP origin automatically when Tauri IPC is absent).
 
 ### 1.2 Optimistic Concurrency Control (`revision` and `expectedRevision`)
@@ -230,7 +230,7 @@ Complete per-tool matrix lives in [`docs/contracts/api-overview.md`](../contract
 | `Host` / `Origin` DNS rebinding | At most one loopback `Host` (`421` `forbidden_host`) and loopback `http(s)://` `Origin` (`403` `forbidden_origin`). |
 | CORS & HTTP limits | Preflight methods `GET, POST, OPTIONS`; headers `Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name`; expose `ETag, Accept-Ranges, Content-Range, Content-Length`. Body cap `4 MiB` (`413` `payload_too_large`), `30s` body read timeout (`408` `request_timeout`), unmatched routes `404` (`not_found`), wrapped `{ "request": ... }` payloads fail closed (`400` `invalid_json_payload`) on unknown sibling keys. |
 | Optional Bearer auth | Single `Authorization: Bearer <token>` (`--auth-token` / `STRATOMICON_API_TOKEN`, `<= 512` B), constant-time verified, redacted from `Debug`/logs; failures return `401` + `WWW-Authenticate: Bearer`. |
-| Privileged MCP exclusions | Excludes plugin enablement/external/WASM/host-permission mutations, all `system_fs:*`/`system_devices:*`/`os:launch` and `plugin_*_secret*` ops, visual thumbnails/cache clear, all Settings Store writes/resets, file-handling overrides, `purge_*_history`, `resolve_sync_conflict`, WebDAV config/test/trigger, `reveal_file_in_explorer`, lock telemetry, all `workspace_state` routes, `batch_update_vault_file_tags`, and plugin-attributed file/folder/sync routes. |
+| Privileged MCP exclusions | Excludes plugin enablement/external/WASM/host-permission mutations, all `system_fs:*`/`system_devices:*`/`os:launch` and `plugin_*_secret*` ops, all `/api/cache/*` & `/api/plugins/cache/*` cache ops, visual thumbnails/cache clear, all Settings Store writes/resets, file-handling overrides, `purge_*_history`, `resolve_sync_conflict`, WebDAV config/test/trigger, `reveal_file_in_explorer`, lock telemetry, all `workspace_state` routes, `batch_update_vault_file_tags`, and plugin-attributed file/folder/sync routes. |
 | Path containment & `stratomicon-plugin://` | Rejects traversal, dot-segments, `\`, `:`, bad percent-encoding, C0/C1/BiDi, and NUL. Tauri `stratomicon-plugin://` handles `OPTIONS` (`204`), strips wildcard CORS, and allows only the 3 Tauri WebView origins and 3 plugin-protocol self-origins with `Vary: Origin`. |
 
 ## 4. Running `stratomicon-server`
@@ -259,14 +259,14 @@ cargo run -p stratomicon-server -- \
 
 ## 5. CLI Flags and Environment Variables
 
-Precedence: CLI flags > Env vars > `vault_local` `settings.json` > `vault_shared` `.stratomicon/config.nom` (security-filtered) > `device` `settings.json` > Built-in defaults ([STRAT-CONFIG](strat-config-spec.md)):
+Precedence: CLI flags > Env vars > `vault_local` `settings.json` > `vault_shared` `.stratomicon/settings.nom` + `settings/plugins/<plugin_id>.nom` (security-filtered) > `device` `settings.json` > Built-in defaults ([STRAT-CONFIG](strat-config-spec.md)):
 
 | CLI Flag | Environment Variable | Purpose & Default |
 | :--- | :--- | :--- |
 | `--bind <ADDR>` | `STRATOMICON_SERVER_BIND` | Loopback bind address (default `127.0.0.1:3847`). |
 | `--transport <http\|stdio>` (`--stdio`) | `STRATOMICON_SERVER_TRANSPORT` | Transport mode (`http` or `stdio`, default `http`). |
 | `--config <PATH>` | `STRATOMICON_CONFIG_PATH` | Explicit `device` `settings.json` path. |
-| `--data-dir <PATH>` | `STRATOMICON_DATA_DIR` | Local data dir for standalone per-vault runtime state. |
+| `--data-dir <PATH>` | `STRATOMICON_DATA_DIR` | Root override mapping `local_app_data=<root>`, `local_cache=<root>/cache`, `local_temp=<root>/temp`, `local_thumbnails=<root>/cache/thumbnails`. |
 | `--vault <PATH>` | `STRATOMICON_VAULT_PATH` | Optional initial vault directory path. |
 | `--core-plugins-dir <PATH>` | `STRATOMICON_CORE_PLUGINS_DIR` | Optional bundled Core plugins directory. |
 | `--frontend-dir <PATH>` | `STRATOMICON_FRONTEND_DIR` | Optional static frontend directory for browser debug UI. |

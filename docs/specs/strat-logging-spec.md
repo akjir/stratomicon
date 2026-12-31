@@ -1,6 +1,6 @@
 # Stratomicon Diagnostic Logging Specification
 
-**Version:** 0.14.0
+**Version:** 0.15.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -106,7 +106,7 @@ Every event name, field key, field value, and message passes through single-pass
 - **Buffer ceiling:** `MAX_LOG_LINES = 5_000`, `MAX_LOG_FILE_BYTES = 2 MiB`; overflow prunes oldest `20%` non-`CRASH` lines (evicting oldest `CRASH` only as hard anti-DoS cap).
 - **Incremental queries:** `snapshot_since` binary-searches (`partition_point`) monotonic `seq` in `O(log N + delta)` with incremental `plugin_source_counts`.
 - **Snapshot telemetry:** Exposes `buffer_bytes`, `max_file_bytes`, `max_lines`, `pruned_count`, `crash_count`, `latest_seq`, `dropped_rate_limited_count`, `rate_limited_plugins`, `disk_write_errors`, `last_write_error`, `metadata.{runtime_mode,session_id}`. `LogsUpdated` sends `{ revision, total_entries, warning_count, error_count, crash_count }`.
-- **Daily files:** Outside vault (`<config_dir>/logs/`), named `stratomicon_<YYYY-MM-DD>_<platform>_<vault_slug>.log` (6-char SHA-256 suffix; `app` when closed). `Debug` batches up to `8` lines; `Info`+ / batches / rollovers / clears / `Drop` flush immediately. Full rewrites use `write_bytes_atomically`.
+- **Daily files:** Outside vault (`<LOCAL_APP_DATA>/logs/`), named `stratomicon_<YYYY-MM-DD>_<platform>_<vault_slug>.log` (6-char SHA-256 suffix; `app` when closed). `Debug` batches up to `8` lines; `Info`+ / batches / rollovers / clears / `Drop` flush immediately. Full rewrites use `write_bytes_atomically`.
 - **Retention & deletion:** Auto-prunes files older than `MAX_RETAINED_LOG_DAYS = 7` days and keeps at most `MAX_RETAINED_LOG_FILES = 5` files per `(platform, vault_slug)`. `Clear log` deletes the active stream's files immediately; disabling `global:logging.enabled` deletes all platform log files across vaults.
 
 ### 6.2 Cross-Layer Domain Instrumentation

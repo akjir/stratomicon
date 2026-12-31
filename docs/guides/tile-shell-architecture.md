@@ -61,7 +61,7 @@ Reparenting an `<iframe>` forces browsers and WebViews to destroy and reload it.
 2. `tiling/layout_solver.js` computes integer pixel boxes `(left, top, width, height)` for the active workspace.
 3. Every open window mounts as a **flat direct child** of `.tile-stage-windows`; hidden windows get `visibility: hidden` and `inert = true`.
 4. Splits, swaps, drags, maximizes, and workspace switches update CSS coordinates only, preserving editor scroll/caret and sandboxed `<iframe>` state.
-5. On disk (`workspace_state.json`, `version: 2`), flat `nodes[]` / `windows[]` arrays keep JSON nesting depth `<= 8`.
+5. On disk (`state/workspace.json`, `version: 2`), flat `nodes[]` / `windows[]` arrays keep JSON nesting depth `<= 8`.
 
 ## 5. Inside Each Window: Container-Responsive Mini-Shell
 

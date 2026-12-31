@@ -28,7 +28,7 @@ On branch `tile-ui`, Stratomicon replaces the seven-region shell with the **Tile
 ### 2.2 Zero-Reparent Flat DOM Projection
 - The BSP tree lives only in JS (`tiling/bsp_tree.js`, `tiling/layout_solver.js`); every live `WindowShell` mounts as a flat child of `.tile-stage-windows` at integer coordinates.
 - Hidden background workspace and Maximum Mode windows keep `visibility: hidden`, `pointer-events: none`, `inert = true`, `aria-hidden = "true"`. Layout operations never reparent DOM nodes, preserving `<iframe>` state and editor scroll/caret positions.
-- `workspace_state.json` (`shell`, `version: 2`) saves flat `nodes[]`/`windows[]` arrays (`depth <= 8`, within `MAX_WORKSPACE_STATE_JSON_DEPTH = 16`).
+- `state/workspace.json` (`shell`, `version: 2`) saves flat `nodes[]`/`windows[]` arrays (`depth <= 8`, within `MAX_WORKSPACE_STATE_JSON_DEPTH = 16`).
 
 ### 2.3 Container-Responsive Per-Window Mini-Shell & Cardinality (`1A`)
 - Each window enforces `isolation: isolate` and container queries (`tile-window-frame`, `tile-window-body`) with `pinned` desktop headers (`6B`, toggleable to `auto` via `app.window_header_mode`, or `touch-bar` on touch/mobile).
@@ -49,5 +49,5 @@ On branch `tile-ui`, Stratomicon replaces the seven-region shell with the **Tile
 
 ### Trade-offs and Migration Notes
 - Breaking `plugin_spec 0.3.0` -> `0.4.0`: legacy seven-region manifests reject cleanly (`unsupported_plugin_spec`) without shims.
-- Legacy `workspace_state.json` `version: 1` entries are ignored on upgrade and replaced by `version: 2`.
+- Legacy `state/workspace.json` `version: 1` entries are ignored on upgrade and replaced by `version: 2`.
 - Legacy `app.left_panel_open` / `app.right_panel_open` are replaced by `app.window_header_mode` (`pinned` | `auto`).

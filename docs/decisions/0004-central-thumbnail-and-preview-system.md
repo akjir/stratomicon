@@ -35,8 +35,8 @@ Previously, `app-gallery` and `app-media` duplicated ~1,000 lines of `<canvas>` 
 
 ### 2.3 Tier B (Pure-Data Previews) & Partitioned Cache
 - `context.previews.inspect({ target })` and read-only MCP `get_file_preview` return a bounded `FilePreview` DTO (`archive`, `audio`, `binary`, `document`, `folder`, `image`, `pdf`, `text`, `video`) with `{ animated, coverRelativePath, excerptLines, fileName, height, kind, metadata, mimeType, sizeBytes, thumbnailSupported, title, width }` from metadata and bounded header reads (zero external processes or WASM).
-- Segregated `{vault,system}/` disk cache keyed by length-prefixed `SHA-256("stratomicon-thumbnail-cache-v1", domain, canonical_target, size_bytes, mtime_ns, provider_id, provider_version, bucket)` with atomic renames, bounded concurrency (`2..=4`), single-flight dedup, and `90%`-hysteresis LRU eviction.
-- Device-only `global:thumbnails` settings (`max_cache_mb` `8..=2048` default `128`; `max_source_file_mb` `1..=512` default `50`) live in `Settings -> File handling` with cache stats and `Clear thumbnail cache`.
+- Segregated `LOCAL_THUMBNAILS/{vaults/<vault_id>,system}/` disk cache (`$XDG_CACHE_HOME/stratomicon/thumbnails` on Linux, `%LOCALAPPDATA%\stratomicon\cache\thumbnails` on Windows, `<app_cache_dir>/thumbnails` on Android) keyed by length-prefixed `SHA-256("stratomicon-thumbnail-cache-v1", domain, canonical_target, size_bytes, mtime_ns, provider_id, provider_version, bucket)` with atomic renames, bounded concurrency (`2..=4`), single-flight dedup, and `90%`-hysteresis LRU eviction.
+- Device-only `global:thumbnails` settings (`max_cache_mb` `8..=2048` default `128`; `max_source_file_mb` `1..=512` default `50`) live in `Settings -> File handling` alongside `Application cache` controls (`Clear persistent cache` / `Clear session temp`), cache stats, and `Clear thumbnail cache`.
 
 ### 2.4 Security Boundaries
 - **Vault targets:** Enforce `file:read`, `core.excluded_paths` (`403 path_excluded`, no existence oracle), and `vault_epoch`.

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 960" width="1200" height="960" role="img" aria-labelledby="title desc">
-  <title id="title">Local-First Storage Boundaries, Unified Settings Store, and WebDAV NOM Sync</title>
-  <desc id="desc">Architecture diagram separating synced vault content and vault_shared .stratomicon/config.nom from strictly local JSON settings and caches, showing the 2x2 plugin vs global settings isolation model, the five-level precedence cascade, and the two-phase hardened RFC 4918 WebDAV and NOM Sync 1.0.0 cycle.</desc>
+  <title id="title">OS-Native Storage Roots, Unified Settings Store, Cache API, and WebDAV NOM Sync</title>
+  <desc id="desc">Architecture diagram separating synced vault content and split vault_shared .stratomicon/settings.nom plus settings/plugins/*.nom from strictly local OS-native roots (LOCAL_APP_DATA, LOCAL_CACHE, LOCAL_TEMP, LOCAL_THUMBNAILS), showing the 2x2 plugin vs global settings isolation model, the five-level precedence cascade, and the two-phase hardened RFC 4918 WebDAV and NOM Sync 1.0.0 cycle.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -40,8 +40,8 @@
   <rect x="8" y="8" width="1184" height="944" rx="12" class="bg-canvas" />
 
   <!-- Title -->
-  <text x="28" y="38" class="title-lg">Local-First Storage Boundaries, Unified Settings Store, and WebDAV NOM Sync</text>
-  <text x="28" y="57" class="label-muted">Separates synced vault knowledge and vault_shared config.nom from local JSON settings, disposable caches, trust approvals, and OS credentials.</text>
+  <text x="28" y="38" class="title-lg">OS-Native Storage Roots, Unified Settings Store, Cache API, and WebDAV NOM Sync</text>
+  <text x="28" y="57" class="label-muted">Separates synced vault knowledge and split settings.nom files from strictly local OS roots (LOCAL_APP_DATA, LOCAL_CACHE, LOCAL_TEMP, LOCAL_THUMBNAILS).</text>
 
   <!-- ================= BAND 1: SYNCED vs STRICTLY LOCAL ================= -->
   <!-- Zone A: Synced Vault Data -->
@@ -54,41 +54,42 @@
   <text x="58" y="166" class="label-muted">  Plain-text NOM Base 1.0.0 with immutable Base62 IDs.</text>
   <text x="58" y="188" class="label-md">• User folders &amp; binary files (.pdf, images, assets)</text>
   <text x="58" y="205" class="label-muted">  Synced via BinaryAtomicHandler or plugin sync rules.</text>
-  <text x="58" y="227" class="label-md">• .stratomicon/config.nom (vault_shared, Phase 0)</text>
-  <text x="58" y="244" class="mono-green">  NOM Base 1.0.0 | config_spec 1.0.0 | VaultCfg01</text>
-  <text x="58" y="260" class="mono-green">  g-* / p-* blocks | SettingsBlockMerger + watcher</text>
+  <text x="58" y="227" class="label-md">• SHARED_DATA (.stratomicon/settings*.nom, Phase 0)</text>
+  <text x="58" y="244" class="mono-green">  settings.nom (VaultCfg01) + settings/plugins/&lt;id&gt;.nom</text>
+  <text x="58" y="260" class="mono-green">  NOM Base 1.0.0 | settings_spec 1.0.0 | g-* / p-*</text>
   <text x="58" y="277" class="label-muted">  Security-filtered: never escalates plugin trust, WASM,</text>
   <text x="58" y="293" class="label-muted">  host permissions, local server, or OS launchers.</text>
   <text x="58" y="309" class="mono-green">  Fails closed read-only if corrupt (zero auto-delete).</text>
 
   <!-- Zone B: Strictly Local Data -->
   <rect x="496" y="74" width="676" height="258" rx="8" class="zone-local" />
-  <text x="512" y="98" class="title-md">Strictly Local, Never Synced (Local JSON Settings, Caches, Trust, Layouts)</text>
-  <text x="512" y="115" class="mono-amber">Excluded from WebDAV (.stratomicon/*, OS keyring, SQLite, HistoryStore, workspace state)</text>
+  <text x="512" y="98" class="title-md">Strictly Local, Never Synced (Four OS-Native Roots via StorageLayout)</text>
+  <text x="512" y="115" class="mono-amber">Enforced by STORAGE-PATH-001 | Cache, Thumbnail, Settings, and Workspace APIs only</text>
 
-  <!-- Sub-card B1: Vault-local dotdir -->
+  <!-- Sub-card B1: SHARED_DATA non-synced + Cache/Temp/Thumbnails -->
   <rect x="512" y="128" width="274" height="190" rx="6" class="sub-card" />
-  <text x="526" y="149" class="title-sm">Inside &lt;vault_root&gt;/.stratomicon/</text>
-  <text x="526" y="172" class="mono">• plugins/</text>
-  <text x="526" y="188" class="label-muted">  Portable vault external plugins</text>
-  <text x="526" y="209" class="mono-green">• Zero SQLite WAL/SHM locks</text>
-  <text x="526" y="225" class="label-muted">  Safe inside OneDrive / cloud folders</text>
-  <text x="526" y="246" class="mono-amber">• Only config.nom is Phase 0 synced</text>
-  <text x="526" y="262" class="label-muted">  WebDavRemote never recurses dotdir</text>
-  <text x="526" y="283" class="mono-red">• Warning: never mix WebDAV with</text>
-  <text x="526" y="299" class="mono-red">  OneDrive/Dropbox on the same vault</text>
+  <text x="526" y="149" class="title-sm">LOCAL_CACHE, TEMP &amp; THUMBNAILS</text>
+  <text x="526" y="169" class="mono-purple">• LOCAL_CACHE (Cache API, persistent)</text>
+  <text x="526" y="184" class="label-muted">  vaults/&lt;id&gt;/{core,plugins/&lt;id&gt;}/</text>
+  <text x="526" y="203" class="mono-purple">• LOCAL_TEMP (Cache API, session GC)</text>
+  <text x="526" y="218" class="label-muted">  &lt;session&gt;/vaults/&lt;id&gt;/{core,plugins}/</text>
+  <text x="526" y="237" class="mono">• LOCAL_THUMBNAILS (Thumbnail API)</text>
+  <text x="526" y="252" class="label-muted">  vaults/&lt;id&gt;/ + system/ (90% LRU)</text>
+  <text x="526" y="271" class="mono-amber">• &lt;vault&gt;/.stratomicon/plugins/</text>
+  <text x="526" y="286" class="label-muted">  External packages (never synced)</text>
+  <text x="526" y="305" class="mono-red">• Never mix WebDAV + OneDrive/Dropbox</text>
 
-  <!-- Sub-card B2: App local data dir -->
+  <!-- Sub-card B2: LOCAL_APP_DATA -->
   <rect x="798" y="128" width="358" height="190" rx="6" class="sub-card" />
-  <text x="812" y="149" class="title-sm">Inside &lt;app_local_data_dir&gt;/ (JSON &amp; Caches)</text>
-  <text x="812" y="170" class="mono-amber">• settings.json (device, JSON)</text>
-  <text x="812" y="185" class="label-muted">  global:context-menus, plugins, vaults, server, app, logs</text>
+  <text x="812" y="149" class="title-sm">LOCAL_APP_DATA (XDG Data / LOCALAPPDATA)</text>
+  <text x="812" y="170" class="mono-amber">• settings.json (device) + logs/ + window_state.json</text>
+  <text x="812" y="185" class="label-muted">  global:context-menus, plugins, vaults, server, app</text>
   <text x="812" y="204" class="mono-amber">• vaults/&lt;vault_id&gt;/settings.json (vault_local)</text>
   <text x="812" y="219" class="label-muted">  WebDAV config, history, vault watch, workspace restore</text>
-  <text x="812" y="238" class="mono">• vaults/&lt;vault_id&gt;/index.sqlite3 + history/ + sync/</text>
-  <text x="812" y="253" class="label-muted">  Disposable SQLite v9 cache, HistoryStore, ETag baselines</text>
-  <text x="812" y="272" class="mono-purple">• vaults/&lt;vault_id&gt;/workspace_state.json + thumbs/</text>
-  <text x="812" y="287" class="label-muted">  Ephemeral BSP layout, session state &amp; LRU cache</text>
+  <text x="812" y="238" class="mono">• vaults/&lt;vault_id&gt;/db/index.sqlite3 + history/ + sync/</text>
+  <text x="812" y="253" class="label-muted">  Disposable SQLite v9 cache, recovery ledger, baselines</text>
+  <text x="812" y="272" class="mono-purple">• vaults/&lt;vault_id&gt;/state/workspace.json</text>
+  <text x="812" y="287" class="label-muted">  Ephemeral v2 flat BSP layout &amp; per-plugin UI state</text>
   <text x="812" y="306" class="mono-red">• OS keyring credentials (+ RAM fallback, off-disk)</text>
 
   <!-- ================= BAND 2: UNIFIED SETTINGS 2x2 ISOLATION & PRECEDENCE ================= -->
@@ -137,7 +138,7 @@
 
   <rect x="500" y="536" width="212" height="44" rx="6" class="tier-pill-sync" />
   <text x="606" y="555" text-anchor="middle" class="label-md">3. vault_shared</text>
-  <text x="606" y="570" text-anchor="middle" class="mono-green">.stratomicon/config.nom</text>
+  <text x="606" y="570" text-anchor="middle" class="mono-green">.stratomicon/settings*.nom</text>
   <line x1="712" y1="558" x2="738" y2="558" class="pipe-muted" marker-end="url(#arrow-muted)" />
 
   <rect x="742" y="536" width="200" height="44" rx="6" class="tier-pill-local" />
@@ -156,17 +157,17 @@
   <!-- Step 1: Phase 0 -->
   <rect x="44" y="654" width="208" height="214" rx="7" class="step-green" />
   <text x="56" y="676" class="title-sm">Phase 0: Shared Settings</text>
-  <text x="56" y="694" class="mono-green">Exact Allowlist Channel</text>
-  <text x="56" y="715" class="label-muted">• Probes ONLY .stratomicon/</text>
-  <text x="56" y="730" class="label-muted">  config.nom (no dotdir scan)</text>
+  <text x="56" y="694" class="mono-green">Multi-File Allowlist</text>
+  <text x="56" y="715" class="label-muted">• Probes settings.nom +</text>
+  <text x="56" y="730" class="label-muted">  settings/plugins/&lt;id&gt;.nom</text>
   <text x="56" y="749" class="label-muted">• NomSyncHandler +</text>
   <text x="56" y="764" class="mono-green">  SettingsBlockMerger</text>
   <text x="56" y="779" class="label-muted">  (key, record, atomic list)</text>
-  <text x="56" y="798" class="label-muted">• Fixed VaultCfg01, g-*/p-*</text>
+  <text x="56" y="798" class="label-muted">• VaultCfg01 + det. plugin ID</text>
   <text x="56" y="815" class="label-muted">• Refreshes exclusions &amp;</text>
   <text x="56" y="830" class="label-muted">  retention live; bypasses</text>
   <text x="56" y="845" class="label-muted">  SQLite, History &amp; moves</text>
-  <text x="56" y="860" class="mono-green">• Hash-verified watcher</text>
+  <text x="56" y="860" class="mono-green">• Multi-dir watcher + digest</text>
 
   <line x1="252" y1="761" x2="268" y2="761" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
@@ -197,7 +198,7 @@
   <text x="508" y="782" class="label-muted">• .xmp: XmpTagMergeHandler</text>
   <text x="508" y="798" class="label-muted">• Binary: BinaryAtomic (keep_both)</text>
   <text x="508" y="818" class="mono-purple">• Plugins: delegate_plugin</text>
-  <text x="508" y="837" class="label-muted">• Never indexes config.nom</text>
+  <text x="508" y="837" class="label-muted">• Never indexes settings*.nom</text>
   <text x="508" y="852" class="label-muted">  in SQLite or HistoryStore</text>
 
   <line x1="704" y1="761" x2="720" y2="761" class="pipe-blue" marker-end="url(#arrow-blue)" />
@@ -235,5 +236,5 @@
   <!-- Platform Security Strip -->
   <rect x="44" y="882" width="1112" height="46" rx="6" class="sec-bar" />
   <text x="600" y="902" text-anchor="middle" class="mono-red">PLATFORM SECURITY INVARIANTS: Rejects ., .., symlinks, NUL, and %2F traversal on Windows, Linux, Android</text>
-  <text x="600" y="918" text-anchor="middle" class="label-muted">Android enforces usesCleartextTraffic="false" and allowBackup="false" | Secrets never appear in logs, errors, settings.json, or config.nom.</text>
+  <text x="600" y="918" text-anchor="middle" class="label-muted">Android enforces usesCleartextTraffic="false" and allowBackup="false" | Secrets never appear in logs, errors, settings.json, or settings*.nom.</text>
 </svg>

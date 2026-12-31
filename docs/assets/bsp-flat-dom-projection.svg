@@ -70,7 +70,7 @@
   <!-- Workspace 2 Background Node -->
   <rect x="44" y="406" width="324" height="60" rx="6" class="node-hidden" />
   <text x="58" y="427" class="label-md">Workspace 2 (Background): Leaf win-4</text>
-  <text x="58" y="445" class="mono-muted">Saved in flat nodes[] array -> workspace_state.json</text>
+  <text x="58" y="445" class="mono-muted">Saved in flat nodes[] array -&gt; state/workspace.json</text>
   <text x="58" y="459" class="mono-muted">Constant JSON depth (flat array; max split depth 8)</text>
 
   <!-- Arrow 1 -> 2 -->

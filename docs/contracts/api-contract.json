@@ -9670,19 +9670,19 @@
     },
     {
       "code": "config_control_character",
-      "description": "Quoted string in config.nom contains an unescaped control character.",
+      "description": "Quoted string in synced settings .nom contains an unescaped control character.",
       "httpStatus": 400,
       "source": "core"
     },
     {
       "code": "config_file_too_large",
-      "description": "Raw config.nom exceeds the maximum permitted byte length.",
+      "description": "Raw synced settings .nom exceeds the maximum permitted byte length.",
       "httpStatus": 413,
       "source": "core"
     },
     {
       "code": "config_invalid_escape",
-      "description": "Quoted string in config.nom contains an unsupported escape sequence.",
+      "description": "Quoted string in synced settings .nom contains an unsupported escape sequence.",
       "httpStatus": 400,
       "source": "core"
     },
@@ -9724,13 +9724,13 @@
     },
     {
       "code": "config_unexpected_token",
-      "description": "Parser encountered an unexpected token in config.nom.",
+      "description": "Parser encountered an unexpected token in synced settings .nom.",
       "httpStatus": 400,
       "source": "core"
     },
     {
       "code": "config_unterminated_string",
-      "description": "Quoted string in config.nom is missing a closing quote.",
+      "description": "Quoted string in synced settings .nom is missing a closing quote.",
       "httpStatus": 400,
       "source": "core"
     },

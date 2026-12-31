@@ -38,9 +38,10 @@ Passed frozen (`Object.freeze`) to `activate(context)` in Core (`frontend/shell/
 | `ui` | `Readonly<StratomiconUiApi>` | 7 namespaces | 7 namespaces | Local frozen `stratomicon-ui` v`1.0.0` (0 RPC; Section 5). |
 | `transport` | `Readonly<ScopedPluginTransport>` | Yes | Yes | Identity-pinned, live-descriptor-checked transport proxy (Section 6.1). |
 | `settings` | `Readonly<PluginSettingsApi>` | Yes | Yes | Unified domain-scoped Settings Store with zero cross-plugin access (Section 6.2). |
+| `cache` | `Readonly<PluginCacheApi>` | Yes | Yes | Sandboxed per-plugin persistent (`LOCAL_CACHE`) and session-temp (`LOCAL_TEMP`) binary cache (Section 6.9). |
 | `files` | `Readonly<PluginFilesApi>` | Yes | Yes | Vault file/folder CRUD, XMP tags, and media URL pool (Section 6.3). |
 | `log` | `Readonly<PluginLogApi>` | Yes | Yes | Structured diagnostic logger stamped `PLUGIN:<plugin_id>` (Section 6.4). |
-| `state` | `Readonly<PluginStateApi>` | Yes | Yes | Disposable per-vault UI state in `workspace_state.json` (Section 6.5). |
+| `state` | `Readonly<PluginStateApi>` | Yes | Yes | Disposable per-vault UI state in `state/workspace.json` (Section 6.5). |
 | `systemFs` | `Readonly<SystemFsHostApi>` | Yes | Yes | Desktop OS filesystem/device/launcher API (Tauri desktop IPC only; Section 6.6). |
 | `thumbnails` | `Readonly<PluginThumbnailsApi>` | Yes | Yes | Central OS + WASM thumbnail loader and pool (Section 6.7). |
 | `previews` | `Readonly<PluginPreviewsApi>` | Yes | Yes | Pure-data Tier B file/folder metadata inspector (Section 6.7). |
@@ -134,7 +135,7 @@ Undefined in External sandboxes; no-op/throw after revocation:
 | `onExternalFileDrop` | `(fn) => () => void` | Frozen OS drop `{ clientX, clientY, paths, windowId }` while `!isModalOpen()`. | Bridged via `window:external-file-drop`. |
 | `startDrag` / `registerDropTarget` | `(ev, spec)` / `(spec) => () => void` | Cross-window typed drag (`STRAT-PLUGIN-024`): `thresholdPx` `0..48` (default `6`), `450 ms` workspace pill hover, frozen `hints <= 16 KiB`, `samePluginMeta <= 32 KiB`, `payload <= 256 KiB`, cap `8` types / `8` targets per window, default-deny, hover omits `payload` and cross-plugin `samePluginMeta`. | `sandbox_transfer.js` + `windowShell.startTransferDrag` / `setDropTargetConfig`; iframe-viewport coords; `250 ms` over / `15 s` drop timeouts. |
 | `registerClipboardTarget` | `(spec) => () => void` | Focused-window Cut/Copy/Paste target (`accepts?`, `onCopy?`, `onCut?`, `onPaste?`, `priority?`, cap `8`/window). | Syncs flags via `windowShell.setClipboardTargetConfig`; answers `host:clipboard-target-op`. |
-| `registerStateProvider` | `(provider) => () => void` | Window-scoped disposable state in `workspace_state.json`, pruned on user close, isolated from `settings`/`top_bar`. | Debounced `150 ms` via host-pinned `windowShell.state.save` RPC (ignores iframe `windowId`); absent on non-window surfaces. |
+| `registerStateProvider` | `(provider) => () => void` | Window-scoped disposable state in `state/workspace.json`, pruned on user close, isolated from `settings`/`top_bar`. | Debounced `150 ms` via host-pinned `windowShell.state.save` RPC (ignores iframe `windowId`); absent on non-window surfaces. |
 
 ### Transfer Vocabulary & Layout Containment Invariants
 - **Shared transfer/clipboard types (`STRAT-PLUGIN-024`/`025`):** `"stratomicon/nom-blocks"`, `"stratomicon/nom-entities"`, `"stratomicon/system-fs-entries"`, `"stratomicon/vault-files"`, `"text/plain"`, or custom `/^plugin:[a-z][a-z0-9-]{0,31}\/[a-z][a-z0-9._-]{0,63}$/` (`<= 8` types).
@@ -174,7 +175,7 @@ Deeply frozen (`version: "1.0.0"`), injected locally (0 RPC) alongside `stratomi
 | **Core only (`origin === "core"`)** | `listPlugins`, `pluginImportVaultFile`, `sync:manage` (WebDAV config/test/trigger/conflicts), `log:read` (logs, lock telemetry, index health), `log:manage` (clear/reset/reveal logs). |
 
 ### 6.2 `context.settings` (`PluginSettingsApi`)
-Domain-scoped KV store backed by `SettingsService` ([STRAT-CONFIG](../specs/strat-config-spec.md)) across `device`, `vault_local` (`settings.json`), and synced `vault_shared` (`.stratomicon/config.nom`):
+Domain-scoped KV store backed by `SettingsService` ([STRAT-CONFIG](../specs/strat-config-spec.md)) across `device`, `vault_local` (`settings.json`), and split synced `vault_shared` (`.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom`):
 
 - **Strict isolation:** Zero cross-plugin read/write access for Core and External (no `pluginId` parameter exists). Omit `global` for own `plugin:<id>` space; pass `{ global: "<domain>" }` for allowed Global Store domains (External: read-only `global`/`editor`; Core: manifest `global_read_domains`/`global_write_domains`, never `plugins`/`vaults`).
 - **Safety & quotas:** Secret-like and prototype keys are rejected everywhere; vault writes enforce `expectedVaultEpoch` (`stale_vault_epoch`); External quotas cap at `64 KiB` local and `16 KiB` synced (`settings_quota_exceeded`).
@@ -193,7 +194,7 @@ Vault mutations require `file:write` and run through `MutationCoordinator`; tag 
 
 ### 6.4 `context.log` (`PluginLogApi`) & 6.5 `context.state` (`PluginStateApi`)
 - **`context.log` (0 permissions):** `debug`/`info`/`warn`/`error`/`event`, `batch(entries)` (`<= 32` entries), and `withContext(defaultFields)`. Stamped `PLUGIN:<plugin_id>`, rate-limited `128/s`, core-redacted, `7`-day/`5`-file retention.
-- **`context.state` (0 permissions):** `registerProvider`, `markDirty` (debounced `450 ms` Core / `150 ms` External; gated during vault restore), `load`, `save` (defaults `expectedVaultEpoch`, returns `Promise<boolean>`), `clear`, `isEnabled` (synced via `session-state:changed`). Stored per vault in `workspace_state.json` (`256 KiB` Core / `64 KiB` External; never synced; never store secrets or unsaved buffers).
+- **`context.state` (0 permissions):** `registerProvider`, `markDirty` (debounced `450 ms` Core / `150 ms` External; gated during vault restore), `load`, `save` (defaults `expectedVaultEpoch`, returns `Promise<boolean>`), `clear`, `isEnabled` (synced via `session-state:changed`). Stored per vault in `state/workspace.json` (`256 KiB` Core / `64 KiB` External; never synced; never store secrets or unsaved buffers).
 
 ### 6.6 `context.systemFs` (`SystemFsHostApi`)
 Desktop Tauri IPC only (`cfg(not(target_os = "android"))`; omitted on HTTP/MCP/Android):
@@ -248,6 +249,20 @@ Tauri IPC only (excluded from HTTP and MCP -> `transport_unavailable`):
 | `get(key, opts?)` / `has(key, opts?)` | `secrets:read` | Returns own secret string (`null` if absent) or boolean existence. |
 | `delete(key, opts?)` | `secrets:write` | Removes from keyring and RAM cache (tracks deferred delete when keyring is locked). |
 | `getStorageStatus(opts?)` | `secrets:read` or `secrets:write` | Non-secret `{ backend, fallbackActive, fallbackReason, persistent }`. |
+
+### 6.9 Isolated Per-Plugin Cache Storage (`context.cache`, `STRAT-PLUGIN-028`)
+Available across Core and External plugins (Tauri IPC and opt-in HTTP `/api/plugins/cache/*`; excluded from MCP):
+
+- **Permissions & sandboxing:** `cache:read` and `cache:write` are standard non-host-privileged permissions. Host binds `pluginId` immutably (`sandbox_cache.js`, `cache.*` RPC ignores iframe `pluginId`); zero cross-plugin access exists.
+- **OS-native roots & lifetimes:** `scope: "persistent"` (default) writes to `<LOCAL_CACHE>/vaults/<vault_id>/plugins/<plugin_id>/`; `scope: "temp"` writes to `<LOCAL_TEMP>/<session_id>/vaults/<vault_id>/plugins/<plugin_id>/` (purged on exit + stale-session GC).
+- **Bounds & guards:** Keys `1..=128` ASCII `[A-Za-z0-9._:-]` (no leading `.`/`-`, no `..`, no Windows reserved names); payloads `<= 16 MiB` (`Uint8Array` or Base64 string, `cache_entry_too_large`); quotas `64 MiB`/`2_048` External persistent (`128 MiB` Core), `32 MiB`/`512` temp (`cache_quota_exceeded`); mutating calls attach `expectedVaultEpoch` automatically.
+
+| Method | Permission | Behavior |
+| :--- | :---: | :--- |
+| `get(key, opts?)` | `cache:read` | Returns `{ key, scope, contentType, sizeBytes, updatedUtc, dataBase64 }` or `null`. |
+| `put(key, data, opts?)` | `cache:write` | Stores Base64 string or `Uint8Array` with optional `{ scope, contentType, expectedVaultEpoch }`; returns entry metadata. |
+| `delete(key, opts?)` / `clear(opts?)` | `cache:write` | Deletes one key or clears `"persistent"`, `"temp"`, or `"all"` own entries (`expectedVaultEpoch`-guarded). |
+| `list(opts?)` / `stats()` | `cache:read` | Lists own entry metadata (optional `{ prefix, scope }`) or returns own persistent/temp byte and entry counts. |
 
 ## 7. `.nom` Entity/Block Handlers and File Handlers
 
@@ -314,5 +329,5 @@ External plugins receive only allowlisted topics:
 ### 9.2 Rust Host Security Invariants (`stratomicon-plugin`, `core`, `app`, `server`)
 - **Active-Document CSP, MIME Downgrade, and Capability Grants:** Tauri `stratomicon-plugin://` (`crates/stratomicon-app/src/protocol.rs`) and `axum` (`crates/stratomicon-server/src/http/`) emit `Content-Security-Policy: sandbox; default-src 'none'` on HTML/SVG/XHTML across `/vault/*`, `/system-file/*`, `/api/files/raw/*`, and plugin assets, and downgrade JS MIME types on untrusted raw routes (`/vault/*`, `/system-file/*`, `/api/files/raw/*`) to `text/plain; charset=utf-8` + `X-Content-Type-Options: nosniff`. `/sandbox` is `GET`/`HEAD` only (`Cache-Control: no-store`, zero CORS). `/system-file/<token>` (`MAX_SYSTEM_FILE_GRANTS = 64` LRU, Unix `(dev, ino)` swap check) and `/thumb/*` (`512`-entry LRU) enforce WebView-only CORS and immediate revocation on disable/permission revoke/vault switch. `HEAD` and `416` short-circuit with zero body reads.
 - **Embedded Server Policy Lock (`409 plugin_policy_locked_by_app`):** When `stratomicon-server` runs in `ServerHostMode::Embedded` inside `stratomicon-app`, HTTP plugin trust and host-permission policy mutations reject with `HTTP 409` (`plugin_policy_locked_by_app`, logging `server.plugin_policy.locked_by_app` at `WARN`).
-- **Resilient Policy & Ruleset Isolation:** `set_allow_external_plugins(false)` skips malformed external packages; `open_vault` isolates broken external candidates per package; broken external rulesets fall back to Core-only `CompiledRegistry`; corrupt local `settings.json` resets cleanly while corrupt synced `.stratomicon/config.nom` fails closed read-only.
-- **WASM ABI v2 Hardening:** `MAX_WASM_SETTINGS_MUTATIONS_PER_CALL = 64` with `expected_vault_epoch`; WASM logs cap fields at `24`; `commit_plugin_command` verifies constant-time `package_sha256` against the live registry; `OpenedScopedFile::open` enforces segment-by-segment non-symlink canonical containment.
+- **Resilient Policy & Ruleset Isolation:** `set_allow_external_plugins(false)` skips malformed external packages; `open_vault` isolates broken external candidates per package; broken external rulesets fall back to Core-only `CompiledRegistry`; corrupt local `settings.json` resets cleanly while corrupt synced `.stratomicon/settings.nom` or `.stratomicon/settings/plugins/*.nom` fails closed read-only.
+- **WASM ABI v2 Hardening:** `MAX_WASM_SETTINGS_MUTATIONS_PER_CALL = 64` and `MAX_WASM_CACHE_MUTATIONS_PER_CALL = 32` with `expected_vault_epoch` (`2 MiB` cumulative `cacheKeys` prefetch cap); WASM logs cap fields at `24`; `commit_plugin_command` verifies constant-time `package_sha256` against the live registry; `OpenedScopedFile::open` enforces segment-by-segment non-symlink canonical containment.

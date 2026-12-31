@@ -46,7 +46,7 @@ sequenceDiagram
     Shell->>Win: activate(context) [Core direct | External via plugin-bridge/1]
     Win->>Shell: shell.mountWindowSlot("board-main", mount)
     Shell->>Shell: Add launcher to Region A (Ribbon) + Fast Switcher
-    Note over Shell,Win: User clicks Ribbon icon (or restores workspace_state.json)
+    Note over Shell,Win: User clicks Ribbon icon (or restores state/workspace.json)
     Shell->>Win: mount(windowContext { container, signal, windowId, windowShell, workspaceId })
     Win->>Win: windowShell.setTitle("...") + registerDrawerView("left"|"right"|"bottom", ...)
     Note over Shell,Win: Drag / split / swap / maximize / switch workspace -> ZERO DOM reparent, ZERO iframe reload
@@ -257,7 +257,7 @@ export async function activate(context) {
 
 Prefer `windowShell.registerStateProvider` (shown above) for per-window state:
 
-- The Shell persists, duplicates, layout-Undoes, and prunes closed window slices automatically under `workspace_state.json` (`version: 2`).
+- The Shell persists, duplicates, layout-Undoes, and prunes closed window slices automatically under `state/workspace.json` (`version: 2`).
 - For plugin-global disposable state, call `context.state.registerProvider({ version, capture, restore, resetToDefault })` and `context.state.markDirty()` (`450 ms` Core / `150 ms` External debounce).
 - Never store secrets, tokens, or unsaved document buffers in `context.state`; use `context.secrets` for credentials.
 

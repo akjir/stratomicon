@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.21.0
+**Version:** 0.22.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -163,9 +163,9 @@ Shell shortcuts use dedicated `Alt+` bindings (keeping `Ctrl+` free for editors;
 | Undo / Redo last workspace or window layout action | `Alt+Z` / `Alt+Shift+Z` |
 | Show keyboard shortcuts cheat sheet | `?` |
 
-## 7. Disposable Per-Vault Session Persistence (`workspace_state.json`, `version: 2`)
+## 7. Disposable Per-Vault Session Persistence (`state/workspace.json`, `version: 2`)
 
-Persisted in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json` when `app.restore_workspace_state == true` (`450 ms` debounce; atomic flush on vault switch, hide, and exit):
+Persisted in `<LOCAL_APP_DATA>/vaults/<vault_id>/state/workspace.json` when `app.restore_workspace_state == true` (`450 ms` debounce; atomic flush on vault switch, hide, and exit):
 
 - **Shell Slice (`shell.version = 2`):** Stores `{ activeWorkspaceId, headerVisibility, lastDrawerOpenStateByType, nextWindowSequence, presets, version: 2, visibleWorkspaceCount, windows, workspaces }`. `lastDrawerOpenStateByType` maps `typeId` -> `{ bottomOpen, leftOpen, rightOpen }` from explicit Shell toggles; `presets` stores up to `MAX_LAYOUT_PRESETS = 8` workspace BSP templates.
 - **Constant Depth Guarantee:** Flat `nodes[]` arrays keep JSON depth `<= 8`, within `MAX_WORKSPACE_STATE_JSON_DEPTH = 16` and `MAX_SHELL_STATE_BYTES = 64 KiB`.

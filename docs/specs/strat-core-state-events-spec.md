@@ -1,6 +1,6 @@
 # Stratomicon Core State Machine and Reactive Event Specification
 
-**Version:** 0.19.0
+**Version:** 0.20.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -31,8 +31,9 @@ Defines `stratomicon-core`'s internal service architecture, 5-stage `MutationCoo
 | `QueryService` & `query_engine/` | `services/query.rs`, `query_engine/` | Catalog, search, backlinks, folders, files, and generic declarative `VaultQuery` compiled to 100% parameterized `SQLite` with schema-aware types (`CoreError::InvalidQuery`). |
 | `CoreReadHandle` / `CoreReadSession` | `services/read_service.rs` | Parallel read-only facade off the `CoreApi` mutex over immutable `Arc<VaultReadSnapshot>`, `Arc<CompiledRegistry>`, `Arc<FileStore>`, and WAL `IndexReadPool`. |
 | `PluginService` | `services/plugin*.rs` | Owns `PluginRegistry`, atomic `Arc<CompiledRegistry>` publication into `CoreReadHandle`, policy sync, and off-lock WASM command prepare/commit. |
-| `SettingsService` / `SettingsStore` | `settings/` | Unified 3-bucket Settings Store (`device`, `vault_local`, synced `vault_shared`); full contract in [STRAT-CONFIG](strat-config-spec.md). |
-| `WorkspaceService` & `LogService` | `services/{workspace,logging}.rs` | Disposable `workspace_state.json` per vault (`vault_epoch`-guarded) and `LogStore` ([Diagnostic Logging](strat-logging-spec.md)). |
+| `StorageLayout` & `CacheRuntime` | `storage/layout.rs`, `cache/` | Central OS-native five-root path authority (`LOCAL_APP_DATA`, `LOCAL_CACHE`, `LOCAL_TEMP`, `LOCAL_THUMBNAILS`, `SHARED_DATA`) and sandboxed persistent/session-temp binary cache (`CacheRuntime`). |
+| `SettingsService` / `SettingsStore` | `settings/` | Unified 3-bucket Settings Store (`device`, `vault_local`, split synced `vault_shared`); full contract in [STRAT-CONFIG](strat-config-spec.md). |
+| `WorkspaceService` & `LogService` | `services/{workspace,logging}.rs` | Disposable `state/workspace.json` per vault (`vault_epoch`-guarded) and `LogStore` ([Diagnostic Logging](strat-logging-spec.md)). |
 | `FileStore` | `storage/files/file_store.rs` | Single physical filesystem boundary: contained reads, Stage 1 preconditions, prefix-guarded atomic writes/renames/deletes (`fs_util.rs`). |
 | `IndexService` | `storage/index/` | Separates `&self` reads from `&mut self` updates; owns `IndexHealthTracker`, targeted repair, crash recovery, staging swaps, WAL `IndexReadPool`, and `SQLite` v9. |
 | `OpenVault` | `storage/vault/open_vault.rs` | Pairs `Arc<FileStore>`, `IndexService`, `HistoryStore`, and `SyncLocalStore` with disjoint mutable borrows. |
@@ -68,7 +69,7 @@ Mutations carry `MutationKind` (`StructuredNom`, `RawNomEdit`, `RawTextEdit`, `S
 
 ### 1.2 `SQLite` Index Consistency State Machine and Crash Recovery
 
-Tracked via `index_health.rs` and durable `<app_local_data_dir>/vaults/<vault_id>/index-recovery.json` (stored outside `SQLite` and synced vault content; atomic writes, symlink-rejected, capped at `256 KiB` / `4_096` entries, deleted when clean):
+Tracked via `index_health.rs` and durable `<LOCAL_APP_DATA>/vaults/<vault_id>/db/index-recovery.json` (stored outside `SQLite` and synced vault content; atomic writes, symlink-rejected, capped at `256 KiB` / `4_096` entries, deleted when clean):
 
 | `IndexHealthStatus` | Wire Value | Semantics |
 | :--- | :--- | :--- |
@@ -90,11 +91,11 @@ Tracked via `index_health.rs` and durable `<app_local_data_dir>/vaults/<vault_id
 `stratomicon-core` provides a transport- and format-decoupled sync engine (`clock.rs`, `api/webdav_sync.rs`, `api/sync/`, `sync/`):
 
 - **Injectable clock (`clock.rs`):** `SyncClock` decouples `CoreApi` and `MutationCoordinator` from ambient time (`SystemClock` in production; lock-free `SimulatedClock` with `advance`/`set_skew` in tests).
-- **`SyncRemote` (`sync/remote.rs`):** Defines `list_objects`, `get_object`, CAS `put_object` (`IfNoneMatch`/`IfMatch`), CAS `delete_object`, and optional `sync_generation()`. Enforces `MAX_REMOTE_OBJECT_BYTES = 32 MiB` and rejects local `.stratomicon/*` except `.stratomicon/config.nom` ([STRAT-CONFIG](strat-config-spec.md)).
+- **`SyncRemote` (`sync/remote.rs`):** Defines `list_objects`, `get_object`, CAS `put_object` (`IfNoneMatch`/`IfMatch`), CAS `delete_object`, and optional `sync_generation()`. Enforces `MAX_REMOTE_OBJECT_BYTES = 32 MiB` and rejects local `.stratomicon/*` except `.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom` ([STRAT-CONFIG](strat-config-spec.md)).
 - **`SyncHandler` implementations:**
   - `NomSyncHandler` (`sync/nom_reconcile.rs`): Full 6-step deterministic, commutative [NOM Sync 1.0.0](nom-sync-spec.md) reconciler (`NOM-SYNC-009`..`015`, `017`), with optional strict flags for `BlockContentConflict` / `ExpiredTombstone`.
   - `XmpTagMergeHandler`: 3-way set-union merge for paired `.xmp` sidecar tags preserving foreign XMP properties.
-  - `SettingsBlockMerger`: Phase 0 recursive key-wise merge for `.stratomicon/config.nom` ([STRAT-CONFIG-015](strat-config-spec.md#54-phase-0-synchronization-settingsblockmerger-and-desktop-watcher-reload-strat-config-015)).
+  - `SettingsBlockMerger`: Phase 0 recursive key-wise merge for `.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom` ([STRAT-CONFIG-015](strat-config-spec.md#54-phase-0-synchronization-settingsblockmerger-and-desktop-watcher-reload-strat-config-015)).
   - `BinaryAtomicHandler`: Opaque binaries using `KeepBoth` (`<stem>.conflict-<hash8>.<ext>`), `LocalWins`, or `RemoteWins`.
   - `PluginSyncHandlerAdapter`: Delegates third-party formats (e.g. `.tdf`) to registered handlers or active WASM `on_sync_conflict` hooks, degrading to `ConflictKind::PluginConflict` when blocked.
 - **`SyncEngine` (`sync/engine/`):**
@@ -131,7 +132,7 @@ Each process owns one `CoreApi` with **at most one active vault** at a time.
      3. Emit `VaultClosed` (+ `PluginsChanged` if external plugins unloaded); on desktop `stratomicon-app`, stop active `systemFs.watchDirectory`/`watchDevices` watchers synchronously (`PluginsChanged` runs an off-lock revocation sweep).
 3. **Vault activation (`open_vault` / `open_existing_vault`):**
    - After clean `close_vault()`, executes in strict order:
-     1. Ensure `.stratomicon/` and `.stratomicon/plugins/`; register in `global:vaults`; attach `vault_local` `settings.json`, `vault_shared` `.stratomicon/config.nom` (fail closed read-only if corrupt), `workspace_state.json`, local runtime dir (`<local_data>/vaults/<vault_id>/` or `path-<sha256_16>/`), and logger.
+     1. Ensure `.stratomicon/` and `.stratomicon/plugins/`; register in `global:vaults`; attach `vault_local` `settings.json`, `vault_shared` `.stratomicon/settings.nom` + `.stratomicon/settings/plugins/<plugin_id>.nom` (fail closed read-only if corrupt), `state/workspace.json`, local runtime dir (`<LOCAL_APP_DATA>/vaults/<vault_id>/` or `path-<sha256_16>/`), per-vault cache roots (`LOCAL_CACHE`, `LOCAL_TEMP`), and logger.
      2. Load `<vault>/.stratomicon/plugins/`, sync `global:plugins` trust policies, and recompile `CompiledRegistry`.
      3. Collect active Core `vault_seed` templates when `seed_if_empty`; open `FileStore` and `IndexService::open_with_recovery` (unrecoverable SQLite opens in `Degraded`).
      4. On error, roll back external plugins, rulesets, and logger leaving `Closed`; on success, store `OpenVault`, transition to `Open`, increment `vault_epoch`, and emit `VaultOpened`, `VaultRegistryChanged`, `PluginsChanged`.
@@ -175,8 +176,8 @@ Every committed event carries `MutationSource`: `"core"`, `"ui"`, `"api"`, `"mcp
 - **Single-path reconciliation (`reconcile_external_file_change`):** Valid `.nom` short-circuits as `Unchanged` when `(entity_id, relative_path, revision)` matches clean `SQLite`; else emits `entity_{created,updated,moved,deleted}`. Unparseable `.nom` emits `vault_file_changed("modified")`; media/sidecars emit `vault_file_tags_updated`.
 - **Batch & rescan (`reconcile_external_changes`, `reconcile_external_vault_rescan`):** Deduplicates paths, escalates `> 64` paths (`MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS`) or `rescan_vault` to incremental rescan (emitting `IndexRebuilt` only on change), reconciles existing before missing files (`mv` -> `entity_moved`), and returns `retry_paths`.
 - **Epoch & sync guards:** `vault_watch_target()` exposes active root/epoch/exclusions/flags; `CoreBridge::reconcile_external_*_for_epoch` enforces `expected_vault_epoch`, skips when `app.vault_watch_enabled == false`, and returns `SyncInProgress` while WebDAV sync runs.
-- **Desktop watcher coverage (`stratomicon-app/src/vault_watcher/`):** Windows (`Recursive`) and Linux (selective `NonRecursive`, skipping `.git/`, `.stratomicon/` except `.stratomicon/config.nom`, dot-dirs, symlinks, `excluded_paths`; cap `8_192` dirs with `ENOSPC` fallback); compiled out on Android (`vaultWatcherSupported == false`).
-- **Desktop watcher lifecycle:** Single `Mutex`+`Condvar` worker drops OS handle synchronously on `VaultClosing`/`VaultClosed`, suppresses hash-verified self-echoes (`1.5 s` / `256` ring, incl. `.stratomicon/config.nom` reloads), uses `300 ms` debounce + one `250 ms` retry, pauses on `SyncStarted`, and catches up on focus or re-enable.
+- **Desktop watcher coverage (`stratomicon-app/src/vault_watcher/`):** Windows (`Recursive`) and Linux (selective `NonRecursive`, skipping `.git/`, `.stratomicon/` except `.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom`, dot-dirs, symlinks, `excluded_paths`; cap `8_192` dirs with `ENOSPC` fallback); compiled out on Android (`vaultWatcherSupported == false`).
+- **Desktop watcher lifecycle:** Single `Mutex`+`Condvar` worker drops OS handle synchronously on `VaultClosing`/`VaultClosed`, suppresses combined-SHA-256 self-echoes (`1.5 s` / `256` ring, incl. `.stratomicon/settings.nom` and `settings/plugins/*.nom` reloads), uses `300 ms` debounce + one `250 ms` retry, pauses on `SyncStarted`, and catches up on focus or re-enable.
 
 ## 3. Bounded Core Event Bus (`stratomicon-core`)
 
@@ -207,7 +208,7 @@ Zero-dependency `std`-only event bus emitting `CoreEventEnvelope` (`{ seq, vault
 ## 4. UI Boundary and Host-Mode Vault-Switching Policy
 
 - **UI Session State Boundary:** Workspaces `1..9`, BSP splits, focus/MRU, drawers, scroll, selection, and filters live strictly in `frontend/` and UI plugins.
-- **Per-vault `workspace_state.json`:** Persisted when `app.restore_workspace_state` is `true` ([STRAT-CONFIG](strat-config-spec.md)) under `<local_data>/vaults/<vault_id>/` (v1, atomic, symlink/NUL-rejected, `expectedVaultEpoch`-guarded).
+- **Per-vault `state/workspace.json`:** Persisted when `app.restore_workspace_state` is `true` ([STRAT-CONFIG](strat-config-spec.md)) under `<LOCAL_APP_DATA>/vaults/<vault_id>/state/workspace.json` (v1, atomic, symlink/NUL-rejected, `expectedVaultEpoch`-guarded).
 - **Session caps & transport:** Limits: `1 MiB` file, `64 KiB` Shell, `256 KiB` Core, `64 KiB` External, `128` plugins, depth `16`. Exposed via Tauri & HTTP `/api/workspace-state*`; excluded from MCP.
 - **`ServerHostMode::Standalone`:** Headless CLI server permits remote vault lifecycle and settings/plugin policy mutations.
 - **`ServerHostMode::Embedded` (Desktop Linux/Windows):** Shares live `CoreBridge` with `stratomicon-app` and blocks remote disruption by default (`409 Conflict`):

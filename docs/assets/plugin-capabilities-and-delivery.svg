@@ -94,7 +94,7 @@
     <rect x="0" y="0" width="360" height="98" rx="8" class="card" />
     <text x="14" y="20" class="title-sm">C. Permissions, Settings, Sync &amp; WASM</text>
     <line x1="14" y1="28" x2="346" y2="28" class="divider" />
-    <text x="14" y="45" class="mono">requires &lt;id...&gt; | perms: file/settings/sync/wasm</text>
+    <text x="14" y="45" class="mono">requires &lt;id...&gt; | perms: file/settings/cache/wasm</text>
     <text x="14" y="61" class="mono-amber">host-pinned: secrets:* clipboard:* system_fs:* os</text>
     <text x="14" y="76" class="mono">config_section (storage_bucket) | thumbnail_provider</text>
     <text x="14" y="91" class="mono-amber">wasm { path, mode: optional|required, commands }</text>
@@ -151,7 +151,7 @@
     <line x1="14" y1="44" x2="252" y2="44" stroke="#5a4926" />
     <text x="14" y="61" class="label-md">How it is provided:</text>
     <text x="14" y="77" class="label-muted">• Called via invokePluginCommand()</text>
-    <text x="14" y="91" class="label-muted">• Input "settings" / "settingsMutations"</text>
+    <text x="14" y="91" class="label-muted">• Settings + cache prefetch &amp; mutations</text>
     <text x="14" y="105" class="label-muted">• Fuel cap + 16 MiB linear RAM cap</text>
     <text x="14" y="119" class="label-muted">• stratomicon_host file_size +</text>
     <text x="14" y="132" class="label-muted">  read_file_slice (&lt;= 64 KiB contained)</text>
@@ -307,24 +307,24 @@
   <!-- Domain 6: Settings, State & Diagnostics -->
   <g transform="translate(326, 829)">
     <rect x="0" y="0" width="266" height="248" rx="8" class="card" />
-    <text x="12" y="21" class="title-sm">6. Settings, Secrets &amp; Logs</text>
+    <text x="12" y="21" class="title-sm">6. Settings, Cache &amp; Logs</text>
     <rect x="174" y="7" width="80" height="18" rx="9" class="pill-blue" />
     <text x="214" y="19" text-anchor="middle" class="badge-txt-blue">Identity-Pin</text>
-    <text x="12" y="36" class="mono">context.settings / secrets / state / log</text>
+    <text x="12" y="36" class="mono">settings / cache / secrets / state / log</text>
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="59" class="label-md">settings (settings:read|write):</text>
     <text x="12" y="73" class="mono">get / set / setBatch / remove / watch</text>
-    <text x="12" y="87" class="mono">settings.* RPC | 0 cross-plugin access</text>
-    <text x="12" y="100" class="label-muted">Own buckets + allowed global domains.</text>
-    <text x="12" y="118" class="label-md">secrets (secrets:read|write, Tauri IPC):</text>
-    <text x="12" y="132" class="mono-amber">set / get / has / delete / getStorageStatus</text>
-    <text x="12" y="146" class="label-muted">OS keyring v1:plugin:&lt;id&gt; + RAM fallback</text>
-    <text x="12" y="164" class="label-md">state (per-vault workspace_state.json):</text>
-    <text x="12" y="178" class="mono">registerProvider / load / save / clear</text>
-    <text x="12" y="196" class="label-md">log (no perm required, 128/s cap):</text>
-    <text x="12" y="210" class="mono">debug / info / warn / error / batch / ctx</text>
-    <text x="12" y="224" class="label-muted">Stamped PLUGIN:&lt;id&gt;, redacted by core,</text>
-    <text x="12" y="238" class="label-muted">7-day / 5-file retention policy</text>
+    <text x="12" y="87" class="label-muted">Own buckets + allowed global domains.</text>
+    <text x="12" y="104" class="label-md">cache (cache:read|write, LOCAL_CACHE/TEMP):</text>
+    <text x="12" y="118" class="mono">get / put / delete / list / clear / stats</text>
+    <text x="12" y="131" class="label-muted">Persistent + session temp, LRU quotas.</text>
+    <text x="12" y="148" class="label-md">secrets (secrets:read|write, Tauri IPC):</text>
+    <text x="12" y="162" class="mono-amber">set / get / has / delete / getStorageStatus</text>
+    <text x="12" y="176" class="label-muted">OS keyring v1:plugin:&lt;id&gt; + RAM fallback</text>
+    <text x="12" y="193" class="label-md">state (state/workspace.json) &amp; log (128/s):</text>
+    <text x="12" y="207" class="mono">registerProvider / load / save / clear</text>
+    <text x="12" y="221" class="mono">debug / info / warn / error / batch / ctx</text>
+    <text x="12" y="236" class="label-muted">Stamped PLUGIN:&lt;id&gt;, redacted, 7d/5 files</text>
   </g>
 
   <!-- Domain 7: Desktop Host OS (systemFs) -->
@@ -376,5 +376,5 @@
   <rect x="28" y="1104" width="1144" height="66" rx="8" class="danger-box" />
   <text x="44" y="1123" class="mono-red">CORE-ONLY EXCLUSIONS: shell.nomViews / fileViews | showDialog / Popover / ContextMenu | setTheme / openVault / rebuildIndex</text>
   <text x="44" y="1139" class="mono-red">                      log:read/manage | sync:manage | placement bottom | global_*_domains | vault_seed | importVaultFile | captureWindowScreenshot</text>
-  <text x="44" y="1158" class="label-muted">FORBIDDEN FOR ALL PLUGINS: Direct window.__TAURI__, fetch(), EventSource, Shell chrome DOM mutation, sibling plugin settings/state, raw settings.json/config.nom I/O, or forged reserved event topics.</text>
+  <text x="44" y="1158" class="label-muted">FORBIDDEN FOR ALL PLUGINS: Direct window.__TAURI__, fetch(), EventSource, Shell chrome DOM mutation, sibling plugin settings/cache/state, raw .stratomicon/ I/O, or forged reserved event topics.</text>
 </svg>

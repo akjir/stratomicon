@@ -174,7 +174,7 @@
   <!-- ================= HARD SECURITY BOUNDARY ================= -->
   <line x1="28" y1="588" x2="1172" y2="588" class="danger-line" />
   <rect x="110" y="572" width="980" height="30" rx="15" class="danger-pill" />
-  <text x="600" y="591" text-anchor="middle" class="mono-red">HARD BOUNDARY: Plugins NEVER touch: window.__TAURI__ | fetch() | Shell DOM | Other plugins' settings/state | Raw settings.json / config.nom</text>
+  <text x="600" y="591" text-anchor="middle" class="mono-red">HARD BOUNDARY: Plugins NEVER touch: window.__TAURI__ | fetch() | Shell DOM | Other plugins' settings/cache/state | Raw .stratomicon/ I/O</text>
 
   <!-- ================= BAND 3: PROTECTED HOST CORE ================= -->
   <text x="28" y="630" class="title-md">3. Protected Host Core (Entity-Blind Engine, Transport, and Single Source of Truth)</text>
@@ -214,6 +214,6 @@
   <text x="912" y="688" class="label-muted">• .nom files (Sole Source of Truth)</text>
   <text x="912" y="706" class="label-muted">• SQLite v9 (Disposable cache)</text>
   <text x="912" y="724" class="label-muted">• Settings: JSON local + .nom sync</text>
-  <text x="912" y="742" class="label-muted">• workspace_state.json (v2 flat)</text>
+  <text x="912" y="742" class="label-muted">• state/workspace.json (v2 flat)</text>
   <text x="912" y="766" class="mono-green">Zero plugin direct disk access</text>
 </svg>

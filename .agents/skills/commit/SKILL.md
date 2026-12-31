@@ -33,7 +33,7 @@ Preview via `python3 -B scripts/bump-versions.py` (`--json`, `--staged`, `--sinc
 ## 4. Stage & Commit (Authoritative Staging Guard)
 - **Stage & inspect:** Run `git add -A`, then inspect `git status --short` and `git diff --cached --stat`.
 - **Artifact guard:** Abort if staged: `build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`.
-- **Secret/local guard:** Abort if staged: `.stratomicon/`, `*.sqlite3`, `settings.json`, vault/global `config.nom` outside `plugins/**/rulesets/`, `.env`, private keys, credentials.
+- **Secret/local guard:** Abort if staged: `.stratomicon/`, `*.sqlite3`, `settings.json`, vault/global `config.nom` or `settings.nom` outside `plugins/**/rulesets/`, `.env`, private keys, credentials.
 - **Commit:** Use factual imperative English (`P-LANG-RULES`). Append `-m "Versions: <target> <X.Y.Z>, ..."` when Step 2 bumped versions. Report `git log -n 1 --oneline` and `git status --short`.
 
 ## 5. Push (Only if `push`)
