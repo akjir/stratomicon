@@ -58,6 +58,7 @@ import {
 
 /** @type {WeakMap<AppBaseRuntime, ActiveCutTarget>} */
 const ACTIVE_CUT_BY_RUNTIME = new WeakMap();
+const AUDIO_CLIPBOARD_EXTENSIONS = new Set([".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"]);
 const BARE_ENUM_TOKEN_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 const IMAGE_CLIPBOARD_EXTENSIONS = new Set([
     ".avif",
@@ -1461,7 +1462,7 @@ function encodeBlockFieldArgument(blockRule, fieldName, rawValue) {
 }
 
 /**
- * Returns true when `payload` represents copied (non-cut) vault media files (all images or all videos).
+ * Returns true when `payload` represents copied (non-cut) vault media files (all images, all videos, or all audio).
  * @param {ClipboardPayload | null | undefined} payload Active clipboard payload.
  * @param {Readonly<ClipboardInfo> | null | undefined} info Active clipboard metadata summary.
  * @returns {boolean}
@@ -1471,8 +1472,10 @@ function isCopiedVaultMediaPayload(payload, info) {
         return false;
     }
     if (
+        info?.hints?.allAudio === true ||
         info?.hints?.allImages === true ||
         info?.hints?.allVideos === true ||
+        payload.hints?.allAudio === true ||
         payload.hints?.allImages === true ||
         payload.hints?.allVideos === true
     ) {
@@ -1482,6 +1485,7 @@ function isCopiedVaultMediaPayload(payload, info) {
     if (!Array.isArray(entries) || entries.length === 0) {
         return false;
     }
+    let allAudio = true;
     let allImages = true;
     let allVideos = true;
     for (const entry of entries) {
@@ -1491,6 +1495,9 @@ function isCopiedVaultMediaPayload(payload, info) {
         const lower = entry.relativePath.toLowerCase();
         const dotIndex = lower.lastIndexOf(".");
         const extension = dotIndex >= 0 ? lower.slice(dotIndex) : "";
+        if (!AUDIO_CLIPBOARD_EXTENSIONS.has(extension)) {
+            allAudio = false;
+        }
         if (!IMAGE_CLIPBOARD_EXTENSIONS.has(extension)) {
             allImages = false;
         }
@@ -1498,7 +1505,7 @@ function isCopiedVaultMediaPayload(payload, info) {
             allVideos = false;
         }
     }
-    return allImages || allVideos;
+    return allAudio || allImages || allVideos;
 }
 
 /**

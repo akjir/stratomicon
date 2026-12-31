@@ -16,6 +16,11 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["path", Object.freeze({ d: "M14 8h3a2 2 0 0 1 0 4h-3V8Z" })]),
         Object.freeze(["path", Object.freeze({ d: "M14 12h3.5a2 2 0 0 1 0 4H14v-4Z" })]),
     ]),
+    audio: Object.freeze([
+        Object.freeze(["path", Object.freeze({ d: "M9 18V5l12-2v13" })]),
+        Object.freeze(["circle", Object.freeze({ cx: "6", cy: "18", r: "3" })]),
+        Object.freeze(["circle", Object.freeze({ cx: "18", cy: "16", r: "3" })]),
+    ]),
     backdrop: Object.freeze([
         Object.freeze(["rect", Object.freeze({ height: "16", rx: "2", width: "16", x: "4", y: "4" })]),
         Object.freeze(["path", Object.freeze({ d: "M12 4v16" })]),
@@ -154,6 +159,14 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
     "rotate-cw": Object.freeze([
         Object.freeze(["path", Object.freeze({ d: "M21 12a9 9 0 1 1-3-6.7L21 8" })]),
         Object.freeze(["polyline", Object.freeze({ points: "21 3 21 8 16 8" })]),
+    ]),
+    "skip-back": Object.freeze([
+        Object.freeze(["polygon", Object.freeze({ points: "11 19 2 12 11 5" })]),
+        Object.freeze(["polygon", Object.freeze({ points: "22 19 13 12 22 5" })]),
+    ]),
+    "skip-forward": Object.freeze([
+        Object.freeze(["polygon", Object.freeze({ points: "13 19 22 12 13 5" })]),
+        Object.freeze(["polygon", Object.freeze({ points: "2 19 11 12 2 5" })]),
     ]),
     "step-back": Object.freeze([
         Object.freeze(["line", Object.freeze({ x1: "6", x2: "6", y1: "6", y2: "18" })]),

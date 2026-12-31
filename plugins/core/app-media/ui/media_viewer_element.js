@@ -6,6 +6,7 @@
  * surface for `app-media` when hosted inline inside a `vault_file_host` surface.
  */
 
+import { createAudioViewportController } from "./audio_viewport.js";
 import { createImageViewportController } from "./image_viewport.js";
 import {
     APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
@@ -22,7 +23,7 @@ export const MEDIA_VIEWER_TAG_NAME = "stratomicon-media-viewer";
 const MODULE_HTML_ELEMENT =
     typeof globalThis.HTMLElement === "function" ? globalThis.HTMLElement : null;
 
-/** @type {WeakMap<object, { abortCleanup: (() => void) | null, context: PluginFileHostContext | null, controller: (ReturnType<typeof createImageViewportController> | ReturnType<typeof createVideoViewportController>) | null, generation: number, viewportKind: "image" | "video" | null }>} */
+/** @type {WeakMap<object, { abortCleanup: (() => void) | null, context: PluginFileHostContext | null, controller: (ReturnType<typeof createAudioViewportController> | ReturnType<typeof createImageViewportController> | ReturnType<typeof createVideoViewportController>) | null, generation: number, viewportKind: "audio" | "image" | "video" | null }>} */
 const VIEWER_STATES = new WeakMap();
 
 /** @type {Readonly<ShellPluginApi> | null} */
@@ -258,9 +259,11 @@ function mountViewerIntoHost(host, pluginContext) {
         };
         state.viewportKind = targetKind;
         state.controller =
-            targetKind === "video"
-                ? createVideoViewportController(sharedOptions)
-                : createImageViewportController(sharedOptions);
+            targetKind === "audio"
+                ? createAudioViewportController(sharedOptions)
+                : targetKind === "video"
+                  ? createVideoViewportController(sharedOptions)
+                  : createImageViewportController(sharedOptions);
     };
 
     mountControllerForFile(activeFile);

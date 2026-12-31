@@ -8,21 +8,29 @@
  * - Multi-window `Media viewer` Tile Window (`app-media:viewer`, `window_mode multi`, `placement none`, no Ribbon icon)
  * - Viewer-only `Settings -> Media` preference section (`media-settings`)
  * - Embedded `<stratomicon-media-viewer>` `file_handler` fallback custom element
- * - `.nom` `app-media::image` (`<stratomicon-image-block>`) and `app-media::video` (`<stratomicon-video-block>`) `block_handler` custom elements
+ * - `.nom` `app-media::image` (`<stratomicon-image-block>`), `app-media::video` (`<stratomicon-video-block>`),
+ *   and `app-media::audio` (`<stratomicon-audio-block>`) `block_handler` custom elements
  * - Unified `trimPluginMemory()` and `disposePluginRuntime()` lifecycle hooks
  */
 
+import {
+    registerAudioBlockElement,
+    setAudioBlockActiveShellHandle,
+} from "./audio_block_element.js";
+import { disposeAllAudioLoaders, trimAllAudioMemory } from "./audio_source_loader.js";
 import {
     registerImageBlockElement,
     setBlockActiveShellHandle,
 } from "./image_block_element.js";
 import { disposeAllImageLoaders, trimAllImageMemory } from "./image_source_loader.js";
 import {
+    APP_MEDIA_AUDIO_BLOCK_DIRECTIVE,
     APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
     APP_MEDIA_PLUGIN_ID,
     APP_MEDIA_SETTINGS_SECTION_ID,
     APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
     APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
+    AUDIO_EXTENSIONS,
     DEFAULT_MEDIA_PREFERENCES,
     DEFAULT_ZOOM_PERCENT,
     IMAGE_EXTENSIONS,
@@ -32,6 +40,7 @@ import {
     SUBTITLE_EXTENSIONS,
     VIDEO_EXTENSIONS,
     formatByteSize,
+    isSafeVaultAudioPath,
     isSafeVaultImagePath,
     isSafeVaultVideoPath,
     normalizeMediaPreferences,
@@ -54,15 +63,18 @@ import { disposeAllVideoLoaders, trimAllVideoMemory } from "./video_source_loade
 registerMediaViewerElement(globalThis);
 registerImageBlockElement(globalThis);
 registerVideoBlockElement(globalThis);
+registerAudioBlockElement(globalThis);
 
 let activeActivationCount = 0;
 
 export {
+    APP_MEDIA_AUDIO_BLOCK_DIRECTIVE,
     APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
     APP_MEDIA_PLUGIN_ID,
     APP_MEDIA_SETTINGS_SECTION_ID,
     APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
     APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
+    AUDIO_EXTENSIONS,
     DEFAULT_ZOOM_PERCENT,
     IMAGE_EXTENSIONS,
     MAX_ZOOM_PERCENT,
@@ -98,12 +110,14 @@ export async function activate(context) {
     setViewerActiveShellHandle(shell);
     setBlockActiveShellHandle(shell);
     setVideoBlockActiveShellHandle(shell);
+    setAudioBlockActiveShellHandle(shell);
     scope.add(() => {
         activeActivationCount = Math.max(0, activeActivationCount - 1);
         if (activeActivationCount === 0) {
             setViewerActiveShellHandle(null);
             setBlockActiveShellHandle(null);
             setVideoBlockActiveShellHandle(null);
+            setAudioBlockActiveShellHandle(null);
         }
     });
 
@@ -222,194 +236,49 @@ export async function activate(context) {
 
     if (typeof shell.clipboard?.registerAction === "function") {
         scope.add(
-            shell.clipboard.registerAction({
-                accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
-                icon: "image",
-                id: "insert-image-block",
-                label: "Insert image block",
-                priority: 220,
-                run: async (payload, surfaceContext) => {
-                    if (!scope.isAlive() || typeof surfaceContext?.insertBlocks !== "function") {
-                        return { accepted: false, consumeCut: false, effect: "none" };
-                    }
-                    /** @type {Array<string>} */
-                    let targetRelativePaths = [];
-                    const vaultEntries =
-                        payload?.dataByType?.["stratomicon/vault-files"]?.entries ?? null;
-                    const hasSupportedImageExtension = (candidatePath) => {
-                        if (typeof candidatePath !== "string" || candidatePath.length === 0) {
-                            return false;
-                        }
-                        const lower = candidatePath.toLowerCase();
-                        const dotIndex = lower.lastIndexOf(".");
-                        return dotIndex >= 0 && IMAGE_EXTENSIONS.has(lower.slice(dotIndex));
-                    };
-                    if (Array.isArray(vaultEntries) && vaultEntries.length > 0) {
-                        targetRelativePaths = vaultEntries
-                            .filter(
-                                (entry) =>
-                                    entry &&
-                                    !entry.isDir &&
-                                    typeof entry.relativePath === "string" &&
-                                    isSafeVaultImagePath(entry.relativePath)
-                            )
-                            .map((entry) => entry.relativePath);
-                    } else {
-                        const systemEntries =
-                            payload?.dataByType?.["stratomicon/system-fs-entries"]?.entries ?? null;
-                        if (
-                            Array.isArray(systemEntries) &&
-                            systemEntries.length > 0 &&
-                            typeof surfaceContext.importSystemFiles === "function"
-                        ) {
-                            const hostPaths = systemEntries
-                                .filter(
-                                    (entry) =>
-                                        entry &&
-                                        !entry.isDir &&
-                                        typeof entry.path === "string" &&
-                                        hasSupportedImageExtension(entry.path)
-                                )
-                                .map((entry) => entry.path);
-                            if (hostPaths.length > 0) {
-                                const capturedEpoch = shell.getVaultEpoch?.() ?? null;
-                                const imported = await surfaceContext.importSystemFiles(hostPaths);
-                                if (
-                                    !scope.isAlive() ||
-                                    (capturedEpoch !== null &&
-                                        (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
-                                ) {
-                                    return { accepted: false, consumeCut: false, effect: "none" };
-                                }
-                                if (Array.isArray(imported)) {
-                                    targetRelativePaths = imported.filter((path) =>
-                                        isSafeVaultImagePath(path)
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if (!scope.isAlive() || targetRelativePaths.length === 0) {
-                        return { accepted: false, consumeCut: false, effect: "none" };
-                    }
-                    const blocks = targetRelativePaths.map((relativePath) => {
-                        const fileName = relativePath.split("/").pop() ?? relativePath;
-                        const lastDot = fileName.lastIndexOf(".");
-                        const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
-                        return {
-                            children: [],
-                            directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
-                            fields: {
-                                caption: stem,
-                                src: relativePath,
-                            },
-                        };
-                    });
-                    const inserted = await surfaceContext.insertBlocks(blocks);
-                    return {
-                        accepted: Boolean(inserted),
-                        consumeCut: false,
-                        effect: "copy",
-                    };
-                },
-                surfaces: ["nom-editor"],
-                whenHints: { allImages: true },
-            })
+            shell.clipboard.registerAction(
+                buildMediaBlockClipboardAction({
+                    directive: APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
+                    extensions: IMAGE_EXTENSIONS,
+                    icon: "image",
+                    id: "insert-image-block",
+                    isSafeVaultPath: isSafeVaultImagePath,
+                    label: "Insert image block",
+                    scope,
+                    shell,
+                    whenHints: { allImages: true },
+                })
+            )
         );
         scope.add(
-            shell.clipboard.registerAction({
-                accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
-                icon: "video",
-                id: "insert-video-block",
-                label: "Insert video block",
-                priority: 220,
-                run: async (payload, surfaceContext) => {
-                    if (!scope.isAlive() || typeof surfaceContext?.insertBlocks !== "function") {
-                        return { accepted: false, consumeCut: false, effect: "none" };
-                    }
-                    /** @type {Array<string>} */
-                    let targetRelativePaths = [];
-                    const vaultEntries =
-                        payload?.dataByType?.["stratomicon/vault-files"]?.entries ?? null;
-                    const hasSupportedVideoExtension = (candidatePath) => {
-                        if (typeof candidatePath !== "string" || candidatePath.length === 0) {
-                            return false;
-                        }
-                        const lower = candidatePath.toLowerCase();
-                        const dotIndex = lower.lastIndexOf(".");
-                        return dotIndex >= 0 && VIDEO_EXTENSIONS.has(lower.slice(dotIndex));
-                    };
-                    if (Array.isArray(vaultEntries) && vaultEntries.length > 0) {
-                        targetRelativePaths = vaultEntries
-                            .filter(
-                                (entry) =>
-                                    entry &&
-                                    !entry.isDir &&
-                                    typeof entry.relativePath === "string" &&
-                                    isSafeVaultVideoPath(entry.relativePath)
-                            )
-                            .map((entry) => entry.relativePath);
-                    } else {
-                        const systemEntries =
-                            payload?.dataByType?.["stratomicon/system-fs-entries"]?.entries ?? null;
-                        if (
-                            Array.isArray(systemEntries) &&
-                            systemEntries.length > 0 &&
-                            typeof surfaceContext.importSystemFiles === "function"
-                        ) {
-                            const hostPaths = systemEntries
-                                .filter(
-                                    (entry) =>
-                                        entry &&
-                                        !entry.isDir &&
-                                        typeof entry.path === "string" &&
-                                        hasSupportedVideoExtension(entry.path)
-                                )
-                                .map((entry) => entry.path);
-                            if (hostPaths.length > 0) {
-                                const capturedEpoch = shell.getVaultEpoch?.() ?? null;
-                                const imported = await surfaceContext.importSystemFiles(hostPaths);
-                                if (
-                                    !scope.isAlive() ||
-                                    (capturedEpoch !== null &&
-                                        (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
-                                ) {
-                                    return { accepted: false, consumeCut: false, effect: "none" };
-                                }
-                                if (Array.isArray(imported)) {
-                                    targetRelativePaths = imported.filter((path) =>
-                                        isSafeVaultVideoPath(path)
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if (!scope.isAlive() || targetRelativePaths.length === 0) {
-                        return { accepted: false, consumeCut: false, effect: "none" };
-                    }
-                    const blocks = targetRelativePaths.map((relativePath) => {
-                        const fileName = relativePath.split("/").pop() ?? relativePath;
-                        const lastDot = fileName.lastIndexOf(".");
-                        const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
-                        return {
-                            children: [],
-                            directive: APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
-                            fields: {
-                                caption: stem,
-                                src: relativePath,
-                            },
-                        };
-                    });
-                    const inserted = await surfaceContext.insertBlocks(blocks);
-                    return {
-                        accepted: Boolean(inserted),
-                        consumeCut: false,
-                        effect: "copy",
-                    };
-                },
-                surfaces: ["nom-editor"],
-                whenHints: { allVideos: true },
-            })
+            shell.clipboard.registerAction(
+                buildMediaBlockClipboardAction({
+                    directive: APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
+                    extensions: VIDEO_EXTENSIONS,
+                    icon: "video",
+                    id: "insert-video-block",
+                    isSafeVaultPath: isSafeVaultVideoPath,
+                    label: "Insert video block",
+                    scope,
+                    shell,
+                    whenHints: { allVideos: true },
+                })
+            )
+        );
+        scope.add(
+            shell.clipboard.registerAction(
+                buildMediaBlockClipboardAction({
+                    directive: APP_MEDIA_AUDIO_BLOCK_DIRECTIVE,
+                    extensions: AUDIO_EXTENSIONS,
+                    icon: "music",
+                    id: "insert-audio-block",
+                    isSafeVaultPath: isSafeVaultAudioPath,
+                    label: "Insert audio block",
+                    scope,
+                    shell,
+                    whenHints: { allAudio: true },
+                })
+            )
         );
     }
 
@@ -508,33 +377,151 @@ export function disposePluginRuntime() {
     if (activeActivationCount > 0) {
         disposeAllImageLoaders("lazy");
         disposeAllVideoLoaders("lazy");
+        disposeAllAudioLoaders("lazy");
         return;
     }
     setViewerActiveShellHandle(null);
     setBlockActiveShellHandle(null);
     setVideoBlockActiveShellHandle(null);
+    setAudioBlockActiveShellHandle(null);
     disposeAllImageLoaders(null);
     disposeAllVideoLoaders(null);
+    disposeAllAudioLoaders(null);
 }
 
 /**
- * Registers `<stratomicon-media-viewer>`, `<stratomicon-image-block>`, and `<stratomicon-video-block>`
- * on `globalObject`.
+ * Registers `<stratomicon-media-viewer>`, `<stratomicon-image-block>`, `<stratomicon-video-block>`,
+ * and `<stratomicon-audio-block>` on `globalObject`.
  * @param {StratomiconGlobalObject} [globalObject] Target window or test global scope.
  */
 export function registerNomComponents(globalObject = globalThis) {
     registerMediaViewerElement(globalObject);
     registerImageBlockElement(globalObject);
     registerVideoBlockElement(globalObject);
+    registerAudioBlockElement(globalObject);
 }
 
 /**
- * Reclaims active Blob URLs, image decode buffers, and video player buffers while preserving
+ * Reclaims active Blob URLs, image decode buffers, and video/audio player buffers while preserving
  * paths and playback timestamps for visibility restore.
  */
 export function trimPluginMemory() {
     trimAllImageMemory();
     trimAllVideoMemory();
+    trimAllAudioMemory();
+}
+
+/**
+ * Builds one `nom-editor` clipboard paste action inserting `app-media::{image,video,audio}` blocks.
+ * @param {{
+ *   directive: string,
+ *   extensions: Set<string>,
+ *   icon: string,
+ *   id: string,
+ *   isSafeVaultPath: (path: unknown) => boolean,
+ *   label: string,
+ *   scope: { isAlive: () => boolean },
+ *   shell: Readonly<ShellPluginApi>,
+ *   whenHints: Record<string, unknown>,
+ * }} config Action configuration.
+ * @returns {ClipboardActionSpec}
+ */
+function buildMediaBlockClipboardAction(config) {
+    const { directive, extensions, icon, id, isSafeVaultPath, label, scope, shell, whenHints } =
+        config;
+    const hasSupportedExtension = (candidatePath) => {
+        if (typeof candidatePath !== "string" || candidatePath.length === 0) {
+            return false;
+        }
+        const lower = candidatePath.toLowerCase();
+        const dotIndex = lower.lastIndexOf(".");
+        return dotIndex >= 0 && extensions.has(lower.slice(dotIndex));
+    };
+    return {
+        accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+        icon,
+        id,
+        label,
+        priority: 220,
+        run: async (payload, surfaceContext) => {
+            /** @type {Partial<ClipboardPasteResult>} */
+            const rejectedResult = { accepted: false, consumeCut: false, effect: "none" };
+            if (!scope.isAlive() || typeof surfaceContext?.insertBlocks !== "function") {
+                return rejectedResult;
+            }
+            /** @type {Array<string>} */
+            let targetRelativePaths = [];
+            const vaultEntries =
+                payload?.dataByType?.["stratomicon/vault-files"]?.entries ?? null;
+            if (Array.isArray(vaultEntries) && vaultEntries.length > 0) {
+                targetRelativePaths = vaultEntries
+                    .filter(
+                        (entry) =>
+                            entry &&
+                            !entry.isDir &&
+                            typeof entry.relativePath === "string" &&
+                            isSafeVaultPath(entry.relativePath)
+                    )
+                    .map((entry) => entry.relativePath);
+            } else {
+                const systemEntries =
+                    payload?.dataByType?.["stratomicon/system-fs-entries"]?.entries ?? null;
+                if (
+                    Array.isArray(systemEntries) &&
+                    systemEntries.length > 0 &&
+                    typeof surfaceContext.importSystemFiles === "function"
+                ) {
+                    const hostPaths = systemEntries
+                        .filter(
+                            (entry) =>
+                                entry &&
+                                !entry.isDir &&
+                                typeof entry.path === "string" &&
+                                hasSupportedExtension(entry.path)
+                        )
+                        .map((entry) => entry.path);
+                    if (hostPaths.length > 0) {
+                        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+                        const imported = await surfaceContext.importSystemFiles(hostPaths);
+                        if (
+                            !scope.isAlive() ||
+                            (capturedEpoch !== null &&
+                                (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+                        ) {
+                            return rejectedResult;
+                        }
+                        if (Array.isArray(imported)) {
+                            targetRelativePaths = imported.filter((path) => isSafeVaultPath(path));
+                        }
+                    }
+                }
+            }
+            if (!scope.isAlive() || targetRelativePaths.length === 0) {
+                return rejectedResult;
+            }
+            const blocks = targetRelativePaths.map((relativePath) => {
+                const fileName = relativePath.split("/").pop() ?? relativePath;
+                const lastDot = fileName.lastIndexOf(".");
+                const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
+                return {
+                    children: [],
+                    directive,
+                    fields: {
+                        caption: stem,
+                        src: relativePath,
+                    },
+                };
+            });
+            const inserted = await surfaceContext.insertBlocks(blocks);
+            return {
+                accepted: Boolean(inserted),
+                consumeCut: false,
+                effect: "copy",
+            };
+        },
+        surfaces: ["nom-editor"],
+        whenHints,
+    };
 }
 
 /**

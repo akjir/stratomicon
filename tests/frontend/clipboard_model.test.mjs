@@ -39,11 +39,13 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
     });
     assert.ok(vaultFiles instanceof VaultFilesClipboardData);
     assert.equal(vaultFiles.getItemCount(), 2);
+    assert.equal(vaultFiles.allAudio, false);
     assert.equal(vaultFiles.allNom, false);
     assert.equal(vaultFiles.allImages, false);
     assert.equal(vaultFiles.allVideos, false);
     assert.equal(vaultFiles.toOsText(), "docs/Note.nom\nassets/photo.png");
     assert.deepEqual(vaultFiles.toHints(), {
+        allAudio: false,
         allImages: false,
         allNom: false,
         allVideos: false,
@@ -57,6 +59,7 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
         { isDir: false, name: "diagram.webp", relativePath: "images/diagram.webp" },
     ]);
     assert.ok(imageOnly);
+    assert.equal(imageOnly.allAudio, false);
     assert.equal(imageOnly.allImages, true);
     assert.equal(imageOnly.allVideos, false);
     assert.equal(imageOnly.toPreview().icon, "image");
@@ -65,17 +68,37 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
         { isDir: false, mimeType: "video/mp4", name: "demo.mp4", relativePath: "videos/demo.mp4" },
     ]);
     assert.ok(videoOnly);
+    assert.equal(videoOnly.allAudio, false);
     assert.equal(videoOnly.allImages, false);
     assert.equal(videoOnly.allVideos, true);
     assert.equal(videoOnly.toHints().allVideos, true);
     assert.equal(videoOnly.toPreview().icon, "video");
 
+    const audioOnly = VaultFilesClipboardData.fromRaw([
+        { isDir: false, mimeType: "audio/mpeg", name: "theme.mp3", relativePath: "audio/theme.mp3" },
+    ]);
+    assert.ok(audioOnly);
+    assert.equal(audioOnly.allAudio, true);
+    assert.equal(audioOnly.allImages, false);
+    assert.equal(audioOnly.allVideos, false);
+    assert.equal(audioOnly.toHints().allAudio, true);
+    assert.equal(audioOnly.toPreview().icon, "music");
+
     const systemVideo = SystemFsEntriesClipboardData.fromRaw([
         { isDir: false, mimeType: "video/webm", name: "clip.webm", path: "/tmp/clip.webm" },
     ]);
     assert.ok(systemVideo);
+    assert.equal(systemVideo.allAudio, false);
     assert.equal(systemVideo.allVideos, true);
     assert.equal(systemVideo.toPreview().icon, "video");
+
+    const systemAudio = SystemFsEntriesClipboardData.fromRaw([
+        { isDir: false, mimeType: "audio/flac", name: "track.flac", path: "/tmp/track.flac" },
+    ]);
+    assert.ok(systemAudio);
+    assert.equal(systemAudio.allAudio, true);
+    assert.equal(systemAudio.toHints().allAudio, true);
+    assert.equal(systemAudio.toPreview().icon, "music");
 
     const entities = NomEntitiesClipboardData.fromRaw([
         { directive: "document", entityId: "1234567890", relativePath: "Notes.nom", title: "Notes" },

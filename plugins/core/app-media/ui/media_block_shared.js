@@ -3,25 +3,27 @@
 
 /**
  * Shared `.nom` block AST helpers, Framed Block Card header builder, searchable existing-vault
- * media picker, tile visibility binding, and per-document single-active-video playback coordinator
- * shared by `<stratomicon-image-block>` and `<stratomicon-video-block>`.
+ * media picker, tile visibility binding, and per-document single-active-media playback coordinator
+ * shared by `<stratomicon-image-block>`, `<stratomicon-video-block>`, and `<stratomicon-audio-block>`.
  */
 
 import {
     extractFileName,
     formatByteSize,
+    formatTimecode,
     getMediaFormatBadge,
 } from "./media_model.js";
 
 export const COPY_FEEDBACK_MS = 1_500;
 export const MAX_FIELD_SCALARS = 512;
 export const MAX_PICKER_VISIBLE_ITEMS = 60;
+export const MEDIA_BLOCK_PLAY_EVENT = "stratomicon:media-video-play";
 export const PICKER_FILTER_DEBOUNCE_MS = 100;
 export const PREVIEW_SYNC_DEBOUNCE_MS = 160;
-export const VIDEO_BLOCK_PLAY_EVENT = "stratomicon:media-video-play";
+export const VIDEO_BLOCK_PLAY_EVENT = MEDIA_BLOCK_PLAY_EVENT;
 
 /** @type {WeakMap<Document, Set<(activeSource: HTMLElement) => void>>} */
-const ACTIVE_VIDEO_LISTENERS_BY_DOCUMENT = new WeakMap();
+const ACTIVE_MEDIA_LISTENERS_BY_DOCUMENT = new WeakMap();
 
 /**
  * Attaches tile visibility observation to the nearest tile container (or host element) so mounted
@@ -425,6 +427,27 @@ export function buildVaultMediaPickerSection(options) {
 }
 
 /**
+ * Formats an optional `[start, end]` clip range label for resting video/audio block facades.
+ * @param {number | null} start Start offset in seconds.
+ * @param {number | null} end End offset in seconds.
+ * @returns {string}
+ */
+export function formatMediaClipRangeBadge(start, end) {
+    const hasStart = typeof start === "number" && Number.isFinite(start) && start > 0;
+    const hasEnd = typeof end === "number" && Number.isFinite(end) && end > 0;
+    if (hasStart && hasEnd) {
+        return `${formatTimecode(start)}-${formatTimecode(end)}`;
+    }
+    if (hasStart) {
+        return `from ${formatTimecode(start)}`;
+    }
+    if (hasEnd) {
+        return `0:00-${formatTimecode(end)}`;
+    }
+    return "";
+}
+
+/**
  * Reads the first argument string of direct field `fieldName` on `block`.
  * @param {NomBlock} block Block AST node.
  * @param {string} fieldName Direct field name.
@@ -470,16 +493,16 @@ export function normalizeBlockEnum(rawValue, allowedValues, fallback) {
 }
 
 /**
- * Broadcasts that `activeSource` has started playing so every other mounted video block in the
- * same `Document` pauses automatically (single active video playback per document).
+ * Broadcasts that `activeSource` has started playing so every other mounted video or audio block
+ * in the same `Document` pauses automatically (single active media playback per document).
  * @param {Document | null | undefined} documentObject Owning document.
- * @param {HTMLElement} activeSource Playing block host or `<video>` element.
+ * @param {HTMLElement} activeSource Playing block host or media element.
  */
-export function notifyDocumentVideoPlay(documentObject, activeSource) {
+export function notifyDocumentMediaPlay(documentObject, activeSource) {
     if (!documentObject) {
         return;
     }
-    const listeners = ACTIVE_VIDEO_LISTENERS_BY_DOCUMENT.get(documentObject);
+    const listeners = ACTIVE_MEDIA_LISTENERS_BY_DOCUMENT.get(documentObject);
     if (listeners) {
         for (const listener of [...listeners]) {
             listener(activeSource);
@@ -488,11 +511,11 @@ export function notifyDocumentVideoPlay(documentObject, activeSource) {
     if (typeof documentObject.dispatchEvent === "function") {
         const eventObj =
             typeof globalThis.CustomEvent === "function"
-                ? new CustomEvent(VIDEO_BLOCK_PLAY_EVENT, { detail: { source: activeSource } })
+                ? new CustomEvent(MEDIA_BLOCK_PLAY_EVENT, { detail: { source: activeSource } })
                 : /** @type {Event} */ (
                       /** @type {unknown} */ ({
                           detail: { source: activeSource },
-                          type: VIDEO_BLOCK_PLAY_EVENT,
+                          type: MEDIA_BLOCK_PLAY_EVENT,
                       })
                   );
         try {
@@ -501,6 +524,15 @@ export function notifyDocumentVideoPlay(documentObject, activeSource) {
             // Ignore synthetic document dispatch quirks.
         }
     }
+}
+
+/**
+ * Alias of `notifyDocumentMediaPlay` retained for video block callers.
+ * @param {Document | null | undefined} documentObject Owning document.
+ * @param {HTMLElement} activeSource Playing block host or `<video>` element.
+ */
+export function notifyDocumentVideoPlay(documentObject, activeSource) {
+    notifyDocumentMediaPlay(documentObject, activeSource);
 }
 
 /**
@@ -542,27 +574,37 @@ export function setBlockFieldValue(block, fieldName, value, tokenKind, options =
 }
 
 /**
- * Subscribes a video block instance to single-active-video coordination for `documentObject`.
+ * Subscribes a media block instance to single-active-playback coordination for `documentObject`.
  * @param {Document | null | undefined} documentObject Owning document.
- * @param {(activeSource: HTMLElement) => void} callback Invoked whenever another video starts playing.
+ * @param {(activeSource: HTMLElement) => void} callback Invoked whenever another media block starts playing.
  * @returns {() => void}
  */
-export function subscribeDocumentVideoPlay(documentObject, callback) {
+export function subscribeDocumentMediaPlay(documentObject, callback) {
     if (!documentObject) {
         return () => {};
     }
-    let listeners = ACTIVE_VIDEO_LISTENERS_BY_DOCUMENT.get(documentObject);
+    let listeners = ACTIVE_MEDIA_LISTENERS_BY_DOCUMENT.get(documentObject);
     if (!listeners) {
         listeners = new Set();
-        ACTIVE_VIDEO_LISTENERS_BY_DOCUMENT.set(documentObject, listeners);
+        ACTIVE_MEDIA_LISTENERS_BY_DOCUMENT.set(documentObject, listeners);
     }
     listeners.add(callback);
     return () => {
         listeners?.delete(callback);
         if (listeners && listeners.size === 0) {
-            ACTIVE_VIDEO_LISTENERS_BY_DOCUMENT.delete(documentObject);
+            ACTIVE_MEDIA_LISTENERS_BY_DOCUMENT.delete(documentObject);
         }
     };
+}
+
+/**
+ * Alias of `subscribeDocumentMediaPlay` retained for video block callers.
+ * @param {Document | null | undefined} documentObject Owning document.
+ * @param {(activeSource: HTMLElement) => void} callback Invoked whenever another media block starts playing.
+ * @returns {() => void}
+ */
+export function subscribeDocumentVideoPlay(documentObject, callback) {
+    return subscribeDocumentMediaPlay(documentObject, callback);
 }
 
 /**

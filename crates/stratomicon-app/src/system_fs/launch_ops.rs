@@ -42,6 +42,7 @@ const CHILD_REAPER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Common desktop file extensions mapped to bare XDG MIME types beyond web asset types.
 const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".7z", "application/x-7z-compressed"),
+    (".aac", "audio/aac"),
     (".avi", "video/x-msvideo"),
     (".avif", "image/avif"),
     (".bmp", "image/bmp"),

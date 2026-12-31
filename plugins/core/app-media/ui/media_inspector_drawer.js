@@ -223,9 +223,11 @@ export function renderMediaInspectorDrawer(options) {
     if (isSystemFile) {
         handle.readonlyNote.hidden = false;
         handle.readonlyNote.textContent =
-            mediaKind === "video"
-                ? "External system file (read-only). Import this video into a vault to edit hierarchical XMP tags."
-                : "External system file (read-only). Import this image into a vault to edit hierarchical XMP tags.";
+            mediaKind === "audio"
+                ? "External system file (read-only). Import this audio file into a vault to edit hierarchical XMP tags."
+                : mediaKind === "video"
+                  ? "External system file (read-only). Import this video into a vault to edit hierarchical XMP tags."
+                  : "External system file (read-only). Import this image into a vault to edit hierarchical XMP tags.";
         handle.tagsSection.remove?.();
         if (pathChanged) {
             handle.input.value = "";
@@ -323,12 +325,12 @@ function buildMetadataItems(info) {
     if (info.animated) {
         items.push({ label: "Animated", tone: "accent", value: "Yes" });
     }
-    const formattedDuration = info.mediaKind === "video" ? formatDuration(info.durationSeconds) : "";
+    const isTimedMedia = info.mediaKind === "video" || info.mediaKind === "audio";
+    const formattedDuration = isTimedMedia ? formatDuration(info.durationSeconds) : "";
     if (formattedDuration.length > 0) {
         items.push({ label: "Duration", mono: true, tabular: true, value: formattedDuration });
     }
-    const bitrate =
-        info.mediaKind === "video" ? formatBitrate(info.sizeBytes, info.durationSeconds) : "";
+    const bitrate = isTimedMedia ? formatBitrate(info.sizeBytes, info.durationSeconds) : "";
     if (bitrate.length > 0) {
         items.push({ label: "Bitrate", mono: true, tabular: true, value: bitrate });
     }
@@ -399,14 +401,14 @@ function mountInspectorShell(container, documentObject, ui) {
         emptyWrap.appendChild(
             ui.components.createEmptyState(documentObject, {
                 compact: true,
-                description: "Open an image or video to inspect metadata and tags.",
+                description: "Open an image, video, or audio file to inspect metadata and tags.",
                 title: "No media selected",
             })
         );
     } else {
         const empty = documentObject.createElement("p");
         empty.className = "app-media-inspector-empty";
-        empty.textContent = "Open an image or video to inspect metadata and tags.";
+        empty.textContent = "Open an image, video, or audio file to inspect metadata and tags.";
         emptyWrap.appendChild(empty);
     }
     emptyWrap.hidden = true;

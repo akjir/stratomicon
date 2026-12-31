@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.19.0
+**Version:** 0.20.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -130,7 +130,7 @@ Authoritative crate/plugin versions live in [`docs/codebase-map.md`](../codebase
 | **`app-docs`** | Mandatory Core (`multi`) | `top` (`default true`), `settings` (`editor`) | Primary `.nom` workspace (`nom_entity_host`, `vault_file_host`). Shared `DocumentStore`/`CatalogStore`; per-window Back/Forward history, L/R drawers (`Files`, `Bookmarks`, `Tags`, `Search` / `Backlinks`, `Outgoing`, `Outline`, `History`), `.is-clipboard-cut` dimming, cross-window `stratomicon/vault-files` drag-and-drop, and `vault_shared` bookmarks. |
 | **`app-sync`** | Mandatory Core (no window) | `top_bar` (`sync-status`), `settings` (`sync`) | WebDAV settings (`vault_shared` retention + `vault_local` credentials/URL), Top Bar sync/conflict pill, manual sync, and Conflict Center (`shell.showDialog`) synced via `app-sync:*` events. |
 | **`app-log`** | Mandatory Core (`single`) | `bottom` (Core-only), `settings` (`diagnostics-settings`) | Virtualized diagnostic log console with `Filter` (Left), `Event detail` (Bottom), and `Diagnostics` (Right) drawers plus `device` config. |
-| **`app-media`** | Optional Core (`multi`) | `none` (`file_handler.window_slot viewer`), `settings` (`Media`) | Interactive image & byte-range HTML5 video viewer (upright auto-hiding HUD, Right XMP `Inspector`, read-only `onOpenSystemFile`) plus `namespace app-media` `.nom` blocks (`app-media::image`, lazy click-to-load `app-media::video`). |
+| **`app-media`** | Optional Core (`multi`) | `none` (`file_handler.window_slot viewer`), `settings` (`Media`) | Interactive image, byte-range HTML5 video, and audio viewer (upright auto-hiding video HUD, persistent audio transport HUD, Right XMP `Inspector`, read-only `onOpenSystemFile`) plus `namespace app-media` `.nom` blocks (`app-media::image`, lazy click-to-load `app-media::video` and `app-media::audio`). |
 | **`app-gallery`** | Optional Core (`single`) | `top`, `settings` (`Gallery`), `requires app-media` | Unified vault Images + Videos `createVirtualGrid` overview, L/R drawers (`Folders & filters`, `Details` with batch XMP tags & `Copy .nom block`), and vault media import routing opens through `shell.openVaultFile`. |
 | **`app-graph`** | Optional Core (`multi`) | `top` | Interactive global & local N-hop link graph synced to `shell:active-entity-changed` with L/R drawers (`Filters and groups`, `Physics and layout`, `Inspector`) and `vault_shared` `Record` presets. |
 | **`app-pdf`** | Optional Core (`multi`) | `none` (`file_handler.window_slot viewer`) | Vault & read-only `onOpenSystemFile` PDF viewer (plus embedded fallback) with Right `Inspector`/`Tools` drawers backed by optional `wasmi` ABI v2 inspection and transforms. |

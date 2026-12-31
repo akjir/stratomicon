@@ -792,7 +792,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.52.0");
+    assert_eq!(app_docs.version, "0.53.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -896,7 +896,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-media")
         .expect("bundled optional core app-media plugin must be discovered");
     assert_eq!(app_media.name, "Media");
-    assert_eq!(app_media.version, "0.31.0");
+    assert_eq!(app_media.version, "0.32.0");
     assert_eq!(app_media.origin, PluginOrigin::Core);
     assert!(!app_media.required, "app-media must be optional Core");
     assert!(!app_media.wasm_declared, "app-media must have zero WASM");
@@ -918,12 +918,22 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         handler.window_slot.as_deref() == Some("viewer")
             && handler.extensions.iter().any(|ext| ext == ".jpg")
             && handler.extensions.iter().any(|ext| ext == ".mp4")
+            && handler.extensions.iter().any(|ext| ext == ".mp3")
+            && handler.extensions.iter().any(|ext| ext == ".wav")
+            && handler.extensions.iter().any(|ext| ext == ".ogg")
+            && handler.extensions.iter().any(|ext| ext == ".opus")
+            && handler.extensions.iter().any(|ext| ext == ".flac")
+            && handler.extensions.iter().any(|ext| ext == ".m4a")
+            && handler.extensions.iter().any(|ext| ext == ".aac")
     }));
     assert!(app_media.block_handlers.iter().any(|handler| {
         handler.directive == "app-media::image" && handler.tag_name == "stratomicon-image-block"
     }));
     assert!(app_media.block_handlers.iter().any(|handler| {
         handler.directive == "app-media::video" && handler.tag_name == "stratomicon-video-block"
+    }));
+    assert!(app_media.block_handlers.iter().any(|handler| {
+        handler.directive == "app-media::audio" && handler.tag_name == "stratomicon-audio-block"
     }));
     assert!(registry
         .resolve_file_handler("diagram.png", Some("image/png"))
@@ -939,6 +949,15 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .is_some_and(|handler| handler.plugin_id == "app-media"));
     assert!(registry
         .resolve_file_handler("clip.mp4", Some("video/mp4"))
+        .is_some_and(|handler| handler.plugin_id == "app-media"));
+    assert!(registry
+        .resolve_file_handler("track.mp3", Some("audio/mpeg"))
+        .is_some_and(|handler| {
+            handler.plugin_id == "app-media"
+                && handler.handler.window_slot.as_deref() == Some("viewer")
+        }));
+    assert!(registry
+        .resolve_file_handler("voice.opus", Some("audio/opus"))
         .is_some_and(|handler| handler.plugin_id == "app-media"));
     assert_eq!(
         app_media

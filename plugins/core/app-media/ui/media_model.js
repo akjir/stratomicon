@@ -6,6 +6,7 @@
  * helpers for Stratomicon's optional Core `app-media` plugin.
  */
 
+export const APP_MEDIA_AUDIO_BLOCK_DIRECTIVE = "app-media::audio";
 export const APP_MEDIA_IMAGE_BLOCK_DIRECTIVE = "app-media::image";
 export const APP_MEDIA_PLUGIN_ID = "app-media";
 export const APP_MEDIA_SETTINGS_SECTION_ID = "media-settings";
@@ -13,8 +14,9 @@ export const APP_MEDIA_VIDEO_BLOCK_DIRECTIVE = "app-media::video";
 export const APP_MEDIA_VIEWER_WINDOW_TYPE_ID = "app-media:viewer";
 
 export const DEFAULT_ZOOM_PERCENT = 100;
+export const MAX_MEDIA_BLOB_FALLBACK_BYTES = 32 * 1024 * 1024;
 export const MAX_RESUMED_VIDEO_POSITIONS = 128;
-export const MAX_VIDEO_BLOB_FALLBACK_BYTES = 32 * 1024 * 1024;
+export const MAX_VIDEO_BLOB_FALLBACK_BYTES = MAX_MEDIA_BLOB_FALLBACK_BYTES;
 export const MAX_VIDEO_TIMESTAMP_SECONDS = 86_400;
 export const MAX_ZOOM_PERCENT = 1600;
 export const MIN_ZOOM_PERCENT = 10;
@@ -34,6 +36,17 @@ export const VIDEO_FIT_MODES = Object.freeze(["contain", "cover"]);
 export const VIDEO_PLAYBACK_RATES = Object.freeze([
     0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3,
 ]);
+export const MEDIA_PLAYBACK_RATES = VIDEO_PLAYBACK_RATES;
+
+export const AUDIO_EXTENSIONS = new Set([
+    ".aac",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".ogg",
+    ".opus",
+    ".wav",
+]);
 
 export const IMAGE_EXTENSIONS = new Set([
     ".png",
@@ -51,7 +64,21 @@ export const SUBTITLE_EXTENSIONS = new Set([".vtt"]);
 
 export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv"]);
 
-export const MEDIA_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ...VIDEO_EXTENSIONS]);
+export const MEDIA_EXTENSIONS = new Set([
+    ...IMAGE_EXTENSIONS,
+    ...VIDEO_EXTENSIONS,
+    ...AUDIO_EXTENSIONS,
+]);
+
+export const AUDIO_MIME_BY_EXTENSION = Object.freeze({
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".wav": "audio/wav",
+});
 
 export const IMAGE_MIME_BY_EXTENSION = Object.freeze({
     ".avif": "image/avif",
@@ -77,9 +104,15 @@ export const VIDEO_MIME_BY_EXTENSION = Object.freeze({
 export const MEDIA_MIME_BY_EXTENSION = Object.freeze({
     ...IMAGE_MIME_BY_EXTENSION,
     ...VIDEO_MIME_BY_EXTENSION,
+    ...AUDIO_MIME_BY_EXTENSION,
 });
 
 export const DEFAULT_MEDIA_PREFERENCES = Object.freeze({
+    audioAutoAdvance: false,
+    audioAutoplay: false,
+    audioLoop: false,
+    audioMuted: false,
+    audioResumePosition: true,
     defaultBackdrop: "theme",
     defaultFitMode: "fit",
     pixelatedRendering: false,
@@ -110,6 +143,11 @@ let fallbackBlockIdCounter = 0;
 
 /**
  * @typedef {{
+ *   audioAutoAdvance: boolean,
+ *   audioAutoplay: boolean,
+ *   audioLoop: boolean,
+ *   audioMuted: boolean,
+ *   audioResumePosition: boolean,
  *   defaultBackdrop: "theme" | "checkerboard" | "dark" | "light",
  *   defaultFitMode: "fit" | "width" | "actual",
  *   pixelatedRendering: boolean,
@@ -206,15 +244,20 @@ export function buildCompanionSubtitleTracks(vaultFiles, videoRelativePath) {
 }
 
 /**
- * Builds a minimal canonical `NOM Base 1.0.0` `app-media::image` or `app-media::video` block snippet.
+ * Builds a minimal canonical `NOM Base 1.0.0` `app-media::image`, `app-media::video`, or `app-media::audio` block snippet.
  * @param {string} relativePath Vault-relative media path.
  * @param {string} [labelText] Optional alt/caption text.
  * @param {string} [blockId] Optional explicit Base62 block ID override.
  * @returns {string}
  */
 export function buildMediaBlockSnippet(relativePath, labelText = "", blockId = "") {
-    const isVideo = isVideoRelativePath(relativePath);
-    const directive = isVideo ? APP_MEDIA_VIDEO_BLOCK_DIRECTIVE : APP_MEDIA_IMAGE_BLOCK_DIRECTIVE;
+    const mediaKind = getMediaKind(relativePath);
+    const directive =
+        mediaKind === "audio"
+            ? APP_MEDIA_AUDIO_BLOCK_DIRECTIVE
+            : mediaKind === "video"
+              ? APP_MEDIA_VIDEO_BLOCK_DIRECTIVE
+              : APP_MEDIA_IMAGE_BLOCK_DIRECTIVE;
     const escapedSource = escapeNomQuotedString(relativePath);
     const resolvedBlockId =
         typeof blockId === "string" && /^[0-9A-Za-z]{1,64}$/.test(blockId)
@@ -226,7 +269,7 @@ export function buildMediaBlockSnippet(relativePath, labelText = "", blockId = "
     ];
     const trimmedLabel = typeof labelText === "string" ? labelText.trim() : "";
     if (trimmedLabel.length > 0) {
-        const fieldName = isVideo ? "caption" : "alt";
+        const fieldName = mediaKind === "image" ? "alt" : "caption";
         lines.push(`    ${fieldName} "${escapeNomQuotedString(trimmedLabel)}"`);
     }
     lines.push("}");
@@ -291,6 +334,29 @@ export function buildTransformCss(state) {
         parts.push(`scale(${scaleX}, ${scaleY})`);
     }
     return parts.join(" ");
+}
+
+/**
+ * Filters vault file listings to supported non-hidden audio files sorted by path.
+ * @param {Array<VaultFileEntry> | null | undefined} vaultFiles Complete vault file listing.
+ * @returns {Array<VaultFileEntry>}
+ */
+export function collectVaultAudioFiles(vaultFiles) {
+    if (!Array.isArray(vaultFiles)) {
+        return [];
+    }
+    return vaultFiles
+        .filter(
+            (entry) =>
+                Boolean(entry) &&
+                !entry.isNom &&
+                !entry.isHidden &&
+                !entry.isSidecar &&
+                isAudioRelativePath(entry.relativePath)
+        )
+        .sort((left, right) =>
+            left.relativePath.localeCompare(right.relativePath, undefined, { sensitivity: "base" })
+        );
 }
 
 /**
@@ -658,19 +724,35 @@ export function getMediaFormatBadge(relativePath) {
 }
 
 /**
- * Classifies a media file path or MIME type as `"video"` or `"image"`.
+ * Classifies a media file path or MIME type as `"audio"`, `"video"`, or `"image"`.
  * @param {string | null | undefined} relativePath Candidate path or filename.
  * @param {string | null | undefined} [mimeType] Optional MIME type hint.
- * @returns {"video" | "image"}
+ * @returns {"audio" | "video" | "image"}
  */
 export function getMediaKind(relativePath, mimeType = "") {
+    if (isAudioRelativePath(relativePath)) {
+        return "audio";
+    }
     if (isVideoRelativePath(relativePath)) {
         return "video";
     }
-    if (typeof mimeType === "string" && mimeType.trim().toLowerCase().startsWith("video/")) {
+    const lowerMime = typeof mimeType === "string" ? mimeType.trim().toLowerCase() : "";
+    if (lowerMime.startsWith("audio/")) {
+        return "audio";
+    }
+    if (lowerMime.startsWith("video/")) {
         return "video";
     }
     return "image";
+}
+
+/**
+ * Returns true when `relativePath` ends with one of the supported audio extensions.
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @returns {boolean}
+ */
+export function isAudioRelativePath(relativePath) {
+    return AUDIO_EXTENSIONS.has(extractLowercaseExtension(relativePath));
 }
 
 /**
@@ -706,6 +788,15 @@ export function isImageRelativePath(relativePath) {
  */
 export function isMediaRelativePath(relativePath) {
     return MEDIA_EXTENSIONS.has(extractLowercaseExtension(relativePath));
+}
+
+/**
+ * Returns true when `relativePath` is a safe, traversal-free vault-relative audio path.
+ * @param {unknown} relativePath Candidate vault-relative audio path.
+ * @returns {boolean}
+ */
+export function isSafeVaultAudioPath(relativePath) {
+    return isSafeVaultRelativeFilePath(relativePath) && isAudioRelativePath(/** @type {string} */ (relativePath).trim());
 }
 
 /**
@@ -863,6 +954,11 @@ export function normalizeMediaPreferences(rawSection) {
     const source = /** @type {Record<string, unknown>} */ (
         rawSection && typeof rawSection === "object" ? rawSection : {}
     );
+    const rawAudioAutoAdvance = source.audio_auto_advance ?? source.audioAutoAdvance;
+    const rawAudioAutoplay = source.audio_autoplay ?? source.audioAutoplay;
+    const rawAudioLoop = source.audio_loop ?? source.audioLoop;
+    const rawAudioMuted = source.audio_muted ?? source.audioMuted;
+    const rawAudioResumePosition = source.audio_resume_position ?? source.audioResumePosition;
     const rawBackdrop = source.default_backdrop ?? source.defaultBackdrop;
     const rawFitMode = source.default_fit_mode ?? source.defaultFitMode;
     const rawPixelated = source.pixelated_rendering ?? source.pixelatedRendering;
@@ -872,6 +968,22 @@ export function normalizeMediaPreferences(rawSection) {
     const rawVideoMuted = source.video_muted ?? source.videoMuted;
     const rawVideoResumePosition = source.video_resume_position ?? source.videoResumePosition;
 
+    const audioAutoAdvance =
+        typeof rawAudioAutoAdvance === "boolean"
+            ? rawAudioAutoAdvance
+            : DEFAULT_MEDIA_PREFERENCES.audioAutoAdvance;
+    const audioAutoplay =
+        typeof rawAudioAutoplay === "boolean"
+            ? rawAudioAutoplay
+            : DEFAULT_MEDIA_PREFERENCES.audioAutoplay;
+    const audioLoop =
+        typeof rawAudioLoop === "boolean" ? rawAudioLoop : DEFAULT_MEDIA_PREFERENCES.audioLoop;
+    const audioMuted =
+        typeof rawAudioMuted === "boolean" ? rawAudioMuted : DEFAULT_MEDIA_PREFERENCES.audioMuted;
+    const audioResumePosition =
+        typeof rawAudioResumePosition === "boolean"
+            ? rawAudioResumePosition
+            : DEFAULT_MEDIA_PREFERENCES.audioResumePosition;
     const defaultBackdrop = BACKDROP_MODES.includes(/** @type {any} */ (rawBackdrop))
         ? /** @type {MediaPreferences["defaultBackdrop"]} */ (rawBackdrop)
         : DEFAULT_MEDIA_PREFERENCES.defaultBackdrop;
@@ -900,6 +1012,11 @@ export function normalizeMediaPreferences(rawSection) {
             : DEFAULT_MEDIA_PREFERENCES.videoResumePosition;
 
     return {
+        audioAutoAdvance,
+        audioAutoplay,
+        audioLoop,
+        audioMuted,
+        audioResumePosition,
         defaultBackdrop,
         defaultFitMode,
         pixelatedRendering,

@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_library::{
     detect_image_xmp_container, extract_embedded_xmp, extract_tags_from_xmp_bytes,
-    is_taggable_media_path, is_taggable_video_path, normalize_tag_list, preferred_xmp_sidecar_path,
-    splice_embedded_xmp, update_xmp_packet_tags, ExtractedImageXmp, ImageXmpContainer,
-    ImageXmpError, MAX_EMBEDDED_IMAGE_BYTES, MAX_XMP_PACKET_BYTES,
+    is_taggable_audio_path, is_taggable_media_path, is_taggable_video_path, normalize_tag_list,
+    preferred_xmp_sidecar_path, splice_embedded_xmp, update_xmp_packet_tags, ExtractedImageXmp,
+    ImageXmpContainer, ImageXmpError, MAX_EMBEDDED_IMAGE_BYTES, MAX_XMP_PACKET_BYTES,
 };
 
 use crate::error::CoreError;
@@ -96,7 +96,7 @@ fn persist_embedded_xmp(
     image_rel: &str,
     canonical_tags: &[String],
 ) -> Result<PreparedVaultFileTags, EmbeddedPersistError> {
-    if is_taggable_video_path(image_rel) {
+    if is_taggable_video_path(image_rel) || is_taggable_audio_path(image_rel) {
         return Err(EmbeddedPersistError::FallbackToSidecar);
     }
     let is_svg_path = image_rel

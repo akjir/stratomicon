@@ -37,6 +37,11 @@ const FIT_MODE_OPTIONS = Object.freeze([
 export function createMediaSettingsController(options) {
     /**
      * @type {{
+     *   audioAutoAdvanceToggle: UiToggleHandle,
+     *   audioAutoplayToggle: UiToggleHandle,
+     *   audioLoopToggle: UiToggleHandle,
+     *   audioMutedToggle: UiToggleHandle,
+     *   audioResumeToggle: UiToggleHandle,
      *   backdropSelect: HTMLSelectElement,
      *   fitSelect: HTMLSelectElement,
      *   pixelatedToggle: UiToggleHandle,
@@ -62,6 +67,11 @@ export function createMediaSettingsController(options) {
         targetElements.videoMutedToggle.setChecked(preferences.videoMuted);
         targetElements.videoResumeToggle.setChecked(preferences.videoResumePosition);
         targetElements.videoAutoAdvanceToggle.setChecked(preferences.videoAutoAdvance);
+        targetElements.audioAutoplayToggle.setChecked(preferences.audioAutoplay);
+        targetElements.audioLoopToggle.setChecked(preferences.audioLoop);
+        targetElements.audioMutedToggle.setChecked(preferences.audioMuted);
+        targetElements.audioResumeToggle.setChecked(preferences.audioResumePosition);
+        targetElements.audioAutoAdvanceToggle.setChecked(preferences.audioAutoAdvance);
     };
 
     const sync = () => {
@@ -197,6 +207,75 @@ export function createMediaSettingsController(options) {
             signal: scope.signal,
         });
 
+        const audioAutoplayToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Start audio playback automatically when opening an audio file in Media viewer.",
+            id: "settings-media-audio-autoplay",
+            label: "Autoplay audio",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "audio_autoplay",
+                    checked,
+                    "Updated audio autoplay preference."
+                );
+            },
+            signal: scope.signal,
+        });
+        const audioLoopToggle = buildToggleControl(documentObject, ui, {
+            description: "Automatically restart audio files when playback reaches the end.",
+            id: "settings-media-audio-loop",
+            label: "Loop audio",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "audio_loop",
+                    checked,
+                    "Updated audio loop preference."
+                );
+            },
+            signal: scope.signal,
+        });
+        const audioMutedToggle = buildToggleControl(documentObject, ui, {
+            description: "Open audio files muted until unmuted in the player HUD.",
+            id: "settings-media-audio-muted",
+            label: "Mute audio by default",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "audio_muted",
+                    checked,
+                    "Updated default audio mute preference."
+                );
+            },
+            signal: scope.signal,
+        });
+        const audioResumeToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Remember and resume playback positions across sessions for vault audio files.",
+            id: "settings-media-audio-resume",
+            label: "Resume playback position",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "audio_resume_position",
+                    checked,
+                    "Updated audio resume preference."
+                );
+            },
+            signal: scope.signal,
+        });
+        const audioAutoAdvanceToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Advance automatically to the next sibling file when a non-looping audio track finishes.",
+            id: "settings-media-audio-auto-advance",
+            label: "Auto-advance to next sibling",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "audio_auto_advance",
+                    checked,
+                    "Updated audio auto-advance preference."
+                );
+            },
+            signal: scope.signal,
+        });
+
         const imageSection = buildSettingsSection(documentObject, ui, {
             children: [fitRow, backdropRow, wrapToggleWithScopeBadge(documentObject, ui, pixelatedToggle)],
             description: "Device-local defaults for viewing images in Media viewer.",
@@ -213,11 +292,27 @@ export function createMediaSettingsController(options) {
             description: "Device-local playback, resume, and navigation defaults for videos.",
             title: "Video player",
         });
+        const audioSection = buildSettingsSection(documentObject, ui, {
+            children: [
+                wrapToggleWithScopeBadge(documentObject, ui, audioAutoplayToggle),
+                wrapToggleWithScopeBadge(documentObject, ui, audioLoopToggle),
+                wrapToggleWithScopeBadge(documentObject, ui, audioMutedToggle),
+                wrapToggleWithScopeBadge(documentObject, ui, audioResumeToggle),
+                wrapToggleWithScopeBadge(documentObject, ui, audioAutoAdvanceToggle),
+            ],
+            description: "Device-local playback, resume, and navigation defaults for audio files.",
+            title: "Audio player",
+        });
 
-        root.append(imageSection, videoSection);
+        root.append(imageSection, videoSection, audioSection);
         container.replaceChildren(root);
 
         const mountedElements = {
+            audioAutoAdvanceToggle,
+            audioAutoplayToggle,
+            audioLoopToggle,
+            audioMutedToggle,
+            audioResumeToggle,
             backdropSelect,
             fitSelect,
             pixelatedToggle,

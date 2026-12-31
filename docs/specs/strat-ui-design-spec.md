@@ -1,6 +1,6 @@
 # Stratomicon UI Design Language Specification
 
-**Version:** 0.15.0
+**Version:** 0.16.0
 **Status:** Active (companion visual design specification to [UI Framework](strat-ui-framework-spec.md))
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 **Normative Rule Prefix:** `STRAT-UI-*`
@@ -307,7 +307,7 @@ Single fixed **`4px` spatial grid** (`4..44px`) plus `2px` micro-steps (`2`, `6`
 ### 10.3 `stratomicon-ui` Adoption Mandate for Host Views and Plugins (`STRAT-UI-019`)
 
 - **Mandatory Kit Reuse:** Host Views (`frontend/views/`) and Core/External plugins (`context.ui.components`, 25 builders, 7 frozen namespaces) MUST adopt `stratomicon-ui` builders and `.skit-*` primitives instead of hand-rolling toggles, badges, banners, section headers, search inputs, KV/chip lists, status pills, tabs, toolbars, empty states, or virtual lists/grids.
-- **Visibility & Render Hygiene:** Media, canvas, PDF, and high-frequency views MUST wire `observeTileVisibility` (immediate pause on hide, buffer trim after grace delay) and `trimMemory()`. Apply `contain: layout paint` to scrollable/virtual containers, coalesce `ResizeObserver` via rAF, forbid layout-property CSS transitions (`left`/`top`/`width`/`height`) and `backdrop-filter`, and render `.nom` `app-media::video` blocks as click-to-load poster facades (optional `poster` or `context.thumbnails`, zero eager `<video>` preload).
+- **Visibility & Render Hygiene:** Media, canvas, PDF, and high-frequency views MUST wire `observeTileVisibility` (immediate pause on hide, buffer trim after grace delay) and `trimMemory()`. Apply `contain: layout paint` to scrollable/virtual containers, coalesce `ResizeObserver` via rAF, forbid layout-property CSS transitions (`left`/`top`/`width`/`height`) and `backdrop-filter`, and render `.nom` `app-media::video` and `app-media::audio` blocks as click-to-load facades (optional `poster` or `context.thumbnails` for video, zero eager `<video>`/`<audio>` preload).
 
 ## Appendix A: Normative Rule ID Index (`STRAT-UI-TRACE-001`)
 

@@ -25,10 +25,12 @@ import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_url
 import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
+    APP_MEDIA_AUDIO_BLOCK_DIRECTIVE,
     APP_MEDIA_IMAGE_BLOCK_DIRECTIVE,
     APP_MEDIA_SETTINGS_SECTION_ID,
     APP_MEDIA_VIDEO_BLOCK_DIRECTIVE,
     APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
+    AUDIO_EXTENSIONS,
     MEDIA_EXTENSIONS,
     StratomiconMediaViewer,
     VIDEO_EXTENSIONS,
@@ -38,12 +40,16 @@ import {
     registerNomComponents,
     trimPluginMemory,
 } from "../../plugins/core/app-media/ui/app-media.js";
+import { createManagedAudioLoader } from "../../plugins/core/app-media/ui/audio_source_loader.js";
+import { createAudioViewportController } from "../../plugins/core/app-media/ui/audio_viewport.js";
 import { createManagedImageLoader } from "../../plugins/core/app-media/ui/image_source_loader.js";
 import { createImageViewportController } from "../../plugins/core/app-media/ui/image_viewport.js";
 import { renderMediaInspectorDrawer } from "../../plugins/core/app-media/ui/media_inspector_drawer.js";
 import {
     buildCompanionSubtitleTracks,
+    buildMediaBlockSnippet,
     buildTransformCss,
+    collectVaultAudioFiles,
     collectVaultMediaFiles,
     collectVaultVideoFiles,
     decodeBase64ToBytes,
@@ -54,6 +60,7 @@ import {
     formatTimecode,
     formatVideoDimensionsSummary,
     getMediaKind,
+    isSafeVaultAudioPath,
     isSafeVaultImagePath,
     isSafeVaultMediaPath,
     isSafeVaultVideoPath,
@@ -367,6 +374,11 @@ test("media_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             pixelated_rendering: true,
         }),
         {
+            audioAutoAdvance: false,
+            audioAutoplay: false,
+            audioLoop: false,
+            audioMuted: false,
+            audioResumePosition: true,
             defaultBackdrop: "checkerboard",
             defaultFitMode: "width",
             pixelatedRendering: true,
@@ -1369,7 +1381,7 @@ test("app-media registers insert-image-block clipboard action for vault and OS i
     };
     const handle = await activateAppMedia(harness.context);
     try {
-        assert.equal(registeredActions.length, 2);
+        assert.equal(registeredActions.length, 3);
         const action = registeredActions.find((entry) => entry.id === "insert-image-block");
         assert.ok(action, "insert-image-block action must be registered");
         assert.equal(action.id, "insert-image-block");
@@ -3680,5 +3692,747 @@ test("video_block_element disposes active player on error and gates autoplay beh
         earlyPlayCalls,
         0,
         "trimMemory before loadedmetadata must clear shouldAutoPlayOnLoad so restore does not auto-play"
+    );
+});
+
+test("audio model helpers, clipboard allAudio hint, and device-local audio preferences normalize cleanly", () => {
+    assert.equal(APP_MEDIA_AUDIO_BLOCK_DIRECTIVE, "app-media::audio");
+    for (const ext of [".mp3", ".wav", ".ogg", ".opus", ".flac", ".m4a", ".aac"]) {
+        assert.equal(AUDIO_EXTENSIONS.has(ext), true, `expected AUDIO_EXTENSIONS to contain ${ext}`);
+        assert.equal(MEDIA_EXTENSIONS.has(ext), true, `expected MEDIA_EXTENSIONS to contain ${ext}`);
+    }
+    assert.equal(getMediaKind("audio/song.MP3"), "audio");
+    assert.equal(getMediaKind("audio/lossless.flac"), "audio");
+    assert.equal(getMediaKind("unknown-grant", "audio/opus"), "audio");
+    assert.equal(mimeTypeForMediaPath("audio/song.mp3"), "audio/mpeg");
+    assert.equal(mimeTypeForMediaPath("audio/podcast.m4a"), "audio/mp4");
+    assert.equal(mimeTypeForMediaPath("audio/voice.opus"), "audio/opus");
+
+    assert.equal(isSafeVaultAudioPath("audio/song.mp3"), true);
+    assert.equal(isSafeVaultAudioPath("clips/demo.mp4"), false);
+    assert.equal(isSafeVaultAudioPath("../escape.mp3"), false);
+    assert.equal(isSafeVaultMediaPath("audio/voice.opus"), true);
+
+    const snippet = buildMediaBlockSnippet("audio/song.mp3", "My song", "aUd10BlK01");
+    assert.equal(snippet.startsWith("app-media::audio aUd10BlK01 "), true);
+    assert.equal(snippet.includes('src "audio/song.mp3"'), true);
+    assert.equal(snippet.includes('caption "My song"'), true);
+
+    const normalizedPrefs = normalizeMediaPreferences({
+        audio_auto_advance: true,
+        audio_autoplay: true,
+        audio_loop: true,
+        audio_muted: true,
+        audio_resume_position: false,
+    });
+    assert.equal(normalizedPrefs.audioAutoAdvance, true);
+    assert.equal(normalizedPrefs.audioAutoplay, true);
+    assert.equal(normalizedPrefs.audioLoop, true);
+    assert.equal(normalizedPrefs.audioMuted, true);
+    assert.equal(normalizedPrefs.audioResumePosition, false);
+
+    const defaults = normalizeMediaPreferences({});
+    assert.equal(defaults.audioAutoAdvance, false);
+    assert.equal(defaults.audioAutoplay, false);
+    assert.equal(defaults.audioLoop, false);
+    assert.equal(defaults.audioMuted, false);
+    assert.equal(defaults.audioResumePosition, true);
+
+    const mixedFiles = [
+        makeImageEntry("media/01-photo.png"),
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-clip.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "media/02-clip.mp4",
+            sizeBytes: 8192,
+        },
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "03-track.mp3",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "audio/mpeg",
+            modifiedAtMs: 3000,
+            relativePath: "media/03-track.mp3",
+            sizeBytes: 16_384,
+        },
+    ];
+    assert.deepEqual(
+        collectVaultMediaFiles(mixedFiles).map((entry) => entry.relativePath),
+        ["media/01-photo.png", "media/02-clip.mp4", "media/03-track.mp3"]
+    );
+    assert.deepEqual(
+        collectVaultAudioFiles(mixedFiles).map((entry) => entry.relativePath),
+        ["media/03-track.mp3"]
+    );
+
+    const audioClip = VaultFilesClipboardData.fromRaw([
+        { isDir: false, mimeType: "audio/mpeg", name: "track.mp3", relativePath: "media/03-track.mp3" },
+    ]);
+    assert.equal(audioClip?.toHints().allAudio, true);
+    assert.equal(audioClip?.toHints().allVideos, false);
+    assert.equal(audioClip?.toHints().allImages, false);
+});
+
+test("audio_source_loader streams direct URLs, skips Blob fallback on decode errors or >32 MiB files, and restores timestamp after trim", async (t) => {
+    const doc = createMockDocument();
+    const audioEl = doc.createElement("audio");
+    let pauseCount = 0;
+    let loadCount = 0;
+    audioEl.pause = () => {
+        pauseCount += 1;
+        audioEl.paused = true;
+    };
+    audioEl.load = () => {
+        loadCount += 1;
+    };
+    audioEl.currentTime = 0;
+    audioEl.duration = 215;
+
+    let base64Reads = 0;
+    let loadedMetrics = null;
+    const errors = [];
+    const loggedWarnings = [];
+    const loader = createManagedAudioLoader({
+        audioElement: audioEl,
+        globalObject: { Blob, URL, atob: globalThis.atob, document: doc },
+        log: {
+            warn(eventName, fields) {
+                loggedWarnings.push({ eventName, fields });
+            },
+        },
+        onError: (msg) => errors.push(msg),
+        onLoaded: (metrics) => {
+            loadedMetrics = metrics;
+        },
+        transport: {
+            async readVaultFileBase64() {
+                base64Reads += 1;
+                return { bytesBase64: PNG_HEADER_BASE64, mimeType: "audio/mpeg" };
+            },
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+    });
+    t.after(() => loader.dispose());
+
+    loader.load({ kind: "vault", relativePath: "audio/podcast.mp3", sizeBytes: 40 * 1024 * 1024 });
+    assert.equal(audioEl.src, "stratomicon-plugin://localhost/vault/audio/podcast.mp3");
+    assert.equal(loadCount, 1);
+
+    audioEl.dispatchEvent({ type: "loadedmetadata" });
+    assert.deepEqual(loadedMetrics, {
+        durationSeconds: 215,
+        naturalHeight: 0,
+        naturalWidth: 0,
+    });
+
+    // Trim saves currentTime, pauses, clears src, and calls load() to release decoder buffers.
+    audioEl.currentTime = 84.5;
+    loader.trimMemory();
+    assert.equal(pauseCount, 1);
+    assert.equal(audioEl.getAttribute("src"), null);
+
+    // Restoring reloads direct URL and seeks back to saved timestamp on loadedmetadata.
+    loader.restoreIfTrimmed();
+    assert.equal(audioEl.src, "stratomicon-plugin://localhost/vault/audio/podcast.mp3");
+    audioEl.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(audioEl.currentTime, 84.5);
+
+    // Oversized (> 32 MiB) audio codec error must NOT read Base64 fallback.
+    audioEl.error = { code: 4 };
+    audioEl.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(base64Reads, 0, "oversized audio error must not trigger Base64 fallback");
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].includes("Open externally"), true);
+    assert.equal(
+        loggedWarnings.some((entry) => entry.eventName === "media.audio_playback_error"),
+        true
+    );
+});
+
+test("audio_viewport provides persistent HUD, scrub drag, A-B loop, speed/volume controls, keyboard shortcuts, and auto-advance", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const copiedTexts = [];
+    const navigatedPaths = [];
+    const resumeUpdates = [];
+    const notifications = [];
+
+    const siblings = [
+        {
+            fileName: "01-intro.mp3",
+            mimeType: "audio/mpeg",
+            relativePath: "audio/01-intro.mp3",
+            sizeBytes: 1_920_000,
+        },
+        {
+            fileName: "02-main.flac",
+            mimeType: "audio/flac",
+            relativePath: "audio/02-main.flac",
+            sizeBytes: 6_400_000,
+        },
+    ];
+
+    const controller = createAudioViewportController({
+        container,
+        documentObject: doc,
+        file: siblings[0],
+        globalObject: { Blob, URL, atob: globalThis.atob, document: doc },
+        onNavigateSibling: (nextPath) => navigatedPaths.push(nextPath),
+        onPlaybackPositionUpdate: (path, time, dur) => resumeUpdates.push({ dur, path, time }),
+        preferences: {
+            audioAutoAdvance: true,
+            audioAutoplay: false,
+            audioLoop: false,
+            audioMuted: false,
+            audioResumePosition: true,
+        },
+        shell: {
+            async copyText(text) {
+                copiedTexts.push(text);
+                return true;
+            },
+            notify(message, tone) {
+                notifications.push({ message, tone });
+            },
+        },
+        siblings,
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    const audioEl = controller.elements.audio;
+    assert.equal(audioEl !== null, true);
+    assert.equal(audioEl.controls, false, "audio viewport must use custom HUD, not native controls");
+    audioEl.duration = 120;
+    audioEl.currentTime = 0;
+    audioEl.paused = true;
+    audioEl.play = () => {
+        audioEl.paused = false;
+        audioEl.dispatchEvent({ type: "play" });
+        return Promise.resolve();
+    };
+    audioEl.pause = () => {
+        audioEl.paused = true;
+        audioEl.dispatchEvent({ type: "pause" });
+    };
+    audioEl.dispatchEvent({ type: "loadedmetadata" });
+
+    // Metadata bar displays duration, bitrate, format badge, size, and path.
+    assert.equal(controller.elements.metaBar.textContent.includes("2:00"), true);
+    assert.equal(controller.elements.metaBar.textContent.includes("128 kbps"), true);
+    assert.equal(controller.elements.metaBar.textContent.includes("MP3"), true);
+
+    // Space toggles play, K toggles pause.
+    controller.elements.shell.dispatchEvent({ key: " ", preventDefault() {}, target: controller.elements.shell, type: "keydown" });
+    assert.equal(controller.getState().playing, true);
+    controller.elements.shell.dispatchEvent({ key: "k", preventDefault() {}, target: controller.elements.shell, type: "keydown" });
+    assert.equal(controller.getState().playing, false);
+
+    // Skip forward (+10s) and backward (-10s) buttons + J/L shortcuts.
+    controller.elements.skipForwardButton.click();
+    assert.equal(audioEl.currentTime, 10);
+    controller.elements.shell.dispatchEvent({ key: "l", preventDefault() {}, target: controller.elements.shell, type: "keydown" });
+    assert.equal(audioEl.currentTime, 20);
+    controller.elements.skipBackButton.click();
+    assert.equal(audioEl.currentTime, 10);
+
+    // Scrub bar pointer drag seeks to 50% (60s).
+    controller.elements.scrubBar.getBoundingClientRect = () => ({ left: 100, width: 200 });
+    controller.elements.scrubBar.dispatchEvent({ button: 0, clientX: 200, pointerId: 1, type: "pointerdown" });
+    controller.elements.scrubBar.dispatchEvent({ pointerId: 1, type: "pointerup" });
+    assert.equal(audioEl.currentTime, 60);
+
+    // A-B loop sets A at 60s, B at 80s, and wraps back to 60s when passing 80s.
+    controller.elements.shell.dispatchEvent({ key: "a", preventDefault() {}, target: controller.elements.shell, type: "keydown" });
+    audioEl.currentTime = 80;
+    controller.elements.shell.dispatchEvent({ key: "b", preventDefault() {}, target: controller.elements.shell, type: "keydown" });
+    assert.equal(controller.getState().loopA, 60);
+    assert.equal(controller.getState().loopB, 80);
+    audioEl.currentTime = 81;
+    audioEl.dispatchEvent({ type: "timeupdate" });
+    assert.equal(audioEl.currentTime, 60, "A-B loop must seek back to A when passing B");
+
+    // Shift+A clears A-B loop; ] increases playback rate; T copies current timestamp.
+    controller.elements.shell.dispatchEvent({ key: "A", preventDefault() {}, shiftKey: true, target: controller.elements.shell, type: "keydown" });
+    assert.equal(controller.getState().loopA, null);
+    assert.equal(controller.getState().loopB, null);
+    controller.elements.shell.dispatchEvent({ key: "]", preventDefault() {}, target: controller.elements.shell, type: "keydown" });
+    assert.equal(controller.getState().playbackRate, 1.25);
+    controller.elements.shell.dispatchEvent({ key: "t", preventDefault() {}, target: controller.elements.shell, type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(copiedTexts.at(-1), "1:00");
+
+    // Ended triggers auto-advance to next sibling when non-looping.
+    audioEl.dispatchEvent({ type: "ended" });
+    assert.deepEqual(navigatedPaths, ["audio/02-main.flac"]);
+    assert.equal(resumeUpdates.at(-1)?.time, 0);
+});
+
+test("app-media viewer switches seamlessly across image, video, and audio, edits Settings -> Media audio prefs, renders audio Inspector, and coordinates audio/video blocks", async (t) => {
+    const mediaEntries = [
+        makeImageEntry("media/01-photo.png", 2048, 1000),
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-clip.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "media/02-clip.mp4",
+            sizeBytes: 65_536,
+        },
+        {
+            createdAtMs: 3000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "03-song.mp3",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "audio/mpeg",
+            modifiedAtMs: 3000,
+            relativePath: "media/03-song.mp3",
+            sizeBytes: 3_200_000,
+        },
+    ];
+    const harness = createFakeMediaShellHarness(mediaEntries);
+    const registeredClipboardActions = new Map();
+    harness.context.shell.clipboard = {
+        registerAction(spec) {
+            registeredClipboardActions.set(spec.id, spec);
+            return () => registeredClipboardActions.delete(spec.id);
+        },
+    };
+    const pluginHandle = await activateAppMedia(harness.context);
+    t.after(() => pluginHandle.dispose());
+
+    // 1. Settings -> Media exposes audio autoplay/loop/muted/resume/auto-advance switches.
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+    const audioLoopToggle = settingsContainer.querySelector("#settings-media-audio-loop");
+    assert.equal(audioLoopToggle !== null, true);
+    audioLoopToggle.click();
+    await flushMicrotasks();
+    assert.equal(harness.configStore.audio_loop, true);
+
+    // 2. Opening an audio file mounts audio viewport, pauses on hide, and switches to video/image siblings.
+    const paneContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmountPane = harness.getRegisteredWindowType().mount({
+        container: paneContainer,
+        launchParams: { relativePath: "media/03-song.mp3" },
+        restoredState: null,
+        windowId: "win-media-audio-1",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmountPane());
+    await flushMicrotasks();
+
+    assert.equal(winShell.meta.title, "03-song.mp3");
+    assert.equal(winShell.meta.badge, "MP3");
+    const audioEl = paneContainer.querySelector("audio.audio-viewer-audio");
+    assert.equal(audioEl !== null, true, "audio file must mount <audio> viewport");
+    assert.equal(audioEl.loop, true, "audio viewport must inherit audio_loop setting");
+
+    let pausedOnHide = false;
+    audioEl.paused = false;
+    audioEl.pause = () => {
+        pausedOnHide = true;
+        audioEl.paused = true;
+    };
+    paneContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    assert.equal(pausedOnHide, true, "hidden tile must pause audio playback immediately");
+
+    // Inspector renders audio duration/bitrate without Dimensions and copies app-media::audio block.
+    const inspectorContainer = harness.doc.createElement("div");
+    renderMediaInspectorDrawer({
+        container: inspectorContainer,
+        documentObject: harness.doc,
+        durationSeconds: 200,
+        fileName: "03-song.mp3",
+        isSystemFile: false,
+        mimeType: "audio/mpeg",
+        naturalHeight: 0,
+        naturalWidth: 0,
+        pathLabel: "media/03-song.mp3",
+        sizeBytes: 3_200_000,
+        tagDetail: {
+            relativePath: "media/03-song.mp3",
+            sidecarPath: "media/03-song.mp3.xmp",
+            source: "sidecar",
+            tags: ["Audio/Favorites"],
+        },
+        ui: STRATOMICON_UI,
+    });
+    assert.equal(inspectorContainer.textContent.includes("3:20"), true);
+    assert.equal(inspectorContainer.textContent.includes("128 kbps"), true);
+    assert.equal(inspectorContainer.textContent.includes("Dimensions"), false);
+    assert.equal(inspectorContainer.textContent.includes("#Audio/Favorites"), true);
+
+    // Navigating Prev switches seamlessly from audio to video viewport.
+    const prevBtn = paneContainer.querySelector('[data-action="prev"]');
+    assert.equal(prevBtn !== null && !prevBtn.disabled, true);
+    prevBtn.click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "02-clip.mp4");
+    assert.equal(paneContainer.querySelector("video.video-viewer-video") !== null, true);
+    assert.equal(paneContainer.querySelector("audio.audio-viewer-audio") === null, true);
+
+    // Navigating Next switches back to audio viewport.
+    const nextBtn = paneContainer.querySelector('[data-action="next"]');
+    assert.equal(nextBtn !== null && !nextBtn.disabled, true);
+    nextBtn.click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "03-song.mp3");
+    assert.equal(paneContainer.querySelector("audio.audio-viewer-audio") !== null, true);
+
+    // 3. insert-audio-block clipboard action inserts canonical app-media::audio blocks.
+    const insertAudioAction = registeredClipboardActions.get("insert-audio-block");
+    assert.equal(Boolean(insertAudioAction), true);
+    assert.deepEqual(insertAudioAction.whenHints, { allAudio: true });
+    let insertedBlocks = null;
+    const pasteResult = await insertAudioAction.run(
+        {
+            dataByType: {
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, relativePath: "media/03-song.mp3" }],
+                },
+            },
+        },
+        {
+            async insertBlocks(blocks) {
+                insertedBlocks = blocks;
+                return true;
+            },
+        }
+    );
+    assert.equal(pasteResult.accepted, true);
+    assert.equal(insertedBlocks?.[0]?.directive, "app-media::audio");
+    assert.equal(insertedBlocks?.[0]?.fields?.src, "media/03-song.mp3");
+
+    // 4. <stratomicon-audio-block> click-to-load facade, start/end clamp, cross-block video pause, NOM-EXT-001.
+    const AudioBlockCtor = harness.context.globalObject.customElements.get("stratomicon-audio-block");
+    const VideoBlockCtor = harness.context.globalObject.customElements.get("stratomicon-video-block");
+    assert.equal(typeof AudioBlockCtor, "function");
+
+    const audioBlockEl = new AudioBlockCtor();
+    const videoBlockEl = new VideoBlockCtor();
+    audioBlockEl.ownerDocument = harness.doc;
+    videoBlockEl.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(audioBlockEl);
+    harness.doc.body.appendChild(videoBlockEl);
+
+    const audioAst = {
+        children: [
+            { arguments: [{ kind: "quoted", value: "media/03-song.mp3" }], kind: "field", name: "src" },
+            { arguments: [{ kind: "bare", value: "10" }], kind: "field", name: "start" },
+            { arguments: [{ kind: "bare", value: "25" }], kind: "field", name: "end" },
+            { arguments: [{ kind: "bare", value: "true" }], kind: "field", name: "loop" },
+            { arguments: [{ kind: "quoted", value: "keep-audio-meta" }], kind: "field", name: "x_custom" },
+        ],
+        directive: "app-media::audio",
+        id: "audBlk0001",
+        kind: "block",
+    };
+    let chromeMode = null;
+    audioBlockEl.setPluginContext({
+        nom: {
+            block: audioAst,
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            onRegisterCardChrome: (mode) => {
+                chromeMode = mode;
+            },
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    videoBlockEl.setPluginContext({
+        nom: {
+            block: {
+                children: [{ arguments: [{ kind: "quoted", value: "media/02-clip.mp4" }], kind: "field", name: "src" }],
+                directive: "app-media::video",
+                id: "vidBlk0009",
+                kind: "block",
+            },
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    t.after(() => {
+        audioBlockEl.disconnectedCallback();
+        videoBlockEl.disconnectedCallback();
+    });
+
+    assert.equal(chromeMode, "framed");
+    assert.equal(audioBlockEl.querySelector("audio.audio-block-audio") === null, true, "resting audio block must not eagerly mount <audio>");
+    const playAudioBtn = audioBlockEl.querySelector('[data-action="play-audio-block"]');
+    assert.equal(playAudioBtn !== null, true);
+
+    // Start video block first, then click audio block Play -> video block must pause automatically.
+    videoBlockEl.querySelector('[data-action="play-video-block"]').click();
+    const activeVideo = videoBlockEl.querySelector("video.video-block-video");
+    let videoPausedByAudio = false;
+    activeVideo.pause = () => {
+        videoPausedByAudio = true;
+    };
+
+    playAudioBtn.click();
+    assert.equal(videoPausedByAudio, true, "starting audio block must pause active video block in same document");
+    const mountedAudio = audioBlockEl.querySelector("audio.audio-block-audio");
+    assert.equal(mountedAudio !== null, true);
+    assert.equal(mountedAudio.loop, true);
+    assert.equal(mountedAudio.src, "stratomicon-plugin://localhost/vault/media/03-song.mp3");
+
+    // Start seek and looping end clamp.
+    mountedAudio.duration = 120;
+    mountedAudio.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(mountedAudio.currentTime, 10, "audio block must seek to start offset");
+    mountedAudio.currentTime = 26;
+    mountedAudio.dispatchEvent({ type: "timeupdate" });
+    assert.equal(mountedAudio.currentTime, 10, "looping audio block must wrap back to start at end offset");
+
+    // Open button routes via shell.openVaultFile.
+    const openBtn = audioBlockEl.querySelector(".media-block-action-btn");
+    assert.equal(openBtn?.textContent, "Open");
+    openBtn.click();
+    assert.equal(harness.openedVaultFiles.some((item) => item.relativePath === "media/03-song.mp3"), true);
+
+    // Edit mode updates fields while keeping unknown NOM-EXT-001 x_custom intact.
+    audioBlockEl.updateNomContext({
+        block: audioAst,
+        globalObject: harness.context.globalObject,
+        isEditing: true,
+        onInputBlock() {},
+        onRegisterCardChrome: (mode) => {
+            chromeMode = mode;
+        },
+        readOnly: false,
+    });
+    assert.equal(chromeMode, "default");
+    const checkboxes = audioBlockEl.querySelectorAll('input[type="checkbox"]');
+    assert.equal(checkboxes.length, 2);
+    checkboxes[1].checked = true;
+    checkboxes[1].dispatchEvent({ type: "change" });
+    assert.equal(
+        audioAst.children.some((member) => member.name === "muted" && member.arguments[0].value === "true"),
+        true
+    );
+    assert.equal(
+        audioAst.children.some((member) => member.name === "x_custom" && member.arguments[0].value === "keep-audio-meta"),
+        true
+    );
+});
+
+test("audio_block_element disposes active player on error, enforces single-shot autoplay across trim/restore, and embedded media viewer routes audio siblings", async (t) => {
+    const harness = createFakeMediaShellHarness([
+        makeImageEntry("media/01-photo.png", 1024, 1000),
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-track.opus",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "audio/opus",
+            modifiedAtMs: 2000,
+            relativePath: "media/02-track.opus",
+            sizeBytes: 32_768,
+        },
+    ]);
+    const handle = await activateAppMedia(harness.context);
+    t.after(() => handle.dispose());
+
+    const AudioBlockCtor = harness.context.globalObject.customElements.get("stratomicon-audio-block");
+    const makeBlockAst = (id, src) => ({
+        children: [{ arguments: [{ kind: "quoted", value: src }], kind: "field", name: "src" }],
+        directive: "app-media::audio",
+        id,
+        kind: "block",
+    });
+
+    // 1. onError disposes active audio element, loader, and play-coordination subscription cleanly.
+    const erroredBlock = new AudioBlockCtor();
+    const siblingBlock = new AudioBlockCtor();
+    erroredBlock.ownerDocument = harness.doc;
+    siblingBlock.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(erroredBlock);
+    harness.doc.body.appendChild(siblingBlock);
+
+    erroredBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("audErr0001", "audio/corrupt.mp3"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    siblingBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("audSib0002", "audio/good.mp3"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    t.after(() => {
+        erroredBlock.disconnectedCallback();
+        siblingBlock.disconnectedCallback();
+    });
+
+    erroredBlock.querySelector('[data-action="play-audio-block"]').click();
+    const erroredAudio = erroredBlock.querySelector("audio.audio-block-audio");
+    assert.equal(erroredAudio !== null, true);
+    let erroredPauseCallsAfterError = 0;
+    erroredAudio.error = { code: 3 };
+    erroredAudio.dispatchEvent({ type: "error" });
+
+    assert.equal(
+        erroredBlock.querySelector(".media-block-missing") !== null,
+        true,
+        "audio block must render missing/error notice on playback error"
+    );
+    assert.equal(
+        erroredAudio.getAttribute("src"),
+        null,
+        "onError must dispose active audio loader and clear src"
+    );
+    erroredAudio.pause = () => {
+        erroredPauseCallsAfterError += 1;
+    };
+    siblingBlock.querySelector('[data-action="play-audio-block"]').click();
+    const siblingAudio = siblingBlock.querySelector("audio.audio-block-audio");
+    siblingAudio.dispatchEvent({ type: "play" });
+    assert.equal(
+        erroredPauseCallsAfterError,
+        0,
+        "onError must detach play-coordination listener so disposed audio never receives pause callbacks"
+    );
+
+    // 2. trimMemory before initial loadedmetadata clears shouldAutoPlayOnLoad so restore stays paused.
+    const earlyTrimBlock = new AudioBlockCtor();
+    earlyTrimBlock.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(earlyTrimBlock);
+    earlyTrimBlock.setPluginContext({
+        nom: {
+            block: makeBlockAst("audTrim003", "audio/early.flac"),
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    t.after(() => earlyTrimBlock.disconnectedCallback());
+
+    earlyTrimBlock.querySelector('[data-action="play-audio-block"]').click();
+    const earlyAudio = earlyTrimBlock.querySelector("audio.audio-block-audio");
+    let earlyPlayCalls = 0;
+    earlyAudio.play = () => {
+        earlyPlayCalls += 1;
+        return Promise.resolve();
+    };
+    earlyTrimBlock.trimMemory();
+    earlyTrimBlock.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    earlyTrimBlock.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    earlyAudio.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(
+        earlyPlayCalls,
+        0,
+        "trimMemory before loadedmetadata must clear shouldAutoPlayOnLoad so restore does not auto-play"
+    );
+
+    // 3. Embedded <stratomicon-media-viewer> mounts audio player and switches cleanly to image sibling.
+    const { hostEl, viewer } = mountMockViewer(harness.doc);
+    viewer.setPluginContext({
+        file: {
+            fileName: "02-track.opus",
+            mimeType: "audio/opus",
+            relativePath: "media/02-track.opus",
+            sizeBytes: 32_768,
+        },
+        settings: harness.context.settings,
+        transport: harness.context.transport,
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => viewer.disconnectedCallback());
+    await flushMicrotasks();
+
+    assert.equal(hostEl.querySelector("audio.audio-viewer-audio") !== null, true);
+    const prevBtn = hostEl.querySelector('[data-action="prev"]');
+    assert.equal(prevBtn !== null && !prevBtn.disabled, true);
+    prevBtn.click();
+    await flushMicrotasks();
+    assert.equal(hostEl.querySelector("img.media-viewer-img") !== null, true);
+    assert.equal(hostEl.querySelector("audio.audio-viewer-audio") === null, true);
+});
+
+test("audio_viewport natural end clears resume position without resurrection on subsequent loadFile or dispose", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const resumeUpdates = [];
+    const controller = createAudioViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "01-track.mp3",
+            mimeType: "audio/mpeg",
+            relativePath: "audio/01-track.mp3",
+            sizeBytes: 2_000_000,
+        },
+        globalObject: { Blob, URL, atob: globalThis.atob, document: doc },
+        onPlaybackPositionUpdate: (path, time, dur) => resumeUpdates.push({ dur, path, time }),
+        preferences: { audioAutoAdvance: false, audioLoop: false, audioResumePosition: true },
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    const audioEl = controller.elements.audio;
+    audioEl.duration = 100;
+    audioEl.currentTime = 50;
+    audioEl.dispatchEvent({ type: "loadedmetadata" });
+    audioEl.dispatchEvent({ type: "ended" });
+
+    assert.equal(resumeUpdates.length, 1);
+    assert.deepEqual(resumeUpdates[0], { dur: 100, path: "audio/01-track.mp3", time: 0 });
+
+    // Loading a new file or disposing after natural end must NOT re-report stale currentTime=50.
+    controller.loadFile({
+        fileName: "02-next.mp3",
+        mimeType: "audio/mpeg",
+        relativePath: "audio/02-next.mp3",
+        sizeBytes: 2_000_000,
+    });
+    controller.dispose();
+    assert.equal(
+        resumeUpdates.length,
+        1,
+        "loadFile and dispose after natural track end must not resurrect stale resume timestamps"
     );
 });

@@ -3,9 +3,11 @@
 
 /**
  * Multi-window `app-media:viewer` Tile Window controller rendering supported vault and system
- * images and videos directly inside dedicated viewer windows (without gallery chrome or a Ribbon icon).
+ * images, videos, and audio files directly inside dedicated viewer windows (without gallery chrome
+ * or a Ribbon icon).
  */
 
+import { createAudioViewportController } from "./audio_viewport.js";
 import { createImageViewportController } from "./image_viewport.js";
 import { renderMediaInspectorDrawer } from "./media_inspector_drawer.js";
 import {
@@ -53,8 +55,8 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   systemNavigationGeneration: number,
  *   tagDetail: VaultFileTagDetail | null,
  *   tagLoadGeneration: number,
- *   viewportController: (ReturnType<typeof createImageViewportController> | ReturnType<typeof createVideoViewportController>) | null,
- *   viewportKind: "image" | "video" | null,
+ *   viewportController: (ReturnType<typeof createAudioViewportController> | ReturnType<typeof createImageViewportController> | ReturnType<typeof createVideoViewportController>) | null,
+ *   viewportKind: "audio" | "image" | "video" | null,
  *   windowId: string,
  *   windowShell: WindowShellApi,
  * }} ViewerWindowRuntime
@@ -186,7 +188,15 @@ export function createMediaViewerWorkspaceController(options) {
     };
 
     const recordResumePosition = (relativePath, currentTimeSeconds, durationSeconds) => {
-        if (!getPreferences().videoResumePosition || typeof relativePath !== "string" || relativePath.length === 0) {
+        if (typeof relativePath !== "string" || relativePath.length === 0) {
+            return;
+        }
+        const mediaKind = getMediaKind(relativePath);
+        const resumeEnabled =
+            mediaKind === "audio"
+                ? getPreferences().audioResumePosition
+                : getPreferences().videoResumePosition;
+        if (!resumeEnabled) {
             return;
         }
         if (!shouldStoreResumePosition(currentTimeSeconds, durationSeconds)) {
@@ -599,10 +609,14 @@ export function createMediaViewerWorkspaceController(options) {
         const host = documentObject.createElement("div");
         host.className = "app-media-viewer-root";
         pane.container.replaceChildren(host);
+        const resumeEnabledForKind =
+            mediaKind === "audio"
+                ? getPreferences().audioResumePosition
+                : mediaKind === "video"
+                  ? getPreferences().videoResumePosition
+                  : false;
         const initialResumeTimeSeconds =
-            mediaKind === "video" &&
-            initialFile.sourceKind !== "system" &&
-            getPreferences().videoResumePosition
+            resumeEnabledForKind && initialFile.sourceKind !== "system"
                 ? (resumedPositions.get(initialFile.relativePath) ?? 0)
                 : 0;
         const subtitleTracks =
@@ -666,9 +680,11 @@ export function createMediaViewerWorkspaceController(options) {
         };
         pane.viewportKind = mediaKind;
         pane.viewportController =
-            mediaKind === "video"
-                ? createVideoViewportController(sharedViewportOptions)
-                : createImageViewportController(sharedViewportOptions);
+            mediaKind === "audio"
+                ? createAudioViewportController(sharedViewportOptions)
+                : mediaKind === "video"
+                  ? createVideoViewportController(sharedViewportOptions)
+                  : createImageViewportController(sharedViewportOptions);
         if (hadViewportFocus) {
             pane.viewportController.elements?.shell?.focus?.();
         }
@@ -715,7 +731,7 @@ export function createMediaViewerWorkspaceController(options) {
         if (pane.relativePath === null) {
             renderEmptySurface(
                 pane,
-                "Open an image or video file from Documents or Gallery to inspect it here."
+                "Open an image, video, or audio file from Documents or Gallery to inspect it here."
             );
             return;
         }
@@ -749,7 +765,13 @@ export function createMediaViewerWorkspaceController(options) {
                                   activeEntry.relativePath
                               ),
                           }
-                        : undefined;
+                        : targetMediaKind === "audio"
+                          ? {
+                                initialSeekSeconds: getPreferences().audioResumePosition
+                                    ? (resumedPositions.get(activeEntry.relativePath) ?? 0)
+                                    : 0,
+                            }
+                          : undefined;
                 pane.viewportController.loadFile(activeEntry, nextLoadOptions);
             } else {
                 if (targetMediaKind === "video") {
@@ -960,7 +982,7 @@ export function createMediaViewerWorkspaceController(options) {
                 },
                 onVisibilityChange: (visible, wasTrimmedByObserver) => {
                     pane.isTileHidden = !visible;
-                    if (!visible && pane.viewportKind === "video") {
+                    if (!visible && (pane.viewportKind === "video" || pane.viewportKind === "audio")) {
                         /** @type {{ pause?: () => void } | null} */ (
                             pane.viewportController
                         )?.pause?.();

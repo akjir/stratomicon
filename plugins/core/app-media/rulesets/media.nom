@@ -4,7 +4,7 @@ ruleset 6iMgRs0100 2026-12-27T00:00:00Z {
     ruleset_spec 0.5.0
     version 0.1.0
     namespace app-media
-    description "Optional core image and video embed block schemas provided by app-media."
+    description "Optional core image, video, and audio embed block schemas provided by app-media."
 
     block_rule blk-image 2026-12-27T00:00:00Z {
         directive app-media::image
@@ -154,6 +154,90 @@ ruleset 6iMgRs0100 2026-12-27T00:00:00Z {
             arg 1 {
                 type string
                 length 0 512
+            }
+        }
+        field start {
+            name start
+            cardinality 0 1
+            description "Optional playback start offset in seconds."
+            arg 1 {
+                type float
+                range 0 86400
+            }
+        }
+        field end {
+            name end
+            cardinality 0 1
+            description "Optional playback end offset in seconds."
+            arg 1 {
+                type float
+                range 0 86400
+            }
+        }
+    }
+
+    block_rule blk-audio 2026-12-31T00:00:00Z {
+        directive app-media::audio
+        applies_to *
+        description "Embedded vault audio block."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+        field src {
+            name src
+            cardinality 1 1
+            description "Vault-relative audio path."
+            arg 1 {
+                type string
+                length 0 512
+                default ""
+            }
+        }
+        field caption {
+            name caption
+            cardinality 0 1
+            description "Optional caption."
+            arg 1 {
+                type string
+                length 0 512
+            }
+        }
+        field align {
+            name align
+            cardinality 0 1
+            description "Horizontal alignment."
+            arg 1 {
+                type enum
+                values left center right
+                default center
+            }
+        }
+        field width {
+            name width
+            cardinality 0 1
+            description "Width preset."
+            arg 1 {
+                type enum
+                values auto small medium full
+                default auto
+            }
+        }
+        field loop {
+            name loop
+            cardinality 0 1
+            description "Loop audio playback."
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field muted {
+            name muted
+            cardinality 0 1
+            description "Start audio playback muted."
+            arg 1 {
+                type bool
+                default false
             }
         }
         field start {

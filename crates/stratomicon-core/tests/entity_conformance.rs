@@ -201,7 +201,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .expect("core plugins must load");
 
     // Verify Schema Introspection exposes app-docs's 7 STRAT-DOC blocks plus optional Core
-    // app-media's external-namespaced app-media::image and app-media::video blocks.
+    // app-media's external-namespaced app-media::audio, app-media::image, and app-media::video blocks.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
     assert!(registry.entity_rule("template").is_some());
@@ -213,6 +213,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     assert_eq!(
         doc_blocks,
         vec![
+            "app-media::audio",
             "app-media::image",
             "app-media::video",
             "app-table::query",
@@ -226,6 +227,13 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "text"
         ]
     );
+    let audio_rule = registry
+        .block_rules_for_entity("document")
+        .into_iter()
+        .find(|rule| rule.directive() == "app-media::audio")
+        .expect("app-media::audio block rule must exist when app-media is active");
+    assert_eq!(audio_rule.namespace(), "app-media");
+    assert_eq!(audio_rule.origin(), RulesetOrigin::External);
     let image_rule = registry
         .block_rules_for_entity("document")
         .into_iter()
@@ -916,8 +924,8 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
         vec!["src", "alt", "caption", "align", "width", "backdrop", "x_custom"]
     );
 
-    // Disabling optional Core app-media removes app-media::image and app-media::video from
-    // CompiledRegistry, deactivates app-gallery, and preserves existing blocks losslessly.
+    // Disabling optional Core app-media removes app-media::audio, app-media::image, and
+    // app-media::video from CompiledRegistry, deactivates app-gallery, and preserves blocks losslessly.
     let settings_file = vault_dir
         .join(".stratomicon")
         .join(LOCAL_SETTINGS_FILE_NAME);
@@ -932,9 +940,10 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
             .ruleset_registry()
             .block_rules_for_entity("document")
             .into_iter()
-            .any(|rule| rule.directive() == "app-media::image"
+            .any(|rule| rule.directive() == "app-media::audio"
+                || rule.directive() == "app-media::image"
                 || rule.directive() == "app-media::video"),
-        "disabling app-media must unload app-media::image and app-media::video rulesets"
+        "disabling app-media must unload app-media::audio, app-media::image, and app-media::video rulesets"
     );
     let gallery_after = core
         .list_plugins()

@@ -8,15 +8,19 @@ use crate::path::{
     split_file_name_stem_extension,
 };
 
+/// Canonical lowercase dot-prefixed audio extensions supported by Stratomicon's XMP tagging flow.
+pub const TAGGABLE_AUDIO_EXTENSIONS: &[&str] =
+    &[".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"];
+
 /// Canonical lowercase dot-prefixed image extensions supported by Stratomicon's tagging flow.
 pub const TAGGABLE_IMAGE_EXTENSIONS: &[&str] = &[
     ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".webp",
 ];
 
-/// Canonical lowercase dot-prefixed media (image and video) extensions supported by Stratomicon's XMP tagging flow.
+/// Canonical lowercase dot-prefixed media (image, video, and audio) extensions supported by Stratomicon's XMP tagging flow.
 pub const TAGGABLE_MEDIA_EXTENSIONS: &[&str] = &[
-    ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".m4v", ".mkv", ".mov", ".mp4", ".ogv",
-    ".png", ".svg", ".webm", ".webp",
+    ".aac", ".avif", ".bmp", ".flac", ".gif", ".ico", ".jpeg", ".jpg", ".m4a", ".m4v", ".mkv",
+    ".mov", ".mp3", ".mp4", ".ogg", ".ogv", ".opus", ".png", ".svg", ".wav", ".webm", ".webp",
 ];
 
 /// Canonical lowercase dot-prefixed video extensions supported by Stratomicon's XMP tagging flow.
@@ -40,13 +44,19 @@ pub fn fallback_xmp_sidecar_path(media_relative_path: &str) -> Option<String> {
     Some(join_relative_path(parent, &sidecar_name))
 }
 
+/// Returns true when `relative_path` has a supported audio extension (case-insensitive).
+#[must_use]
+pub fn is_taggable_audio_path(relative_path: &str) -> bool {
+    has_ascii_extension_in(relative_path, TAGGABLE_AUDIO_EXTENSIONS)
+}
+
 /// Returns true when `relative_path` has a supported image extension (case-insensitive).
 #[must_use]
 pub fn is_taggable_image_path(relative_path: &str) -> bool {
     has_ascii_extension_in(relative_path, TAGGABLE_IMAGE_EXTENSIONS)
 }
 
-/// Returns true when `relative_path` has a supported taggable image or video extension (case-insensitive).
+/// Returns true when `relative_path` has a supported taggable image, video, or audio extension (case-insensitive).
 #[must_use]
 pub fn is_taggable_media_path(relative_path: &str) -> bool {
     has_ascii_extension_in(relative_path, TAGGABLE_MEDIA_EXTENSIONS)
@@ -242,6 +252,55 @@ mod tests {
                 p == "camera/IMG_0001.JPG" || p == "camera/IMG_0001.MP4"
             }),
             None
+        );
+    }
+
+    #[test]
+    fn audio_sidecar_pairing_resolves_preferred_fallback_and_cross_media_ambiguity() {
+        for sample in [
+            "audio/song.MP3",
+            "audio/sample.wav",
+            "audio/vorbis.ogg",
+            "audio/voice.opus",
+            "audio/lossless.flac",
+            "audio/podcast.m4a",
+            "audio/track.aac",
+        ] {
+            assert!(
+                is_taggable_audio_path(sample),
+                "expected taggable audio path `{sample}`"
+            );
+            assert!(
+                is_taggable_media_path(sample),
+                "expected taggable media path `{sample}`"
+            );
+        }
+        assert!(!is_taggable_audio_path("clips/demo.mp4"));
+        assert!(!is_taggable_audio_path("assets/photo.png"));
+
+        assert_eq!(
+            fallback_xmp_sidecar_path("audio/song.mp3"),
+            Some("audio/song.xmp".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("audio/song.mp3.xmp", |p| p == "audio/song.mp3"),
+            Some("audio/song.mp3".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("audio/song.xmp", |p| p == "audio/song.flac"),
+            Some("audio/song.flac".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("audio/song.xmp", |p| {
+                p == "audio/song.mp3" || p == "audio/song.mp4"
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("audio/song.mp3.xmp", |p| {
+                p == "audio/song.mp3" || p == "audio/song.mp4"
+            }),
+            Some("audio/song.mp3".to_owned())
         );
     }
 }

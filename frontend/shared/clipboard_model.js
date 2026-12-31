@@ -28,6 +28,7 @@ const MAX_CLIPBOARD_PATH_CHARS = 4096;
 const MAX_DIRECTIVE_CHARS = 128;
 const MAX_ENTITY_ID_CHARS = 64;
 const MAX_MIME_CHARS = 128;
+const AUDIO_EXTENSION_SET = new Set([".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"]);
 const IMAGE_EXTENSION_SET = new Set([
     ".avif",
     ".bmp",
@@ -170,6 +171,9 @@ export class VaultFilesClipboardData extends ClipboardData {
         this.entries = entries;
         this.hasFolders = entries.some((entry) => entry.isDir);
         this.hasFiles = entries.some((entry) => !entry.isDir);
+        this.allAudio =
+            entries.length > 0 &&
+            entries.every((entry) => !entry.isDir && isAudioPathOrMime(entry.relativePath, entry.mimeType));
         this.allNom =
             entries.length > 0 &&
             entries.every((entry) => !entry.isDir && entry.relativePath.toLowerCase().endsWith(".nom"));
@@ -261,6 +265,7 @@ export class VaultFilesClipboardData extends ClipboardData {
     /** @override */
     toHints() {
         return {
+            allAudio: this.allAudio,
             allImages: this.allImages,
             allNom: this.allNom,
             allVideos: this.allVideos,
@@ -288,7 +293,9 @@ export class VaultFilesClipboardData extends ClipboardData {
                       ? "image"
                       : this.allVideos
                         ? "video"
-                        : "file",
+                        : this.allAudio
+                          ? "music"
+                          : "file",
                 label: single.name,
             };
         }
@@ -311,6 +318,9 @@ export class SystemFsEntriesClipboardData extends ClipboardData {
         super("stratomicon/system-fs-entries", Object.freeze({ entries }));
         this.entries = entries;
         this.paths = Object.freeze(entries.map((entry) => entry.path));
+        this.allAudio =
+            entries.length > 0 &&
+            entries.every((entry) => !entry.isDir && isAudioPathOrMime(entry.path, entry.mimeType));
         this.allImages =
             entries.length > 0 &&
             entries.every((entry) => !entry.isDir && isImagePathOrMime(entry.path, entry.mimeType));
@@ -401,6 +411,7 @@ export class SystemFsEntriesClipboardData extends ClipboardData {
     /** @override */
     toHints() {
         return {
+            allAudio: this.allAudio,
             allImages: this.allImages,
             allVideos: this.allVideos,
             hasDirectories: this.entries.some((entry) => entry.isDir),
@@ -430,7 +441,9 @@ export class SystemFsEntriesClipboardData extends ClipboardData {
                       ? "image"
                       : this.allVideos
                         ? "video"
-                        : "file",
+                        : this.allAudio
+                          ? "music"
+                          : "file",
                 label: single.name,
             };
         }
@@ -1209,6 +1222,18 @@ function extractBaseName(rawPath) {
     const normalized = String(rawPath ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
     const slashIndex = normalized.lastIndexOf("/");
     return slashIndex >= 0 ? normalized.slice(slashIndex + 1) : normalized;
+}
+
+function isAudioPathOrMime(pathText, mimeType) {
+    if (typeof mimeType === "string" && mimeType.toLowerCase().startsWith("audio/")) {
+        return true;
+    }
+    const lower = String(pathText ?? "").toLowerCase();
+    const dotIndex = lower.lastIndexOf(".");
+    if (dotIndex < 0) {
+        return false;
+    }
+    return AUDIO_EXTENSION_SET.has(lower.slice(dotIndex));
 }
 
 function isImagePathOrMime(pathText, mimeType) {

@@ -700,4 +700,56 @@ mod tests {
 
         let _ = fs::remove_dir_all(&vault_dir);
     }
+
+    #[test]
+    fn audio_files_persist_tags_via_sidecar_even_in_embedded_mode_and_survive_rebuild() {
+        let (vault_dir, mut core) = open_test_core("audio-xmp-sidecar");
+        let audio_bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00audio-payload".to_vec();
+        let _ = core
+            .create_binary_vault_file_bytes("audio/voice-note.mp3", &audio_bytes)
+            .expect("create audio/voice-note.mp3");
+
+        let core_scope = SettingsScope::global("core").expect("core scope");
+        let _ = core
+            .settings_set(
+                &core_scope,
+                "image_tag_storage",
+                SettingsValue::String("embedded".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set core.image_tag_storage=embedded");
+
+        let saved = core
+            .set_vault_file_tags(
+                "audio/voice-note.mp3",
+                &["Audio/Podcast".to_owned(), "Meetings/Q4".to_owned()],
+            )
+            .expect("audio file must persist XMP sidecar tags");
+        assert_eq!(saved.source, FileTagSource::Sidecar);
+        assert_eq!(
+            saved.sidecar_path.as_deref(),
+            Some("audio/voice-note.mp3.xmp")
+        );
+        assert_eq!(
+            saved.tags,
+            vec!["Audio/Podcast".to_owned(), "Meetings/Q4".to_owned()]
+        );
+        assert_eq!(
+            fs::read(vault_dir.join("audio/voice-note.mp3")).expect("read audio bytes"),
+            audio_bytes,
+            "audio binary must remain untouched when persisting sidecar XMP tags"
+        );
+
+        let _ = core.rebuild_index().expect("rebuild index");
+        let reloaded = core
+            .get_vault_file_tags("audio/voice-note.mp3")
+            .expect("reload audio tags after index rebuild");
+        assert_eq!(reloaded.source, FileTagSource::Sidecar);
+        assert_eq!(
+            reloaded.tags,
+            vec!["Audio/Podcast".to_owned(), "Meetings/Q4".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

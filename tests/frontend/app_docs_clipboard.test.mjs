@@ -725,17 +725,31 @@ test("registerAppDocsWindowClipboardTarget dispatches copied vault media in Edit
                             { fixedArgs: [{ primitiveType: "float" }], name: "start" },
                         ],
                     },
+                    {
+                        appliesTo: { kind: "wildcard" },
+                        directive: "app-media::audio",
+                        fields: [
+                            { fixedArgs: [{ primitiveType: "string" }], name: "src" },
+                            { fixedArgs: [{ primitiveType: "string" }], name: "caption" },
+                            { fixedArgs: [{ primitiveType: "bool" }], name: "loop" },
+                            { fixedArgs: [{ primitiveType: "float" }], name: "start" },
+                        ],
+                    },
                 ],
                 entityRules: [
                     {
-                        allowBlocks: ["app-media::image", "app-media::video"],
+                        allowBlocks: ["app-media::image", "app-media::video", "app-media::audio"],
                         blocksMode: "open",
                         directive: "document",
                     },
                 ],
             },
             allEntities: [],
-            vaultFiles: [{ relativePath: "assets/clip.mp4" }, { relativePath: "assets/photo.png" }],
+            vaultFiles: [
+                { relativePath: "assets/clip.mp4" },
+                { relativePath: "assets/photo.png" },
+                { relativePath: "assets/podcast.mp3" },
+            ],
             vaultFolders: ["assets", "notes"],
             vaultGeneration: 1,
         },
@@ -842,6 +856,44 @@ test("registerAppDocsWindowClipboardTarget dispatches copied vault media in Edit
             ["loop", { kind: "bare", value: "true" }],
             ["src", { kind: "quoted", value: "assets/clip.mp4" }],
             ["start", { kind: "bare", value: "15" }],
+        ]
+    );
+
+    // 2b. Edit mode + copied vault audio -> dispatches insert-audio-block without duplicating vault file.
+    capturedPasteMenu = [
+        {
+            actionId: "app-media:insert-audio-block",
+            label: "Insert audio block",
+            priority: 40,
+            run: async (surfaceContext) => {
+                await surfaceContext.insertBlocks([
+                    {
+                        directive: "app-media::audio",
+                        fields: { caption: "podcast", loop: true, src: "assets/podcast.mp3", start: 10 },
+                    },
+                ]);
+                return { accepted: true, consumeCut: false, effect: "copy" };
+            },
+        },
+    ];
+    const audioPasteResult = await registeredTarget.onPaste({
+        dataByType: {
+            "stratomicon/vault-files": { entries: [{ isDir: false, relativePath: "assets/podcast.mp3" }] },
+        },
+        effect: "copy",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(audioPasteResult.accepted, true);
+    assert.equal(pastedFiles.length, 0, "Edit-mode audio copy paste must not duplicate vault file");
+    const lastAudioBlock = insertedBlocks.at(-1).at(-1);
+    assert.equal(lastAudioBlock.directive, "app-media::audio");
+    assert.deepEqual(
+        lastAudioBlock.children.map((field) => [field.name, field.arguments[0]]),
+        [
+            ["caption", { kind: "quoted", value: "podcast" }],
+            ["loop", { kind: "bare", value: "true" }],
+            ["src", { kind: "quoted", value: "assets/podcast.mp3" }],
+            ["start", { kind: "bare", value: "10" }],
         ]
     );
 

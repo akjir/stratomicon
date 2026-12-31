@@ -4,14 +4,14 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.5.0
     id app-media
     name "Media"
-    version 0.31.0
-    description "Optional core multi-window image and video viewer, standalone fallback, and .nom app-media::image / app-media::video embed blocks."
+    version 0.32.0
+    description "Optional core multi-window image, video, and audio viewer, standalone fallback, and .nom app-media::image / app-media::video / app-media::audio embed blocks."
     origin core
     permissions clipboard:read clipboard:write file:read file:write settings:read settings:write
 
     file_handler fh-media 2026-12-27T00:00:00Z {
-        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".ico" ".svg" ".mp4" ".webm" ".mov" ".m4v" ".ogv" ".mkv"
-        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/x-icon" "image/svg+xml" "video/mp4" "video/webm" "video/quicktime" "video/x-m4v" "video/ogg" "video/x-matroska"
+        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".ico" ".svg" ".mp4" ".webm" ".mov" ".m4v" ".ogv" ".mkv" ".mp3" ".wav" ".ogg" ".opus" ".flac" ".m4a" ".aac"
+        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/x-icon" "image/svg+xml" "video/mp4" "video/webm" "video/quicktime" "video/x-m4v" "video/ogg" "video/x-matroska" "audio/mpeg" "audio/wav" "audio/ogg" "audio/opus" "audio/flac" "audio/mp4" "audio/aac"
         priority 100
         mode view
         window_slot viewer
@@ -60,10 +60,17 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
         priority 100
     }
 
+    block_handler bh-audio 2026-12-31T00:00:00Z {
+        directive app-media::audio
+        applies_to *
+        tag_name stratomicon-audio-block
+        priority 100
+    }
+
     config_section cfg-config 2026-12-27T00:00:00Z {
         section config
         storage_bucket device
-        description "Device-local image and video viewer display and playback preferences."
+        description "Device-local image, video, and audio viewer display and playback preferences."
     }
 
     sync sync-main 2026-12-27T00:00:00Z {

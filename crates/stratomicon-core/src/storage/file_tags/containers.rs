@@ -10,9 +10,9 @@ use std::path::Path;
 
 use flate2::read::ZlibDecoder;
 use stratomicon_library::{
-    extract_embedded_xmp, extract_tags_from_xmp_bytes, looks_like_isobmff,
-    parse_png_itxt_xmp_chunk, ExtractedImageXmp, ISO_BMFF_XMP_UUID,
-    MAX_IMAGE_CONTAINER_SCAN_CHUNKS, MAX_XMP_PACKET_BYTES,
+    detect_image_xmp_container, extract_embedded_xmp, extract_tags_from_xmp_bytes,
+    looks_like_isobmff, parse_png_itxt_xmp_chunk, ExtractedImageXmp, ImageXmpContainer,
+    ISO_BMFF_XMP_UUID, MAX_IMAGE_CONTAINER_SCAN_CHUNKS, MAX_XMP_PACKET_BYTES,
 };
 
 use crate::fs_util::open_regular_file_nofollow;
@@ -57,6 +57,14 @@ pub(super) fn extract_embedded_image_tags_streaming(
             .rsplit('.')
             .next()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+        if !is_svg
+            && !matches!(
+                detect_image_xmp_container(&magic[..magic_len]),
+                ImageXmpContainer::Jpeg | ImageXmpContainer::Gif
+            )
+        {
+            return Vec::new();
+        }
         let read_cap = if is_svg {
             SVG_HEADER_SNIFF_BYTES
         } else {
