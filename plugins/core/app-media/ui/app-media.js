@@ -57,6 +57,7 @@ import { createMediaViewerWorkspaceController } from "./media_viewer_workspace.j
 import {
     registerVideoBlockElement,
     setVideoBlockActiveShellHandle,
+    setVideoBlockPreferencesGetter,
 } from "./video_block_element.js";
 import { disposeAllVideoLoaders, trimAllVideoMemory } from "./video_source_loader.js";
 
@@ -110,6 +111,7 @@ export async function activate(context) {
     setViewerActiveShellHandle(shell);
     setBlockActiveShellHandle(shell);
     setVideoBlockActiveShellHandle(shell);
+    setVideoBlockPreferencesGetter(() => preferences);
     setAudioBlockActiveShellHandle(shell);
     scope.add(() => {
         activeActivationCount = Math.max(0, activeActivationCount - 1);
@@ -117,6 +119,7 @@ export async function activate(context) {
             setViewerActiveShellHandle(null);
             setBlockActiveShellHandle(null);
             setVideoBlockActiveShellHandle(null);
+            setVideoBlockPreferencesGetter(null);
             setAudioBlockActiveShellHandle(null);
         }
     });

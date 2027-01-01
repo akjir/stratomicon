@@ -15,7 +15,7 @@ import { MAX_WORKSPACES } from "./types.js";
 
 /**
  * Creates the Region B Top Bar controller bound to static skeleton containers in `index.html`.
- * @param {{ container: HTMLElement, documentObject: Document, onBalanceSplits?: () => void, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, onBalanceSplits?: () => void, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onMediaLinkJump?: () => void, onMediaLinkNext?: () => void, onMediaLinkPrevious?: () => void, onMediaLinkStop?: () => void, onMediaLinkToggle?: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
  */
 export function createTopBar(options) {
     const {
@@ -24,6 +24,11 @@ export function createTopBar(options) {
         onBalanceSplits = null,
         onCycleWindow = null,
         onExpandWorkspaces,
+        onMediaLinkJump = null,
+        onMediaLinkNext = null,
+        onMediaLinkPrevious = null,
+        onMediaLinkStop = null,
+        onMediaLinkToggle = null,
         onOpenShortcuts,
         onRenameWorkspace,
         onSwitchWorkspace,
@@ -55,6 +60,9 @@ export function createTopBar(options) {
     const pluginStatusSlot =
         container.querySelector("#topbar-status-slot") ??
         createChild(documentObject, "div", "tile-topbar-status-slot");
+    const mediaLinkPill =
+        container.querySelector("#tile-media-link-pill") ??
+        createChild(documentObject, "div", "tile-media-link-pill");
     const shortcutsBtn =
         container.querySelector("#tile-shortcuts-btn") ??
         createChild(documentObject, "button", "tile-topbar-icon-btn");
@@ -77,6 +85,7 @@ export function createTopBar(options) {
     let lastAddWorkspaceHidden = /** @type {boolean | null} */ (null);
     let lastConnectionKey = "connected\0";
     let lastHeaderAuto = /** @type {boolean | null} */ (null);
+    let lastMediaLinkKey = "hidden";
     let lastModeKey = "";
     let lastShowCustomControls = /** @type {boolean | null} */ (null);
     let lastShowMobileCycle = /** @type {boolean | null} */ (null);
@@ -131,6 +140,54 @@ export function createTopBar(options) {
                       : null;
     insertChildBefore(rightCluster, connectionPill, rightAnchor);
 
+    mediaLinkPill.hidden = true;
+    mediaLinkPill.setAttribute("role", "region");
+    mediaLinkPill.setAttribute("aria-label", "Active media playback");
+    if (!mediaLinkPill.parentNode) {
+        const mediaAnchor =
+            pluginStatusSlot.parentNode === rightCluster ? pluginStatusSlot : rightAnchor;
+        insertChildBefore(rightCluster, mediaLinkPill, mediaAnchor);
+    }
+
+    const mediaJumpBtn = documentObject.createElement("button");
+    mediaJumpBtn.type = "button";
+    mediaJumpBtn.className = "tile-media-link-jump";
+    mediaJumpBtn.setAttribute("data-media-action", "jump");
+    const mediaKindIconHost = documentObject.createElement("span");
+    mediaKindIconHost.className = "tile-media-link-icon";
+    const mediaTitleSpan = createSpan(documentObject, "tile-media-link-title", "");
+    mediaJumpBtn.append(mediaKindIconHost, mediaTitleSpan);
+
+    const mediaControlsGroup = documentObject.createElement("div");
+    mediaControlsGroup.className = "tile-media-link-controls";
+    const mediaPrevBtn = createMediaLinkButton(
+        documentObject,
+        "previous",
+        "Previous media",
+        "skip-back"
+    );
+    const mediaToggleBtn = createMediaLinkButton(
+        documentObject,
+        "toggle",
+        "Play or pause media",
+        "pause"
+    );
+    mediaToggleBtn.classList.add("tile-media-link-play-btn");
+    const mediaNextBtn = createMediaLinkButton(
+        documentObject,
+        "next",
+        "Next media",
+        "skip-forward"
+    );
+    const mediaStopBtn = createMediaLinkButton(
+        documentObject,
+        "stop",
+        "Stop and dismiss media",
+        "stop"
+    );
+    mediaControlsGroup.append(mediaPrevBtn, mediaToggleBtn, mediaNextBtn, mediaStopBtn);
+    mediaLinkPill.replaceChildren(mediaJumpBtn, mediaControlsGroup);
+
     const bind = (target, eventName, handler) => {
         if (!target || typeof target.addEventListener !== "function") {
             return;
@@ -153,6 +210,11 @@ export function createTopBar(options) {
     bind(prevWindowBtn, "click", () => onCycleWindow?.(-1));
     bind(nextWindowBtn, "click", () => onCycleWindow?.(1));
     bind(connectionPill, "click", () => activeConnectionRetry?.());
+    bind(mediaJumpBtn, "click", () => onMediaLinkJump?.());
+    bind(mediaPrevBtn, "click", () => onMediaLinkPrevious?.());
+    bind(mediaToggleBtn, "click", () => onMediaLinkToggle?.());
+    bind(mediaNextBtn, "click", () => onMediaLinkNext?.());
+    bind(mediaStopBtn, "click", () => onMediaLinkStop?.());
     bind(modeToggleBtn, "click", onToggleMaximizeMode);
     bind(balanceBtn, "click", () => onBalanceSplits?.());
     bind(headerModeBtn, "click", onToggleHeaderVisibility);
@@ -415,6 +477,60 @@ export function createTopBar(options) {
         }
     };
 
+    const setMediaLinkState = (snapshot) => {
+        if (!snapshot || typeof snapshot !== "object") {
+            if (lastMediaLinkKey !== "hidden") {
+                mediaLinkPill.hidden = true;
+                mediaLinkPill.dataset.playing = "false";
+                mediaLinkPill.dataset.kind = "";
+                lastMediaLinkKey = "hidden";
+            }
+            return;
+        }
+        const kind = snapshot.kind === "video" ? "video" : "audio";
+        const playing = Boolean(snapshot.playing);
+        const title =
+            typeof snapshot.title === "string" && snapshot.title.length > 0
+                ? snapshot.title
+                : "Untitled media";
+        const subtitle = typeof snapshot.subtitle === "string" ? snapshot.subtitle : "";
+        const canPrevious = Boolean(snapshot.canPrevious);
+        const canNext = Boolean(snapshot.canNext);
+        const workspaceId = Number.isSafeInteger(snapshot.workspaceId) ? snapshot.workspaceId : null;
+        const nextKey = `${kind}\0${playing ? "1" : "0"}\0${title}\0${subtitle}\0${canPrevious ? "1" : "0"}\0${canNext ? "1" : "0"}\0${workspaceId ?? ""}`;
+        if (nextKey === lastMediaLinkKey) {
+            return;
+        }
+        lastMediaLinkKey = nextKey;
+
+        mediaLinkPill.hidden = false;
+        mediaLinkPill.dataset.playing = playing ? "true" : "false";
+        mediaLinkPill.dataset.kind = kind;
+        mediaKindIconHost.replaceChildren(
+            createShellIcon(documentObject, kind === "video" ? "video" : "music", "ui-icon-xs")
+        );
+        mediaTitleSpan.textContent = title;
+        const jumpTooltip =
+            workspaceId !== null
+                ? `Jump to ${title} (Workspace ${workspaceId})`
+                : `Jump to ${title}`;
+        mediaJumpBtn.title = jumpTooltip;
+        mediaJumpBtn.setAttribute("aria-label", jumpTooltip);
+
+        mediaPrevBtn.hidden = !canPrevious;
+        mediaPrevBtn.disabled = !canPrevious;
+        mediaNextBtn.hidden = !canNext;
+        mediaNextBtn.disabled = !canNext;
+
+        const toggleLabel = playing ? "Pause media" : "Play media";
+        mediaToggleBtn.title = toggleLabel;
+        mediaToggleBtn.setAttribute("aria-label", toggleLabel);
+        mediaToggleBtn.setAttribute("aria-pressed", String(playing));
+        mediaToggleBtn.replaceChildren(
+            createShellIcon(documentObject, playing ? "pause" : "play", "ui-icon-xs")
+        );
+    };
+
     return {
         dispose() {
             abortController.abort();
@@ -427,12 +543,26 @@ export function createTopBar(options) {
             prevWindowBtn.remove();
             nextWindowBtn.remove();
             connectionPill.remove();
+            mediaLinkPill.hidden = true;
+            mediaLinkPill.replaceChildren();
         },
         render,
         renderStatusItems,
         setConnectionState,
+        setMediaLinkState,
         syncWindowControls,
     };
+}
+
+function createMediaLinkButton(documentObject, action, label, iconName) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "tile-media-link-btn";
+    button.setAttribute("data-media-action", action);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.appendChild(createShellIcon(documentObject, iconName, "ui-icon-xs"));
+    return button;
 }
 
 function createChild(documentObject, tagName, className) {

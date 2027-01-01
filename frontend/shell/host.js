@@ -59,6 +59,7 @@ import {
     subscribeTransportStreams,
     subscribeWorkspaceStore,
 } from "./host_observers.js";
+import { createShellMediaLinkController } from "./media_link.js";
 import { createAndroidBackHandler, createShellOverlayController } from "./overlays.js";
 import { createShellPluginManager } from "./plugins.js";
 import { createShellPresentationController } from "./presentation_modes.js";
@@ -241,6 +242,7 @@ export function createShellHost(options) {
     let dragController = /** @type {any} */ (null);
     let dataTransferController = /** @type {any} */ (null);
     let externalFileDrop = /** @type {any} */ (null);
+    let mediaLinkController = /** @type {ShellMediaLinkController | null} */ (null);
     let presentationController = /** @type {any} */ (null);
     let viewportObservers = /** @type {{ ensureColorSchemeObserver: () => MediaQueryList | null } | null} */ (
         null
@@ -306,6 +308,21 @@ export function createShellHost(options) {
         onBalanceSplits: actions.balanceSplits,
         onCycleWindow: actions.cycleActiveWorkspaceWindow,
         onExpandWorkspaces: () => workspaceStore.expandWorkspaces(),
+        onMediaLinkJump: () => {
+            mediaLinkController?.jumpToActiveSource();
+        },
+        onMediaLinkNext: () => {
+            mediaLinkController?.next();
+        },
+        onMediaLinkPrevious: () => {
+            mediaLinkController?.previous();
+        },
+        onMediaLinkStop: () => {
+            mediaLinkController?.stop();
+        },
+        onMediaLinkToggle: () => {
+            mediaLinkController?.togglePlayback();
+        },
         onOpenShortcuts: openShortcutsModal,
         onRenameWorkspace: actions.handleRenameWorkspace,
         onSwitchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
@@ -315,6 +332,22 @@ export function createShellHost(options) {
         onWorkspaceContextMenu: actions.handleWorkspaceContextMenu,
         store: workspaceStore,
     });
+
+    mediaLinkController = createShellMediaLinkController({
+        emit,
+        focusWindowById: actions.focusWindowById,
+        getPresentationController: () => presentationController,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
+        workspaceStore,
+    });
+    disposers.push(
+        mediaLinkController.subscribe((snapshot) => {
+            if (!state.disposed) {
+                topBar?.setMediaLinkState?.(snapshot);
+            }
+        }),
+        () => mediaLinkController?.dispose()
+    );
 
     ribbonBar = createRibbonBar({
         container: elements.ribbon,
@@ -604,6 +637,7 @@ export function createShellHost(options) {
         getDataTransfer: () => dataTransferController,
         getDragController: () => dragController,
         getExternalFileDrop: () => externalFileDrop,
+        getMediaLinkController: () => mediaLinkController,
         getPresentationController: () => presentationController,
         getSessionStateController: () => sessionStateController,
         getTilingStage: () => tilingStage,
@@ -620,11 +654,13 @@ export function createShellHost(options) {
         unsubscribeStore,
         on("settings:changed", () => viewport.renderRibbon()),
         on("vault:opened", () => {
+            mediaLinkController?.clearAll();
             presentationController.clearAllModes();
             dataTransferController.cancel();
             clipboardController.onVaultEpochChanged(state.activeVaultEpoch);
         }),
         on("core:vault:closed", () => {
+            mediaLinkController?.clearAll();
             presentationController.clearAllModes();
             dataTransferController.cancel();
             clipboardController.clearVaultScoped();
@@ -686,6 +722,7 @@ export function createShellHost(options) {
         isModalOpen,
         isPluginSettingsTabActive: (pluginId) =>
             settingsController?.getActiveSectionPluginId?.() === pluginId,
+        mediaLinkController,
         notify,
         on,
         onSandboxIframeMounted: options.onSandboxIframeMounted,
@@ -816,6 +853,7 @@ export function createShellHost(options) {
         externalFileDrop,
         fastSwitcher,
         hideStartupErrorScreen: startupError.hide,
+        mediaLinkController,
         notify,
         overlayController,
         pluginManager,

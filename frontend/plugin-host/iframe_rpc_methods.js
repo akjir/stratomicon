@@ -657,7 +657,8 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         getFrameClientRect,
         isInteractiveAuthorized,
         requireExternalLaunchActivation,
-        requestClipboardAction
+        requestClipboardAction,
+        hostWindowId
     );
     attachWindowShellRpcMethods(
         table,
@@ -799,7 +800,8 @@ function attachShellRpcMethods(
     getFrameClientRect,
     isInteractiveAuthorized,
     requireExternalLaunchActivation,
-    requestClipboardAction
+    requestClipboardAction,
+    hostWindowId = null
 ) {
     if (shellApi === null) {
         return;
@@ -809,6 +811,7 @@ function attachShellRpcMethods(
     const frameHeldCommandKeys = new Set();
     /** @type {Map<string, () => void>} */
     const registeredClipboardActions = new Map();
+    const registeredMediaSessions = new Map();
     if (typeof sendEvent === "function") {
         commandState.frameSendersById.set(frameId, sendEvent);
     }
@@ -1113,6 +1116,97 @@ function attachShellRpcMethods(
             vaultName: typeof snapshot.vaultName === "string" ? snapshot.vaultName : "",
             vaultPath: typeof snapshot.vaultPath === "string" ? snapshot.vaultPath : "",
         };
+    });
+    table.set("shell.media.getActiveSession", () =>
+        typeof shellRecord.media?.getActiveSession === "function"
+            ? shellRecord.media.getActiveSession()
+            : null
+    );
+    table.set("shell.media.registerSession", (params) => {
+        if (typeof shellRecord.media?.registerSession !== "function") {
+            return { sessionId: null };
+        }
+        const localSessionId =
+            typeof params.sessionId === "string" && params.sessionId.trim().length > 0
+                ? clampString(params.sessionId.trim(), 64)
+                : "";
+        if (localSessionId.length === 0) {
+            throw bridgeError("invalid_params", "shell.media.registerSession requires sessionId.");
+        }
+        const existing = registeredMediaSessions.get(localSessionId);
+        if (existing) {
+            existing.release();
+        }
+        const dispatchCommand = (action, seconds = undefined) => {
+            if (typeof sendEvent === "function") {
+                sendEvent(
+                    "shell:media-session-command",
+                    seconds === undefined
+                        ? { action, sessionId: localSessionId }
+                        : { action, seconds, sessionId: localSessionId }
+                );
+            }
+        };
+        const hostHandle = shellRecord.media.registerSession({
+            canNext: Boolean(params.canNext),
+            canPrevious: Boolean(params.canPrevious),
+            canSeek: params.canSeek !== false,
+            currentTimeSeconds:
+                typeof params.currentTimeSeconds === "number" ? params.currentTimeSeconds : 0,
+            durationSeconds:
+                typeof params.durationSeconds === "number" ? params.durationSeconds : 0,
+            kind: params.kind === "video" ? "video" : "audio",
+            onFocusSource: () => dispatchCommand("focusSource"),
+            onNext: () => dispatchCommand("next"),
+            onPause: () => dispatchCommand("pause"),
+            onPlay: () => dispatchCommand("play"),
+            onPrevious: () => dispatchCommand("previous"),
+            onSeekTo: (seconds) => dispatchCommand("seekTo", seconds),
+            onStop: () => dispatchCommand("stop"),
+            playbackRate: typeof params.playbackRate === "number" ? params.playbackRate : 1,
+            playing: Boolean(params.playing),
+            subtitle: typeof params.subtitle === "string" ? params.subtitle : "",
+            title: typeof params.title === "string" ? params.title : "",
+            windowId: hostWindowId ?? null,
+        });
+        if (!hostHandle) {
+            return { sessionId: null };
+        }
+        let released = false;
+        const release = () => {
+            if (released) {
+                return;
+            }
+            released = true;
+            if (registeredMediaSessions.get(localSessionId)?.release === release) {
+                registeredMediaSessions.delete(localSessionId);
+            }
+            activeModalReleasers.delete(release);
+            hostHandle.unregister();
+        };
+        registeredMediaSessions.set(localSessionId, { handle: hostHandle, release });
+        activeModalReleasers.add(release);
+        return { sessionId: localSessionId };
+    });
+    table.set("shell.media.unregisterSession", (params) => {
+        const localSessionId =
+            typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+        const entry = registeredMediaSessions.get(localSessionId);
+        if (!entry) {
+            return false;
+        }
+        entry.release();
+        return true;
+    });
+    table.set("shell.media.updateSession", (params) => {
+        const localSessionId =
+            typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+        const entry = registeredMediaSessions.get(localSessionId);
+        if (!entry || !isPlainObject(params.patch)) {
+            return false;
+        }
+        entry.handle.update(params.patch);
+        return true;
     });
     table.set("shell.notify", (params) => {
         const tone =

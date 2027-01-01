@@ -49,6 +49,7 @@ export function createMediaSettingsController(options) {
      *   videoAutoplayToggle: UiToggleHandle,
      *   videoLoopToggle: UiToggleHandle,
      *   videoMutedToggle: UiToggleHandle,
+     *   videoPauseOnBackgroundToggle: UiToggleHandle,
      *   videoResumeToggle: UiToggleHandle,
      * } | null}
      */
@@ -65,6 +66,9 @@ export function createMediaSettingsController(options) {
         targetElements.videoAutoplayToggle.setChecked(preferences.videoAutoplay);
         targetElements.videoLoopToggle.setChecked(preferences.videoLoop);
         targetElements.videoMutedToggle.setChecked(preferences.videoMuted);
+        targetElements.videoPauseOnBackgroundToggle.setChecked(
+            preferences.videoPauseOnBackground
+        );
         targetElements.videoResumeToggle.setChecked(preferences.videoResumePosition);
         targetElements.videoAutoAdvanceToggle.setChecked(preferences.videoAutoAdvance);
         targetElements.audioAutoplayToggle.setChecked(preferences.audioAutoplay);
@@ -206,6 +210,20 @@ export function createMediaSettingsController(options) {
             },
             signal: scope.signal,
         });
+        const videoPauseOnBackgroundToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Pause video playback when switching to another workspace. Leave off to keep playing in the background via Media Link.",
+            id: "settings-media-video-pause-background",
+            label: "Pause video when switching workspaces",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "video_pause_on_background",
+                    checked,
+                    "Updated background video playback preference."
+                );
+            },
+            signal: scope.signal,
+        });
 
         const audioAutoplayToggle = buildToggleControl(documentObject, ui, {
             description:
@@ -288,6 +306,7 @@ export function createMediaSettingsController(options) {
                 wrapToggleWithScopeBadge(documentObject, ui, videoMutedToggle),
                 wrapToggleWithScopeBadge(documentObject, ui, videoResumeToggle),
                 wrapToggleWithScopeBadge(documentObject, ui, videoAutoAdvanceToggle),
+                wrapToggleWithScopeBadge(documentObject, ui, videoPauseOnBackgroundToggle),
             ],
             description: "Device-local playback, resume, and navigation defaults for videos.",
             title: "Video player",
@@ -320,6 +339,7 @@ export function createMediaSettingsController(options) {
             videoAutoplayToggle,
             videoLoopToggle,
             videoMutedToggle,
+            videoPauseOnBackgroundToggle,
             videoResumeToggle,
         };
         activeElements = mountedElements;

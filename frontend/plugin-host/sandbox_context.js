@@ -24,6 +24,7 @@
  *   getThemeState?: () => { cssVars: Record<string, string>, theme: "dark" | "light", tokens: Record<string, string> },
  *   initPayload: Record<string, any>,
  *   lifecycleSignal: AbortSignal,
+ *   mediaSessionHandlers?: Map<string, Record<string, any>>,
  *   mountedCleanups: Array<() => void>,
  *   protocol: string,
  *   runtime: {
@@ -81,6 +82,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         }),
         initPayload,
         lifecycleSignal,
+        mediaSessionHandlers = new Map(),
         mountedCleanups,
         protocol,
         runtime,
@@ -1046,9 +1048,90 @@ export function createSandboxPluginContext(runtimeDeps) {
     });
 
     let nextContextMenuTokenSeq = 0;
+    let nextMediaSessionSeq = 0;
     const MAX_SANDBOX_CONTEXT_MENU_ITEMS = 32;
     const MAX_SANDBOX_CONTEXT_MENU_DEPTH = 4;
     const DEFAULT_SANDBOX_MAX_TOP_LEVEL_ITEMS = 16;
+
+    const media = Object.freeze({
+        getActiveSession: () => sendRpcRequest("shell.media.getActiveSession", {}),
+        registerSession: (spec) => {
+            if (runtime.disposed || !spec || typeof spec !== "object") {
+                return null;
+            }
+            nextMediaSessionSeq += 1;
+            const localSessionId = `sb-media-${nextMediaSessionSeq}`;
+            const handlers = {
+                onFocusSource: typeof spec.onFocusSource === "function" ? spec.onFocusSource : null,
+                onNext: typeof spec.onNext === "function" ? spec.onNext : null,
+                onPause: typeof spec.onPause === "function" ? spec.onPause : null,
+                onPlay: typeof spec.onPlay === "function" ? spec.onPlay : null,
+                onPrevious: typeof spec.onPrevious === "function" ? spec.onPrevious : null,
+                onSeekTo: typeof spec.onSeekTo === "function" ? spec.onSeekTo : null,
+                onStop: typeof spec.onStop === "function" ? spec.onStop : null,
+            };
+            mediaSessionHandlers.set(localSessionId, handlers);
+            const registrationPromise = sendRpcRequest("shell.media.registerSession", {
+                canNext: Boolean(spec.canNext),
+                canPrevious: Boolean(spec.canPrevious),
+                canSeek: spec.canSeek !== false,
+                currentTimeSeconds:
+                    typeof spec.currentTimeSeconds === "number" ? spec.currentTimeSeconds : 0,
+                durationSeconds:
+                    typeof spec.durationSeconds === "number" ? spec.durationSeconds : 0,
+                kind: spec.kind === "video" ? "video" : "audio",
+                playbackRate: typeof spec.playbackRate === "number" ? spec.playbackRate : 1,
+                playing: Boolean(spec.playing),
+                sessionId: localSessionId,
+                subtitle: typeof spec.subtitle === "string" ? spec.subtitle : "",
+                title: typeof spec.title === "string" ? spec.title : "",
+            }).catch(() => {
+                if (mediaSessionHandlers.get(localSessionId) === handlers) {
+                    mediaSessionHandlers.delete(localSessionId);
+                }
+            });
+            let unregistered = false;
+            const unregister = () => {
+                if (unregistered) {
+                    return;
+                }
+                unregistered = true;
+                if (mediaSessionHandlers.get(localSessionId) === handlers) {
+                    mediaSessionHandlers.delete(localSessionId);
+                }
+                const cleanupIndex = mountedCleanups.indexOf(unregister);
+                if (cleanupIndex >= 0) {
+                    mountedCleanups.splice(cleanupIndex, 1);
+                }
+                if (!runtime.disposed) {
+                    void registrationPromise.then(() =>
+                        sendRpcRequest("shell.media.unregisterSession", {
+                            sessionId: localSessionId,
+                        }).catch(() => {})
+                    );
+                }
+            };
+            mountedCleanups.push(unregister);
+            return Object.freeze({
+                sessionId: localSessionId,
+                unregister,
+                update: (patch) => {
+                    if (unregistered || runtime.disposed || !patch || typeof patch !== "object") {
+                        return;
+                    }
+                    void registrationPromise.then(() => {
+                        if (unregistered || runtime.disposed) {
+                            return undefined;
+                        }
+                        return sendRpcRequest("shell.media.updateSession", {
+                            patch: { ...patch },
+                            sessionId: localSessionId,
+                        }).catch(() => {});
+                    });
+                },
+            });
+        },
+    });
 
     const isAnyLocalModalOpen = () => {
         for (const service of activeLocalOverlayServices) {
@@ -1083,6 +1166,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         getVaultSnapshot: () => sendRpcRequest("shell.getVaultSnapshot", {}),
         isContextMenuOpen: () => Boolean(runtime.activeHostContextMenuOpen),
         isModalOpen: () => Boolean(runtime.activeHostModalOpen || isAnyLocalModalOpen()),
+        media,
         mountWindowSlot: (slotId, mountOrOptions) => {
             if (typeof slotId !== "string" || slotId.trim().length === 0) {
                 return () => {};

@@ -105,6 +105,7 @@ export function createShellPluginManager(context) {
         const disposedDeclarative = declarativeViews.unloadPluginById(pluginId);
         context.commandRegistry?.unregisterPluginCommands?.(pluginId);
         context.clipboardController?.unregisterPlugin?.(pluginId);
+        context.mediaLinkController?.unregisterPlugin?.(pluginId);
         syncPluginRuntimeError(context, pluginId, null);
         purgePluginStylesheets(documentObject, pluginId);
         if (!handle) {
@@ -158,6 +159,7 @@ export function createShellPluginManager(context) {
         const disposedLazyIds = disposeExternalLazyPluginRuntimes();
         for (const pluginId of disposedLazyIds) {
             context.clipboardController?.unregisterPlugin?.(pluginId);
+            context.mediaLinkController?.unregisterPlugin?.(pluginId);
             purgePluginStylesheets(documentObject, pluginId);
         }
         if (removedAny) {
@@ -172,6 +174,7 @@ export function createShellPluginManager(context) {
             (runtimeState.externalPluginSessionGeneration ?? 0) + 1;
         declarativeViews.unloadAll();
         autoSettings.unloadAll();
+        context.mediaLinkController?.clearAll?.();
         for (const pluginId of [...state.loadedPlugins.keys()]) {
             unloadPluginById(pluginId);
         }
@@ -343,6 +346,7 @@ export function createShellPluginManager(context) {
         );
         for (const pluginId of disposedLazyIds) {
             context.clipboardController?.unregisterPlugin?.(pluginId);
+            context.mediaLinkController?.unregisterPlugin?.(pluginId);
             purgePluginStylesheets(documentObject, pluginId);
         }
         if (state.pluginRuntimeErrors instanceof Map && state.pluginRuntimeErrors.size > 0) {

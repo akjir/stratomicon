@@ -386,6 +386,7 @@ test("media_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             videoAutoplay: false,
             videoLoop: false,
             videoMuted: false,
+            videoPauseOnBackground: false,
             videoResumePosition: true,
         }
     );
@@ -2247,7 +2248,7 @@ test("app-media viewer switches seamlessly between images and videos, pauses on 
     assert.equal(videoEl !== null, true, "video file must mount <video> viewport");
     assert.equal(videoEl.loop, true, "video viewport must inherit video_loop setting");
 
-    // Playing then hiding the tile immediately pauses playback.
+    // By default video keeps playing when switching workspaces; enabling video_pause_on_background pauses it.
     let pausedOnHide = false;
     videoEl.paused = false;
     videoEl.pause = () => {
@@ -2255,7 +2256,23 @@ test("app-media viewer switches seamlessly between images and videos, pauses on 
         videoEl.paused = true;
     };
     paneContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
-    assert.equal(pausedOnHide, true, "hidden tile must pause video playback immediately");
+    assert.equal(
+        pausedOnHide,
+        false,
+        "hidden tile must keep video playing by default unless videoPauseOnBackground is enabled"
+    );
+
+    const pauseBgToggle = settingsContainer.querySelector("#settings-media-video-pause-background");
+    assert.equal(pauseBgToggle !== null, true);
+    pauseBgToggle.click();
+    await flushMicrotasks();
+    assert.equal(harness.configStore.video_pause_on_background, true);
+    paneContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        pausedOnHide,
+        true,
+        "hidden tile must pause video when videoPauseOnBackground preference is enabled"
+    );
 
     // Navigating Prev switches seamlessly from video viewport to image viewport.
     const prevBtn = paneContainer.querySelector('[data-action="prev"]');
@@ -4059,7 +4076,11 @@ test("app-media viewer switches seamlessly across image, video, and audio, edits
         audioEl.paused = true;
     };
     paneContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
-    assert.equal(pausedOnHide, true, "hidden tile must pause audio playback immediately");
+    assert.equal(
+        pausedOnHide,
+        false,
+        "hidden tile must keep audio playing across workspace switches"
+    );
 
     // Inspector renders audio duration/bitrate without Dimensions and copies app-media::audio block.
     const inspectorContainer = harness.doc.createElement("div");

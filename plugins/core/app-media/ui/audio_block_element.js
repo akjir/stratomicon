@@ -60,6 +60,7 @@ let activeShellHandle = null;
  *   editorBlock: NomBlock | null,
  *   generation: number,
  *   loader: { dispose: () => void, load?: (source: any, opts?: any) => void, restoreIfTrimmed?: () => void, trimMemory?: () => void } | null,
+ *   mediaLinkSession: Readonly<MediaLinkSessionHandle> | null,
  *   pickerDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   playCoordinationCleanup: (() => void) | null,
  *   pluginContext: NomPluginContext | null,
@@ -521,30 +522,123 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             const endOffset =
                 fields.end !== null && fields.end > startOffset ? fields.end : null;
 
+            const audioFileName = extractFileName(sourcePath);
+            const audioTitle = splitStemExtension(audioFileName).stem || audioFileName || "Audio";
+            const ownerWindowId =
+                typeof host.closest === "function"
+                    ? (/** @type {HTMLElement | null} */ (host.closest(".tile-window"))?.dataset
+                          ?.windowId ?? null)
+                    : null;
+            const syncAudioMediaLink = (playingOverride = null) => {
+                const current = Number(audio.currentTime ?? 0);
+                const duration = Number(audio.duration ?? 0);
+                const rate = Number(audio.playbackRate ?? 1);
+                const playing =
+                    typeof playingOverride === "boolean"
+                        ? playingOverride
+                        : audio.paused === false && !audio.ended;
+                state.mediaLinkSession?.update({
+                    currentTimeSeconds: Number.isFinite(current) ? current : 0,
+                    durationSeconds: Number.isFinite(duration) ? duration : 0,
+                    kind: "audio",
+                    playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+                    playing,
+                    subtitle: sourcePath,
+                    title: audioTitle,
+                });
+            };
+            if (typeof activeShellHandle?.media?.registerSession === "function") {
+                state.mediaLinkSession = activeShellHandle.media.registerSession({
+                    canNext: false,
+                    canPrevious: false,
+                    canSeek: true,
+                    currentTimeSeconds: startOffset,
+                    durationSeconds: 0,
+                    kind: "audio",
+                    onFocusSource: () => {
+                        host.scrollIntoView?.({ behavior: "smooth", block: "center" });
+                        audio.focus?.();
+                    },
+                    onPause: () => {
+                        try {
+                            audio.pause?.();
+                        } catch {
+                            // Ignore pause errors.
+                        }
+                        syncAudioMediaLink(false);
+                    },
+                    onPlay: () => {
+                        try {
+                            const playPromise = audio.play?.();
+                            if (playPromise && typeof playPromise.catch === "function") {
+                                void playPromise.catch(() => {});
+                            }
+                        } catch {
+                            // Ignore play errors.
+                        }
+                        syncAudioMediaLink(true);
+                    },
+                    onSeekTo: (seconds) => {
+                        try {
+                            audio.currentTime = seconds;
+                        } catch {
+                            // Ignore seek errors.
+                        }
+                        syncAudioMediaLink();
+                    },
+                    onStop: () => {
+                        try {
+                            audio.pause?.();
+                            audio.currentTime = startOffset;
+                        } catch {
+                            // Ignore stop errors.
+                        }
+                        syncAudioMediaLink(false);
+                    },
+                    playbackRate: 1,
+                    playing: false,
+                    subtitle: sourcePath,
+                    title: audioTitle,
+                    windowId: ownerWindowId,
+                });
+            }
+
             audio.addEventListener("play", () => {
                 state.shouldAutoPlayOnLoad = false;
                 notifyDocumentMediaPlay(documentObject, host);
+                syncAudioMediaLink(true);
             });
-            if (endOffset !== null) {
-                audio.addEventListener("timeupdate", () => {
-                    const current = Number(audio.currentTime ?? 0);
-                    if (Number.isFinite(current) && current >= endOffset) {
-                        if (fields.loop) {
-                            try {
-                                audio.currentTime = startOffset;
-                            } catch {
-                                // Ignore seek errors in synthetic mocks.
-                            }
-                        } else {
-                            try {
-                                audio.pause?.();
-                            } catch {
-                                // Ignore pause errors in synthetic mocks.
-                            }
+            audio.addEventListener("pause", () => {
+                syncAudioMediaLink(false);
+            });
+            audio.addEventListener("ended", () => {
+                syncAudioMediaLink(false);
+            });
+            audio.addEventListener("loadedmetadata", () => {
+                syncAudioMediaLink();
+            });
+            audio.addEventListener("ratechange", () => {
+                syncAudioMediaLink();
+            });
+            audio.addEventListener("timeupdate", () => {
+                const current = Number(audio.currentTime ?? 0);
+                if (endOffset !== null && Number.isFinite(current) && current >= endOffset) {
+                    if (fields.loop) {
+                        try {
+                            audio.currentTime = startOffset;
+                        } catch {
+                            // Ignore seek errors in synthetic mocks.
+                        }
+                    } else {
+                        try {
+                            audio.pause?.();
+                        } catch {
+                            // Ignore pause errors in synthetic mocks.
                         }
                     }
-                });
-            }
+                }
+                syncAudioMediaLink();
+            });
 
             stage.replaceChildren(audio);
             state.activeAudioElement = audio;
@@ -638,14 +732,14 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             }
         };
 
+        const isAudioActivelyPlaying = () =>
+            state.activeAudioElement !== null &&
+            state.activeAudioElement.paused === false &&
+            !state.activeAudioElement.ended;
+
         state.visibilityCleanup = attachBlockTileVisibility(host, ui, {
             onHide: () => {
                 state.shouldAutoPlayOnLoad = false;
-                try {
-                    state.activeAudioElement?.pause?.();
-                } catch {
-                    // Ignore pause errors.
-                }
             },
             onRestore: () => {
                 if (!state.disposed) {
@@ -653,7 +747,9 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                 }
             },
             onTrim: () => {
-                trimBlockHostMemory(host);
+                if (!isAudioActivelyPlaying()) {
+                    trimBlockHostMemory(host);
+                }
             },
             signal: pluginContext.signal ?? null,
         });
@@ -698,6 +794,10 @@ function clearPickerTimer(state) {
  */
 function disposeActiveAudioPlayer(state) {
     state.shouldAutoPlayOnLoad = false;
+    if (state.mediaLinkSession !== null) {
+        state.mediaLinkSession.unregister();
+        state.mediaLinkSession = null;
+    }
     if (typeof state.playCoordinationCleanup === "function") {
         state.playCoordinationCleanup();
         state.playCoordinationCleanup = null;
@@ -757,6 +857,7 @@ function getOrCreateBlockState(host) {
             editorBlock: null,
             generation: 0,
             loader: null,
+            mediaLinkSession: null,
             pickerDebounceTimerId: null,
             playCoordinationCleanup: null,
             pluginContext: null,

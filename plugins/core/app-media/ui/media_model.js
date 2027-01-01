@@ -120,6 +120,7 @@ export const DEFAULT_MEDIA_PREFERENCES = Object.freeze({
     videoAutoplay: false,
     videoLoop: false,
     videoMuted: false,
+    videoPauseOnBackground: false,
     videoResumePosition: true,
 });
 
@@ -155,6 +156,7 @@ let fallbackBlockIdCounter = 0;
  *   videoAutoplay: boolean,
  *   videoLoop: boolean,
  *   videoMuted: boolean,
+ *   videoPauseOnBackground: boolean,
  *   videoResumePosition: boolean,
  * }} MediaPreferences
  */
@@ -966,6 +968,8 @@ export function normalizeMediaPreferences(rawSection) {
     const rawVideoAutoplay = source.video_autoplay ?? source.videoAutoplay;
     const rawVideoLoop = source.video_loop ?? source.videoLoop;
     const rawVideoMuted = source.video_muted ?? source.videoMuted;
+    const rawVideoPauseOnBackground =
+        source.video_pause_on_background ?? source.videoPauseOnBackground;
     const rawVideoResumePosition = source.video_resume_position ?? source.videoResumePosition;
 
     const audioAutoAdvance =
@@ -1006,6 +1010,10 @@ export function normalizeMediaPreferences(rawSection) {
         typeof rawVideoLoop === "boolean" ? rawVideoLoop : DEFAULT_MEDIA_PREFERENCES.videoLoop;
     const videoMuted =
         typeof rawVideoMuted === "boolean" ? rawVideoMuted : DEFAULT_MEDIA_PREFERENCES.videoMuted;
+    const videoPauseOnBackground =
+        typeof rawVideoPauseOnBackground === "boolean"
+            ? rawVideoPauseOnBackground
+            : DEFAULT_MEDIA_PREFERENCES.videoPauseOnBackground;
     const videoResumePosition =
         typeof rawVideoResumePosition === "boolean"
             ? rawVideoResumePosition
@@ -1024,6 +1032,7 @@ export function normalizeMediaPreferences(rawSection) {
         videoAutoplay,
         videoLoop,
         videoMuted,
+        videoPauseOnBackground,
         videoResumePosition,
     };
 }

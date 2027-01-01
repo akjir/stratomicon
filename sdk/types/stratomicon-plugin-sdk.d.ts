@@ -4809,6 +4809,61 @@ interface ShellActiveEntityInfo {
     windowId: string;
 }
 
+/** Public cross-plugin view returned by `context.shell.media.getActiveSession()`. */
+interface PublicMediaLinkSnapshot {
+    readonly canNext: boolean;
+    readonly canPrevious: boolean;
+    readonly isOwn: boolean;
+    readonly kind: "audio" | "video";
+    readonly playing: boolean;
+    readonly sessionId: string | null;
+    readonly title: string;
+}
+
+/** Partial metadata and playback-state patch passed to `MediaLinkSessionHandle.update`. */
+interface MediaLinkSessionPatch {
+    canNext?: boolean;
+    canPrevious?: boolean;
+    canSeek?: boolean;
+    currentTimeSeconds?: number;
+    durationSeconds?: number;
+    kind?: "audio" | "video";
+    playbackRate?: number;
+    playing?: boolean;
+    subtitle?: string;
+    title?: string;
+}
+
+/** Registration specification passed to `context.shell.media.registerSession`. */
+interface MediaLinkSessionSpec extends MediaLinkSessionPatch {
+    onFocusSource?: (() => void) | null;
+    onNext?: (() => Promise<void> | void) | null;
+    onPause?: (() => void) | null;
+    onPlay?: (() => void) | null;
+    onPrevious?: (() => Promise<void> | void) | null;
+    onSeekTo?: ((seconds: number) => void) | null;
+    onStop?: (() => void) | null;
+    windowId?: string | null;
+    workspaceId?: number | null;
+}
+
+/** Live handle returned by `context.shell.media.registerSession`. */
+interface MediaLinkSessionHandle {
+    isActive?: () => boolean;
+    readonly sessionId: string;
+    unregister: () => void;
+    update: (patch: MediaLinkSessionPatch) => void;
+}
+
+/** Scoped per-plugin Media Link capability API exposed on `context.shell.media`. */
+interface ShellMediaApi {
+    getActiveSession: () =>
+        | Readonly<PublicMediaLinkSnapshot>
+        | Promise<Readonly<PublicMediaLinkSnapshot> | null>
+        | null;
+    registerSession: (spec: MediaLinkSessionSpec) => Readonly<MediaLinkSessionHandle> | null;
+}
+
 /** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
 interface ShellPluginApi {
     clipboard?: Readonly<ShellClipboardApi>;
@@ -4829,6 +4884,7 @@ interface ShellPluginApi {
     isModalOpen: () => boolean;
     isNodeInContextMenu: (node: Node | null | undefined) => boolean;
     listActions?: (filter?: ShellActionListFilter) => ReadonlyArray<Readonly<ShellActionSnapshot>>;
+    media?: Readonly<ShellMediaApi>;
     mountWindowSlot: (
         slotId: string,
         mountOrOptions: WindowSlotMountFunction | WindowSlotMountOptions

@@ -242,6 +242,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const clipboardActionHandlers = new Map();
     const commandHandlers = new Map();
     const contextMenuHandlers = new Map();
+    const mediaSessionHandlers = new Map();
     const eventListeners = new Map();
     const slotActivateHandlers = [];
     const slotActionHandlers = [];
@@ -591,6 +592,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeLocalOverlayServices.clear();
         commandHandlers.clear();
         contextMenuHandlers.clear();
+        mediaSessionHandlers.clear();
         runtime.activeWindowController = null;
         const elementToDisconnect = runtime.mountedElement;
         const mountedTagName = runtime.mountedTagName;
@@ -636,6 +638,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         clipboardActionHandlers.clear();
         commandHandlers.clear();
         contextMenuHandlers.clear();
+        mediaSessionHandlers.clear();
         if (runtime.activePort !== null) {
             const port = runtime.activePort;
             runtime.activePort = null;
@@ -814,6 +817,37 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             contextMenuHandlers.clear();
             if (typeof handler === "function") {
                 runIsolated(handler);
+            }
+        },
+        "shell:media-session-command": (payload) => {
+            const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId : "";
+            const handlers = mediaSessionHandlers.get(sessionId);
+            if (!handlers || typeof payload?.action !== "string") {
+                return;
+            }
+            const action = payload.action;
+            if (action === "play" && typeof handlers.onPlay === "function") {
+                runIsolated(handlers.onPlay);
+            } else if (action === "pause" && typeof handlers.onPause === "function") {
+                runIsolated(handlers.onPause);
+            } else if (action === "stop") {
+                if (typeof handlers.onStop === "function") {
+                    runIsolated(handlers.onStop);
+                } else if (typeof handlers.onPause === "function") {
+                    runIsolated(handlers.onPause);
+                }
+            } else if (action === "next" && typeof handlers.onNext === "function") {
+                runIsolated(handlers.onNext);
+            } else if (action === "previous" && typeof handlers.onPrevious === "function") {
+                runIsolated(handlers.onPrevious);
+            } else if (
+                action === "seekTo" &&
+                typeof handlers.onSeekTo === "function" &&
+                typeof payload.seconds === "number"
+            ) {
+                runIsolated(() => handlers.onSeekTo(payload.seconds));
+            } else if (action === "focusSource" && typeof handlers.onFocusSource === "function") {
+                runIsolated(handlers.onFocusSource);
             }
         },
         "shell:open-entity": (payload) => {
@@ -1490,6 +1524,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             }),
             initPayload,
             lifecycleSignal: lifecycleController.signal,
+            mediaSessionHandlers,
             mountedCleanups,
             protocol: PROTOCOL,
             runtime,

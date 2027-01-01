@@ -2723,6 +2723,129 @@ interface ShellActiveEntityInfo {
     windowId: string;
 }
 
+/** Frozen snapshot describing the single active Media Link session across Stratomicon. */
+interface MediaLinkSnapshot {
+    readonly canNext: boolean;
+    readonly canPrevious: boolean;
+    readonly canSeek: boolean;
+    readonly currentTimeSeconds: number;
+    readonly durationSeconds: number;
+    readonly kind: "audio" | "video";
+    readonly playbackRate: number;
+    readonly playing: boolean;
+    readonly pluginId: string;
+    readonly sessionId: string;
+    readonly subtitle: string;
+    readonly title: string;
+    readonly windowId: string | null;
+    readonly workspaceId: number | null;
+}
+
+/** Public cross-plugin view returned by `context.shell.media.getActiveSession()`. */
+interface PublicMediaLinkSnapshot {
+    readonly canNext: boolean;
+    readonly canPrevious: boolean;
+    readonly isOwn: boolean;
+    readonly kind: "audio" | "video";
+    readonly playing: boolean;
+    readonly sessionId: string | null;
+    readonly title: string;
+}
+
+/** Partial metadata and playback-state patch passed to `MediaLinkSessionHandle.update`. */
+interface MediaLinkSessionPatch {
+    canNext?: boolean;
+    canPrevious?: boolean;
+    canSeek?: boolean;
+    currentTimeSeconds?: number;
+    durationSeconds?: number;
+    kind?: "audio" | "video";
+    playbackRate?: number;
+    playing?: boolean;
+    subtitle?: string;
+    title?: string;
+}
+
+/** Registration specification passed to `context.shell.media.registerSession`. */
+interface MediaLinkSessionSpec extends MediaLinkSessionPatch {
+    onFocusSource?: (() => void) | null;
+    onNext?: (() => Promise<void> | void) | null;
+    onPause?: (() => void) | null;
+    onPlay?: (() => void) | null;
+    onPrevious?: (() => Promise<void> | void) | null;
+    onSeekTo?: ((seconds: number) => void) | null;
+    onStop?: (() => void) | null;
+    windowId?: string | null;
+    workspaceId?: number | null;
+}
+
+/** Live handle returned by `context.shell.media.registerSession`. */
+interface MediaLinkSessionHandle {
+    isActive?: () => boolean;
+    readonly sessionId: string;
+    unregister: () => void;
+    update: (patch: MediaLinkSessionPatch) => void;
+}
+
+/** Internal record tracked by `createShellMediaLinkController`. */
+interface InternalMediaSessionRecord {
+    canNext: boolean;
+    canPrevious: boolean;
+    canSeek: boolean;
+    currentTimeSeconds: number;
+    durationSeconds: number;
+    kind: "audio" | "video";
+    onFocusSource: (() => void) | null;
+    onNext: (() => Promise<void> | void) | null;
+    onPause: (() => void) | null;
+    onPlay: (() => void) | null;
+    onPrevious: (() => Promise<void> | void) | null;
+    onSeekTo: ((seconds: number) => void) | null;
+    onStop: (() => void) | null;
+    playbackRate: number;
+    playing: boolean;
+    pluginId: string;
+    sessionId: string;
+    subtitle: string;
+    title: string;
+    windowId: string | null;
+    workspaceId: number | null;
+}
+
+/** Shell-owned global Media Link coordinator interface returned by `createShellMediaLinkController`. */
+interface ShellMediaLinkController {
+    clearAll: () => void;
+    dispose: () => void;
+    getActiveSnapshot: () => Readonly<MediaLinkSnapshot> | null;
+    getPublicActiveSessionForPlugin: (pluginId: string) => Readonly<PublicMediaLinkSnapshot> | null;
+    jumpToActiveSource: () => boolean;
+    next: () => boolean;
+    pause: () => boolean;
+    play: () => boolean;
+    previous: () => boolean;
+    registerSession: (
+        owner: { isCore: boolean; pluginId: string },
+        spec: MediaLinkSessionSpec
+    ) => Readonly<MediaLinkSessionHandle> | null;
+    seekBy: (deltaSeconds: number) => boolean;
+    seekTo: (targetSeconds: number) => boolean;
+    stop: () => boolean;
+    subscribe: (listener: (snapshot: Readonly<MediaLinkSnapshot> | null) => void) => () => void;
+    syncWithWorkspaceStore: () => void;
+    togglePlayback: () => boolean;
+    unregisterPlugin: (pluginId: string) => void;
+    unregisterWindow: (windowId: string) => void;
+}
+
+/** Scoped per-plugin Media Link capability API exposed on `context.shell.media`. */
+interface ShellMediaApi {
+    getActiveSession: () =>
+        | Readonly<PublicMediaLinkSnapshot>
+        | Promise<Readonly<PublicMediaLinkSnapshot> | null>
+        | null;
+    registerSession: (spec: MediaLinkSessionSpec) => Readonly<MediaLinkSessionHandle> | null;
+}
+
 /** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
 interface ShellPluginApi {
     clearBridgeDiagnostics?: () => boolean;
@@ -2746,6 +2869,7 @@ interface ShellPluginApi {
     isModalOpen: () => boolean;
     isNodeInContextMenu: (node: Node | null | undefined) => boolean;
     listActions?: (filter?: ShellActionListFilter) => ReadonlyArray<Readonly<ShellActionSnapshot>>;
+    media?: Readonly<ShellMediaApi>;
     mountWindowSlot: (
         slotId: string,
         mountOrOptions: WindowSlotMountFunction | WindowSlotMountOptions
@@ -3107,6 +3231,7 @@ interface ShellPluginManagerContext {
     importPluginModule: (url: string) => Promise<unknown>;
     isModalOpen?: () => boolean;
     isPluginSettingsTabActive?: (pluginId: string) => boolean;
+    mediaLinkController?: ShellMediaLinkController | null;
     notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
     onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"];

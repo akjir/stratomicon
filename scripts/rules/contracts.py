@@ -791,6 +791,7 @@ def check_plugin_api_contract_parity(
                     "settings": "const settings = Object.freeze({",
                     "shell": "const shell = Object.freeze({",
                     "shell.clipboard": "const clipboard = Object.freeze({",
+                    "shell.media": "const media = Object.freeze({",
                     "state": "const state = Object.freeze({",
                     "systemFs": "const SYSTEM_FS_WRAPPERS = {",
                     "thumbnails": "const thumbnails = Object.freeze({",

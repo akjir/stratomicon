@@ -27,6 +27,7 @@ import {
     normalizeMediaPreferences,
     normalizeRotationDegrees,
     normalizeVideoBackdrop,
+    splitStemExtension,
     stepZoomPercent,
 } from "./media_model.js";
 import {
@@ -112,7 +113,7 @@ const DEFAULT_HUD_AUTOHIDE_MS = 2_600;
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
- *   onPlaybackStateChange?: ((snapshot: { currentTimeSeconds: number, durationSeconds: number, playing: boolean }) => void) | null,
+ *   onPlaybackStateChange?: ((snapshot: { canNext: boolean, canPrevious: boolean, currentTimeSeconds: number, durationSeconds: number, playbackRate: number, playing: boolean, subtitle: string, title: string }) => void) | null,
  *   onSnapshotSaved?: ((createdRelativePath: string) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
@@ -268,13 +269,7 @@ export function createVideoViewportController(options) {
         }
     };
 
-    const notifyPlaybackState = () => {
-        options.onPlaybackStateChange?.({
-            currentTimeSeconds: state.currentTimeSeconds,
-            durationSeconds: state.durationSeconds,
-            playing: state.playing,
-        });
-    };
+    let notifyPlaybackState = () => {};
 
     const syncHud = () => {
         if (disposed) {
@@ -370,6 +365,21 @@ export function createVideoViewportController(options) {
         prevButton: dom.prevButton,
         siblingReadout: dom.siblingReadout,
     });
+
+    notifyPlaybackState = () => {
+        const fileName = currentFile.fileName || "Video";
+        const { stem } = splitStemExtension(fileName);
+        options.onPlaybackStateChange?.({
+            canNext: siblingNav.canNavigateOffset(1),
+            canPrevious: siblingNav.canNavigateOffset(-1),
+            currentTimeSeconds: state.currentTimeSeconds,
+            durationSeconds: state.durationSeconds,
+            playbackRate: state.playbackRate,
+            playing: state.playing,
+            subtitle: currentFile.displayPath,
+            title: stem || fileName,
+        });
+    };
 
     const clearMountedTracks = () => {
         for (const trackEl of mountedTrackElements) {
@@ -1060,6 +1070,12 @@ export function createVideoViewportController(options) {
             presentationOverlay.scheduleAutoHide();
             notifyPlaybackState();
         },
+        onVideoRateChange: () => {
+            notifyPlaybackState();
+        },
+        onVideoTimeUpdate: () => {
+            notifyPlaybackState();
+        },
         openMoreMenu,
         reportPlaybackPosition,
         resetView,
@@ -1076,6 +1092,7 @@ export function createVideoViewportController(options) {
                 state.playbackRate = nextRate;
                 applyPlaybackRateState();
                 syncHud();
+                notifyPlaybackState();
             }
         },
         setUserMutedOverride: () => {
@@ -1154,6 +1171,7 @@ export function createVideoViewportController(options) {
         siblingNav.updateControls();
         updateMetadataBar();
         applyVideoPresentation();
+        notifyPlaybackState();
 
         const initialSeekSeconds =
             typeof loadOptions?.initialSeekSeconds === "number" &&
@@ -1313,6 +1331,7 @@ export function createVideoViewportController(options) {
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
             siblingNav.updateControls();
+            notifyPlaybackState();
         },
         setSubtitleTracks(nextTracks) {
             if (!disposed && currentFile.sourceKind === "vault") {
@@ -1395,8 +1414,10 @@ function bindVideoInteractions(config) {
         onEnded: config.onVideoEnded,
         onPause: config.onVideoPause,
         onPlay: config.onVideoPlay,
+        onRateChange: config.onVideoRateChange,
         onSeekToSeconds: config.seekToSeconds,
         onSyncHud: config.syncHud,
+        onTimeUpdate: config.onVideoTimeUpdate,
         onUserMutedOverride: config.setUserMutedOverride,
         reportPlaybackPosition: config.reportPlaybackPosition,
         state,

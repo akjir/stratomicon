@@ -325,6 +325,7 @@
         "getVaultSnapshot",
         "isContextMenuOpen",
         "isModalOpen",
+        "media",
         "mountWindowSlot",
         "notify",
         "on",
@@ -358,6 +359,10 @@
         "syncFromOs",
         "write",
         "writeImage"
+      ],
+      "shell.media": [
+        "getActiveSession",
+        "registerSession"
       ],
       "state": [
         "clear",
@@ -647,6 +652,10 @@
     "shell.getTheme",
     "shell.getVaultEpoch",
     "shell.getVaultSnapshot",
+    "shell.media.getActiveSession",
+    "shell.media.registerSession",
+    "shell.media.unregisterSession",
+    "shell.media.updateSession",
     "shell.notify",
     "shell.openContextMenu",
     "shell.openEntity",
@@ -778,6 +787,7 @@
     "shell:active-entity-changed",
     "shell:command-run",
     "shell:context-menu-select",
+    "shell:media-session-command",
     "shell:open-external-link",
     "shell:open-system-file",
     "shell:open-vault-file",

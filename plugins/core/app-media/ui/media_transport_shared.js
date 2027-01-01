@@ -111,8 +111,10 @@ export function bindScrubBarPointerDrag(scrubBar, config) {
  *   onEnded: () => void,
  *   onPause?: (() => void) | null,
  *   onPlay?: (() => void) | null,
+ *   onRateChange?: (() => void) | null,
  *   onSeekToSeconds: (seconds: number) => void,
  *   onSyncHud: () => void,
+ *   onTimeUpdate?: (() => void) | null,
  *   onUserMutedOverride: () => void,
  *   reportPlaybackPosition: (force: boolean) => void,
  *   state: {
@@ -164,6 +166,7 @@ export function bindSharedMediaElementEvents(mediaElement, config) {
         }
         config.reportPlaybackPosition(false);
         config.onSyncHud();
+        config.onTimeUpdate?.();
     });
     on("progress", () => config.onSyncHud());
     on("volumechange", () => {
@@ -185,6 +188,7 @@ export function bindSharedMediaElementEvents(mediaElement, config) {
         if (MEDIA_PLAYBACK_RATES.includes(rate)) {
             state.playbackRate = rate;
             config.onSyncHud();
+            config.onRateChange?.();
         }
     });
 }

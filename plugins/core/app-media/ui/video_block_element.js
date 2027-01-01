@@ -42,6 +42,7 @@ import {
     isSafeVaultVideoPath,
     isValidNomStringScalar,
     normalizeVideoTimestampSeconds,
+    splitStemExtension,
 } from "./media_model.js";
 import { createManagedVideoLoader } from "./video_source_loader.js";
 
@@ -53,6 +54,9 @@ const BLOCK_STATES = new WeakMap();
 /** @type {Readonly<ShellPluginApi> | null} */
 let activeShellHandle = null;
 
+/** @type {(() => import("./media_model.js").MediaPreferences) | null} */
+let activePreferencesGetter = null;
+
 /**
  * @typedef {{
  *   abortCleanup: (() => void) | null,
@@ -62,6 +66,7 @@ let activeShellHandle = null;
  *   editorBlock: NomBlock | null,
  *   generation: number,
  *   loader: { dispose: () => void, load?: (source: any, opts?: any) => void, restoreIfTrimmed?: () => void, trimMemory?: () => void } | null,
+ *   mediaLinkSession: Readonly<MediaLinkSessionHandle> | null,
  *   pickerDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   playCoordinationCleanup: (() => void) | null,
  *   pluginContext: NomPluginContext | null,
@@ -77,6 +82,14 @@ let activeShellHandle = null;
  */
 export function setVideoBlockActiveShellHandle(shellApi) {
     activeShellHandle = shellApi ?? null;
+}
+
+/**
+ * Registers a live preferences getter so embedded `app-media::video` blocks honor background playback preferences.
+ * @param {(() => import("./media_model.js").MediaPreferences) | null} getter Preferences getter or `null` on teardown.
+ */
+export function setVideoBlockPreferencesGetter(getter) {
+    activePreferencesGetter = typeof getter === "function" ? getter : null;
 }
 
 /**
@@ -615,30 +628,123 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             const endOffset =
                 fields.end !== null && fields.end > startOffset ? fields.end : null;
 
+            const videoFileName = extractFileName(sourcePath);
+            const videoTitle = splitStemExtension(videoFileName).stem || videoFileName || "Video";
+            const ownerWindowId =
+                typeof host.closest === "function"
+                    ? (/** @type {HTMLElement | null} */ (host.closest(".tile-window"))?.dataset
+                          ?.windowId ?? null)
+                    : null;
+            const syncVideoMediaLink = (playingOverride = null) => {
+                const current = Number(video.currentTime ?? 0);
+                const duration = Number(video.duration ?? 0);
+                const rate = Number(video.playbackRate ?? 1);
+                const playing =
+                    typeof playingOverride === "boolean"
+                        ? playingOverride
+                        : video.paused === false && !video.ended;
+                state.mediaLinkSession?.update({
+                    currentTimeSeconds: Number.isFinite(current) ? current : 0,
+                    durationSeconds: Number.isFinite(duration) ? duration : 0,
+                    kind: "video",
+                    playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+                    playing,
+                    subtitle: sourcePath,
+                    title: videoTitle,
+                });
+            };
+            if (typeof activeShellHandle?.media?.registerSession === "function") {
+                state.mediaLinkSession = activeShellHandle.media.registerSession({
+                    canNext: false,
+                    canPrevious: false,
+                    canSeek: true,
+                    currentTimeSeconds: startOffset,
+                    durationSeconds: 0,
+                    kind: "video",
+                    onFocusSource: () => {
+                        host.scrollIntoView?.({ behavior: "smooth", block: "center" });
+                        video.focus?.();
+                    },
+                    onPause: () => {
+                        try {
+                            video.pause?.();
+                        } catch {
+                            // Ignore pause errors.
+                        }
+                        syncVideoMediaLink(false);
+                    },
+                    onPlay: () => {
+                        try {
+                            const playPromise = video.play?.();
+                            if (playPromise && typeof playPromise.catch === "function") {
+                                void playPromise.catch(() => {});
+                            }
+                        } catch {
+                            // Ignore play errors.
+                        }
+                        syncVideoMediaLink(true);
+                    },
+                    onSeekTo: (seconds) => {
+                        try {
+                            video.currentTime = seconds;
+                        } catch {
+                            // Ignore seek errors.
+                        }
+                        syncVideoMediaLink();
+                    },
+                    onStop: () => {
+                        try {
+                            video.pause?.();
+                            video.currentTime = startOffset;
+                        } catch {
+                            // Ignore stop errors.
+                        }
+                        syncVideoMediaLink(false);
+                    },
+                    playbackRate: 1,
+                    playing: false,
+                    subtitle: sourcePath,
+                    title: videoTitle,
+                    windowId: ownerWindowId,
+                });
+            }
+
             video.addEventListener("play", () => {
                 state.shouldAutoPlayOnLoad = false;
                 notifyDocumentVideoPlay(documentObject, host);
+                syncVideoMediaLink(true);
             });
-            if (endOffset !== null) {
-                video.addEventListener("timeupdate", () => {
-                    const current = Number(video.currentTime ?? 0);
-                    if (Number.isFinite(current) && current >= endOffset) {
-                        if (fields.loop) {
-                            try {
-                                video.currentTime = startOffset;
-                            } catch {
-                                // Ignore seek errors in synthetic mocks.
-                            }
-                        } else {
-                            try {
-                                video.pause?.();
-                            } catch {
-                                // Ignore pause errors in synthetic mocks.
-                            }
+            video.addEventListener("pause", () => {
+                syncVideoMediaLink(false);
+            });
+            video.addEventListener("ended", () => {
+                syncVideoMediaLink(false);
+            });
+            video.addEventListener("loadedmetadata", () => {
+                syncVideoMediaLink();
+            });
+            video.addEventListener("ratechange", () => {
+                syncVideoMediaLink();
+            });
+            video.addEventListener("timeupdate", () => {
+                const current = Number(video.currentTime ?? 0);
+                if (endOffset !== null && Number.isFinite(current) && current >= endOffset) {
+                    if (fields.loop) {
+                        try {
+                            video.currentTime = startOffset;
+                        } catch {
+                            // Ignore seek errors in synthetic mocks.
+                        }
+                    } else {
+                        try {
+                            video.pause?.();
+                        } catch {
+                            // Ignore pause errors in synthetic mocks.
                         }
                     }
-                });
-            }
+                }
+                syncVideoMediaLink();
+            });
 
             stage.replaceChildren(video);
             state.activeVideoElement = video;
@@ -732,13 +838,20 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             }
         };
 
+        const isVideoActivelyPlaying = () =>
+            state.activeVideoElement !== null &&
+            state.activeVideoElement.paused === false &&
+            !state.activeVideoElement.ended;
+
         state.visibilityCleanup = attachBlockTileVisibility(host, ui, {
             onHide: () => {
                 state.shouldAutoPlayOnLoad = false;
-                try {
-                    state.activeVideoElement?.pause?.();
-                } catch {
-                    // Ignore pause errors.
+                if (activePreferencesGetter?.().videoPauseOnBackground === true) {
+                    try {
+                        state.activeVideoElement?.pause?.();
+                    } catch {
+                        // Ignore pause errors.
+                    }
                 }
             },
             onRestore: () => {
@@ -748,7 +861,9 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                 }
             },
             onTrim: () => {
-                trimBlockHostMemory(host);
+                if (!isVideoActivelyPlaying()) {
+                    trimBlockHostMemory(host);
+                }
             },
             signal: pluginContext.signal ?? null,
         });
@@ -806,6 +921,10 @@ function createBadgeElement(documentObject, label) {
  */
 function disposeActiveVideoPlayer(state) {
     state.shouldAutoPlayOnLoad = false;
+    if (state.mediaLinkSession !== null) {
+        state.mediaLinkSession.unregister();
+        state.mediaLinkSession = null;
+    }
     if (typeof state.playCoordinationCleanup === "function") {
         state.playCoordinationCleanup();
         state.playCoordinationCleanup = null;
@@ -890,6 +1009,7 @@ function getOrCreateBlockState(host) {
             editorBlock: null,
             generation: 0,
             loader: null,
+            mediaLinkSession: null,
             pickerDebounceTimerId: null,
             playCoordinationCleanup: null,
             pluginContext: null,

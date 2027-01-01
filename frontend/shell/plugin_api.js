@@ -113,6 +113,7 @@ export function createShellApiForPlugin(
         globalObject,
         isModalOpen,
         isPluginSettingsTabActive,
+        mediaLinkController = null,
         notify,
         on,
         openEntity,
@@ -247,6 +248,35 @@ export function createShellApiForPlugin(
             latestDescriptor.permissions.includes(permission)
         );
     };
+
+    const mediaApi = Object.freeze({
+        getActiveSession() {
+            if (!isAlive() || !mediaLinkController) {
+                return null;
+            }
+            return mediaLinkController.getPublicActiveSessionForPlugin(pluginId);
+        },
+        registerSession(spec) {
+            if (!isAlive() || !mediaLinkController) {
+                return null;
+            }
+            const handle = mediaLinkController.registerSession({ isCore, pluginId }, spec);
+            if (!handle) {
+                return null;
+            }
+            const releaseSession = trackDisposer(() => handle.unregister());
+            return Object.freeze({
+                isActive: () => isAlive() && Boolean(handle.isActive?.()),
+                sessionId: handle.sessionId,
+                unregister: () => releaseSession(),
+                update: (patch) => {
+                    if (isAlive()) {
+                        handle.update(patch);
+                    }
+                },
+            });
+        },
+    });
 
     const clipboardCallerContext = Object.freeze({
         callerIsCore: isCore,
@@ -700,6 +730,7 @@ export function createShellApiForPlugin(
                 )
             );
         },
+        media: mediaApi,
         mountWindowSlot(slotId, mountOrOptions) {
             return isAlive() ? trackDisposer(mountWindowSlot(slotId, mountOrOptions)) : () => {};
         },

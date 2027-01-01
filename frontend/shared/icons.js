@@ -483,11 +483,22 @@ export const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "pause",
+        [
+            ["rect", { height: "14", rx: "1", width: "4", x: "6", y: "5" }],
+            ["rect", { height: "14", rx: "1", width: "4", x: "14", y: "5" }],
+        ],
+    ],
+    [
         "pin",
         [
             ["path", { d: "M12 17v5" }],
             ["path", { d: "M9 4h6l1 6 3 3H5l3-3 1-6z" }],
         ],
+    ],
+    [
+        "play",
+        [["polygon", { points: "6 4 20 12 6 20 6 4" }]],
     ],
     [
         "plug",
@@ -560,6 +571,20 @@ export const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "skip-back",
+        [
+            ["polygon", { points: "19 20 9 12 19 4 19 20" }],
+            ["line", { x1: "5", x2: "5", y1: "5", y2: "19" }],
+        ],
+    ],
+    [
+        "skip-forward",
+        [
+            ["polygon", { points: "5 4 15 12 5 20 5 4" }],
+            ["line", { x1: "19", x2: "19", y1: "5", y2: "19" }],
+        ],
+    ],
+    [
         "smartphone",
         [
             ["rect", { height: "18", rx: "2", width: "12", x: "6", y: "3" }],
@@ -595,6 +620,10 @@ export const ICON_DEFINITIONS = new Map([
             ["rect", { height: "16", rx: "2", width: "18", x: "3", y: "4" }],
             ["line", { x1: "12", x2: "12", y1: "4", y2: "20" }],
         ],
+    ],
+    [
+        "stop",
+        [["rect", { height: "12", rx: "1.5", width: "12", x: "6", y: "6" }]],
     ],
     [
         "sun",

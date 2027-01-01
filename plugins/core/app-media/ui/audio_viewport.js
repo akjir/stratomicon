@@ -79,7 +79,7 @@ import {
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
- *   onPlaybackStateChange?: ((snapshot: { currentTimeSeconds: number, durationSeconds: number, playing: boolean }) => void) | null,
+ *   onPlaybackStateChange?: ((snapshot: { canNext: boolean, canPrevious: boolean, currentTimeSeconds: number, durationSeconds: number, playbackRate: number, playing: boolean, subtitle: string, title: string }) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
  *   siblings?: Array<VaultFileEntry>,
@@ -168,13 +168,7 @@ export function createAudioViewportController(options) {
         }
     };
 
-    const notifyPlaybackState = () => {
-        options.onPlaybackStateChange?.({
-            currentTimeSeconds: state.currentTimeSeconds,
-            durationSeconds: state.durationSeconds,
-            playing: state.playing,
-        });
-    };
+    let notifyPlaybackState = () => {};
 
     const syncHud = () => {
         if (disposed) {
@@ -264,6 +258,21 @@ export function createAudioViewportController(options) {
         prevButton: dom.prevButton,
         siblingReadout: dom.siblingReadout,
     });
+
+    notifyPlaybackState = () => {
+        const fileName = currentFile.fileName || "Audio";
+        const { stem } = splitStemExtension(fileName);
+        options.onPlaybackStateChange?.({
+            canNext: siblingNav.canNavigateOffset(1),
+            canPrevious: siblingNav.canNavigateOffset(-1),
+            currentTimeSeconds: state.currentTimeSeconds,
+            durationSeconds: state.durationSeconds,
+            playbackRate: state.playbackRate,
+            playing: state.playing,
+            subtitle: currentFile.displayPath,
+            title: stem || fileName,
+        });
+    };
 
     const pausePlayback = () => {
         autoplayPendingOnLoad = false;
@@ -591,6 +600,12 @@ export function createAudioViewportController(options) {
             endedNaturally = false;
             notifyPlaybackState();
         },
+        onAudioRateChange: () => {
+            notifyPlaybackState();
+        },
+        onAudioTimeUpdate: () => {
+            notifyPlaybackState();
+        },
         onOpenInWindow: options.onOpenInWindow
             ? () => options.onOpenInWindow?.(currentFile.relativePath)
             : null,
@@ -604,6 +619,7 @@ export function createAudioViewportController(options) {
                 state.playbackRate = nextRate;
                 applyPlaybackRateState();
                 syncHud();
+                notifyPlaybackState();
             }
         },
         setUserMutedOverride: () => {
@@ -655,6 +671,7 @@ export function createAudioViewportController(options) {
         updateTrackHeader();
         updateMetadataBar();
         applyAudioPresentation();
+        notifyPlaybackState();
 
         const initialSeekSeconds =
             typeof loadOptions?.initialSeekSeconds === "number" &&
@@ -761,6 +778,7 @@ export function createAudioViewportController(options) {
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
             siblingNav.updateControls();
+            notifyPlaybackState();
         },
         togglePlayback,
         trimMemory() {
@@ -816,8 +834,10 @@ function bindAudioInteractions(config) {
         onEnded: config.onAudioEnded,
         onPause: config.onAudioPause,
         onPlay: config.onAudioPlay,
+        onRateChange: config.onAudioRateChange,
         onSeekToSeconds: config.seekToSeconds,
         onSyncHud: config.syncHud,
+        onTimeUpdate: config.onAudioTimeUpdate,
         onUserMutedOverride: config.setUserMutedOverride,
         reportPlaybackPosition: config.reportPlaybackPosition,
         state,

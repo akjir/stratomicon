@@ -39,8 +39,10 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   fileName: string,
  *   inspectorDrawerContainer: HTMLElement | null,
  *   isLoadingTags: boolean,
+ *   isPlaying: boolean,
  *   isSavingTags: boolean,
  *   isTileHidden: boolean,
+ *   mediaLinkSession: Readonly<MediaLinkSessionHandle> | null,
  *   modifiedAtMs: number | null,
  *   naturalHeight: number,
  *   naturalWidth: number,
@@ -132,6 +134,11 @@ export function createMediaViewerWorkspaceController(options) {
     };
 
     const disposeViewport = (pane) => {
+        if (pane.mediaLinkSession !== null) {
+            pane.mediaLinkSession.unregister();
+            pane.mediaLinkSession = null;
+        }
+        pane.isPlaying = false;
         if (pane.viewportController !== null) {
             pane.viewportController.dispose();
             pane.viewportController = null;
@@ -629,7 +636,7 @@ export function createMediaViewerWorkspaceController(options) {
                 ? buildCompanionSubtitleTracks(allVaultFiles, initialFile.relativePath)
                 : [];
         const sharedViewportOptions = {
-            canRestore: () => !pane.isTileHidden,
+            canRestore: () => !pane.isTileHidden || pane.isPlaying,
             container: host,
             documentObject,
             file: initialFile,
@@ -679,6 +686,23 @@ export function createMediaViewerWorkspaceController(options) {
             },
             onNavigateSystemSibling: (offset) => navigateSystemSibling(pane, offset),
             onPlaybackPositionUpdate: recordResumePosition,
+            onPlaybackStateChange:
+                mediaKind === "audio" || mediaKind === "video"
+                    ? (playbackSnapshot) => {
+                          pane.isPlaying = Boolean(playbackSnapshot.playing);
+                          pane.mediaLinkSession?.update({
+                              canNext: Boolean(playbackSnapshot.canNext),
+                              canPrevious: Boolean(playbackSnapshot.canPrevious),
+                              currentTimeSeconds: playbackSnapshot.currentTimeSeconds,
+                              durationSeconds: playbackSnapshot.durationSeconds,
+                              kind: mediaKind,
+                              playbackRate: playbackSnapshot.playbackRate,
+                              playing: Boolean(playbackSnapshot.playing),
+                              subtitle: playbackSnapshot.subtitle,
+                              title: playbackSnapshot.title,
+                          });
+                      }
+                    : null,
             onSnapshotSaved: () => {
                 scheduleVaultRefresh();
             },
@@ -700,6 +724,47 @@ export function createMediaViewerWorkspaceController(options) {
                 : mediaKind === "video"
                   ? createVideoViewportController(sharedViewportOptions)
                   : createImageViewportController(sharedViewportOptions);
+        if (
+            (mediaKind === "audio" || mediaKind === "video") &&
+            typeof shell.media?.registerSession === "function"
+        ) {
+            const initialTitle =
+                splitStemExtension(initialFile.fileName || extractFileName(initialFile.displayPath || initialFile.relativePath || "")).stem ||
+                initialFile.fileName ||
+                "Media";
+            const playbackController = /** @type {any} */ (pane.viewportController);
+            pane.mediaLinkSession = shell.media.registerSession({
+                canNext: Boolean(playbackController?.canNavigateOffset?.(1)),
+                canPrevious: Boolean(playbackController?.canNavigateOffset?.(-1)),
+                canSeek: true,
+                currentTimeSeconds: initialResumeTimeSeconds,
+                durationSeconds: 0,
+                kind: mediaKind,
+                onFocusSource: () => {
+                    pane.viewportController?.elements?.shell?.focus?.();
+                },
+                onNext: () => playbackController?.navigateSiblingByOffset?.(1),
+                onPause: () => {
+                    playbackController?.pause?.();
+                },
+                onPlay: () => {
+                    playbackController?.play?.();
+                },
+                onPrevious: () => playbackController?.navigateSiblingByOffset?.(-1),
+                onSeekTo: (seconds) => {
+                    playbackController?.seekToSeconds?.(seconds);
+                },
+                onStop: () => {
+                    playbackController?.pause?.();
+                    playbackController?.seekToSeconds?.(0);
+                },
+                playbackRate: 1,
+                playing: false,
+                subtitle: initialFile.displayPath ?? initialFile.relativePath ?? "",
+                title: initialTitle,
+                windowId: pane.windowId,
+            });
+        }
         if (hadViewportFocus) {
             pane.viewportController.elements?.shell?.focus?.();
         }
@@ -941,8 +1006,10 @@ export function createMediaViewerWorkspaceController(options) {
             fileName: seededFileName,
             inspectorDrawerContainer: null,
             isLoadingTags: false,
+            isPlaying: false,
             isSavingTags: false,
             isTileHidden: false,
+            mediaLinkSession: null,
             modifiedAtMs: null,
             naturalHeight: 0,
             naturalWidth: 0,
@@ -1017,13 +1084,22 @@ export function createMediaViewerWorkspaceController(options) {
                     }
                 },
                 onTrim: () => {
-                    if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
+                    if (
+                        !disposed &&
+                        pane.isTileHidden &&
+                        !pane.isPlaying &&
+                        openWindows.has(pane.windowId)
+                    ) {
                         pane.viewportController?.trimMemory();
                     }
                 },
                 onVisibilityChange: (visible, wasTrimmedByObserver) => {
                     pane.isTileHidden = !visible;
-                    if (!visible && (pane.viewportKind === "video" || pane.viewportKind === "audio")) {
+                    if (
+                        !visible &&
+                        pane.viewportKind === "video" &&
+                        getPreferences().videoPauseOnBackground === true
+                    ) {
                         /** @type {{ pause?: () => void } | null} */ (
                             pane.viewportController
                         )?.pause?.();
