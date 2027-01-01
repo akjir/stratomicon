@@ -776,6 +776,7 @@ function attachFilesRpcMethods(table, scopedFiles) {
     );
     table.set("files.moveFolder", (params) => scopedFiles.moveFolder(params.oldRelativePath, params.newRelativePath));
     table.set("files.moveVaultFile", (params) => scopedFiles.moveVaultFile(params.oldRelativePath, params.newRelativePath, params.expectedRevision ?? null));
+    table.set("files.probeVaultMedia", (params) => scopedFiles.probeVaultMedia(params.relativePath));
     table.set("files.renameFolder", (params) => scopedFiles.renameFolder(params.oldRelativePath, params.newName));
     table.set("files.setVaultFileTags", (params) =>
         scopedFiles.setVaultFileTags(params.relativePath, Array.isArray(params.tags) ? params.tags : [])

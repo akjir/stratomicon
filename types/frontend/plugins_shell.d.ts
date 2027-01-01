@@ -1407,6 +1407,7 @@ interface ShellSystemFileDescriptor {
     grantToken: string;
     mimeType: string;
     navigateSibling?: ((offset: -1 | 1) => Promise<Readonly<ShellSystemFileDescriptor> | null>) | null;
+    probeMedia?: () => Promise<MediaProbeReport>;
     readBase64: () => Promise<SystemFileBinary>;
     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null;
     revoke: () => Promise<boolean>;
@@ -2528,6 +2529,7 @@ interface PluginFilesApi {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    probeVaultMedia: (relativePath: string) => Promise<MediaProbeReport>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
     setVaultFileTags: (relativePath: string, tags: string[]) => Promise<VaultFileTagDetail>;
 }

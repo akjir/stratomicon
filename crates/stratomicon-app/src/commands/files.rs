@@ -537,6 +537,26 @@ pub(crate) async fn plugin_move_vault_file(
     .await
 }
 
+/// Handles the `plugin_probe_vault_media` IPC command enforcing plugin `file:read` permission.
+#[tauri::command]
+pub(crate) async fn plugin_probe_vault_media(
+    plugin_id: String,
+    relative_path: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled plugin_probe_vault_media IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_probe_vault_media(&plugin_id, &relative_path)
+        },
+    )
+    .await
+}
+
 /// Handles the `plugin_read_vault_file_base64` IPC command enforcing plugin `file:read` permission.
 #[tauri::command]
 pub(crate) async fn plugin_read_vault_file_base64(
@@ -578,6 +598,21 @@ pub(crate) async fn plugin_save_raw_text_file(
                 &expected_revision,
             )
         },
+    )
+    .await
+}
+
+/// Handles the `probe_vault_media` IPC command inspecting bounded media/image container headers.
+#[tauri::command]
+pub(crate) async fn probe_vault_media(
+    relative_path: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled probe_vault_media IPC request.",
+        move |app_state| app_state.core().probe_vault_media(&relative_path),
     )
     .await
 }

@@ -6022,3 +6022,96 @@ test("Tauri transport lazily caches Linux loopback media stream origin and skips
         "http://127.0.0.1:3847/api/files/raw/videos/clip.mkv"
     );
 });
+
+test("Tauri and HTTP transports normalize media probe reports across vault, plugin, and grant APIs", async () => {
+    const sampleReport = {
+        audioTracks: [
+            {
+                bitDepth: null,
+                bitrateKbps: 384,
+                channels: 6,
+                codecId: "ac-3",
+                codecName: "AC-3",
+                codecRfc6381: "ac-3",
+                sampleRateHz: 48000,
+            },
+        ],
+        bitrateKbps: 5200,
+        container: "mp4",
+        containerBrand: "isom",
+        declaredMime: "video/mp4",
+        detectedMime: "video/mp4",
+        durationMs: 12000,
+        extension: ".mp4",
+        extensionMismatch: false,
+        image: null,
+        issues: [],
+        mediaKind: "video",
+        moovPlacement: "eof",
+        sizeBytes: 7800000,
+        subtitleTrackCount: 1,
+        videoTracks: [
+            {
+                codecId: "avc1",
+                codecName: "H.264",
+                codecRfc6381: "avc1.640028",
+                fpsX100: 2997,
+                height: 1080,
+                width: 1920,
+            },
+        ],
+    };
+
+    /** @type {Array<{ args: unknown, command: string }>} */
+    const tauriInvocations = [];
+    const tauriTransport = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriInvocations.push({ args, command });
+                return sampleReport;
+            },
+        },
+    });
+    const hostProbe = await tauriTransport.probeVaultMedia("videos/movie.mp4");
+    assert.equal(hostProbe.container, "mp4");
+    assert.equal(hostProbe.mediaKind, "video");
+    assert.equal(hostProbe.moovPlacement, "eof");
+    assert.equal(hostProbe.audioTracks[0].codecName, "AC-3");
+    assert.equal(hostProbe.audioTracks[0].channels, 6);
+    assert.equal(hostProbe.videoTracks[0].fpsX100, 2997);
+
+    const pluginProbe = await tauriTransport.pluginProbeVaultMedia("app-media", "videos/movie.mp4");
+    assert.equal(pluginProbe.container, "mp4");
+
+    const grantProbe = await tauriTransport.probeSystemFileGrantMedia("G".repeat(44));
+    assert.equal(grantProbe.container, "mp4");
+
+    const callProbe = await tauriTransport.call("probe_vault_media", {
+        relativePath: "videos/movie.mp4",
+    });
+    assert.equal(/** @type {MediaProbeReport} */ (callProbe).container, "mp4");
+
+    assert.equal(tauriInvocations[0].command, "probe_vault_media");
+    assert.equal(tauriInvocations[1].command, "plugin_probe_vault_media");
+    assert.equal(tauriInvocations[2].command, "probe_system_file_grant_media");
+    assert.equal(tauriInvocations[3].command, "probe_vault_media");
+
+    /** @type {Array<string>} */
+    const httpPaths = [];
+    const httpTransport = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url) {
+            httpPaths.push(String(url));
+            return new Response(JSON.stringify(sampleReport), {
+                headers: { "content-type": "application/json" },
+                status: 200,
+            });
+        },
+    });
+    const httpHost = await httpTransport.probeVaultMedia("videos/movie.mp4");
+    assert.equal(httpHost.container, "mp4");
+    const httpPlugin = await httpTransport.pluginProbeVaultMedia("app-media", "videos/movie.mp4");
+    assert.equal(httpPlugin.audioTracks[0].codecRfc6381, "ac-3");
+    assert.equal(httpPaths[0], "http://127.0.0.1:3847/api/files/probe-media");
+    assert.equal(httpPaths[1], "http://127.0.0.1:3847/api/plugins/files/probe-media");
+});

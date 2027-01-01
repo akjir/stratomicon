@@ -6134,4 +6134,74 @@ mod tests {
 
         let _ = fs::remove_dir_all(&workspace);
     }
+
+    #[tokio::test]
+    async fn http_media_probe_endpoints_return_codec_reports_and_enforce_plugin_file_read() {
+        let workspace = unique_temp_dir("media-probe");
+        let vault_dir = workspace.join("vault");
+        let settings_path = workspace.join("config").join(LOCAL_SETTINGS_FILE_NAME);
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+        let mut png_bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png_bytes.extend_from_slice(&320_u32.to_be_bytes());
+        png_bytes.extend_from_slice(&180_u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        fs::write(vault_dir.join("banner.png"), &png_bytes).expect("write banner.png");
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        core.configure_settings_path(&settings_path)
+            .expect("configure settings");
+        core.configure_core_plugins_dir(&core_plugins_dir())
+            .expect("configure core plugins");
+        core.open_vault(vault_dir.to_str().expect("utf8 vault path"), true)
+            .expect("open vault");
+
+        let state = ServerState::from_shared_core(Arc::new(Mutex::new(core)));
+        let router = build_router(state);
+        let host = [("host", "127.0.0.1:3847")];
+
+        let (host_status, host_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/probe-media",
+            Some(json!({ "relativePath": "banner.png" })),
+            &host,
+        )
+        .await;
+        assert_eq!(host_status, StatusCode::OK);
+        assert_eq!(host_body["container"], json!("png"));
+        assert_eq!(host_body["mediaKind"], json!("image"));
+        assert_eq!(host_body["image"]["width"], json!(320));
+        assert_eq!(host_body["image"]["height"], json!(180));
+        assert_eq!(host_body["image"]["hasAlpha"], json!(false));
+
+        let (plugin_ok_status, plugin_ok_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/probe-media",
+            Some(json!({ "pluginId": "app-media", "relativePath": "banner.png" })),
+            &host,
+        )
+        .await;
+        assert_eq!(plugin_ok_status, StatusCode::OK);
+        assert_eq!(plugin_ok_body["container"], json!("png"));
+
+        let (plugin_denied_status, plugin_denied_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/probe-media",
+            Some(json!({ "pluginId": "app-log", "relativePath": "banner.png" })),
+            &host,
+        )
+        .await;
+        assert_eq!(plugin_denied_status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            plugin_denied_body["code"],
+            json!("plugin_permission_denied")
+        );
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

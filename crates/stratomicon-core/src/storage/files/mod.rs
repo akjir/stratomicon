@@ -6,9 +6,11 @@
 
 mod file_store;
 mod folders;
+mod media_probe;
 mod ops;
 mod types;
 
+pub use self::media_probe::probe_opened_media_file;
 pub use self::types::{
     CopiedFolder, DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry,
     LinkHandlerPluginOption, LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,

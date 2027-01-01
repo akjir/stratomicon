@@ -20,6 +20,7 @@ use crate::files::{
     VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto,
     VaultFileTagDetailDto, VaultFileTagFilterDto, VaultFileTagsListingDto,
 };
+use crate::media_probe::MediaProbeReportDto;
 
 impl CoreBridge {
     /// Classifies an out-of-vault desktop file against local `Settings -> File handling` overrides
@@ -488,6 +489,24 @@ impl CoreBridge {
         .map(MovedVaultFileDto::from)
     }
 
+    /// Probes container, video/audio codec, and image header metadata on behalf of `plugin_id`
+    /// (`file:read`) off-lock in bounded `O(1)` memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:read`, the path is invalid or
+    /// excluded, the file is missing, or header I/O fails.
+    pub fn plugin_probe_vault_media(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<MediaProbeReportDto, CoreBridgeError> {
+        let handle = self.read_core("plugin_resolve_vault_file_handle", |core| {
+            core.plugin_resolve_vault_file_handle(plugin_id, relative_path)
+        })?;
+        Ok(MediaProbeReportDto::from(handle.probe_media()?))
+    }
+
     /// Reads a bounded vault file as base64 on behalf of `plugin_id` (`file:read`) off-lock.
     ///
     /// # Errors
@@ -522,6 +541,25 @@ impl CoreBridge {
             api.plugin_save_raw_text_file(plugin_id, relative_path, content, expected_revision)
         })
         .map(RawTextFileDetailDto::from)
+    }
+
+    /// Probes container, video/audio codec, and image header metadata for a vault file off-lock
+    /// in bounded `O(1)` memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the path is invalid or excluded, the
+    /// file is missing, or header I/O fails.
+    pub fn probe_vault_media(
+        &self,
+        relative_path: &str,
+    ) -> Result<MediaProbeReportDto, CoreBridgeError> {
+        let handle = self.read_parallel(
+            "resolve_vault_file_handle",
+            |read| read.resolve_vault_file_handle(relative_path),
+            |core| core.resolve_vault_file_handle(relative_path),
+        )?;
+        Ok(MediaProbeReportDto::from(handle.probe_media()?))
     }
 
     /// Reads a bounded vault file encoded as base64 off-lock for plugin previews.

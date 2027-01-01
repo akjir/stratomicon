@@ -1489,3 +1489,89 @@ fn copy_folder_recursively_clones_tree_with_fresh_entity_ids_and_enforces_safety
 
     let _ = fs::remove_dir_all(&vault_directory);
 }
+
+#[test]
+fn probe_vault_media_inspects_video_image_and_enforces_containment_exclusions_and_permissions() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("probe-vault-media").expect("setup vault");
+
+    // 1. Minimal valid PNG (64x32 RGBA, 8-bit) inside vault.
+    let mut png_bytes = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+    png_bytes.extend_from_slice(&64_u32.to_be_bytes());
+    png_bytes.extend_from_slice(&32_u32.to_be_bytes());
+    png_bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    fs::create_dir_all(vault_dir.join("media")).expect("create media dir");
+    fs::write(vault_dir.join("media/sample.png"), &png_bytes).expect("write sample.png");
+
+    // 2. WAV with unsupported format tag 0x0055 (MP3-in-WAV) flagged cleanly.
+    let mut wav_bytes = Vec::new();
+    wav_bytes.extend_from_slice(b"RIFF");
+    wav_bytes.extend_from_slice(&36_u32.to_le_bytes());
+    wav_bytes.extend_from_slice(b"WAVE");
+    wav_bytes.extend_from_slice(b"fmt ");
+    wav_bytes.extend_from_slice(&16_u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&0x0055_u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&2_u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&44_100_u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&16_000_u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&4_u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&16_u16.to_le_bytes());
+    wav_bytes.extend_from_slice(b"data");
+    wav_bytes.extend_from_slice(&0_u32.to_le_bytes());
+    fs::write(vault_dir.join("media/exotic.wav"), &wav_bytes).expect("write exotic.wav");
+
+    let png_report = core
+        .probe_vault_media("media/sample.png")
+        .expect("probe PNG");
+    assert_eq!(png_report.container, "png");
+    assert_eq!(png_report.media_kind.as_str(), "image");
+    let image = png_report.image.expect("PNG image info");
+    assert_eq!(image.width, Some(64));
+    assert_eq!(image.height, Some(32));
+    assert_eq!(image.has_alpha, Some(true));
+    assert_eq!(png_report.issues, Vec::<String>::new());
+
+    let wav_report = core
+        .probe_vault_media("media/exotic.wav")
+        .expect("probe WAV");
+    assert_eq!(wav_report.container, "wav");
+    assert_eq!(wav_report.media_kind.as_str(), "audio");
+    assert!(wav_report
+        .issues
+        .iter()
+        .any(|code| code == "unsupported_wav_format_tag"));
+
+    // 3. Plugin permission check: app-media has file:read; app-log lacks file:read.
+    let plugin_png = core
+        .plugin_probe_vault_media("app-media", "media/sample.png")
+        .expect("app-media with file:read can probe");
+    assert_eq!(plugin_png.container, "png");
+    assert!(matches!(
+        core.plugin_probe_vault_media("app-log", "media/sample.png"),
+        Err(CoreError::Plugin(_))
+    ));
+
+    // 4. Reject path traversal and excluded paths.
+    assert!(matches!(
+        core.probe_vault_media("../outside.mp4"),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    let _ = core
+        .settings_set(
+            &stratomicon_core::SettingsScope::Global("core".to_owned()),
+            "excluded_paths",
+            stratomicon_core::SettingsValue::StringList(vec!["media/".to_owned()]),
+            stratomicon_core::SettingsWriteOptions::new(
+                stratomicon_core::SettingsBucket::VaultLocal,
+            ),
+        )
+        .expect("set excluded_paths");
+    assert!(matches!(
+        core.probe_vault_media("media/sample.png"),
+        Err(CoreError::PathExcluded)
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

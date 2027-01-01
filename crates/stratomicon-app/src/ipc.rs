@@ -17,7 +17,9 @@ use stratomicon_core::{
     LogSubsystem, MutationSource, PluginPermission, RuntimeMode, SystemFileDispatch,
     VaultContainmentCheck, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
 };
-use stratomicon_protocol::{CoreBridge, FilePreviewDto, ThumbnailResolutionDto};
+use stratomicon_protocol::{
+    CoreBridge, FilePreviewDto, MediaProbeReportDto, ThumbnailResolutionDto,
+};
 
 #[cfg(not(target_os = "android"))]
 use crate::dev_plugin_watcher::DevPluginWatcher;
@@ -486,6 +488,32 @@ impl AppState {
                 }
                 SystemFileDispatch::Unhandled => Ok(ResolvedSystemFileOpenDto::Unhandled),
             }
+        }
+    }
+
+    /// Probes container, video/audio codec, and image header metadata for one live host-brokered
+    /// single-file capability grant in bounded `O(1)` memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the grant token is invalid, revoked, unauthorized, or unreadable.
+    pub fn probe_system_file_grant_media(
+        &self,
+        token: &str,
+    ) -> Result<MediaProbeReportDto, IpcError> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = token;
+            Err(IpcError::SystemFsUnavailable)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let grant = self.resolve_verified_grant(token)?;
+            let outcome = system_fs::grants::probe_grant_media(&grant);
+            if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
+                let _ = self.system_fs.revoke_grant_token(token);
+            }
+            outcome
         }
     }
 

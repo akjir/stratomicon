@@ -12,9 +12,9 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `223` |
-| Tauri IPC commands (`tauri.enabled`) | `223` |
-| HTTP RPC commands (`http.enabled`) | `152` |
+| Total public RPC commands | `226` |
+| Tauri IPC commands (`tauri.enabled`) | `226` |
+| HTTP RPC commands (`http.enabled`) | `154` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
@@ -147,6 +147,7 @@
 | `plugin_log_event` | `logging` | `write` | `none` | `plugin_log_event` | `POST /api/plugins/logs/emit` | off | `pluginLogEvent` | `LogRecordResponseDto` | `plugin_capability_gated` |
 | `plugin_move_folder` | `folders` | `write` | `none` | `plugin_move_folder` | `POST /api/plugins/folders/move` | off | `pluginMoveFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
 | `plugin_move_vault_file` | `files` | `write` | `optional` | `plugin_move_vault_file` | `POST /api/plugins/files/move` | off | `pluginMoveVaultFile` | `MovedVaultFileDto` | `plugin_capability_gated` |
+| `plugin_probe_vault_media` | `files` | `read` | `none` | `plugin_probe_vault_media` | `POST /api/plugins/files/probe-media` | off | `pluginProbeVaultMedia` | `MediaProbeReportDto` | `plugin_capability_gated` |
 | `plugin_read_log_file` | `logging` | `read` | `none` | `plugin_read_log_file` | `POST /api/plugins/logs/read-file` | off | `pluginReadLogFile` | `LogFileContentDto` | `plugin_capability_gated` |
 | `plugin_read_vault_file_base64` | `files` | `read` | `none` | `plugin_read_vault_file_base64` | `POST /api/plugins/files/read-base64` | off | `pluginReadVaultFileBase64` | `VaultBinaryFileDto` | `plugin_capability_gated` |
 | `plugin_rename_folder` | `folders` | `write` | `none` | `plugin_rename_folder` | `POST /api/plugins/folders/rename` | off | `pluginRenameFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
@@ -199,6 +200,8 @@
 | `plugin_system_fs_unwatch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_unwatch_directory` | off | off | `pluginSystemFsUnwatchDirectory` | `boolean` | `desktop_host_only` |
 | `plugin_system_fs_watch_devices` | `system_fs` | `write` | `none` | `plugin_system_fs_watch_devices` | off | off | `pluginSystemFsWatchDevices` | `string` | `desktop_host_only` |
 | `plugin_system_fs_watch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_watch_directory` | off | off | `pluginSystemFsWatchDirectory` | `string` | `desktop_host_only` |
+| `probe_system_file_grant_media` | `system_fs` | `read` | `none` | `probe_system_file_grant_media` | off | off | `probeSystemFileGrantMedia` | `MediaProbeReportDto` | `desktop_host_only` |
+| `probe_vault_media` | `files` | `read` | `none` | `probe_vault_media` | `POST /api/files/probe-media` | off | `probeVaultMedia` | `MediaProbeReportDto` | `core_read` |
 | `purge_document_history` | `history` | `write` | `none` | `purge_document_history` | `POST /api/history/purge-document` | off | `purgeDocumentHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `purge_vault_history` | `history` | `write` | `none` | `purge_vault_history` | `POST /api/history/purge-vault` | off | `purgeVaultHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `query_vault` | `entities` | `read` | `none` | `query_vault` | `POST /api/query` | `query_vault` | `queryVault` | `QueryResultDto` | `core_read` |

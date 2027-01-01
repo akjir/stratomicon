@@ -2237,6 +2237,15 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         webp_bytes
     );
 
+    // Bounded media prober inspects the granted image header using only the capability token.
+    let probe = state
+        .probe_system_file_grant_media(&grant_token)
+        .expect("media probe via grant must succeed");
+    assert_eq!(probe.container, "webp");
+    assert_eq!(probe.media_kind, "image");
+    assert_eq!(probe.declared_mime, "image/webp");
+    assert!(!probe.extension_mismatch);
+
     // Explicit revoke invalidates the token immediately.
     assert!(state
         .revoke_system_file_grant(&grant_token)
@@ -2245,6 +2254,13 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         state
             .read_system_file_grant_base64(&grant_token)
             .expect_err("revoked grant must fail")
+            .code(),
+        "system_fs_not_found"
+    );
+    assert_eq!(
+        state
+            .probe_system_file_grant_media(&grant_token)
+            .expect_err("revoked grant must fail probe")
             .code(),
         "system_fs_not_found"
     );

@@ -49,6 +49,20 @@ pub(crate) async fn plugin_resolve_system_file_open(
     .await
 }
 
+/// Handles the `probe_system_file_grant_media` IPC command scoped strictly to a live capability token.
+#[tauri::command]
+pub(crate) async fn probe_system_file_grant_media(
+    token: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled probe_system_file_grant_media IPC request.",
+        move |app_state| app_state.probe_system_file_grant_media(&token),
+    )
+    .await
+}
+
 /// Handles the `read_system_file_grant_base64` IPC command scoped strictly to a live capability token.
 #[tauri::command]
 pub(crate) async fn read_system_file_grant_base64(

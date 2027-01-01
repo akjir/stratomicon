@@ -279,6 +279,7 @@
         "listVaultFileTags",
         "moveFolder",
         "moveVaultFile",
+        "probeVaultMedia",
         "renameFolder",
         "setVaultFileTags"
       ],
@@ -600,6 +601,7 @@
     "files.listVaultFileTags",
     "files.moveFolder",
     "files.moveVaultFile",
+    "files.probeVaultMedia",
     "files.renameFolder",
     "files.setVaultFileTags",
     "log.batch",

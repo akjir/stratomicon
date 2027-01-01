@@ -27,6 +27,7 @@ import {
     normalizeCacheStats,
     normalizePluginCacheStats,
 } from "./norm_cache.js";
+import { normalizeMediaProbeReport } from "./norm_media_probe.js";
 import {
     normalizeActiveSchema,
     normalizeChangeGroupSummary,
@@ -545,6 +546,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         }),
         normalize: normalizeMovedVaultFile,
     },
+    pluginProbeVaultMedia: {
+        buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
+        normalize: normalizeMediaProbeReport,
+    },
     pluginReadLogFile: {
         buildArgs: (pluginId, fileName) => ({ fileName, pluginId }),
         normalize: normalizeLogFileContent,
@@ -617,6 +622,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     pluginSettingsSetBatch: {
         buildArgs: PASS_PLAIN_REQUEST,
         normalize: normalizeSettingsScopeSnapshot,
+    },
+    probeVaultMedia: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: normalizeMediaProbeReport,
     },
     purgeDocumentHistory: {
         buildArgs: (request) => ({ request }),

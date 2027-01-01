@@ -265,6 +265,7 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/files/delete", post(handle_delete_vault_file))
         .route("/api/files/move", post(handle_move_vault_file))
         .route("/api/files/open", post(handle_open_vault_file))
+        .route("/api/files/probe-media", post(handle_probe_vault_media))
         .route("/api/files/reveal", post(handle_reveal_file_in_explorer))
         .route("/api/files/save-raw-text", post(handle_save_raw_text))
         .route(
@@ -305,6 +306,10 @@ pub(super) fn router() -> Router<ServerState> {
         .route(
             "/api/plugins/files/move",
             post(handle_plugin_move_vault_file),
+        )
+        .route(
+            "/api/plugins/files/probe-media",
+            post(handle_plugin_probe_vault_media),
         )
         .route(
             "/api/plugins/files/read-base64",
@@ -708,6 +713,21 @@ async fn handle_plugin_move_vault_file(
     Ok(Json(moved).into_response())
 }
 
+/// Handles `POST /api/plugins/files/probe-media`, enforcing plugin `file:read` permission.
+async fn handle_plugin_probe_vault_media(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginReadFileBody>,
+) -> Result<Response, ServerError> {
+    let report = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_probe_vault_media(&payload.plugin_id, &payload.relative_path)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/probe-media.");
+    Ok(Json(report).into_response())
+}
+
 /// Handles `POST /api/plugins/files/read-base64`, enforcing plugin `file:read` permission.
 async fn handle_plugin_read_vault_file_base64(
     State(state): State<ServerState>,
@@ -744,6 +764,17 @@ async fn handle_plugin_save_raw_text(
     Ok(Json(saved).into_response())
 }
 
+/// Handles `POST /api/files/probe-media`.
+async fn handle_probe_vault_media(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<RelativePathBody>,
+) -> Result<Response, ServerError> {
+    let report =
+        run_blocking(move || Ok(state.core().probe_vault_media(&payload.relative_path)?)).await?;
+    middleware::log_debug("transport", "Handled POST /api/files/probe-media.");
+    Ok(Json(report).into_response())
+}
+
 /// Handles `GET` and `HEAD /api/files/raw/{*relative_path}` with `Last-Modified`, HTTP-date
 /// `If-Range`, zero-read `304`/`HEAD`, and bounded-chunk streaming `200`/`206`/`416` without
 /// buffering full media files in RAM.
@@ -762,6 +793,7 @@ async fn handle_raw_vault_file(
     let if_range = binary::extract_raw_if_range_header(&headers);
     let range_header = binary::extract_single_range_header(&headers).map(str::to_owned);
     let is_head = method == Method::HEAD;
+    let log_core = state.core().clone();
     let prepared = run_blocking(move || {
         let handle = state.core().resolve_vault_file_handle(&relative_path)?;
         let content_type = handle.content_type();
@@ -778,7 +810,9 @@ async fn handle_raw_vault_file(
     })
     .await?;
     middleware::log_debug("transport", "Handled GET /api/files/raw.");
-    Ok(binary::build_streaming_vault_file_response(prepared))
+    Ok(binary::build_streaming_vault_file_response(
+        prepared, &log_core,
+    ))
 }
 
 /// Handles `POST /api/files/read-base64`.

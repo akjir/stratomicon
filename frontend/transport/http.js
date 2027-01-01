@@ -382,6 +382,7 @@ function createHttpCoreExecutors(sendJson) {
         pluginLogEvent: (args) => sendJson("POST", "/api/plugins/logs/emit", args),
         pluginMoveFolder: (args) => sendJson("POST", "/api/plugins/folders/move", args),
         pluginMoveVaultFile: (args) => sendJson("POST", "/api/plugins/files/move", args),
+        pluginProbeVaultMedia: (args) => sendJson("POST", "/api/plugins/files/probe-media", args),
         pluginReadLogFile: (args) => sendJson("POST", "/api/plugins/logs/read-file", args),
         pluginReadVaultFileBase64: (args) =>
             sendJson("POST", "/api/plugins/files/read-base64", args),
@@ -398,6 +399,7 @@ function createHttpCoreExecutors(sendJson) {
         pluginSettingsRemove: (args) => sendJson("POST", "/api/plugins/settings/remove", args),
         pluginSettingsSet: (args) => sendJson("POST", "/api/plugins/settings/set", args),
         pluginSettingsSetBatch: (args) => sendJson("POST", "/api/plugins/settings/set-batch", args),
+        probeVaultMedia: (args) => sendJson("POST", "/api/files/probe-media", args),
         purgeDocumentHistory: (args) => sendJson("POST", "/api/history/purge-document", args),
         purgeVaultHistory: () => sendJson("POST", "/api/history/purge-vault", {}),
         queryVault: (args) => sendJson("POST", "/api/query", args),

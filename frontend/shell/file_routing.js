@@ -564,6 +564,27 @@ function buildSystemFileDescriptor(options) {
         }
         return activeTransport.revokeSystemFileGrant(resolved.grantToken).catch(() => false);
     };
+    const probeMedia = () => {
+        if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
+            return Promise.reject(
+                new TransportError(
+                    "system_fs_not_found",
+                    "System file grant is no longer active.",
+                    activeTransport.kind ?? "shell"
+                )
+            );
+        }
+        if (typeof activeTransport.probeSystemFileGrantMedia !== "function") {
+            return Promise.reject(
+                new TransportError(
+                    "transport_unavailable",
+                    "System file media prober is unavailable.",
+                    activeTransport.kind ?? "shell"
+                )
+            );
+        }
+        return activeTransport.probeSystemFileGrantMedia(resolved.grantToken);
+    };
     const readBase64 = () => {
         if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
             return Promise.reject(
@@ -645,6 +666,7 @@ function buildSystemFileDescriptor(options) {
         grantToken: resolved.grantToken,
         mimeType: resolved.mimeType,
         navigateSibling,
+        probeMedia,
         readBase64,
         resolveMediaUrl,
         revoke,

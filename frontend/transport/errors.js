@@ -288,6 +288,14 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             ),
     ],
     [
+        "plugin_probe_vault_media",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginProbeVaultMedia?.(parameters.pluginId, parameters.relativePath),
+                adapter.kind
+            ),
+    ],
+    [
         "plugin_read_log_file",
         (adapter, parameters) =>
             resolveOptionalTransportCall(
@@ -394,6 +402,14 @@ const TRANSPORT_CALL_HANDLERS = new Map([
                 /** @type {PluginSettingsSetBatchRequest} */ (
                     isPlainFieldBag(parameters.request) ? parameters.request : parameters
                 )
+            ),
+    ],
+    [
+        "probe_vault_media",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.probeVaultMedia?.(parameters.relativePath),
+                adapter.kind
             ),
     ],
     [

@@ -29,12 +29,14 @@ use std::time::SystemTime;
 
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreApi, CoreError,
-    PluginPermission, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
+    if_none_match_matches, parse_single_byte_range, probe_opened_media_file, ByteRangeResult,
+    CoreApi, CoreError, PluginPermission, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
 };
 #[cfg(not(target_os = "android"))]
 use stratomicon_library::{encode_base64, generate_base62_id, split_file_name_stem_extension};
 use stratomicon_protocol::ConditionalBinaryResponse;
+#[cfg(not(target_os = "android"))]
+use stratomicon_protocol::MediaProbeReportDto;
 
 use crate::dto::PluginDescriptorDto;
 use crate::error::IpcError;
@@ -802,6 +804,24 @@ pub(crate) fn head_grant_conditional(
             total_size,
         },
     })
+}
+
+/// Probes bounded media/image container headers from one verified capability grant without
+/// buffering full file payloads or enforcing [`MAX_VAULT_BINARY_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when the target vanished, changed identity, or fails header I/O.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn probe_grant_media(grant: &SystemFileGrant) -> Result<MediaProbeReportDto, IpcError> {
+    let (mut file, metadata) = open_verified_grant_file(grant)?;
+    let report = probe_opened_media_file(
+        &mut file,
+        metadata.len(),
+        &grant.file_name,
+        grant.content_type,
+    )?;
+    Ok(MediaProbeReportDto::from(report))
 }
 
 /// Reads a bounded base64 representation (`<= MAX_VAULT_BINARY_BYTES`) from one verified grant.

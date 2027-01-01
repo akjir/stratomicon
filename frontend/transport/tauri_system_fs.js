@@ -5,6 +5,7 @@
  * Tauri IPC method bindings for the desktop-only `context.systemFs` plugin host boundary.
  */
 
+import { normalizeMediaProbeReport } from "./norm_media_probe.js";
 import {
     normalizeFilePreview,
     normalizeResolvedSystemThumbnailToken,
@@ -295,6 +296,10 @@ export function createTauriSystemFsMethods(invoke) {
                 pluginId,
             });
             return typeof payload === "string" && payload.length > 0 ? payload : null;
+        },
+        async probeSystemFileGrantMedia(token) {
+            const payload = await invoke("probe_system_file_grant_media", { token });
+            return normalizeMediaProbeReport(payload, "tauri");
         },
         async readSystemFileGrantBase64(token) {
             const payload = await invoke("read_system_file_grant_base64", { token });

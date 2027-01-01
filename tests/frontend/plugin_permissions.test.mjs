@@ -1685,3 +1685,70 @@ test("createScopedPluginTransport forwards pickFiles strictly for active Core pl
     });
     assert.equal(coreHttp.pickFiles, undefined);
 });
+
+test("scoped plugin files and transport enforce file:read and pin pluginId for probeVaultMedia", async () => {
+    /** @type {Array<{ pluginId: string, relativePath: string }>} */
+    const recorded = [];
+    const rawTransport = {
+        kind: "tauri",
+        async pluginProbeVaultMedia(pluginId, relativePath) {
+            recorded.push({ pluginId, relativePath });
+            return {
+                audioTracks: [],
+                bitrateKbps: null,
+                container: "png",
+                containerBrand: null,
+                declaredMime: "image/png",
+                detectedMime: "image/png",
+                durationMs: null,
+                extension: ".png",
+                extensionMismatch: false,
+                image: {
+                    animated: false,
+                    bitDepth: 8,
+                    colorSpace: "RGBA",
+                    compression: "Deflate",
+                    format: "png",
+                    frameCountHint: null,
+                    hasAlpha: true,
+                    height: 64,
+                    width: 64,
+                },
+                issues: [],
+                mediaKind: "image",
+                moovPlacement: null,
+                sizeBytes: 128,
+                subtitleTrackCount: 0,
+                videoTracks: [],
+            };
+        },
+    };
+
+    const allowed = createScopedPluginTransport(rawTransport, {
+        active: true,
+        id: "app-media",
+        origin: "core",
+        permissions: ["file:read"],
+    });
+    const probeViaMethod = await allowed.pluginProbeVaultMedia("spoofed-id", "images/a.png");
+    assert.equal(probeViaMethod.container, "png");
+    const probeViaShort = await allowed.probeVaultMedia("images/b.png");
+    assert.equal(probeViaShort.image?.width, 64);
+    const probeViaCall = await allowed.call("probe_vault_media", { relativePath: "images/c.png" });
+    assert.equal(/** @type {MediaProbeReport} */ (probeViaCall).mediaKind, "image");
+    assert.equal(recorded.length, 3);
+    assert.equal(recorded[0].pluginId, "app-media");
+    assert.equal(recorded[1].pluginId, "app-media");
+    assert.equal(recorded[2].pluginId, "app-media");
+
+    const denied = createScopedPluginTransport(rawTransport, {
+        active: true,
+        id: "app-log",
+        origin: "core",
+        permissions: ["log:read"],
+    });
+    await assert.rejects(
+        () => denied.pluginProbeVaultMedia("app-log", "images/a.png"),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+});

@@ -346,6 +346,8 @@ export function createSandboxPluginContext(runtimeDeps) {
                 newRelativePath,
                 oldRelativePath,
             }),
+        probeVaultMedia: (relativePath) =>
+            sendRpcRequest("files.probeVaultMedia", { relativePath }),
         renameFolder: (oldRelativePath, newName) =>
             sendRpcRequest("files.renameFolder", { newName, oldRelativePath }),
         setVaultFileTags: (relativePath, tags = []) =>

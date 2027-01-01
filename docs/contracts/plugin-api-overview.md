@@ -19,7 +19,7 @@
 | WASM ABI version | `2` |
 | `windowShell` methods | `23` |
 | `context.ui` namespaces / symbols | `7` / `65` |
-| `plugin-bridge/1` RPC allowlist | `191` methods |
+| `plugin-bridge/1` RPC allowlist | `192` methods |
 | Host-to-sandbox events | `23` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
 | State quota (per plugin / total) | `65536 B` / `262144 B` |
@@ -59,7 +59,7 @@ Top-level keys: `bridge`, `cache`, `documentObject`, `files`, `globalObject`, `l
 | :--- | :--- |
 | `context.bridge` | `on`, `protocol`, `request` |
 | `context.cache` | `clear`, `delete`, `get`, `list`, `put`, `stats` |
-| `context.files` | `batchUpdateVaultFileTags`, `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `getVaultFileTags`, `listVaultFileTags`, `moveFolder`, `moveVaultFile`, `renameFolder`, `setVaultFileTags` |
+| `context.files` | `batchUpdateVaultFileTags`, `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `getVaultFileTags`, `listVaultFileTags`, `moveFolder`, `moveVaultFile`, `probeVaultMedia`, `renameFolder`, `setVaultFileTags` |
 | `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
 | `context.secrets` | `delete`, `get`, `getStorageStatus`, `has`, `set` |
@@ -94,7 +94,7 @@ Top-level keys: `bridge`, `cache`, `documentObject`, `files`, `globalObject`, `l
 | :--- | :--- | :--- |
 | `cache.*` | `6` | `cache.clear`, `cache.delete`, `cache.get`, `cache.list`, `cache.put`, `cache.stats` |
 | `file.*` | `1` | `file.openExternally` |
-| `files.*` | `13` | `files.batchUpdateVaultFileTags`, `files.copyFolder`, `files.copyVaultFile`, `files.createBinaryVaultFile`, `files.createRawTextFile`, `files.deleteFolder`, `files.deleteVaultFile`, `files.getVaultFileTags`, `files.listVaultFileTags`, `files.moveFolder`, `files.moveVaultFile`, `files.renameFolder`, `files.setVaultFileTags` |
+| `files.*` | `14` | `files.batchUpdateVaultFileTags`, `files.copyFolder`, `files.copyVaultFile`, `files.createBinaryVaultFile`, `files.createRawTextFile`, `files.deleteFolder`, `files.deleteVaultFile`, `files.getVaultFileTags`, `files.listVaultFileTags`, `files.moveFolder`, `files.moveVaultFile`, `files.probeVaultMedia`, `files.renameFolder`, `files.setVaultFileTags` |
 | `log.*` | `2` | `log.batch`, `log.event` |
 | `nom.*` | `13` | `nom.cancelInline`, `nom.commitInline`, `nom.dirtyChange`, `nom.inputBlock`, `nom.inputFile`, `nom.mutateBlock`, `nom.mutateFile`, `nom.navigateEntity`, `nom.openExternalLink`, `nom.registerCardChrome`, `nom.registerCommitMode`, `nom.reportHeight`, `nom.startEdit` |
 | `plugin.*` | `1` | `plugin.loadModuleGraph` |

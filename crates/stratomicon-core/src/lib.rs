@@ -54,8 +54,9 @@ mod workspace_state;
 pub use serde_json::Value as JsonValue;
 pub use stratomicon_library::{
     decode_base64_strict, encode_base64, if_none_match_matches, parse_single_byte_range,
-    Base64DecodeError, ByteRangeResult, NomBaseError, NomBaseErrorCode, NomUtcTimestamp,
-    ThumbnailBucket, MAX_HTTP_RANGE_CHUNK_BYTES,
+    Base64DecodeError, ByteRangeResult, MediaProbeAudioTrack, MediaProbeFollowUp,
+    MediaProbeImageInfo, MediaProbeKind, MediaProbeReport, MediaProbeVideoTrack, NomBaseError,
+    NomBaseErrorCode, NomUtcTimestamp, ThumbnailBucket, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 pub use stratomicon_plugin::{
     is_builtin_view_field, parse_declarative_view, verify_dev_plugin_root, ActiveCoreVaultSeed,
@@ -198,12 +199,13 @@ pub use crate::storage::file_tags::{
     VaultTagCount, MAX_BATCH_FILE_TAG_PATHS,
 };
 pub use crate::storage::files::{
-    CopiedFolder, DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry,
-    LinkHandlerPluginOption, LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
-    RawTextFileDetail, RenamedFolder, SystemFileDispatch, VaultBinaryFile, VaultContainmentCheck,
-    VaultFileEntry, VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT,
-    MAX_COPY_FOLDER_BYTES, MAX_COPY_FOLDER_FILES, MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
-    MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES, MAX_VAULT_STREAM_IMPORT_BYTES,
+    probe_opened_media_file, CopiedFolder, DeletedFolder, FileHandlerPluginOption,
+    FileHandlerPreferenceEntry, LinkHandlerPluginOption, LinkHandlerPreferenceEntry,
+    MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder, SystemFileDispatch,
+    VaultBinaryFile, VaultContainmentCheck, VaultFileEntry, VaultFileFilter, VaultFilePage,
+    DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_COPY_FOLDER_BYTES, MAX_COPY_FOLDER_FILES,
+    MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES, MAX_VAULT_FILES_PAGE_LIMIT,
+    MAX_VAULT_LISTED_FILES, MAX_VAULT_STREAM_IMPORT_BYTES,
 };
 pub use crate::storage::index::{
     EntityFilter, EntityPage, IndexRepairReport, LinkGraph, LinkGraphDirection, LinkGraphEdge,

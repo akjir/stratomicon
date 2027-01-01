@@ -1915,6 +1915,63 @@ interface RenamedFolder {
     oldRelativePath: string;
 }
 
+/** Broad media classification derived from probed container headers. */
+type MediaProbeKind = "audio" | "image" | "unknown" | "video";
+
+/** Technical metadata extracted for one video track inside a probed media container. */
+interface MediaProbeVideoTrack {
+    codecId: string;
+    codecName: string;
+    codecRfc6381: string | null;
+    fpsX100: number | null;
+    height: number | null;
+    width: number | null;
+}
+
+/** Technical metadata extracted for one audio track inside a probed media container. */
+interface MediaProbeAudioTrack {
+    bitDepth: number | null;
+    bitrateKbps: number | null;
+    channels: number | null;
+    codecId: string;
+    codecName: string;
+    codecRfc6381: string | null;
+    sampleRateHz: number | null;
+}
+
+/** Header-only technical metadata extracted for a probed raster or vector image container. */
+interface MediaProbeImageInfo {
+    animated: boolean;
+    bitDepth: number | null;
+    colorSpace: string | null;
+    compression: string | null;
+    format: string;
+    frameCountHint: number | null;
+    hasAlpha: boolean | null;
+    height: number | null;
+    width: number | null;
+}
+
+/** Privacy-safe media and image container header probe report. */
+interface MediaProbeReport {
+    audioTracks: MediaProbeAudioTrack[];
+    bitrateKbps: number | null;
+    container: string;
+    containerBrand: string | null;
+    declaredMime: string;
+    detectedMime: string | null;
+    durationMs: number | null;
+    extension: string;
+    extensionMismatch: boolean;
+    image: MediaProbeImageInfo | null;
+    issues: string[];
+    mediaKind: MediaProbeKind;
+    moovPlacement: string | null;
+    sizeBytes: number;
+    subtitleTrackCount: number;
+    videoTracks: MediaProbeVideoTrack[];
+}
+
 /** Base64-encoded binary vault file DTO for plugin previews. */
 interface VaultBinaryFile {
     bytesBase64: string;
@@ -3354,6 +3411,10 @@ interface ScopedPluginTransport {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    pluginProbeVaultMedia: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<MediaProbeReport>;
     pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
     pluginRenameFolder: (
@@ -3401,6 +3462,7 @@ interface ScopedPluginTransport {
     pluginSettingsSetBatch: (
         request: PluginSettingsSetBatchRequest
     ) => Promise<SettingsScopeSnapshot>;
+    probeVaultMedia?: (relativePath: string) => Promise<MediaProbeReport>;
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
@@ -4351,6 +4413,7 @@ interface ShellSystemFileDescriptor {
     grantToken: string;
     mimeType: string;
     navigateSibling?: ((offset: -1 | 1) => Promise<Readonly<ShellSystemFileDescriptor> | null>) | null;
+    probeMedia?: () => Promise<MediaProbeReport>;
     readBase64: () => Promise<SystemFileBinary>;
     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null;
     revoke: () => Promise<boolean>;
@@ -4732,6 +4795,7 @@ interface PluginFilesApi {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    probeVaultMedia: (relativePath: string) => Promise<MediaProbeReport>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
     setVaultFileTags: (relativePath: string, tags: string[]) => Promise<VaultFileTagDetail>;
 }

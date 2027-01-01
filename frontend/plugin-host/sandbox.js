@@ -452,6 +452,8 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
                 newRelativePath,
                 expectedRevision
             ),
+        probeVaultMedia: (relativePath) =>
+            scopedTransport.pluginProbeVaultMedia(pluginId, relativePath),
         renameFolder: (oldRelativePath, newName) =>
             scopedTransport.pluginRenameFolder(pluginId, oldRelativePath, newName),
         setVaultFileTags: (relativePath, tags = []) =>
@@ -587,6 +589,15 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
             }
             return revealFileInExplorer.call(rawTransport, relativePath);
         };
+    }
+
+    if (
+        typeof rawTransport?.pluginProbeVaultMedia === "function" ||
+        typeof rawTransport?.probeVaultMedia === "function" ||
+        hasCall
+    ) {
+        scoped.probeVaultMedia = async (relativePath) =>
+            scoped.pluginProbeVaultMedia(pluginId, relativePath);
     }
 
     if (
@@ -1000,6 +1011,18 @@ function buildCoreScopedMethods(rawTransport, guards, plugin, getLivePluginDescr
                     : [pluginId, oldRelativePath, newRelativePath, expectedRevision],
                 "plugin_move_vault_file",
                 fallbackArgs
+            );
+        },
+        async pluginProbeVaultMedia(_ignoredPluginId, relativePath) {
+            requirePermission("file:read");
+            if (typeof rawTransport?.pluginProbeVaultMedia === "function") {
+                return rawTransport.pluginProbeVaultMedia(pluginId, relativePath);
+            }
+            return invokeOptionalRaw(
+                "probeVaultMedia",
+                [relativePath],
+                "probe_vault_media",
+                { relativePath }
             );
         },
         async pluginReadLogFile(_ignoredPluginId, fileName) {

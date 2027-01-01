@@ -42,6 +42,7 @@ export {
     normalizeWorkspaceStateMutation,
     normalizeWorkspaceStateSnapshot,
 } from "./norm_config_plugins.js";
+export { normalizeMediaProbeReport } from "./norm_media_probe.js";
 export {
     normalizeActiveSchema,
     normalizeDocumentHistoryList,

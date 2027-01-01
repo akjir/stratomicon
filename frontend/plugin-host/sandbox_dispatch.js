@@ -251,6 +251,10 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
             ),
     ],
     [
+        "plugin_probe_vault_media",
+        (scoped, parameters) => scoped.pluginProbeVaultMedia(null, parameters.relativePath),
+    ],
+    [
         "plugin_read_log_file",
         (scoped, parameters) => scoped.pluginReadLogFile(null, String(parameters.fileName ?? "")),
     ],
@@ -329,6 +333,10 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
                     ? parameters.request
                     : parameters
             ),
+    ],
+    [
+        "probe_vault_media",
+        (scoped, parameters) => scoped.pluginProbeVaultMedia(null, parameters.relativePath),
     ],
     [
         "query_vault",

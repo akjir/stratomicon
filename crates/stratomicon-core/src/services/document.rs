@@ -15,7 +15,7 @@ use std::sync::Arc;
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::{
     encode_base64, if_none_match_matches, mime_type_for_path, parse_single_byte_range,
-    ByteRangeResult, PathExclusionSet, MAX_HTTP_RANGE_CHUNK_BYTES,
+    ByteRangeResult, MediaProbeReport, PathExclusionSet, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 use stratomicon_plugin::{
     FileDispatchResult, PluginRegistry, ResolvedSyncRules, MAX_RAW_TEXT_FILE_BYTES,
@@ -49,9 +49,10 @@ use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::settings::{NomFormatOptions, SettingsService, FILE_HANDLER_EXTERNAL};
 use crate::storage::files::{
-    extract_file_name, extract_folder_path, is_strictly_contained_non_hidden_path, CopiedFolder,
-    DeletedFolder, FileStore, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
-    VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
+    extract_file_name, extract_folder_path, is_strictly_contained_non_hidden_path,
+    probe_opened_media_file, CopiedFolder, DeletedFolder, FileStore, MovedVaultFile,
+    OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
+    MAX_VAULT_BINARY_BYTES,
 };
 use crate::storage::vault::OpenVault;
 
@@ -176,6 +177,23 @@ impl ResolvedVaultFileHandle {
     /// non-regular, or escapes vault containment, or [`CoreError::Io`] on underlying I/O failure.
     pub fn open_verified_file(&self) -> Result<(File, Metadata), CoreError> {
         self.open_contained_regular_file()
+    }
+
+    /// Probes container, video/audio codec, and image header metadata off-lock in bounded `O(1)`
+    /// memory without enforcing [`MAX_VAULT_BINARY_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file or any ancestor is excluded, missing, symlinked,
+    /// escapes vault containment, or fails I/O.
+    pub fn probe_media(&self) -> Result<MediaProbeReport, CoreError> {
+        let (mut file, open_metadata) = self.open_contained_regular_file()?;
+        probe_opened_media_file(
+            &mut file,
+            open_metadata.len(),
+            &self.file_name,
+            self.content_type,
+        )
     }
 
     /// Reads the bounded file bytes and encodes them as Base64 off-lock.

@@ -4831,6 +4831,50 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_probe_vault_media"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginProbeVaultMedia",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_probe_vault_media",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string }",
+      "responseType": "MediaProbeReportDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/probe-media"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_probe_vault_media",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "logging",
       "coreBridge": {
         "exposed": true,
@@ -7152,6 +7196,93 @@
         },
         "tauri": {
           "command": "plugin_system_fs_watch_directory",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "probeSystemFileGrantMedia",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "probe_system_file_grant_media",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ token: string }",
+      "responseType": "MediaProbeReportDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "probe_system_file_grant_media",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "probe_vault_media"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "probeVaultMedia",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "probe_vault_media",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "MediaProbeReportDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/probe-media"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "probe_vault_media",
           "enabled": true
         }
       }

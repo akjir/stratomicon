@@ -17,6 +17,7 @@ mod events;
 mod files;
 mod history;
 mod logging;
+mod media_probe;
 mod nom_ast;
 mod plugins;
 mod query;
@@ -80,6 +81,9 @@ pub use crate::logging::{
     normalize_json_log_fields, LogBatchRecordResponseDto, LogDeltaSnapshotDto, LogFileContentDto,
     LogFileSummaryDto, LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto,
     PluginLogBatchEntryDto, MAX_LOG_FIELD_KEY_BYTES,
+};
+pub use crate::media_probe::{
+    MediaProbeAudioTrackDto, MediaProbeImageInfoDto, MediaProbeReportDto, MediaProbeVideoTrackDto,
 };
 pub use crate::nom_ast::{
     DeletedBlockRecordDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomEntityDto,

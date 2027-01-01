@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::path::PathBuf;
 
-use stratomicon_library::{decode_base64_strict, Base64DecodeError};
+use stratomicon_library::{decode_base64_strict, Base64DecodeError, MediaProbeReport};
 use stratomicon_plugin::{
     has_nom_extension, PluginError, PluginPermission, ResolvedSyncRules, SyncRuleSpec, SyncStrategy,
 };
@@ -569,6 +569,21 @@ impl CoreApi {
         )
     }
 
+    /// Probes container, codec, and image header metadata on behalf of `plugin_id` after enforcing
+    /// `file:read`, without buffering full media payloads in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:read`, or probing fails.
+    pub fn plugin_probe_vault_media(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<MediaProbeReport, CoreError> {
+        let handle = self.plugin_resolve_vault_file_handle(plugin_id, relative_path)?;
+        handle.probe_media()
+    }
+
     /// Reads a bounded vault file as base64 on behalf of `plugin_id` after enforcing `file:read`.
     ///
     /// # Errors
@@ -636,6 +651,18 @@ impl CoreApi {
             &parsed_revision,
             sync_rules,
         )
+    }
+
+    /// Probes container, codec, and image header metadata for a contained vault file in bounded
+    /// `O(1)` memory without reading full media payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is invalid, excluded, missing,
+    /// symlinked, or reading header bytes fails.
+    pub fn probe_vault_media(&self, relative_path: &str) -> Result<MediaProbeReport, CoreError> {
+        let handle = self.resolve_vault_file_handle(relative_path)?;
+        handle.probe_media()
     }
 
     /// Reads a bounded vault file as base64 for transport-agnostic plugin previews.

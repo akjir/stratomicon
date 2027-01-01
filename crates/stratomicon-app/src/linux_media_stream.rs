@@ -620,7 +620,7 @@ fn serve_opened_media_file(
                 if write_media_headers(stream, &header_spec).is_err() || is_head {
                     return;
                 }
-                stream_file_range(stream, &mut file, slice_len, shutdown);
+                stream_file_range(stream, &mut file, slice_len, shutdown, resolver, route_kind);
                 return;
             }
         }
@@ -639,24 +639,53 @@ fn serve_opened_media_file(
     if write_media_headers(stream, &header_spec).is_err() || is_head {
         return;
     }
-    stream_file_range(stream, &mut file, total_size, shutdown);
+    stream_file_range(
+        stream, &mut file, total_size, shutdown, resolver, route_kind,
+    );
 }
 
 /// Copies up to `remaining_bytes` from `file` into `stream` using a fixed `64 KiB` heap buffer,
-/// exiting cleanly on client seek disconnects (`BrokenPipe`/`ConnectionReset`) or shutdown.
+/// exiting cleanly on client seek disconnects (`BrokenPipe`/`ConnectionReset`) or shutdown and
+/// logging sanitized transport errors when disk reads fail or truncate unexpectedly.
 fn stream_file_range(
     stream: &mut TcpStream,
     file: &mut File,
     mut remaining_bytes: u64,
     shutdown: &AtomicBool,
+    resolver: &dyn MediaStreamResolver,
+    route_kind: &'static str,
 ) {
     let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
     while remaining_bytes > 0 && !shutdown.load(Ordering::Acquire) {
         let to_read = usize::try_from(remaining_bytes)
             .map_or(STREAM_CHUNK_BYTES, |value| value.min(STREAM_CHUNK_BYTES));
         let read_count = match file.read(&mut buffer[..to_read]) {
-            Ok(0) | Err(_) => return,
+            Ok(0) => {
+                resolver.log_transport_event(
+                    LogLevel::Warn,
+                    "media_stream.truncated_eof",
+                    &|fields| {
+                        fields.insert("remaining_bytes".to_owned(), remaining_bytes.to_string());
+                        fields.insert("route_kind".to_owned(), route_kind.to_owned());
+                    },
+                );
+                return;
+            }
             Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let error_kind = error.kind();
+                resolver.log_transport_event(
+                    LogLevel::Error,
+                    "media_stream.read_failed",
+                    &|fields| {
+                        fields.insert("io_error_kind".to_owned(), format!("{error_kind:?}"));
+                        fields.insert("remaining_bytes".to_owned(), remaining_bytes.to_string());
+                        fields.insert("route_kind".to_owned(), route_kind.to_owned());
+                    },
+                );
+                return;
+            }
         };
         if let Err(error) = stream.write_all(&buffer[..read_count]) {
             if is_expected_client_disconnect(&error) {
@@ -1279,6 +1308,99 @@ mod tests {
             .expect("nonzero content-length")
             .status,
             400
+        );
+    }
+
+    #[test]
+    fn stream_file_range_logs_truncated_eof_without_leaking_paths() {
+        use std::fs::{self, OpenOptions};
+        use std::sync::Mutex;
+        use std::time::UNIX_EPOCH;
+
+        type RecordedStreamEvent = (LogLevel, &'static str, BTreeMap<String, String>);
+
+        struct RecordingResolver {
+            events: Mutex<Vec<RecordedStreamEvent>>,
+        }
+
+        impl MediaStreamResolver for RecordingResolver {
+            fn log_transport_event(
+                &self,
+                level: LogLevel,
+                event: &'static str,
+                build_fields: &dyn Fn(&mut BTreeMap<String, String>),
+            ) {
+                let mut fields = BTreeMap::new();
+                build_fields(&mut fields);
+                self.events
+                    .lock()
+                    .expect("events lock")
+                    .push((level, event, fields));
+            }
+
+            fn open_system_file(&self, _token: &str) -> Result<OpenedStreamMedia, IpcError> {
+                Err(IpcError::SystemFsNotFound)
+            }
+
+            fn open_vault_file(&self, _relative_path: &str) -> Result<OpenedStreamMedia, IpcError> {
+                Err(IpcError::Core(stratomicon_core::CoreError::FileNotFound))
+            }
+
+            fn register_log_secret(&self, _secret: &str) {}
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let file_path = std::env::temp_dir().join(format!(
+            "stratomicon-linux-stream-trunc-{}-{nanos}.mp4",
+            std::process::id()
+        ));
+        fs::write(&file_path, vec![0x55_u8; 4096]).expect("write fixture");
+        let mut reader = File::open(&file_path).expect("open reader");
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .expect("open writer");
+        writer.set_len(512).expect("truncate file");
+        drop(writer);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let drain_thread = thread::spawn(move || {
+            if let Ok((mut client, _)) = listener.accept() {
+                let mut sink = Vec::new();
+                let _ = client.read_to_end(&mut sink);
+            }
+        });
+        let mut socket = TcpStream::connect(addr).expect("connect loopback");
+        let shutdown = AtomicBool::new(false);
+        let resolver = RecordingResolver {
+            events: Mutex::new(Vec::new()),
+        };
+
+        stream_file_range(
+            &mut socket,
+            &mut reader,
+            4096,
+            &shutdown,
+            &resolver,
+            "vault_file",
+        );
+        drop(socket);
+        let _ = drain_thread.join();
+        let _ = fs::remove_file(&file_path);
+
+        let recorded = resolver.events.lock().expect("recorded events");
+        assert!(
+            recorded.iter().any(|(level, event, fields)| {
+                *level == LogLevel::Warn
+                    && *event == "media_stream.truncated_eof"
+                    && fields.get("route_kind").map(String::as_str) == Some("vault_file")
+                    && fields.get("remaining_bytes").map(String::as_str) == Some("3584")
+            }),
+            "expected media_stream.truncated_eof warning: {:?}",
+            *recorded
         );
     }
 }

@@ -567,6 +567,10 @@ interface StratomiconTransport {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    pluginProbeVaultMedia?: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<MediaProbeReport>;
     pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
     pluginRenameFolder: (
@@ -733,6 +737,8 @@ interface StratomiconTransport {
     pluginSystemFsUnwatchDirectory?: (pluginId: string, watchId: string) => Promise<boolean>;
     pluginSystemFsWatchDevices?: (pluginId: string) => Promise<string | null>;
     pluginSystemFsWatchDirectory?: (pluginId: string, path: string) => Promise<string | null>;
+    probeSystemFileGrantMedia?: (token: string) => Promise<MediaProbeReport>;
+    probeVaultMedia?: (relativePath: string) => Promise<MediaProbeReport>;
     purgeDocumentHistory?: (request: PurgeDocumentHistoryRequest) => Promise<PurgeHistoryResult>;
     purgeVaultHistory?: () => Promise<PurgeHistoryResult>;
     queryVault: (query?: VaultQuery) => Promise<QueryResult>;
@@ -1045,6 +1051,10 @@ interface ScopedPluginTransport {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    pluginProbeVaultMedia: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<MediaProbeReport>;
     pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
     pluginRenameFolder: (
@@ -1092,6 +1102,7 @@ interface ScopedPluginTransport {
     pluginSettingsSetBatch: (
         request: PluginSettingsSetBatchRequest
     ) => Promise<SettingsScopeSnapshot>;
+    probeVaultMedia?: (relativePath: string) => Promise<MediaProbeReport>;
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;

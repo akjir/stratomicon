@@ -20,13 +20,13 @@ use axum::http::header::{
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
-use stratomicon_core::CoreError;
+use stratomicon_core::{CoreError, LogLevel, LogSubsystem};
 use stratomicon_library::http;
 use stratomicon_library::{
     if_none_match_matches, is_valid_http_field_value, is_valid_strong_etag,
     parse_single_byte_range, trim_http_ows, ByteRangeResult, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
-use stratomicon_protocol::ConditionalBinaryResponse;
+use stratomicon_protocol::{ConditionalBinaryResponse, CoreBridge};
 use tokio::sync::mpsc;
 
 use crate::error::ServerError;
@@ -159,11 +159,17 @@ struct FileChunkStream {
 }
 
 impl FileChunkStream {
-    /// Spawns a bounded blocking chunk reader streaming `remaining` bytes from `file`.
-    fn spawn(file: File, first_chunk: Option<Bytes>, remaining: u64) -> Self {
+    /// Spawns a bounded blocking chunk reader streaming `remaining` bytes from `file`, logging
+    /// mid-stream disk read failures or unexpected truncations via `log_bridge`.
+    fn spawn(
+        file: File,
+        first_chunk: Option<Bytes>,
+        remaining: u64,
+        log_bridge: Option<CoreBridge>,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(STREAM_FILE_CHANNEL_CAPACITY);
         drop(tokio::task::spawn_blocking(move || {
-            stream_opened_file_chunks(file, remaining, &sender);
+            stream_opened_file_chunks(file, remaining, &sender, log_bridge.as_ref());
         }));
         Self {
             first_chunk,
@@ -343,7 +349,10 @@ fn build_conditional_binary_response_with_policy(
 /// applying untrusted-file MIME downgrading, active-document sandbox CSP, `Last-Modified`, and
 /// bounded-chunk body streaming without buffering large media files in RAM.
 #[must_use]
-pub(super) fn build_streaming_vault_file_response(prepared: PreparedVaultFileStream) -> Response {
+pub(super) fn build_streaming_vault_file_response(
+    prepared: PreparedVaultFileStream,
+    core: &CoreBridge,
+) -> Response {
     let policy = BinaryContentPolicy::UntrustedFile;
     match prepared {
         PreparedVaultFileStream::NotModified {
@@ -412,7 +421,7 @@ pub(super) fn build_streaming_vault_file_response(prepared: PreparedVaultFileStr
             total_size,
         } => {
             let effective_mime = effective_content_type(content_type, policy);
-            let stream = FileChunkStream::spawn(file, None, total_size);
+            let stream = FileChunkStream::spawn(file, None, total_size, Some(core.clone()));
             let mut response = Response::new(Body::from_stream(stream));
             *response.status_mut() = StatusCode::OK;
             apply_full_vault_file_headers(
@@ -469,6 +478,7 @@ pub(super) fn build_streaming_vault_file_response(prepared: PreparedVaultFileStr
                         opened_file,
                         Some(first_chunk),
                         remaining,
+                        Some(core.clone()),
                     ))
                 } else {
                     Body::from(first_chunk)
@@ -902,11 +912,13 @@ fn read_up_to_bytes(file: &mut File, limit: usize) -> Result<Vec<u8>, IoError> {
     Ok(output)
 }
 
-/// Streams up to `remaining` bytes from `file` into `sender` in bounded 64 KiB chunks.
+/// Streams up to `remaining` bytes from `file` into `sender` in bounded 64 KiB chunks, emitting
+/// privacy-safe transport diagnostics when disk reads fail or truncate mid-stream.
 fn stream_opened_file_chunks(
     mut file: File,
     mut remaining: u64,
     sender: &mpsc::Sender<Result<Bytes, IoError>>,
+    log_bridge: Option<&CoreBridge>,
 ) {
     let mut buffer = vec![0_u8; STREAM_FILE_CHUNK_BYTES];
     while remaining > 0 {
@@ -918,6 +930,17 @@ fn stream_opened_file_chunks(
         };
         match file.read(target) {
             Ok(0) => {
+                if let Some(bridge) = log_bridge {
+                    let _ = bridge.log_event_lazy(
+                        LogLevel::Warn,
+                        LogSubsystem::Transport,
+                        "server.media_stream.truncated_eof",
+                        None,
+                        |fields| {
+                            fields.insert("remaining_bytes".to_owned(), remaining.to_string());
+                        },
+                    );
+                }
                 let _ = sender.blocking_send(Err(IoError::new(
                     ErrorKind::UnexpectedEof,
                     "Vault file truncated while streaming.",
@@ -938,6 +961,19 @@ fn stream_opened_file_chunks(
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => {
+                if let Some(bridge) = log_bridge {
+                    let error_kind = error.kind();
+                    let _ = bridge.log_event_lazy(
+                        LogLevel::Error,
+                        LogSubsystem::Transport,
+                        "server.media_stream.read_failed",
+                        None,
+                        |fields| {
+                            fields.insert("io_error_kind".to_owned(), format!("{error_kind:?}"));
+                            fields.insert("remaining_bytes".to_owned(), remaining.to_string());
+                        },
+                    );
+                }
                 let _ = sender.blocking_send(Err(error));
                 break;
             }
@@ -1264,7 +1300,34 @@ mod tests {
         writer.set_len(1024).expect("truncate file");
         drop(writer);
 
-        let mut stream = FileChunkStream::spawn(opened, None, expected_len);
+        let bridge = CoreBridge::new(
+            stratomicon_core::RuntimeMode::LocalVault,
+            stratomicon_core::MutationSource::Api,
+        );
+        let logging_scope = stratomicon_protocol::SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = bridge
+            .settings_set(stratomicon_protocol::SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: logging_scope.clone(),
+                value: serde_json::Value::Bool(true),
+            })
+            .expect("enable logging");
+        let _ = bridge
+            .settings_set(stratomicon_protocol::SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope: logging_scope,
+                value: serde_json::Value::String("warn".to_owned()),
+            })
+            .expect("set warn log level");
+
+        let mut stream = FileChunkStream::spawn(opened, None, expected_len, Some(bridge.clone()));
         let mut received_bytes: usize = 0;
         let mut observed_error: Option<ErrorKind> = None;
         while let Some(item) = poll_fn(|context| Pin::new(&mut stream).poll_next(context)).await {
@@ -1283,6 +1346,17 @@ mod tests {
             observed_error,
             Some(ErrorKind::UnexpectedEof),
             "FileChunkStream must yield UnexpectedEof when file shrinks mid-stream"
+        );
+        let logs = bridge.get_logs().expect("read logs");
+        assert!(
+            logs.lines.iter().any(|line| {
+                line.event.as_deref() == Some("server.media_stream.truncated_eof")
+                    && line.level == Some("warn")
+                    && line.fields.get("remaining_bytes").map(String::as_str)
+                        == Some(&(initial_len - 1024).to_string())
+            }),
+            "expected server.media_stream.truncated_eof diagnostic log: {:?}",
+            logs.lines
         );
     }
 }
