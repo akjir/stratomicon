@@ -689,6 +689,7 @@ export function createMediaViewerWorkspaceController(options) {
             subtitleTracks,
             transport,
             ui: context.ui ?? null,
+            windowShell: pane.windowShell,
         };
         pane.pendingEditMode = false;
         pane.windowShell.setDirty?.(false);

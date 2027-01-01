@@ -1819,8 +1819,8 @@ test("app-media revokes rejected/aborted system grants, busts cache on sync/inde
     const resizeImg = resizeHost.querySelector("img.media-viewer-img");
     assert.ok(observedTarget === stage, "ResizeObserver must observe dom.stage");
 
-    stage.clientWidth = 432;
-    stage.clientHeight = 432;
+    stage.clientWidth = 400;
+    stage.clientHeight = 400;
     resizeImg.naturalWidth = 1000;
     resizeImg.naturalHeight = 500;
     resizeImg.dispatchEvent({ type: "load" });
@@ -1828,8 +1828,8 @@ test("app-media revokes rejected/aborted system grants, busts cache on sync/inde
     assert.equal(canvas.style.width, "200px");
     assert.equal(canvas.style.height, "400px");
 
-    stage.clientWidth = 232;
-    stage.clientHeight = 232;
+    stage.clientWidth = 200;
+    stage.clientHeight = 200;
     resizeCallback();
     assert.equal(canvas.style.width, "100px", "ResizeObserver must recompute rotated fit width");
     assert.equal(canvas.style.height, "200px", "ResizeObserver must recompute rotated fit height");
@@ -4571,4 +4571,326 @@ test("video_source_loader resolves async Linux loopback media URLs safely and em
     });
     await flushMicrotasks();
     assert.equal(video.src, `stratomicon-plugin://localhost/system-file/${systemGrantToken}`);
+});
+
+test("image_viewport Fit scales small and large images to fill stage across all 4 rotations and resizes, with desktop wheel zoom", async (t) => {
+    const doc = createMockDocument();
+    let resizeCallback = null;
+    class FakeResizeObserver {
+        constructor(callback) {
+            resizeCallback = callback;
+        }
+        disconnect() {}
+        observe() {}
+    }
+
+    const host = doc.createElement("div");
+    const viewport = createImageViewportController({
+        container: host,
+        documentObject: doc,
+        file: makeImageEntry("assets/small.png", 1024),
+        globalObject: { ResizeObserver: FakeResizeObserver, document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({
+            default_backdrop: "theme",
+            default_fit_mode: "fit",
+            pixelated_rendering: false,
+        }),
+        transport: {
+            readVaultFileBase64: async () => ({
+                bytesBase64: PNG_HEADER_BASE64,
+                mimeType: "image/png",
+                relativePath: "assets/small.png",
+                sizeBytes: 1024,
+            }),
+            resolveVaultFileUrl: (path) => `http://127.0.0.1:4312/files/${path}`,
+        },
+    });
+    t.after(() => viewport.dispose());
+
+    const stage = host.querySelector(".media-viewer-stage");
+    const canvas = host.querySelector(".media-viewer-canvas");
+    const image = host.querySelector("img.media-viewer-img");
+    const zoomReadout = host.querySelector(".media-viewer-zoom-readout");
+
+    // 1. Small image (400x300) scales UP cleanly to fill 1200x900 stage.
+    stage.clientWidth = 1200;
+    stage.clientHeight = 900;
+    image.naturalWidth = 400;
+    image.naturalHeight = 300;
+    image.dispatchEvent({ type: "load" });
+    assert.equal(canvas.style.width, "1200px", "Fit must upscale small image width to fill stage");
+    assert.equal(canvas.style.height, "900px", "Fit must upscale small image height to fill stage");
+    assert.equal(image.style.width, "1200px");
+    assert.equal(image.style.height, "900px");
+    assert.equal(zoomReadout.title, "Fit to window (300%)");
+
+    // 2. Live ResizeObserver refits unrotated (0 deg) stage cleanly without overflow.
+    stage.clientWidth = 1000;
+    stage.clientHeight = 900;
+    resizeCallback?.();
+    assert.equal(canvas.style.width, "1000px", "ResizeObserver must refit unrotated 0-degree image");
+    assert.equal(canvas.style.height, "750px");
+
+    // 3. Large image (4000x3000) scales DOWN cleanly and fills exact rotated 90-degree space.
+    image.naturalWidth = 4000;
+    image.naturalHeight = 3000;
+    stage.clientWidth = 800;
+    stage.clientHeight = 600;
+    resizeCallback?.();
+    assert.equal(canvas.style.width, "800px");
+    assert.equal(canvas.style.height, "600px");
+
+    host.querySelector('[data-action="rotate-cw"]').click();
+    assert.equal(canvas.style.width, "450px", "Rotated 90-degree Fit must fill exact stage height");
+    assert.equal(canvas.style.height, "600px");
+
+    // 4. 180-degree rotation also refits on resize.
+    host.querySelector('[data-action="rotate-cw"]').click();
+    stage.clientWidth = 600;
+    stage.clientHeight = 400;
+    resizeCallback?.();
+    assert.equal(canvas.style.width, "533px", "180-degree Fit must refit on resize without 1px overflow");
+    assert.equal(canvas.style.height, "400px");
+
+    // 5. Dedicated workspace image viewer zooms on plain mouse wheel without Ctrl/Meta.
+    let wheelPrevented = false;
+    stage.dispatchEvent({
+        clientX: 300,
+        clientY: 200,
+        ctrlKey: false,
+        deltaY: -120,
+        metaKey: false,
+        preventDefault() {
+            wheelPrevented = true;
+        },
+        type: "wheel",
+    });
+    assert.equal(wheelPrevented, true, "Workspace image viewer must zoom on plain mouse wheel");
+    assert.equal(stage.getAttribute("data-zoomed"), "true");
+
+    // 6. Double-click from zoomed returns to Fit, and double-click from upscaled Fit toggles to 100%.
+    image.naturalWidth = 400;
+    image.naturalHeight = 300;
+    stage.clientWidth = 1200;
+    stage.clientHeight = 900;
+    image.dispatchEvent({ clientX: 600, clientY: 450, type: "dblclick" });
+    assert.equal(stage.getAttribute("data-fit-mode"), "fit");
+    image.dispatchEvent({ clientX: 600, clientY: 450, type: "dblclick" });
+    assert.equal(zoomReadout.textContent, "100%", "Double-click on upscaled Fit toggles to 100%");
+
+    // 7. Embedded lazy image viewer does NOT hijack plain wheel (requires Ctrl/Meta+Wheel).
+    const embeddedHost = doc.createElement("div");
+    const embeddedViewport = createImageViewportController({
+        container: embeddedHost,
+        documentObject: doc,
+        file: makeImageEntry("assets/small.png", 1024),
+        globalObject: { document: doc },
+        loaderScope: "lazy",
+        preferences: normalizeMediaPreferences({}),
+        transport: {
+            readVaultFileBase64: async () => ({
+                bytesBase64: PNG_HEADER_BASE64,
+                mimeType: "image/png",
+                relativePath: "assets/small.png",
+                sizeBytes: 1024,
+            }),
+            resolveVaultFileUrl: (path) => `http://127.0.0.1:4312/files/${path}`,
+        },
+    });
+    t.after(() => embeddedViewport.dispose());
+    const embeddedStage = embeddedHost.querySelector(".media-viewer-stage");
+    let embeddedPlainPrevented = false;
+    embeddedStage.dispatchEvent({
+        ctrlKey: false,
+        deltaY: -120,
+        metaKey: false,
+        preventDefault() {
+            embeddedPlainPrevented = true;
+        },
+        type: "wheel",
+    });
+    assert.equal(
+        embeddedPlainPrevented,
+        false,
+        "Embedded lazy image viewer must not hijack plain mouse wheel"
+    );
+    let embeddedCtrlPrevented = false;
+    embeddedStage.dispatchEvent({
+        ctrlKey: true,
+        deltaY: -120,
+        metaKey: false,
+        preventDefault() {
+            embeddedCtrlPrevented = true;
+        },
+        type: "wheel",
+    });
+    assert.equal(
+        embeddedCtrlPrevented,
+        true,
+        "Embedded lazy image viewer must zoom on Ctrl+Wheel"
+    );
+});
+
+test("app-media image, video, and audio viewports activate hover-reveal overlay UI across WindowShell presentation modes", async (t) => {
+    const doc = createMockDocument();
+    const makeMockWindowShell = () => {
+        let mode = "normal";
+        /** @type {Array<string>} */
+        const history = [];
+        let lastSubscribeOptions = null;
+        /** @type {Set<(detail: { mode: string, previousMode: string }) => void>} */
+        const listeners = new Set();
+        const emit = (previousMode) => {
+            for (const listener of listeners) {
+                listener({ mode, previousMode });
+            }
+        };
+        return {
+            exitPresentationMode() {
+                const previousMode = mode;
+                mode = history.pop() ?? "normal";
+                emit(previousMode);
+                return mode;
+            },
+            getLastSubscribeOptions: () => lastSubscribeOptions,
+            getPresentationMode: () => mode,
+            onPresentationModeChange(callback, subscribeOptions = null) {
+                lastSubscribeOptions = subscribeOptions;
+                listeners.add(callback);
+                return () => listeners.delete(callback);
+            },
+            setPresentationMode(nextMode) {
+                const previousMode = mode;
+                if (nextMode === "normal") {
+                    history.length = 0;
+                } else if (nextMode !== mode) {
+                    history.push(mode);
+                }
+                mode = nextMode;
+                emit(previousMode);
+                return mode;
+            },
+        };
+    };
+
+    const transport = {
+        readVaultFileBase64: async () => ({
+            bytesBase64: PNG_HEADER_BASE64,
+            mimeType: "image/png",
+            relativePath: "assets/photo.png",
+            sizeBytes: 1024,
+        }),
+        resolveVaultFileUrl: (path) => `http://127.0.0.1:4312/files/${path}`,
+    };
+
+    // 1. Image viewport switches into overlay UI on pane-full / app-fullscreen / os-fullscreen.
+    const imageShell = makeMockWindowShell();
+    const imageHost = doc.createElement("div");
+    const imageViewport = createImageViewportController({
+        container: imageHost,
+        documentObject: doc,
+        file: makeImageEntry("assets/photo.png", 1024),
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        transport,
+        windowShell: imageShell,
+    });
+    t.after(() => imageViewport.dispose());
+
+    const imageRoot = imageHost.querySelector(".media-viewer-shell");
+    const imagePaneFullBtn = imageHost.querySelector('[data-action="pane-full"]');
+    const imageFullscreenBtn = imageHost.querySelector('[data-action="fullscreen"]');
+    assert.equal(imagePaneFullBtn.hidden, false, "WindowShell-backed viewer must show pane-full button");
+    assert.equal(imageRoot.getAttribute("data-overlay-ui"), "false");
+
+    imagePaneFullBtn.click();
+    await flushMicrotasks();
+    assert.equal(imageShell.getPresentationMode(), "pane-full");
+    assert.equal(imageShell.getLastSubscribeOptions()?.suppressShellExitControl, true);
+    assert.equal(imageRoot.getAttribute("data-overlay-ui"), "true");
+    assert.equal(imageRoot.getAttribute("data-presentation-mode"), "pane-full");
+    assert.equal(imageRoot.getAttribute("data-overlay-visible"), "true");
+
+    imageFullscreenBtn.click();
+    await flushMicrotasks();
+    assert.equal(imageShell.getPresentationMode(), "os-fullscreen");
+    assert.equal(imageRoot.getAttribute("data-overlay-ui"), "true");
+
+    // Clicking fullscreen again exits to previous mode (`pane-full`), keeping overlay active.
+    imageFullscreenBtn.click();
+    await flushMicrotasks();
+    assert.equal(imageShell.getPresentationMode(), "pane-full");
+    assert.equal(imageRoot.getAttribute("data-overlay-ui"), "true");
+
+    imageShell.setPresentationMode("normal");
+    assert.equal(imageRoot.getAttribute("data-overlay-ui"), "false");
+    assert.equal(imageRoot.getAttribute("data-presentation-mode"), "normal");
+
+    // 2. Video viewport switches into overlay UI on WindowShell presentation modes.
+    const videoShell = makeMockWindowShell();
+    const videoHost = doc.createElement("div");
+    const videoViewport = createVideoViewportController({
+        container: videoHost,
+        documentObject: doc,
+        file: {
+            fileName: "demo.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/demo.mp4",
+            sizeBytes: 4096,
+        },
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        transport,
+        windowShell: videoShell,
+    });
+    t.after(() => videoViewport.dispose());
+
+    const videoRoot = videoHost.querySelector(".media-viewer-shell");
+    const videoPaneFullBtn = videoHost.querySelector('[data-action="pane-full"]');
+    assert.equal(videoPaneFullBtn.hidden, false);
+    videoPaneFullBtn.click();
+    await flushMicrotasks();
+    assert.equal(videoShell.getPresentationMode(), "pane-full");
+    assert.equal(videoRoot.getAttribute("data-overlay-ui"), "true");
+    videoShell.setPresentationMode("app-fullscreen");
+    assert.equal(videoRoot.getAttribute("data-overlay-ui"), "true");
+    assert.equal(videoRoot.getAttribute("data-presentation-mode"), "app-fullscreen");
+    videoShell.setPresentationMode("normal");
+    assert.equal(videoRoot.getAttribute("data-overlay-ui"), "false");
+
+    // 3. Audio viewport also supports WindowShell pane-full and fullscreen overlay UI.
+    const audioShell = makeMockWindowShell();
+    const audioHost = doc.createElement("div");
+    const audioViewport = createAudioViewportController({
+        container: audioHost,
+        documentObject: doc,
+        file: {
+            fileName: "track.mp3",
+            mimeType: "audio/mpeg",
+            relativePath: "audio/track.mp3",
+            sizeBytes: 4096,
+        },
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        transport,
+        windowShell: audioShell,
+    });
+    t.after(() => audioViewport.dispose());
+
+    const audioRoot = audioHost.querySelector(".media-viewer-shell");
+    const audioPaneFullBtn = audioHost.querySelector('[data-action="pane-full"]');
+    const audioFullscreenBtn = audioHost.querySelector('[data-action="fullscreen"]');
+    assert.equal(audioPaneFullBtn.hidden, false);
+    assert.equal(audioFullscreenBtn.hidden, false);
+    audioFullscreenBtn.click();
+    await flushMicrotasks();
+    assert.equal(audioShell.getPresentationMode(), "os-fullscreen");
+    assert.equal(audioRoot.getAttribute("data-overlay-ui"), "true");
+    assert.equal(audioRoot.getAttribute("data-presentation-mode"), "os-fullscreen");
+    audioShell.setPresentationMode("normal");
+    assert.equal(audioRoot.getAttribute("data-overlay-ui"), "false");
 });

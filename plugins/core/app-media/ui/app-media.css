@@ -1,9 +1,10 @@
 .media-viewer-shell {
+    position: relative;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     height: 100%;
-    min-height: 240px;
+    min-height: 200px;
     outline: none;
 }
 
@@ -70,17 +71,18 @@
 }
 
 .media-viewer-stage {
-    flex: 1;
-    min-height: 200px;
+    flex: 1 1 0;
+    min-height: 160px;
     display: flex;
     overflow: auto;
-    padding: 16px;
+    padding: 0;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface-alt);
     touch-action: pan-x pan-y;
 }
 
+.media-viewer-stage[data-pannable="true"],
 .media-viewer-stage[data-zoomed="true"] {
     cursor: grab;
     touch-action: none;
@@ -96,8 +98,16 @@
     display: flex;
     align-items: center;
     justify-content: center;
+}
+
+.media-viewer-stage[data-fit-mode="fit"] .media-viewer-canvas {
     max-width: 100%;
     max-height: 100%;
+}
+
+.media-viewer-canvas-fit {
+    width: 100%;
+    height: 100%;
 }
 
 .media-viewer-canvas.is-annotating {
@@ -288,10 +298,10 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
 }
 
 .media-viewer-img-fit {
+    width: 100%;
+    height: 100%;
     max-width: 100%;
     max-height: 100%;
-    width: auto;
-    height: auto;
     object-fit: contain;
 }
 
@@ -302,6 +312,89 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
 
 .media-viewer-img-pixelated {
     image-rendering: pixelated;
+}
+
+/* YouTube-style full-bleed hover-reveal overlay mode (`pane-full`, `app-fullscreen`, `os-fullscreen`) */
+
+.app-media-viewer-root:has(.media-viewer-shell[data-overlay-ui="true"]) {
+    padding: 0;
+    gap: 0;
+}
+
+.media-viewer-shell[data-overlay-ui="true"] {
+    gap: 0;
+    overflow: hidden;
+    background: var(--bg);
+}
+
+.media-viewer-shell[data-overlay-ui="true"] .media-viewer-stage,
+.media-viewer-shell[data-overlay-ui="true"] .video-viewer-stage-frame,
+.media-viewer-shell[data-overlay-ui="true"] .audio-viewer-stage {
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
+}
+
+.media-viewer-shell[data-overlay-ui="true"] .media-viewer-toolbar {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    z-index: 6;
+    background: color-mix(in srgb, var(--surface) 90%, transparent);
+    box-shadow: var(--shadow-popover);
+    opacity: 1;
+    transition: opacity 150ms ease;
+}
+
+.media-viewer-shell[data-overlay-ui="true"] .media-annotator-toolbar-host {
+    position: absolute;
+    top: 52px;
+    left: 10px;
+    right: 10px;
+    z-index: 6;
+}
+
+.media-viewer-shell[data-overlay-ui="true"] .media-viewer-status {
+    position: absolute;
+    top: 54px;
+    left: 10px;
+    right: 10px;
+    z-index: 6;
+}
+
+.media-viewer-shell[data-overlay-ui="true"] .media-viewer-meta-bar {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    z-index: 5;
+    background: color-mix(in srgb, var(--surface) 90%, transparent);
+    box-shadow: var(--shadow-popover);
+    opacity: 1;
+    transition: opacity 150ms ease;
+}
+
+.media-viewer-shell.video-viewer-shell[data-overlay-ui="true"] .media-viewer-meta-bar {
+    bottom: 84px;
+}
+
+.media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-toolbar,
+.media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-meta-bar,
+.media-viewer-shell.video-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .video-viewer-hud {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-toolbar:hover,
+.media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-toolbar:focus-within,
+.media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-meta-bar:hover,
+.media-viewer-shell.video-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .video-viewer-hud:hover,
+.media-viewer-shell.video-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .video-viewer-hud:focus-within {
+    opacity: 1;
+    pointer-events: auto;
 }
 
 /* Upright custom video stage frame and auto-hiding HUD */
@@ -340,10 +433,10 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
 }
 
 .video-viewer-video-fit {
+    width: 100%;
+    height: 100%;
     max-width: 100%;
     max-height: 100%;
-    width: auto;
-    height: auto;
     object-fit: contain;
 }
 
@@ -661,10 +754,10 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
 .app-media-viewer-root {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     height: 100%;
     min-height: 0;
-    padding: 10px 12px;
+    padding: 6px;
     outline: none;
 }
 

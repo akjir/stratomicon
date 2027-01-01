@@ -5,49 +5,57 @@
  * Reusable interactive audio player viewport shared by the multi-window `app-media:viewer`
  * Tile Window and the embedded `<stratomicon-media-viewer>` `file_handler` fallback element.
  *
- * Provides a centered theme-aware track card, persistent custom transport HUD, seekable
- * progress/buffered/A-B scrub bar, volume slider, speed (`0.25x`..`3x`), loop and A-B loop,
- * timestamp copy, playback position resume, optional auto-advance, and unified keyboard
- * shortcuts matching the video player.
+ * Built on `media_viewport_shared.js` and `media_transport_shared.js`: provides a centered
+ * theme-aware track card, persistent custom transport HUD, `WindowShell` 4-tier presentation
+ * modes with hover-reveal overlay toolbar, seek/A-B loop/speed/volume, timestamp copy, playback
+ * position resume, optional auto-advance, and unified keyboard shortcuts matching video.
  */
 
-import {
-    buildAudioViewportDom,
-    mountAudioMoreMenu,
-    syncAudioHudDom,
-} from "./audio_hud.js";
+import { buildAudioViewportDom, mountAudioMoreMenu, syncAudioHudDom } from "./audio_hud.js";
 import { createManagedAudioLoader } from "./audio_source_loader.js";
 import {
     MEDIA_PLAYBACK_RATES,
     extractFileName,
-    extractLowercaseExtension,
     formatBitrate,
     formatByteSize,
     formatDuration,
-    formatTimecode,
     getMediaFormatBadge,
     normalizeMediaPreferences,
-    resolveSiblingNavigation,
     splitStemExtension,
-    stepPlaybackRate,
 } from "./media_model.js";
-import { openAnchoredMenuPopover } from "./video_hud.js";
-
-const LONG_SEEK_STEP_SECONDS = 10;
-const RESUME_REPORT_INTERVAL_MS = 2_000;
-const SEEK_STEP_SECONDS = 5;
-const VOLUME_STEP = 0.05;
+import {
+    LONG_SEEK_STEP_SECONDS,
+    RESUME_REPORT_INTERVAL_MS,
+    bindScrubBarPointerDrag,
+    bindSharedMediaElementEvents,
+    copyMediaPlaybackTimestamp,
+    handleSharedPlaybackKeyDown,
+    isTextInputEventTarget,
+    readMediaBufferedEndSeconds,
+    updateAbLoopPoints,
+} from "./media_transport_shared.js";
+import {
+    createPresentationOverlayController,
+    createSiblingNavigationHelper,
+    getMediaSourceKey,
+    normalizeMediaFileDescriptor,
+    openAnchoredMenuPopover,
+    openVaultMediaExternally,
+    revealVaultMediaInExplorer,
+} from "./media_viewport_shared.js";
 
 /**
  * @typedef {{
  *   currentTimeSeconds: number,
  *   durationSeconds: number,
+ *   isFullscreen: boolean,
  *   loop: boolean,
  *   loopA: number | null,
  *   loopB: number | null,
  *   muted: boolean,
  *   playbackRate: number,
  *   playing: boolean,
+ *   presentationMode: WindowPresentationMode,
  *   showMeta: boolean,
  *   volume: number,
  * }} AudioViewportState
@@ -59,21 +67,7 @@ const VOLUME_STEP = 0.05;
  *   canRestore?: (() => boolean) | null,
  *   container: HTMLElement,
  *   documentObject?: Document,
- *   file: {
- *     canNavigateSiblings?: boolean,
- *     displayPath?: string,
- *     fileName?: string,
- *     fileUrl?: string | null,
- *     grantToken?: string | null,
- *     mimeType?: string,
- *     readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
- *     relativePath: string,
- *     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null,
- *     siblingCount?: number,
- *     siblingIndex?: number,
- *     sizeBytes?: number,
- *     sourceKind?: "vault" | "system",
- *   },
+ *   file: Record<string, any>,
  *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
  *   initialResumeTimeSeconds?: number,
@@ -85,12 +79,14 @@ const VOLUME_STEP = 0.05;
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
+ *   onPlaybackStateChange?: ((snapshot: { currentTimeSeconds: number, durationSeconds: number, playing: boolean }) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
  *   siblings?: Array<VaultFileEntry>,
  *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  *   ui?: Readonly<StratomiconUiApi> | null,
+ *   windowShell?: Readonly<WindowShellApi> | null,
  * }} options Viewport configuration.
  */
 export function createAudioViewportController(options) {
@@ -99,11 +95,12 @@ export function createAudioViewportController(options) {
     const ui = options.ui ?? null;
     const log = options.log ?? null;
     const shell = options.shell ?? null;
+    const windowShell = options.windowShell ?? null;
     const prefs = normalizeMediaPreferences(options.preferences);
 
     /** @type {Array<() => void>} */
     const disposers = [];
-    let currentFile = normalizeFileDescriptor(options.file);
+    let currentFile = normalizeMediaFileDescriptor(options.file);
     let siblings = Array.isArray(options.siblings) ? options.siblings : [];
     let autoplayPendingOnLoad = false;
     let disposed = false;
@@ -111,8 +108,6 @@ export function createAudioViewportController(options) {
     let isApplyingProgrammaticVolume = false;
     let isSourceLoadPending = false;
     let lastReportedPositionMs = 0;
-    let systemNavigationPending = false;
-    let systemNavigationToken = 0;
     /** @type {{ close: () => void } | null} */
     let activePopover = null;
 
@@ -137,12 +132,14 @@ export function createAudioViewportController(options) {
     const state = {
         currentTimeSeconds: 0,
         durationSeconds: 0,
+        isFullscreen: false,
         loop: prefs.audioLoop,
         loopA: null,
         loopB: null,
         muted: prefs.audioMuted,
         playbackRate: 1,
         playing: false,
+        presentationMode: "normal",
         showMeta: true,
         volume: 1,
     };
@@ -171,16 +168,12 @@ export function createAudioViewportController(options) {
         }
     };
 
-    const readBufferedEndSeconds = () => {
-        const buffered = dom.audio.buffered;
-        if (!buffered || typeof buffered.length !== "number" || buffered.length === 0) {
-            return 0;
-        }
-        try {
-            return Number(buffered.end(buffered.length - 1)) || 0;
-        } catch {
-            return 0;
-        }
+    const notifyPlaybackState = () => {
+        options.onPlaybackStateChange?.({
+            currentTimeSeconds: state.currentTimeSeconds,
+            durationSeconds: state.durationSeconds,
+            playing: state.playing,
+        });
     };
 
     const syncHud = () => {
@@ -191,7 +184,7 @@ export function createAudioViewportController(options) {
             dom,
             documentObject,
             {
-                bufferedEndSeconds: readBufferedEndSeconds(),
+                bufferedEndSeconds: readMediaBufferedEndSeconds(dom.audio),
                 currentTimeSeconds: state.currentTimeSeconds,
                 durationSeconds: state.durationSeconds,
                 loop: state.loop,
@@ -206,6 +199,26 @@ export function createAudioViewportController(options) {
             ui
         );
     };
+
+    const presentationOverlay = createPresentationOverlayController({
+        chromeElements: [dom.toolbar, dom.metaBar],
+        documentObject,
+        fullscreenButton: dom.fullscreenButton,
+        isKeepVisible: () => activePopover !== null,
+        onModeChange: (nextMode) => {
+            state.presentationMode = nextMode;
+            state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
+            syncHud();
+        },
+        paneFullButton: dom.paneFullButton,
+        shellElement: dom.shell,
+        stageTarget: dom.stage,
+        ui,
+        windowShell,
+    });
+    state.presentationMode = presentationOverlay.getMode();
+    state.isFullscreen = presentationOverlay.isFullscreen();
+    disposers.push(() => presentationOverlay.dispose());
 
     const reportPlaybackPosition = (force = false) => {
         if (
@@ -232,6 +245,26 @@ export function createAudioViewportController(options) {
         }
     };
 
+    const siblingNav = createSiblingNavigationHelper({
+        getCurrentFile: () => currentFile,
+        getSiblings: () => siblings,
+        isDisposed: () => disposed,
+        navGroup: dom.navGroup,
+        nextButton: dom.nextButton,
+        onBeforeVaultNavigate: (navOptions) => {
+            if (!navOptions.skipReportPosition) {
+                reportPlaybackPosition(true);
+            }
+        },
+        onNavigateSibling: options.onNavigateSibling ?? null,
+        onNavigateSystemSibling: options.onNavigateSystemSibling ?? null,
+        onUpdateCurrentFile: (patch) => {
+            currentFile = { ...currentFile, ...patch };
+        },
+        prevButton: dom.prevButton,
+        siblingReadout: dom.siblingReadout,
+    });
+
     const pausePlayback = () => {
         autoplayPendingOnLoad = false;
         if (typeof dom.audio.pause === "function") {
@@ -244,6 +277,7 @@ export function createAudioViewportController(options) {
         state.playing = false;
         reportPlaybackPosition(true);
         syncHud();
+        notifyPlaybackState();
     };
 
     const startPlayback = () => {
@@ -259,6 +293,7 @@ export function createAudioViewportController(options) {
                         if (!disposed) {
                             state.playing = false;
                             syncHud();
+                            notifyPlaybackState();
                         }
                     });
                 }
@@ -268,6 +303,7 @@ export function createAudioViewportController(options) {
             }
         }
         syncHud();
+        notifyPlaybackState();
     };
 
     const togglePlayback = () => {
@@ -347,35 +383,6 @@ export function createAudioViewportController(options) {
         dom.metaBar.textContent = parts.join(" · ");
     };
 
-    const updateSiblingControls = () => {
-        if (currentFile.sourceKind === "system") {
-            const totalCount = currentFile.siblingCount;
-            const currentIndex = currentFile.siblingIndex;
-            const showNav =
-                typeof options.onNavigateSystemSibling === "function" &&
-                currentFile.canNavigateSiblings &&
-                totalCount > 1 &&
-                currentIndex >= 0 &&
-                currentIndex < totalCount;
-            dom.navGroup.hidden = !showNav;
-            dom.prevButton.disabled = !showNav || systemNavigationPending || currentIndex <= 0;
-            dom.nextButton.disabled =
-                !showNav || systemNavigationPending || currentIndex + 1 >= totalCount;
-            dom.siblingReadout.textContent = showNav ? `${currentIndex + 1} / ${totalCount}` : "";
-            return;
-        }
-        const nav = resolveSiblingNavigation(siblings, currentFile.relativePath);
-        const showNav =
-            typeof options.onNavigateSibling === "function" &&
-            nav.totalCount > 1 &&
-            nav.currentIndex >= 0;
-        dom.navGroup.hidden = !showNav;
-        dom.prevButton.disabled = nav.previousPath === null;
-        dom.nextButton.disabled = nav.nextPath === null;
-        dom.siblingReadout.textContent =
-            nav.currentIndex >= 0 ? `${nav.currentIndex + 1} / ${nav.totalCount}` : "";
-    };
-
     const loader = createManagedAudioLoader({
         audioElement: dom.audio,
         canRestore: options.canRestore ?? null,
@@ -387,6 +394,7 @@ export function createAudioViewportController(options) {
             state.playing = false;
             setStatusError(message);
             syncHud();
+            notifyPlaybackState();
         },
         onLoaded: ({ durationSeconds }) => {
             isSourceLoadPending = false;
@@ -402,6 +410,7 @@ export function createAudioViewportController(options) {
                 naturalWidth: 0,
                 relativePath: currentFile.relativePath,
             });
+            notifyPlaybackState();
             const shouldAutoplay = autoplayPendingOnLoad;
             autoplayPendingOnLoad = false;
             if (
@@ -433,6 +442,7 @@ export function createAudioViewportController(options) {
         }
         state.currentTimeSeconds = clamped;
         syncHud();
+        notifyPlaybackState();
     };
 
     const seekBySeconds = (deltaSeconds) => {
@@ -451,32 +461,8 @@ export function createAudioViewportController(options) {
 
     const setAbLoopPoint = (point) => {
         const current = Number(dom.audio.currentTime ?? state.currentTimeSeconds) || 0;
-        if (point === "clear") {
-            state.loopA = null;
-            state.loopB = null;
-            syncHud();
-            return;
-        }
-        if (point === "a") {
-            state.loopA = current;
-            if (state.loopB !== null && state.loopB <= state.loopA) {
-                state.loopB = null;
-            }
-            syncHud();
-            return;
-        }
-        if (point === "b") {
-            if (state.loopA === null) {
-                state.loopA = 0;
-            }
-            if (current > state.loopA) {
-                state.loopB = current;
-            } else if (current < state.loopA) {
-                state.loopB = state.loopA;
-                state.loopA = current;
-            }
-            syncHud();
-        }
+        updateAbLoopPoints(state, current, point);
+        syncHud();
     };
 
     const cycleAbLoopButton = () => {
@@ -489,37 +475,14 @@ export function createAudioViewportController(options) {
         }
     };
 
-    const copyCurrentTimestamp = async () => {
-        const formatted = formatTimecode(Number(dom.audio.currentTime ?? state.currentTimeSeconds));
-        const capturedKey =
-            currentFile.sourceKind === "system"
-                ? (currentFile.grantToken ?? currentFile.displayPath)
-                : currentFile.relativePath;
-        const capturedEpoch = shell?.getVaultEpoch?.() ?? null;
-        let copied = false;
-        if (typeof shell?.copyText === "function") {
-            copied = Boolean(await shell.copyText(formatted));
-        } else if (typeof globalObject?.navigator?.clipboard?.writeText === "function") {
-            try {
-                await globalObject.navigator.clipboard.writeText(formatted);
-                copied = true;
-            } catch {
-                copied = false;
-            }
-        }
-        const activeKey =
-            currentFile.sourceKind === "system"
-                ? (currentFile.grantToken ?? currentFile.displayPath)
-                : currentFile.relativePath;
-        if (
-            copied &&
-            !disposed &&
-            activeKey === capturedKey &&
-            (shell?.getVaultEpoch?.() ?? null) === capturedEpoch
-        ) {
-            shell?.notify?.(`Copied timestamp ${formatted}.`, "info");
-        }
-    };
+    const copyCurrentTimestamp = () =>
+        copyMediaPlaybackTimestamp({
+            currentTimeSeconds: Number(dom.audio.currentTime ?? state.currentTimeSeconds),
+            getSourceKey: () => getMediaSourceKey(currentFile),
+            globalObject,
+            isDisposed: () => disposed,
+            shell,
+        });
 
     const resetPlayback = () => {
         userOverrides.loop = false;
@@ -533,129 +496,13 @@ export function createAudioViewportController(options) {
         applyAudioPresentation();
     };
 
-    const openCurrentExternally = async () => {
-        if (currentFile.sourceKind === "system") {
-            return;
-        }
-        const transport = options.transport;
-        const relativePath = currentFile.relativePath;
-        if (!relativePath) {
-            return;
-        }
-        const capturedEpoch = shell?.getVaultEpoch?.() ?? null;
-        try {
-            if (typeof transport?.openFileExternally === "function") {
-                await transport.openFileExternally(relativePath);
-            } else if (typeof transport?.call === "function") {
-                await transport.call("open_file_externally", { relativePath });
-            } else {
-                setStatusError("Opening files externally is unavailable in this environment.");
-                return;
-            }
-            if (
-                !disposed &&
-                currentFile.relativePath === relativePath &&
-                (shell?.getVaultEpoch?.() ?? null) === capturedEpoch
-            ) {
-                setStatusError("");
-            }
-        } catch (error) {
-            if (
-                disposed ||
-                currentFile.relativePath !== relativePath ||
-                (shell?.getVaultEpoch?.() ?? null) !== capturedEpoch
-            ) {
-                return;
-            }
-            void log?.warn?.("media.audio_open_external_failed", {
-                code: String(error?.code ?? "unknown"),
-                extension: extractLowercaseExtension(relativePath) || ".audio",
-            });
-            setStatusError(
-                typeof error?.message === "string" && error.message.length > 0
-                    ? error.message
-                    : "Could not open this audio file externally."
-            );
-        }
-    };
-
-    const revealCurrentInExplorer = async () => {
-        if (currentFile.sourceKind === "system" || !currentFile.relativePath) {
-            return;
-        }
-        const relativePath = currentFile.relativePath;
-        const capturedEpoch = shell?.getVaultEpoch?.() ?? null;
-        try {
-            if (typeof options.transport?.revealFileInExplorer === "function") {
-                await options.transport.revealFileInExplorer(relativePath);
-            }
-        } catch (error) {
-            if (
-                !disposed &&
-                currentFile.relativePath === relativePath &&
-                (shell?.getVaultEpoch?.() ?? null) === capturedEpoch
-            ) {
-                void log?.warn?.("media.audio_reveal_failed", {
-                    code: String(error?.code ?? "unknown"),
-                    extension: extractLowercaseExtension(relativePath) || ".audio",
-                });
-                shell?.notify?.(
-                    typeof error?.message === "string" && error.message.length > 0
-                        ? error.message
-                        : "Could not reveal this audio file in explorer.",
-                    "warn"
-                );
-            }
-        }
-    };
-
-    const navigateSiblingByOffset = (offset, navOptions = {}) => {
-        if (currentFile.sourceKind === "system") {
-            if (
-                systemNavigationPending ||
-                !currentFile.canNavigateSiblings ||
-                typeof options.onNavigateSystemSibling !== "function"
-            ) {
-                return;
-            }
-            const normalizedOffset = offset < 0 ? -1 : 1;
-            if (
-                (normalizedOffset < 0 && currentFile.siblingIndex <= 0) ||
-                (normalizedOffset > 0 && currentFile.siblingIndex + 1 >= currentFile.siblingCount)
-            ) {
-                return;
-            }
-            systemNavigationToken += 1;
-            const activeNavigationToken = systemNavigationToken;
-            systemNavigationPending = true;
-            updateSiblingControls();
-            void Promise.resolve(options.onNavigateSystemSibling(normalizedOffset)).finally(() => {
-                if (!disposed && systemNavigationToken === activeNavigationToken) {
-                    systemNavigationPending = false;
-                    updateSiblingControls();
-                }
-            });
-            return;
-        }
-        if (typeof options.onNavigateSibling !== "function") {
-            return;
-        }
-        const nav = resolveSiblingNavigation(siblings, currentFile.relativePath);
-        const targetPath = offset < 0 ? nav.previousPath : nav.nextPath;
-        if (targetPath !== null) {
-            if (!navOptions.skipReportPosition) {
-                reportPlaybackPosition(true);
-            }
-            options.onNavigateSibling(targetPath);
-        }
-    };
-
     const openMoreMenu = () => {
         if (activePopover !== null) {
             closeActivePopover();
             return;
         }
         dom.moreButton.setAttribute("aria-expanded", "true");
+        presentationOverlay.revealOverlay();
         activePopover = openAnchoredMenuPopover({
             anchor: dom.moreButton,
             ariaLabel: "More audio controls",
@@ -667,22 +514,46 @@ export function createAudioViewportController(options) {
                             void copyCurrentTimestamp();
                         },
                         openExternal: () => {
-                            void openCurrentExternally();
+                            void openVaultMediaExternally({
+                                fallbackErrorMessage: "Could not open this audio file externally.",
+                                getCurrentFile: () => currentFile,
+                                isDisposed: () => disposed,
+                                log,
+                                logEventName: "media.audio_open_external_failed",
+                                setStatusError,
+                                shell,
+                                transport: options.transport,
+                            });
                         },
                         resetPlayback,
                         revealInExplorer: () => {
-                            void revealCurrentInExplorer();
+                            void revealVaultMediaInExplorer({
+                                fallbackErrorMessage:
+                                    "Could not reveal this audio file in explorer.",
+                                getCurrentFile: () => currentFile,
+                                isDisposed: () => disposed,
+                                log,
+                                logEventName: "media.audio_reveal_failed",
+                                shell,
+                                transport: options.transport,
+                            });
                         },
                         seekBackward: () => seekBySeconds(-LONG_SEEK_STEP_SECONDS),
                         seekForward: () => seekBySeconds(LONG_SEEK_STEP_SECONDS),
+                        setPresentationMode: (mode) => {
+                            void presentationOverlay.setMode(mode);
+                        },
                     },
+                    hasWindowShell: presentationOverlay.hasWindowShell(),
                     isSystemFile: currentFile.sourceKind === "system",
+                    presentationMode: presentationOverlay.getMode(),
                     ui,
                 });
             },
             onClose: () => {
                 activePopover = null;
                 dom.moreButton.setAttribute("aria-expanded", "false");
+                presentationOverlay.scheduleAutoHide();
             },
             overlayService,
             placement: "bottom",
@@ -697,7 +568,7 @@ export function createAudioViewportController(options) {
         isApplyingProgrammaticVolume: () => isApplyingProgrammaticVolume,
         isInteractionBlocked: options.isInteractionBlocked ?? null,
         isSourceLoadPending: () => isSourceLoadPending,
-        navigateSiblingByOffset,
+        navigateSiblingByOffset: (offset, navOptions) => siblingNav.navigate(offset, navOptions),
         onAudioEnded: () => {
             endedNaturally = true;
             state.playing = false;
@@ -708,12 +579,17 @@ export function createAudioViewportController(options) {
                 options.onPlaybackPositionUpdate(currentFile.relativePath, 0, state.durationSeconds);
             }
             syncHud();
+            notifyPlaybackState();
             if (!state.loop && prefs.audioAutoAdvance) {
-                navigateSiblingByOffset(1, { skipReportPosition: true });
+                siblingNav.navigate(1, { skipReportPosition: true });
             }
+        },
+        onAudioPause: () => {
+            notifyPlaybackState();
         },
         onAudioPlay: () => {
             endedNaturally = false;
+            notifyPlaybackState();
         },
         onOpenInWindow: options.onOpenInWindow
             ? () => options.onOpenInWindow?.(currentFile.relativePath)
@@ -736,6 +612,7 @@ export function createAudioViewportController(options) {
         setVolumeLevel,
         state,
         syncHud,
+        toggleFullscreen: () => presentationOverlay.toggleFullscreen(),
         toggleInfo: () => {
             state.showMeta = !state.showMeta;
             updateMetadataBar();
@@ -763,9 +640,8 @@ export function createAudioViewportController(options) {
         cancelActiveInteractions();
         pausePlayback();
         endedNaturally = false;
-        systemNavigationToken += 1;
-        systemNavigationPending = false;
-        currentFile = normalizeFileDescriptor(nextFile);
+        siblingNav.resetPending();
+        currentFile = normalizeMediaFileDescriptor(nextFile);
         state.currentTimeSeconds = 0;
         state.durationSeconds = 0;
         state.loopA = null;
@@ -775,7 +651,7 @@ export function createAudioViewportController(options) {
         isSourceLoadPending = true;
         dom.audio.setAttribute("aria-label", currentFile.fileName || "Audio player");
         setStatusError("");
-        updateSiblingControls();
+        siblingNav.updateControls();
         updateTrackHeader();
         updateMetadataBar();
         applyAudioPresentation();
@@ -844,6 +720,7 @@ export function createAudioViewportController(options) {
                 applyAudioPresentation();
             }
         },
+        canNavigateOffset: (offset) => siblingNav.canNavigateOffset(offset),
         dispose() {
             if (disposed) {
                 return;
@@ -861,32 +738,15 @@ export function createAudioViewportController(options) {
         },
         elements: dom,
         getCurrentRelativePath: () => currentFile.relativePath,
-        getCurrentSourceKey: () =>
-            currentFile.sourceKind === "system"
-                ? `system:${currentFile.grantToken ?? currentFile.displayPath}`
-                : `vault:${currentFile.relativePath}`,
+        getCurrentSourceKey: () => getMediaSourceKey(currentFile),
+        getPresentationMode: () => presentationOverlay.getMode(),
         getState: () => ({ ...state }),
-        handleSystemSiblingBoundary(offset) {
-            if (disposed || currentFile.sourceKind !== "system") {
-                return;
-            }
-            if (offset > 0) {
-                currentFile = {
-                    ...currentFile,
-                    siblingCount: Math.max(1, currentFile.siblingIndex + 1),
-                };
-            } else if (offset < 0) {
-                currentFile = {
-                    ...currentFile,
-                    siblingCount: Math.max(1, currentFile.siblingCount - currentFile.siblingIndex),
-                    siblingIndex: 0,
-                };
-            }
-            updateSiblingControls();
-        },
+        handleSystemSiblingBoundary: (offset) => siblingNav.handleSystemBoundary(offset),
         loadFile,
+        navigateSiblingByOffset: (offset) => siblingNav.navigate(offset),
         openMoreMenu,
         pause: pausePlayback,
+        play: startPlayback,
         reload(cacheBustToken = Date.now()) {
             loadFile(currentFile, { cacheBustToken });
         },
@@ -895,10 +755,14 @@ export function createAudioViewportController(options) {
                 loader.restoreIfTrimmed();
             }
         },
+        seekBySeconds,
+        seekToSeconds,
+        setPresentationMode: (mode) => presentationOverlay.setMode(mode),
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
-            updateSiblingControls();
+            siblingNav.updateControls();
         },
+        togglePlayback,
         trimMemory() {
             pausePlayback();
             loader.trimMemory();
@@ -908,7 +772,7 @@ export function createAudioViewportController(options) {
 
 /**
  * Binds HUD controls, pointer-captured scrubbing, `<audio>` events, and unified keyboard shortcuts.
- * @param {Record<string, any>} config Bound callbacks and DOM elements.
+ * @param {Record<string, any>} config Bound callbacks and DOM handles.
  * @returns {() => void}
  */
 function bindAudioInteractions(config) {
@@ -945,118 +809,25 @@ function bindAudioInteractions(config) {
         }
     });
 
-    on(dom.audio, "play", () => {
-        config.onAudioPlay?.();
-        state.playing = true;
-        config.syncHud();
-    });
-    on(dom.audio, "pause", () => {
-        state.playing = false;
-        config.reportPlaybackPosition(true);
-        config.syncHud();
-    });
-    on(dom.audio, "ended", () => {
-        config.onAudioEnded();
-    });
-    on(dom.audio, "timeupdate", () => {
-        const current = Number(dom.audio.currentTime ?? 0);
-        if (!Number.isFinite(current)) {
-            return;
-        }
-        state.currentTimeSeconds = current;
-        if (
-            state.loopA !== null &&
-            state.loopB !== null &&
-            state.loopB > state.loopA &&
-            (current >= state.loopB || current < state.loopA - 0.15)
-        ) {
-            config.seekToSeconds(state.loopA);
-            return;
-        }
-        config.reportPlaybackPosition(false);
-        config.syncHud();
-    });
-    on(dom.audio, "progress", () => config.syncHud());
-    on(dom.audio, "volumechange", () => {
-        if (!config.isApplyingProgrammaticVolume()) {
-            config.setUserMutedOverride();
-        }
-        state.muted = Boolean(dom.audio.muted);
-        const vol = Number(dom.audio.volume);
-        if (Number.isFinite(vol)) {
-            state.volume = Math.min(1, Math.max(0, vol));
-        }
-        config.syncHud();
-    });
-    on(dom.audio, "ratechange", () => {
-        if (config.isSourceLoadPending()) {
-            return;
-        }
-        const rate = Number(dom.audio.playbackRate);
-        if (MEDIA_PLAYBACK_RATES.includes(rate)) {
-            state.playbackRate = rate;
-            config.syncHud();
-        }
+    bindSharedMediaElementEvents(dom.audio, {
+        disposers,
+        isApplyingProgrammaticVolume: config.isApplyingProgrammaticVolume,
+        isSourceLoadPending: config.isSourceLoadPending,
+        onEnded: config.onAudioEnded,
+        onPause: config.onAudioPause,
+        onPlay: config.onAudioPlay,
+        onSeekToSeconds: config.seekToSeconds,
+        onSyncHud: config.syncHud,
+        onUserMutedOverride: config.setUserMutedOverride,
+        reportPlaybackPosition: config.reportPlaybackPosition,
+        state,
     });
 
-    /** @type {{ pointerId: number | undefined } | null} */
-    let scrubDrag = null;
-    const seekFromPointer = (clientX) => {
-        if (state.durationSeconds <= 0) {
-            return;
-        }
-        const rect =
-            typeof dom.scrubBar.getBoundingClientRect === "function"
-                ? dom.scrubBar.getBoundingClientRect()
-                : { left: 0, width: 0 };
-        if (rect.width <= 0) {
-            return;
-        }
-        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-        config.seekToSeconds(ratio * state.durationSeconds);
-    };
-    const releaseScrub = () => {
-        if (scrubDrag === null) {
-            return;
-        }
-        const pid = scrubDrag.pointerId;
-        scrubDrag = null;
-        if (pid !== undefined && typeof dom.scrubBar.releasePointerCapture === "function") {
-            try {
-                dom.scrubBar.releasePointerCapture(pid);
-            } catch {
-                // Ignore already-released pointer capture.
-            }
-        }
-    };
-    on(dom.scrubBar, "pointerdown", (event) => {
-        const pointerEvent = /** @type {PointerEvent} */ (event);
-        if (pointerEvent.button !== 0) {
-            return;
-        }
-        scrubDrag = { pointerId: pointerEvent.pointerId };
-        if (
-            pointerEvent.pointerId !== undefined &&
-            typeof dom.scrubBar.setPointerCapture === "function"
-        ) {
-            try {
-                dom.scrubBar.setPointerCapture(pointerEvent.pointerId);
-            } catch {
-                // Ignore synthetic test PointerEvents.
-            }
-        }
-        seekFromPointer(pointerEvent.clientX ?? 0);
+    const releaseScrub = bindScrubBarPointerDrag(dom.scrubBar, {
+        disposers,
+        getDurationSeconds: () => state.durationSeconds,
+        onSeekSeconds: config.seekToSeconds,
     });
-    on(dom.scrubBar, "pointermove", (event) => {
-        if (scrubDrag === null) {
-            return;
-        }
-        const pointerEvent = /** @type {PointerEvent} */ (event);
-        seekFromPointer(pointerEvent.clientX ?? 0);
-    });
-    on(dom.scrubBar, "pointerup", releaseScrub);
-    on(dom.scrubBar, "pointercancel", releaseScrub);
-    on(dom.scrubBar, "lostpointercapture", releaseScrub);
 
     on(dom.shell, "keydown", (event) => {
         const keyboardEvent = /** @type {KeyboardEvent} */ (event);
@@ -1070,193 +841,22 @@ function bindAudioInteractions(config) {
         if (keyboardEvent.ctrlKey || keyboardEvent.metaKey || keyboardEvent.altKey) {
             return;
         }
-        const key = keyboardEvent.key;
-        const targetTag = String(
-            /** @type {HTMLElement | null} */ (keyboardEvent.target)?.tagName ?? ""
-        ).toUpperCase();
-
-        if (key === " " && targetTag !== "BUTTON" && targetTag !== "SELECT") {
-            keyboardEvent.preventDefault();
-            config.togglePlayback();
-            return;
-        }
-        if (key === "k" || key === "K") {
-            keyboardEvent.preventDefault();
-            config.togglePlayback();
-            return;
-        }
-        if (key === "j" || key === "J") {
-            keyboardEvent.preventDefault();
-            config.seekBySeconds(-LONG_SEEK_STEP_SECONDS);
-            return;
-        }
-        if (key === "l" || key === "L") {
-            keyboardEvent.preventDefault();
-            if (keyboardEvent.shiftKey) {
-                config.toggleLoop();
-            } else {
-                config.seekBySeconds(LONG_SEEK_STEP_SECONDS);
-            }
-            return;
-        }
-        if (key === "ArrowLeft") {
-            keyboardEvent.preventDefault();
-            if (keyboardEvent.shiftKey) {
-                config.navigateSiblingByOffset(-1);
-            } else {
-                config.seekBySeconds(-SEEK_STEP_SECONDS);
-            }
-            return;
-        }
-        if (key === "ArrowRight") {
-            keyboardEvent.preventDefault();
-            if (keyboardEvent.shiftKey) {
-                config.navigateSiblingByOffset(1);
-            } else {
-                config.seekBySeconds(SEEK_STEP_SECONDS);
-            }
-            return;
-        }
-        if (key === "ArrowUp") {
-            keyboardEvent.preventDefault();
-            config.setVolumeLevel((state.muted ? 0 : state.volume) + VOLUME_STEP);
-            return;
-        }
-        if (key === "ArrowDown") {
-            keyboardEvent.preventDefault();
-            config.setVolumeLevel((state.muted ? 0 : state.volume) - VOLUME_STEP);
-            return;
-        }
-        if (key >= "0" && key <= "9" && !keyboardEvent.shiftKey) {
-            keyboardEvent.preventDefault();
-            if (state.durationSeconds > 0) {
-                config.seekToSeconds((Number(key) / 10) * state.durationSeconds);
-            }
-            return;
-        }
-        if (key === "Home") {
-            keyboardEvent.preventDefault();
-            config.seekToSeconds(0);
-            return;
-        }
-        if (key === "End") {
-            keyboardEvent.preventDefault();
-            if (state.durationSeconds > 0) {
-                config.seekToSeconds(state.durationSeconds);
-            }
-            return;
-        }
-        if (key === "[") {
-            keyboardEvent.preventDefault();
-            config.setPlaybackRate(stepPlaybackRate(state.playbackRate, -1));
-            return;
-        }
-        if (key === "]") {
-            keyboardEvent.preventDefault();
-            config.setPlaybackRate(stepPlaybackRate(state.playbackRate, 1));
-            return;
-        }
-        if (key === "m" || key === "M") {
-            keyboardEvent.preventDefault();
-            config.toggleMute();
-            return;
-        }
-        if (key === "a" || key === "A") {
-            keyboardEvent.preventDefault();
-            config.setAbLoopPoint(keyboardEvent.shiftKey ? "clear" : "a");
-            return;
-        }
-        if (key === "b" || key === "B") {
-            keyboardEvent.preventDefault();
-            if (!keyboardEvent.shiftKey) {
-                config.setAbLoopPoint("b");
-            }
-            return;
-        }
-        if (key === "t" || key === "T") {
-            keyboardEvent.preventDefault();
-            void config.copyCurrentTimestamp();
-            return;
-        }
-        if (key === "i" || key === "I") {
-            keyboardEvent.preventDefault();
-            config.toggleInfo();
-        }
+        handleSharedPlaybackKeyDown(keyboardEvent, {
+            copyCurrentTimestamp: config.copyCurrentTimestamp,
+            navigateSiblingByOffset: config.navigateSiblingByOffset,
+            seekBySeconds: config.seekBySeconds,
+            seekToSeconds: config.seekToSeconds,
+            setAbLoopPoint: config.setAbLoopPoint,
+            setPlaybackRate: config.setPlaybackRate,
+            setVolumeLevel: config.setVolumeLevel,
+            state,
+            toggleFullscreen: config.toggleFullscreen,
+            toggleInfo: config.toggleInfo,
+            toggleLoop: config.toggleLoop,
+            toggleMute: config.toggleMute,
+            togglePlayback: config.togglePlayback,
+        });
     });
 
-    return () => {
-        releaseScrub();
-    };
-}
-
-/**
- * Returns true strictly for text-entry controls so sliders and buttons do not block shortcuts.
- * @param {EventTarget | null} target Event target node.
- * @returns {boolean}
- */
-function isTextInputEventTarget(target) {
-    const element = /** @type {HTMLInputElement | null} */ (target);
-    if (!element) {
-        return false;
-    }
-    if (element.isContentEditable) {
-        return true;
-    }
-    const tag = String(element.tagName ?? "").toUpperCase();
-    if (tag === "TEXTAREA" || tag === "SELECT") {
-        return true;
-    }
-    if (tag === "INPUT") {
-        const type = String(element.type ?? "text").toLowerCase();
-        return type !== "range" && type !== "button" && type !== "checkbox";
-    }
-    return false;
-}
-
-/**
- * Normalizes a partial vault or host-granted system audio descriptor.
- * @param {any} file Candidate file metadata.
- */
-function normalizeFileDescriptor(file) {
-    const sourceKind = file?.sourceKind === "system" ? "system" : "vault";
-    const relativePath = String(file?.relativePath ?? "").trim();
-    const displayPath =
-        typeof file?.displayPath === "string" && file.displayPath.trim().length > 0
-            ? file.displayPath.trim()
-            : relativePath;
-    const fileName =
-        typeof file?.fileName === "string" && file.fileName.length > 0
-            ? file.fileName
-            : extractFileName(displayPath);
-    const sizeBytes =
-        typeof file?.sizeBytes === "number" && Number.isFinite(file.sizeBytes)
-            ? file.sizeBytes
-            : 0;
-    const siblingCount =
-        Number.isInteger(file?.siblingCount) && file.siblingCount >= 1 ? file.siblingCount : 1;
-    const siblingIndex =
-        Number.isInteger(file?.siblingIndex) &&
-        file.siblingIndex >= 0 &&
-        file.siblingIndex < siblingCount
-            ? file.siblingIndex
-            : 0;
-    return {
-        canNavigateSiblings: Boolean(file?.canNavigateSiblings),
-        displayPath,
-        fileName,
-        fileUrl: typeof file?.fileUrl === "string" && file.fileUrl.length > 0 ? file.fileUrl : null,
-        grantToken:
-            typeof file?.grantToken === "string" && file.grantToken.length > 0
-                ? file.grantToken
-                : null,
-        mimeType: typeof file?.mimeType === "string" ? file.mimeType : "",
-        readBase64: typeof file?.readBase64 === "function" ? file.readBase64 : null,
-        relativePath,
-        resolveMediaUrl:
-            typeof file?.resolveMediaUrl === "function" ? file.resolveMediaUrl : null,
-        siblingCount,
-        siblingIndex,
-        sizeBytes,
-        sourceKind,
-    };
+    return releaseScrub;
 }

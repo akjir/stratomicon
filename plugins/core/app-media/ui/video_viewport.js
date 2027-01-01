@@ -5,11 +5,11 @@
  * Reusable interactive video player viewport shared by the multi-window `app-media:viewer`
  * Tile Window and the embedded `<stratomicon-media-viewer>` `file_handler` fallback element.
  *
- * Provides a minimal auto-hiding upright custom HUD outside the transformed `<video>` wrapper,
- * seekable progress/buffered/A-B scrub bar, volume slider, speed (`0.25×`..`3×`), loop & A-B loop,
- * companion WebVTT subtitles, PiP, fullscreen, frame stepping, timestamp copy, canvas PNG frame
- * snapshot, fit/cover/zoom/pan, 90-degree rotation without clipping, flip H/V, playback resume,
- * optional auto-advance, and unified keyboard shortcuts with zero focus dead zones.
+ * Built on `media_viewport_shared.js`, `media_transport_shared.js`, and `media_visual_stage.js`:
+ * provides an upright auto-hiding HUD, `WindowShell` 4-tier presentation modes with YouTube-style
+ * hover-reveal overlay UI, seek/A-B loop/speed/volume, WebVTT subtitles, PiP, frame stepping,
+ * canvas PNG snapshot, full-space contain/cover/zoom/pan, 90-degree rotation, flip H/V, and
+ * unified keyboard shortcuts.
  */
 
 import {
@@ -19,35 +19,52 @@ import {
     buildSnapshotTargetPath,
     buildTransformCss,
     encodeUint8ArrayToBase64,
-    extractFileName,
     extractLowercaseExtension,
     formatByteSize,
-    formatTimecode,
     formatVideoDimensionsSummary,
     getMediaFormatBadge,
     nextVideoBackdropMode,
     normalizeMediaPreferences,
     normalizeRotationDegrees,
     normalizeVideoBackdrop,
-    normalizeZoomPercent,
-    resolveSiblingNavigation,
-    stepPlaybackRate,
     stepZoomPercent,
 } from "./media_model.js";
+import {
+    RESUME_REPORT_INTERVAL_MS,
+    bindScrubBarPointerDrag,
+    bindSharedMediaElementEvents,
+    copyMediaPlaybackTimestamp,
+    handleSharedPlaybackKeyDown,
+    isTextInputEventTarget,
+    readMediaBufferedEndSeconds,
+    updateAbLoopPoints,
+} from "./media_transport_shared.js";
+import {
+    createPresentationOverlayController,
+    createSiblingNavigationHelper,
+    getMediaSourceKey,
+    normalizeMediaFileDescriptor,
+    openAnchoredMenuPopover,
+    openVaultMediaExternally,
+    revealVaultMediaInExplorer,
+} from "./media_viewport_shared.js";
+import {
+    applyCursorAnchoredZoom,
+    bindStagePanAndPinch,
+    bindStageWheelZoom,
+    computeVisualDisplayBox,
+    computeVisualEffectiveScalePercent,
+    computeVisualFitBox,
+} from "./media_visual_stage.js";
 import {
     buildVideoViewportDom,
     mountSubtitleTrackMenu,
     mountVideoMoreMenu,
-    openAnchoredMenuPopover,
     syncVideoHudDom,
 } from "./video_hud.js";
 import { createManagedVideoLoader } from "./video_source_loader.js";
 
 const DEFAULT_HUD_AUTOHIDE_MS = 2_600;
-const LONG_SEEK_STEP_SECONDS = 10;
-const RESUME_REPORT_INTERVAL_MS = 2_000;
-const SEEK_STEP_SECONDS = 5;
-const VOLUME_STEP = 0.05;
 
 /**
  * @typedef {{
@@ -67,6 +84,7 @@ const VOLUME_STEP = 0.05;
  *   naturalWidth: number,
  *   playbackRate: number,
  *   playing: boolean,
+ *   presentationMode: WindowPresentationMode,
  *   rotationDegrees: 0 | 90 | 180 | 270,
  *   showMeta: boolean,
  *   volume: number,
@@ -80,21 +98,7 @@ const VOLUME_STEP = 0.05;
  *   canRestore?: (() => boolean) | null,
  *   container: HTMLElement,
  *   documentObject?: Document,
- *   file: {
- *     canNavigateSiblings?: boolean,
- *     displayPath?: string,
- *     fileName?: string,
- *     fileUrl?: string | null,
- *     grantToken?: string | null,
- *     mimeType?: string,
- *     readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
- *     relativePath: string,
- *     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null,
- *     siblingCount?: number,
- *     siblingIndex?: number,
- *     sizeBytes?: number,
- *     sourceKind?: "vault" | "system",
- *   },
+ *   file: Record<string, any>,
  *   files?: Readonly<PluginFilesApi> | null,
  *   getExistingVaultPaths?: (() => Iterable<string>) | null,
  *   globalObject?: StratomiconGlobalObject,
@@ -108,6 +112,7 @@ const VOLUME_STEP = 0.05;
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
+ *   onPlaybackStateChange?: ((snapshot: { currentTimeSeconds: number, durationSeconds: number, playing: boolean }) => void) | null,
  *   onSnapshotSaved?: ((createdRelativePath: string) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
@@ -116,6 +121,7 @@ const VOLUME_STEP = 0.05;
  *   subtitleTracks?: ReadonlyArray<import("./media_model.js").CompanionSubtitleTrack>,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  *   ui?: Readonly<StratomiconUiApi> | null,
+ *   windowShell?: Readonly<WindowShellApi> | null,
  * }} options Viewport configuration.
  */
 export function createVideoViewportController(options) {
@@ -124,6 +130,7 @@ export function createVideoViewportController(options) {
     const ui = options.ui ?? null;
     const log = options.log ?? null;
     const shell = options.shell ?? null;
+    const windowShell = options.windowShell ?? null;
     const prefs = normalizeMediaPreferences(options.preferences);
     const hudAutoHideMs =
         typeof options.hudAutoHideMs === "number" &&
@@ -134,7 +141,7 @@ export function createVideoViewportController(options) {
 
     /** @type {Array<() => void>} */
     const disposers = [];
-    let currentFile = normalizeFileDescriptor(options.file);
+    let currentFile = normalizeMediaFileDescriptor(options.file);
     let siblings = Array.isArray(options.siblings) ? options.siblings : [];
     /** @type {Array<import("./media_model.js").CompanionSubtitleTrack>} */
     let subtitleTracks = Array.isArray(options.subtitleTracks) ? [...options.subtitleTracks] : [];
@@ -145,8 +152,6 @@ export function createVideoViewportController(options) {
     let isHudPointerHovered = false;
     let isSourceLoadPending = false;
     let lastReportedPositionMs = 0;
-    let systemNavigationPending = false;
-    let systemNavigationToken = 0;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let hudHideTimerId = null;
     /** @type {{ close: () => void } | null} */
@@ -190,6 +195,7 @@ export function createVideoViewportController(options) {
         naturalWidth: 0,
         playbackRate: 1,
         playing: false,
+        presentationMode: "normal",
         rotationDegrees: 0,
         showMeta: true,
         volume: 1,
@@ -262,16 +268,12 @@ export function createVideoViewportController(options) {
         }
     };
 
-    const readBufferedEndSeconds = () => {
-        const buffered = dom.video.buffered;
-        if (!buffered || typeof buffered.length !== "number" || buffered.length === 0) {
-            return 0;
-        }
-        try {
-            return Number(buffered.end(buffered.length - 1)) || 0;
-        } catch {
-            return 0;
-        }
+    const notifyPlaybackState = () => {
+        options.onPlaybackStateChange?.({
+            currentTimeSeconds: state.currentTimeSeconds,
+            durationSeconds: state.durationSeconds,
+            playing: state.playing,
+        });
     };
 
     const syncHud = () => {
@@ -283,7 +285,7 @@ export function createVideoViewportController(options) {
             documentObject,
             {
                 activeSubtitleCount: subtitleTracks.length,
-                bufferedEndSeconds: readBufferedEndSeconds(),
+                bufferedEndSeconds: readMediaBufferedEndSeconds(dom.video),
                 captionsEnabled: state.captionsEnabled,
                 currentTimeSeconds: state.currentTimeSeconds,
                 durationSeconds: state.durationSeconds,
@@ -306,6 +308,27 @@ export function createVideoViewportController(options) {
         );
     };
 
+    const presentationOverlay = createPresentationOverlayController({
+        autoHideMs: hudAutoHideMs,
+        chromeElements: [dom.toolbar, dom.hud, dom.metaBar],
+        documentObject,
+        fullscreenButton: dom.fullscreenButton,
+        isKeepVisible: () => !state.playing || activePopover !== null,
+        onModeChange: (nextMode) => {
+            state.presentationMode = nextMode;
+            state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
+            applyVideoPresentation();
+        },
+        paneFullButton: dom.paneFullButton,
+        shellElement: dom.shell,
+        stageTarget: dom.stage,
+        ui,
+        windowShell,
+    });
+    state.presentationMode = presentationOverlay.getMode();
+    state.isFullscreen = presentationOverlay.isFullscreen();
+    disposers.push(() => presentationOverlay.dispose());
+
     const reportPlaybackPosition = (force = false) => {
         if (
             disposed ||
@@ -321,11 +344,32 @@ export function createVideoViewportController(options) {
         }
         lastReportedPositionMs = now;
         const currentTime = Number(dom.video.currentTime ?? state.currentTimeSeconds);
-        const duration = state.durationSeconds > 0 ? state.durationSeconds : Number(dom.video.duration ?? 0);
+        const duration =
+            state.durationSeconds > 0 ? state.durationSeconds : Number(dom.video.duration ?? 0);
         if (Number.isFinite(currentTime) && Number.isFinite(duration)) {
             options.onPlaybackPositionUpdate(currentFile.relativePath, currentTime, duration);
         }
     };
+
+    const siblingNav = createSiblingNavigationHelper({
+        getCurrentFile: () => currentFile,
+        getSiblings: () => siblings,
+        isDisposed: () => disposed,
+        navGroup: dom.navGroup,
+        nextButton: dom.nextButton,
+        onBeforeVaultNavigate: (navOptions) => {
+            if (!navOptions.skipReportPosition) {
+                reportPlaybackPosition(true);
+            }
+        },
+        onNavigateSibling: options.onNavigateSibling ?? null,
+        onNavigateSystemSibling: options.onNavigateSystemSibling ?? null,
+        onUpdateCurrentFile: (patch) => {
+            currentFile = { ...currentFile, ...patch };
+        },
+        prevButton: dom.prevButton,
+        siblingReadout: dom.siblingReadout,
+    });
 
     const clearMountedTracks = () => {
         for (const trackEl of mountedTrackElements) {
@@ -414,7 +458,9 @@ export function createVideoViewportController(options) {
         reportPlaybackPosition(true);
         setHudVisible(true);
         clearHudHideTimer();
+        presentationOverlay.revealOverlay();
         syncHud();
+        notifyPlaybackState();
     };
 
     const startPlayback = () => {
@@ -430,7 +476,9 @@ export function createVideoViewportController(options) {
                             state.playing = false;
                             setHudVisible(true);
                             clearHudHideTimer();
+                            presentationOverlay.revealOverlay();
                             syncHud();
+                            notifyPlaybackState();
                         }
                     });
                 }
@@ -441,6 +489,8 @@ export function createVideoViewportController(options) {
         }
         syncHud();
         scheduleHudAutoHide();
+        presentationOverlay.scheduleAutoHide();
+        notifyPlaybackState();
     };
 
     const togglePlayback = () => {
@@ -484,6 +534,7 @@ export function createVideoViewportController(options) {
             setHudVisible(true);
             clearHudHideTimer();
             syncHud();
+            notifyPlaybackState();
         },
         onLoaded: ({ durationSeconds, naturalHeight, naturalWidth }) => {
             isSourceLoadPending = false;
@@ -502,6 +553,7 @@ export function createVideoViewportController(options) {
                 naturalWidth,
                 relativePath: currentFile.relativePath,
             });
+            notifyPlaybackState();
             const shouldAutoplay = autoplayPendingOnLoad;
             autoplayPendingOnLoad = false;
             if (
@@ -538,79 +590,8 @@ export function createVideoViewportController(options) {
         dom.metaBar.textContent = parts.join(" · ");
     };
 
-    const updateSiblingControls = () => {
-        if (currentFile.sourceKind === "system") {
-            const totalCount = currentFile.siblingCount;
-            const currentIndex = currentFile.siblingIndex;
-            const showNav =
-                typeof options.onNavigateSystemSibling === "function" &&
-                currentFile.canNavigateSiblings &&
-                totalCount > 1 &&
-                currentIndex >= 0 &&
-                currentIndex < totalCount;
-            dom.navGroup.hidden = !showNav;
-            dom.prevButton.disabled = !showNav || systemNavigationPending || currentIndex <= 0;
-            dom.nextButton.disabled =
-                !showNav || systemNavigationPending || currentIndex + 1 >= totalCount;
-            dom.siblingReadout.textContent = showNav ? `${currentIndex + 1} / ${totalCount}` : "";
-            return;
-        }
-        const nav = resolveSiblingNavigation(siblings, currentFile.relativePath);
-        const showNav =
-            typeof options.onNavigateSibling === "function" &&
-            nav.totalCount > 1 &&
-            nav.currentIndex >= 0;
-        dom.navGroup.hidden = !showNav;
-        dom.prevButton.disabled = nav.previousPath === null;
-        dom.nextButton.disabled = nav.nextPath === null;
-        dom.siblingReadout.textContent =
-            nav.currentIndex >= 0 ? `${nav.currentIndex + 1} / ${nav.totalCount}` : "";
-    };
-
-    const computeStageAvailableBox = () => {
-        const clientWidth = Number(dom.stage.clientWidth ?? 0);
-        const clientHeight = Number(dom.stage.clientHeight ?? 0);
-        return {
-            height: Math.max(0, clientHeight - 32),
-            width: Math.max(0, clientWidth - 32),
-        };
-    };
-
-    const computeEffectiveScalePercent = () => {
-        if (state.fitMode === "custom") {
-            return state.zoomPercent;
-        }
-        if (state.naturalWidth <= 0 || state.naturalHeight <= 0) {
-            return DEFAULT_ZOOM_PERCENT;
-        }
-        const swapped = state.rotationDegrees === 90 || state.rotationDegrees === 270;
-        const visualW = swapped ? state.naturalHeight : state.naturalWidth;
-        const visualH = swapped ? state.naturalWidth : state.naturalHeight;
-        const box = computeStageAvailableBox();
-        if (box.width <= 0 || box.height <= 0) {
-            return DEFAULT_ZOOM_PERCENT;
-        }
-        const ratio =
-            state.fitMode === "cover"
-                ? Math.max(box.width / visualW, box.height / visualH)
-                : Math.min(box.width / visualW, box.height / visualH);
-        return normalizeZoomPercent(ratio * 100);
-    };
-
-    const computeTargetDisplayBox = (scalePercent) => {
-        if (state.naturalWidth <= 0 || state.naturalHeight <= 0) {
-            return null;
-        }
-        const swapped = state.rotationDegrees === 90 || state.rotationDegrees === 270;
-        const videoWidth = Math.max(1, Math.round((state.naturalWidth * scalePercent) / 100));
-        const videoHeight = Math.max(1, Math.round((state.naturalHeight * scalePercent) / 100));
-        return {
-            canvasHeight: swapped ? videoWidth : videoHeight,
-            canvasWidth: swapped ? videoHeight : videoWidth,
-            videoHeight,
-            videoWidth,
-        };
-    };
+    const computeEffectiveScalePercent = () =>
+        computeVisualEffectiveScalePercent(state, dom.stage, globalObject);
 
     const applyVideoPresentation = () => {
         dom.video.loop = state.loop;
@@ -628,12 +609,12 @@ export function createVideoViewportController(options) {
         dom.video.style.transform = buildTransformCss(state);
 
         if (isManualZoom) {
-            const box = computeTargetDisplayBox(state.zoomPercent);
+            const box = computeVisualDisplayBox(state, state.zoomPercent);
             if (box !== null) {
                 dom.canvas.style.width = `${box.canvasWidth}px`;
                 dom.canvas.style.height = `${box.canvasHeight}px`;
-                dom.video.style.width = `${box.videoWidth}px`;
-                dom.video.style.height = `${box.videoHeight}px`;
+                dom.video.style.width = `${box.mediaWidth}px`;
+                dom.video.style.height = `${box.mediaHeight}px`;
             } else {
                 dom.canvas.style.width = "";
                 dom.canvas.style.height = "";
@@ -641,12 +622,12 @@ export function createVideoViewportController(options) {
                 dom.video.style.height = "auto";
             }
         } else if (swapped && state.naturalWidth > 0 && state.naturalHeight > 0) {
-            const box = computeTargetDisplayBox(computeEffectiveScalePercent());
+            const box = computeVisualFitBox(state, dom.stage, globalObject);
             if (box !== null) {
                 dom.canvas.style.width = `${box.canvasWidth}px`;
                 dom.canvas.style.height = `${box.canvasHeight}px`;
-                dom.video.style.width = `${box.videoWidth}px`;
-                dom.video.style.height = `${box.videoHeight}px`;
+                dom.video.style.width = `${box.mediaWidth}px`;
+                dom.video.style.height = `${box.mediaHeight}px`;
             }
         } else {
             dom.canvas.style.width = "";
@@ -657,36 +638,24 @@ export function createVideoViewportController(options) {
 
         dom.stage.setAttribute("data-backdrop", state.backdrop);
         dom.stage.setAttribute("data-checkerboard", "false");
+        dom.stage.setAttribute("data-pannable", isManualZoom ? "true" : "false");
         dom.stage.setAttribute("data-zoomed", isManualZoom ? "true" : "false");
         syncHud();
     };
 
     const setManualZoom = (nextPercent, anchorPoint = null) => {
-        const clamped = normalizeZoomPercent(nextPercent);
-        const stage = dom.stage;
-        const previousBox = computeTargetDisplayBox(computeEffectiveScalePercent());
-        const previousW = previousBox ? previousBox.canvasWidth + 32 : stage.scrollWidth || 1;
-        const previousH = previousBox ? previousBox.canvasHeight + 32 : stage.scrollHeight || 1;
-        const ratioX =
-            anchorPoint !== null && previousW > 0
-                ? (stage.scrollLeft + anchorPoint.offsetX) / previousW
-                : null;
-        const ratioY =
-            anchorPoint !== null && previousH > 0
-                ? (stage.scrollTop + anchorPoint.offsetY) / previousH
-                : null;
-
-        state.fitMode = "custom";
-        state.zoomPercent = clamped;
-        applyVideoPresentation();
-
-        if (ratioX !== null && ratioY !== null && anchorPoint !== null) {
-            const nextBox = computeTargetDisplayBox(clamped);
-            const nextW = nextBox ? nextBox.canvasWidth + 32 : stage.scrollWidth || 1;
-            const nextH = nextBox ? nextBox.canvasHeight + 32 : stage.scrollHeight || 1;
-            stage.scrollLeft = Math.max(0, Math.round(ratioX * nextW - anchorPoint.offsetX));
-            stage.scrollTop = Math.max(0, Math.round(ratioY * nextH - anchorPoint.offsetY));
-        }
+        applyCursorAnchoredZoom({
+            anchorPoint,
+            applyNextZoom: (clamped) => {
+                state.fitMode = "custom";
+                state.zoomPercent = clamped;
+                applyVideoPresentation();
+            },
+            computeBoxForScale: (scale) => computeVisualDisplayBox(state, scale),
+            computeCurrentScale: computeEffectiveScalePercent,
+            nextPercent,
+            stage: dom.stage,
+        });
     };
 
     const stepZoom = (direction, anchorPoint = null) => {
@@ -708,6 +677,7 @@ export function createVideoViewportController(options) {
         state.currentTimeSeconds = clamped;
         syncHud();
         revealHud();
+        notifyPlaybackState();
     };
 
     const seekBySeconds = (deltaSeconds) => {
@@ -734,32 +704,8 @@ export function createVideoViewportController(options) {
 
     const setAbLoopPoint = (point) => {
         const current = Number(dom.video.currentTime ?? state.currentTimeSeconds) || 0;
-        if (point === "clear") {
-            state.loopA = null;
-            state.loopB = null;
-            syncHud();
-            return;
-        }
-        if (point === "a") {
-            state.loopA = current;
-            if (state.loopB !== null && state.loopB <= state.loopA) {
-                state.loopB = null;
-            }
-            syncHud();
-            return;
-        }
-        if (point === "b") {
-            if (state.loopA === null) {
-                state.loopA = 0;
-            }
-            if (current > state.loopA) {
-                state.loopB = current;
-            } else if (current < state.loopA) {
-                state.loopB = state.loopA;
-                state.loopA = current;
-            }
-            syncHud();
-        }
+        updateAbLoopPoints(state, current, point);
+        syncHud();
     };
 
     const cycleAbLoopButton = () => {
@@ -769,25 +715,6 @@ export function createVideoViewportController(options) {
             setAbLoopPoint("b");
         } else {
             setAbLoopPoint("clear");
-        }
-    };
-
-    const toggleFullscreen = async () => {
-        const docAny = /** @type {any} */ (documentObject);
-        const shellAny = /** @type {any} */ (dom.shell);
-        try {
-            if (docAny.fullscreenElement === dom.shell) {
-                if (typeof docAny.exitFullscreen === "function") {
-                    await docAny.exitFullscreen();
-                }
-                state.isFullscreen = false;
-            } else if (typeof shellAny.requestFullscreen === "function") {
-                await shellAny.requestFullscreen();
-                state.isFullscreen = true;
-            }
-            syncHud();
-        } catch {
-            // Fullscreen API unavailable or denied in this environment.
         }
     };
 
@@ -807,23 +734,14 @@ export function createVideoViewportController(options) {
         }
     };
 
-    const copyCurrentTimestamp = async () => {
-        const formatted = formatTimecode(Number(dom.video.currentTime ?? state.currentTimeSeconds));
-        let copied = false;
-        if (typeof shell?.copyText === "function") {
-            copied = Boolean(await shell.copyText(formatted));
-        } else if (typeof globalObject?.navigator?.clipboard?.writeText === "function") {
-            try {
-                await globalObject.navigator.clipboard.writeText(formatted);
-                copied = true;
-            } catch {
-                copied = false;
-            }
-        }
-        if (copied && !disposed) {
-            shell?.notify?.(`Copied timestamp ${formatted}.`, "info");
-        }
-    };
+    const copyCurrentTimestamp = () =>
+        copyMediaPlaybackTimestamp({
+            currentTimeSeconds: Number(dom.video.currentTime ?? state.currentTimeSeconds),
+            getSourceKey: () => getMediaSourceKey(currentFile),
+            globalObject,
+            isDisposed: () => disposed,
+            shell,
+        });
 
     const captureFrameSnapshot = async () => {
         const width = Math.round(Number(dom.video.videoWidth ?? state.naturalWidth));
@@ -849,20 +767,17 @@ export function createVideoViewportController(options) {
         const capturedTime = Number(dom.video.currentTime ?? state.currentTimeSeconds);
         const capturedEpoch = shell?.getVaultEpoch?.() ?? null;
         const isSnapshotStale = () => {
-            if (disposed) {
-                return true;
-            }
-            if (currentFile.sourceKind !== capturedSourceKind) {
+            if (disposed || currentFile.sourceKind !== capturedSourceKind) {
                 return true;
             }
             const activePath =
                 currentFile.sourceKind === "system"
                     ? (currentFile.grantToken ?? currentFile.displayPath)
                     : currentFile.relativePath;
-            if (activePath !== capturedPath) {
-                return true;
-            }
-            return (shell?.getVaultEpoch?.() ?? null) !== capturedEpoch;
+            return (
+                activePath !== capturedPath ||
+                (shell?.getVaultEpoch?.() ?? null) !== capturedEpoch
+            );
         };
         try {
             ctx.drawImage(dom.video, 0, 0, width, height);
@@ -937,6 +852,9 @@ export function createVideoViewportController(options) {
                     : "Could not capture video frame snapshot.",
                 "warn"
             );
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
         }
     };
 
@@ -958,104 +876,13 @@ export function createVideoViewportController(options) {
         applyVideoPresentation();
     };
 
-    const openCurrentExternally = async () => {
-        if (currentFile.sourceKind === "system") {
-            return;
-        }
-        const transport = options.transport;
-        const relativePath = currentFile.relativePath;
-        if (!relativePath) {
-            return;
-        }
-        try {
-            if (typeof transport?.openFileExternally === "function") {
-                await transport.openFileExternally(relativePath);
-            } else if (typeof transport?.call === "function") {
-                await transport.call("open_file_externally", { relativePath });
-            } else {
-                setStatusError("Opening files externally is unavailable in this environment.");
-                return;
-            }
-            if (!disposed && currentFile.relativePath === relativePath) {
-                setStatusError("");
-            }
-        } catch (error) {
-            if (disposed || currentFile.relativePath !== relativePath) {
-                return;
-            }
-            setStatusError(
-                typeof error?.message === "string" && error.message.length > 0
-                    ? error.message
-                    : "Could not open this video externally."
-            );
-        }
-    };
-
-    const revealCurrentInExplorer = async () => {
-        if (currentFile.sourceKind === "system" || !currentFile.relativePath) {
-            return;
-        }
-        try {
-            if (typeof options.transport?.revealFileInExplorer === "function") {
-                await options.transport.revealFileInExplorer(currentFile.relativePath);
-            }
-        } catch (error) {
-            if (!disposed) {
-                shell?.notify?.(
-                    typeof error?.message === "string" && error.message.length > 0
-                        ? error.message
-                        : "Could not reveal this video in explorer.",
-                    "warn"
-                );
-            }
-        }
-    };
-
-    const navigateSiblingByOffset = (offset) => {
-        if (currentFile.sourceKind === "system") {
-            if (
-                systemNavigationPending ||
-                !currentFile.canNavigateSiblings ||
-                typeof options.onNavigateSystemSibling !== "function"
-            ) {
-                return;
-            }
-            const normalizedOffset = offset < 0 ? -1 : 1;
-            if (
-                (normalizedOffset < 0 && currentFile.siblingIndex <= 0) ||
-                (normalizedOffset > 0 && currentFile.siblingIndex + 1 >= currentFile.siblingCount)
-            ) {
-                return;
-            }
-            systemNavigationToken += 1;
-            const activeNavigationToken = systemNavigationToken;
-            systemNavigationPending = true;
-            updateSiblingControls();
-            void Promise.resolve(options.onNavigateSystemSibling(normalizedOffset)).finally(() => {
-                if (!disposed && systemNavigationToken === activeNavigationToken) {
-                    systemNavigationPending = false;
-                    updateSiblingControls();
-                }
-            });
-            return;
-        }
-        if (typeof options.onNavigateSibling !== "function") {
-            return;
-        }
-        const nav = resolveSiblingNavigation(siblings, currentFile.relativePath);
-        const targetPath = offset < 0 ? nav.previousPath : nav.nextPath;
-        if (targetPath !== null) {
-            reportPlaybackPosition(true);
-            options.onNavigateSibling(targetPath);
-        }
-    };
-
     const openMoreMenu = () => {
         if (activePopover !== null) {
             closeActivePopover();
             return;
         }
         dom.moreButton.setAttribute("aria-expanded", "true");
+        presentationOverlay.revealOverlay();
         activePopover = openAnchoredMenuPopover({
             anchor: dom.moreButton,
             ariaLabel: "More video controls",
@@ -1081,11 +908,24 @@ export function createVideoViewportController(options) {
                         },
                         frameStep: stepFrame,
                         openExternal: () => {
-                            void openCurrentExternally();
+                            void openVaultMediaExternally({
+                                fallbackErrorMessage: "Could not open this video externally.",
+                                getCurrentFile: () => currentFile,
+                                isDisposed: () => disposed,
+                                setStatusError,
+                                shell,
+                                transport: options.transport,
+                            });
                         },
                         resetView,
                         revealInExplorer: () => {
-                            void revealCurrentInExplorer();
+                            void revealVaultMediaInExplorer({
+                                fallbackErrorMessage: "Could not reveal this video in explorer.",
+                                getCurrentFile: () => currentFile,
+                                isDisposed: () => disposed,
+                                shell,
+                                transport: options.transport,
+                            });
                         },
                         rotateBy: (deltaDegrees) => {
                             state.rotationDegrees = normalizeRotationDegrees(
@@ -1098,12 +938,17 @@ export function createVideoViewportController(options) {
                             state.zoomPercent = DEFAULT_ZOOM_PERCENT;
                             applyVideoPresentation();
                         },
+                        setPresentationMode: (mode) => {
+                            void presentationOverlay.setMode(mode);
+                        },
                         snapshot: () => {
                             void captureFrameSnapshot();
                         },
                         stepZoom,
                     },
+                    hasWindowShell: presentationOverlay.hasWindowShell(),
                     isSystemFile: currentFile.sourceKind === "system",
+                    presentationMode: presentationOverlay.getMode(),
                     state,
                     ui,
                 });
@@ -1112,6 +957,7 @@ export function createVideoViewportController(options) {
                 activePopover = null;
                 dom.moreButton.setAttribute("aria-expanded", "false");
                 scheduleHudAutoHide();
+                presentationOverlay.scheduleAutoHide();
             },
             overlayService,
             placement: "bottom",
@@ -1134,6 +980,7 @@ export function createVideoViewportController(options) {
             closeActivePopover();
             return;
         }
+        presentationOverlay.revealOverlay();
         activePopover = openAnchoredMenuPopover({
             anchor: dom.captionsButton,
             ariaLabel: "Subtitle tracks",
@@ -1157,6 +1004,7 @@ export function createVideoViewportController(options) {
             onClose: () => {
                 activePopover = null;
                 scheduleHudAutoHide();
+                presentationOverlay.scheduleAutoHide();
             },
             overlayService,
             placement: "top",
@@ -1168,12 +1016,11 @@ export function createVideoViewportController(options) {
         copyCurrentTimestamp,
         cycleAbLoopButton,
         disposers,
-        documentObject,
         dom,
         isApplyingProgrammaticVolume: () => isApplyingProgrammaticVolume,
         isInteractionBlocked: options.isInteractionBlocked ?? null,
         isSourceLoadPending: () => isSourceLoadPending,
-        navigateSiblingByOffset,
+        navigateSiblingByOffset: (offset) => siblingNav.navigate(offset),
         onHudHoverChange: (hovered) => {
             isHudPointerHovered = hovered;
             if (hovered) {
@@ -1190,6 +1037,7 @@ export function createVideoViewportController(options) {
             state.playing = false;
             setHudVisible(true);
             clearHudHideTimer();
+            presentationOverlay.revealOverlay();
             if (
                 currentFile.sourceKind === "vault" &&
                 typeof options.onPlaybackPositionUpdate === "function"
@@ -1197,9 +1045,20 @@ export function createVideoViewportController(options) {
                 options.onPlaybackPositionUpdate(currentFile.relativePath, 0, state.durationSeconds);
             }
             syncHud();
+            notifyPlaybackState();
             if (!state.loop && prefs.videoAutoAdvance) {
-                navigateSiblingByOffset(1);
+                siblingNav.navigate(1, { skipReportPosition: true });
             }
+        },
+        onVideoPause: () => {
+            revealHud();
+            presentationOverlay.revealOverlay();
+            notifyPlaybackState();
+        },
+        onVideoPlay: () => {
+            scheduleHudAutoHide();
+            presentationOverlay.scheduleAutoHide();
+            notifyPlaybackState();
         },
         openMoreMenu,
         reportPlaybackPosition,
@@ -1209,7 +1068,6 @@ export function createVideoViewportController(options) {
             state.rotationDegrees = normalizeRotationDegrees(state.rotationDegrees + deltaDegrees);
             applyVideoPresentation();
         },
-        scheduleHudAutoHide,
         seekBySeconds,
         seekToSeconds,
         setAbLoopPoint,
@@ -1242,7 +1100,7 @@ export function createVideoViewportController(options) {
             state.flipVertical = !state.flipVertical;
             applyVideoPresentation();
         },
-        toggleFullscreen,
+        toggleFullscreen: () => presentationOverlay.toggleFullscreen(),
         toggleInfo: () => {
             state.showMeta = !state.showMeta;
             updateMetadataBar();
@@ -1274,9 +1132,8 @@ export function createVideoViewportController(options) {
         subtitleTracks = [];
         activeSubtitleIndex = -1;
         state.captionsEnabled = false;
-        systemNavigationToken += 1;
-        systemNavigationPending = false;
-        currentFile = normalizeFileDescriptor(nextFile);
+        siblingNav.resetPending();
+        currentFile = normalizeMediaFileDescriptor(nextFile);
         state.currentTimeSeconds = 0;
         state.durationSeconds = 0;
         state.fitMode = "contain";
@@ -1294,7 +1151,7 @@ export function createVideoViewportController(options) {
         dom.video.setAttribute("aria-label", currentFile.fileName || "Video player");
         setStatusError("");
         setHudVisible(true);
-        updateSiblingControls();
+        siblingNav.updateControls();
         updateMetadataBar();
         applyVideoPresentation();
 
@@ -1390,6 +1247,7 @@ export function createVideoViewportController(options) {
                 applyVideoPresentation();
             }
         },
+        canNavigateOffset: (offset) => siblingNav.canNavigateOffset(offset),
         dispose() {
             if (disposed) {
                 return;
@@ -1409,32 +1267,15 @@ export function createVideoViewportController(options) {
         },
         elements: dom,
         getCurrentRelativePath: () => currentFile.relativePath,
-        getCurrentSourceKey: () =>
-            currentFile.sourceKind === "system"
-                ? `system:${currentFile.grantToken ?? currentFile.displayPath}`
-                : `vault:${currentFile.relativePath}`,
+        getCurrentSourceKey: () => getMediaSourceKey(currentFile),
+        getPresentationMode: () => presentationOverlay.getMode(),
         getState: () => ({ ...state }),
-        handleSystemSiblingBoundary(offset) {
-            if (disposed || currentFile.sourceKind !== "system") {
-                return;
-            }
-            if (offset > 0) {
-                currentFile = {
-                    ...currentFile,
-                    siblingCount: Math.max(1, currentFile.siblingIndex + 1),
-                };
-            } else if (offset < 0) {
-                currentFile = {
-                    ...currentFile,
-                    siblingCount: Math.max(1, currentFile.siblingCount - currentFile.siblingIndex),
-                    siblingIndex: 0,
-                };
-            }
-            updateSiblingControls();
-        },
+        handleSystemSiblingBoundary: (offset) => siblingNav.handleSystemBoundary(offset),
         loadFile,
+        navigateSiblingByOffset: (offset) => siblingNav.navigate(offset),
         openMoreMenu,
         pause: pausePlayback,
+        play: startPlayback,
         reload(cacheBustToken = Date.now()) {
             const preservedTracks = subtitleTracks.length > 0 ? [...subtitleTracks] : [];
             const preservedIndex = activeSubtitleIndex;
@@ -1466,15 +1307,19 @@ export function createVideoViewportController(options) {
                 mountSubtitleTracks(subtitleTracks);
             }
         },
+        seekBySeconds,
+        seekToSeconds,
+        setPresentationMode: (mode) => presentationOverlay.setMode(mode),
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
-            updateSiblingControls();
+            siblingNav.updateControls();
         },
         setSubtitleTracks(nextTracks) {
             if (!disposed && currentFile.sourceKind === "vault") {
                 mountSubtitleTracks(nextTracks);
             }
         },
+        togglePlayback,
         trimMemory() {
             pausePlayback();
             clearMountedTracks();
@@ -1484,12 +1329,12 @@ export function createVideoViewportController(options) {
 }
 
 /**
- * Binds HUD controls, scrub bar pointer drag, zoom/pan, `<video>` events, and unified keyboard shortcuts.
- * @param {Record<string, any>} config Bound callbacks and DOM elements.
+ * Binds HUD controls, scrub bar drag, zoom/pan, `<video>` events, and unified keyboard shortcuts.
+ * @param {Record<string, any>} config Bound callbacks and DOM handles.
  * @returns {() => void}
  */
 function bindVideoInteractions(config) {
-    const { disposers, documentObject, dom, state } = config;
+    const { disposers, dom, state } = config;
     const on = (target, type, handler, listenerOptions = undefined) => {
         target.addEventListener(type, handler, listenerOptions);
         disposers.push(() => target.removeEventListener(type, handler, listenerOptions));
@@ -1523,9 +1368,6 @@ function bindVideoInteractions(config) {
     on(dom.pipButton, "click", () => {
         void config.togglePictureInPicture();
     });
-    on(dom.fullscreenButton, "click", () => {
-        void config.toggleFullscreen();
-    });
 
     on(dom.hud, "pointerenter", () => config.onHudHoverChange(true));
     on(dom.hud, "pointerleave", () => config.onHudHoverChange(false));
@@ -1546,197 +1388,38 @@ function bindVideoInteractions(config) {
         }
     });
 
-    on(dom.video, "play", () => {
-        state.playing = true;
-        config.syncHud();
-        config.scheduleHudAutoHide();
-    });
-    on(dom.video, "pause", () => {
-        state.playing = false;
-        config.reportPlaybackPosition(true);
-        config.revealHud();
-        config.syncHud();
-    });
-    on(dom.video, "ended", () => {
-        config.onVideoEnded();
-    });
-    on(dom.video, "timeupdate", () => {
-        const current = Number(dom.video.currentTime ?? 0);
-        if (!Number.isFinite(current)) {
-            return;
-        }
-        state.currentTimeSeconds = current;
-        if (
-            state.loopA !== null &&
-            state.loopB !== null &&
-            state.loopB > state.loopA &&
-            (current >= state.loopB || current < state.loopA - 0.15)
-        ) {
-            config.seekToSeconds(state.loopA);
-            return;
-        }
-        config.reportPlaybackPosition(false);
-        config.syncHud();
-    });
-    on(dom.video, "progress", () => config.syncHud());
-    on(dom.video, "volumechange", () => {
-        if (!config.isApplyingProgrammaticVolume()) {
-            config.setUserMutedOverride();
-        }
-        state.muted = Boolean(dom.video.muted);
-        const vol = Number(dom.video.volume);
-        if (Number.isFinite(vol)) {
-            state.volume = Math.min(1, Math.max(0, vol));
-        }
-        config.syncHud();
-    });
-    on(dom.video, "ratechange", () => {
-        if (config.isSourceLoadPending()) {
-            return;
-        }
-        const rate = Number(dom.video.playbackRate);
-        if (VIDEO_PLAYBACK_RATES.includes(rate)) {
-            state.playbackRate = rate;
-            config.syncHud();
-        }
-    });
-    on(documentObject, "fullscreenchange", () => {
-        state.isFullscreen = /** @type {any} */ (documentObject).fullscreenElement === dom.shell;
-        config.syncHud();
+    bindSharedMediaElementEvents(dom.video, {
+        disposers,
+        isApplyingProgrammaticVolume: config.isApplyingProgrammaticVolume,
+        isSourceLoadPending: config.isSourceLoadPending,
+        onEnded: config.onVideoEnded,
+        onPause: config.onVideoPause,
+        onPlay: config.onVideoPlay,
+        onSeekToSeconds: config.seekToSeconds,
+        onSyncHud: config.syncHud,
+        onUserMutedOverride: config.setUserMutedOverride,
+        reportPlaybackPosition: config.reportPlaybackPosition,
+        state,
     });
 
-    /** @type {{ pointerId: number | undefined } | null} */
-    let scrubDrag = null;
-    const seekFromPointer = (clientX) => {
-        if (state.durationSeconds <= 0) {
-            return;
-        }
-        const rect =
-            typeof dom.scrubBar.getBoundingClientRect === "function"
-                ? dom.scrubBar.getBoundingClientRect()
-                : { left: 0, width: 0 };
-        if (rect.width <= 0) {
-            return;
-        }
-        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-        config.seekToSeconds(ratio * state.durationSeconds);
-    };
-    const releaseScrub = () => {
-        if (scrubDrag === null) {
-            return;
-        }
-        const pid = scrubDrag.pointerId;
-        scrubDrag = null;
-        if (pid !== undefined && typeof dom.scrubBar.releasePointerCapture === "function") {
-            try {
-                dom.scrubBar.releasePointerCapture(pid);
-            } catch {
-                // Ignore already-released pointer capture.
-            }
-        }
-    };
-    on(dom.scrubBar, "pointerdown", (event) => {
-        const pointerEvent = /** @type {PointerEvent} */ (event);
-        if (pointerEvent.button !== 0) {
-            return;
-        }
-        scrubDrag = { pointerId: pointerEvent.pointerId };
-        if (
-            pointerEvent.pointerId !== undefined &&
-            typeof dom.scrubBar.setPointerCapture === "function"
-        ) {
-            try {
-                dom.scrubBar.setPointerCapture(pointerEvent.pointerId);
-            } catch {
-                // Ignore synthetic test PointerEvents.
-            }
-        }
-        seekFromPointer(pointerEvent.clientX ?? 0);
+    const releaseScrub = bindScrubBarPointerDrag(dom.scrubBar, {
+        disposers,
+        getDurationSeconds: () => state.durationSeconds,
+        onSeekSeconds: config.seekToSeconds,
     });
-    on(dom.scrubBar, "pointermove", (event) => {
-        if (scrubDrag === null) {
-            return;
-        }
-        const pointerEvent = /** @type {PointerEvent} */ (event);
-        seekFromPointer(pointerEvent.clientX ?? 0);
-    });
-    on(dom.scrubBar, "pointerup", releaseScrub);
-    on(dom.scrubBar, "pointercancel", releaseScrub);
-    on(dom.scrubBar, "lostpointercapture", releaseScrub);
 
-    on(
-        dom.stage,
-        "wheel",
-        (event) => {
-            const wheelEvent = /** @type {WheelEvent} */ (event);
-            if ((!wheelEvent.ctrlKey && !wheelEvent.metaKey) || wheelEvent.deltaY === 0) {
-                return;
-            }
-            wheelEvent.preventDefault();
-            const rect =
-                typeof dom.stage.getBoundingClientRect === "function"
-                    ? dom.stage.getBoundingClientRect()
-                    : { left: 0, top: 0 };
-            config.stepZoom(wheelEvent.deltaY < 0 ? 1 : -1, {
-                offsetX: Math.max(0, (wheelEvent.clientX ?? 0) - rect.left),
-                offsetY: Math.max(0, (wheelEvent.clientY ?? 0) - rect.top),
-            });
-        },
-        { passive: false }
-    );
+    bindStageWheelZoom({
+        allowPlainWheel: false,
+        disposers,
+        onStepZoom: (direction, anchorPoint) => config.stepZoom(direction, anchorPoint),
+        stage: dom.stage,
+    });
 
-    /** @type {{ pointerId: number | undefined, startScrollLeft: number, startScrollTop: number, startX: number, startY: number } | null} */
-    let panDrag = null;
-    const releasePan = () => {
-        if (panDrag === null) {
-            return;
-        }
-        const pid = panDrag.pointerId;
-        panDrag = null;
-        dom.stage.removeAttribute("data-panning");
-        if (pid !== undefined && typeof dom.stage.releasePointerCapture === "function") {
-            try {
-                dom.stage.releasePointerCapture(pid);
-            } catch {
-                // Ignore already-released capture.
-            }
-        }
-    };
-    on(dom.stage, "pointerdown", (event) => {
-        const pointerEvent = /** @type {PointerEvent} */ (event);
-        if (panDrag !== null || pointerEvent.button !== 0 || state.fitMode !== "custom") {
-            return;
-        }
-        panDrag = {
-            pointerId: pointerEvent.pointerId,
-            startScrollLeft: dom.stage.scrollLeft,
-            startScrollTop: dom.stage.scrollTop,
-            startX: pointerEvent.clientX,
-            startY: pointerEvent.clientY,
-        };
-        dom.stage.setAttribute("data-panning", "true");
-        if (
-            pointerEvent.pointerId !== undefined &&
-            typeof dom.stage.setPointerCapture === "function"
-        ) {
-            try {
-                dom.stage.setPointerCapture(pointerEvent.pointerId);
-            } catch {
-                // Ignore synthetic test PointerEvents.
-            }
-        }
+    const releasePan = bindStagePanAndPinch({
+        canPan: () => state.fitMode === "custom",
+        disposers,
+        stage: dom.stage,
     });
-    on(dom.stage, "pointermove", (event) => {
-        if (panDrag === null) {
-            return;
-        }
-        const pointerEvent = /** @type {PointerEvent} */ (event);
-        dom.stage.scrollLeft = panDrag.startScrollLeft - (pointerEvent.clientX - panDrag.startX);
-        dom.stage.scrollTop = panDrag.startScrollTop - (pointerEvent.clientY - panDrag.startY);
-    });
-    on(dom.stage, "pointerup", releasePan);
-    on(dom.stage, "pointercancel", releasePan);
-    on(dom.stage, "lostpointercapture", releasePan);
 
     on(dom.shell, "keydown", (event) => {
         const keyboardEvent = /** @type {KeyboardEvent} */ (event);
@@ -1750,164 +1433,53 @@ function bindVideoInteractions(config) {
         if (keyboardEvent.ctrlKey || keyboardEvent.metaKey || keyboardEvent.altKey) {
             return;
         }
+        if (
+            handleSharedPlaybackKeyDown(keyboardEvent, {
+                copyCurrentTimestamp: config.copyCurrentTimestamp,
+                navigateSiblingByOffset: config.navigateSiblingByOffset,
+                seekBySeconds: config.seekBySeconds,
+                seekToSeconds: config.seekToSeconds,
+                setAbLoopPoint: config.setAbLoopPoint,
+                setPlaybackRate: config.setPlaybackRate,
+                setVolumeLevel: config.setVolumeLevel,
+                state,
+                toggleFullscreen: config.toggleFullscreen,
+                toggleInfo: config.toggleInfo,
+                toggleLoop: config.toggleLoop,
+                toggleMute: config.toggleMute,
+                togglePlayback: config.togglePlayback,
+            })
+        ) {
+            return;
+        }
         const key = keyboardEvent.key;
-        const targetTag = String(
-            /** @type {HTMLElement | null} */ (keyboardEvent.target)?.tagName ?? ""
-        ).toUpperCase();
-
-        if (key === " " && targetTag !== "BUTTON" && targetTag !== "SELECT") {
-            keyboardEvent.preventDefault();
-            config.togglePlayback();
-            return;
-        }
-        if (key === "k" || key === "K") {
-            keyboardEvent.preventDefault();
-            config.togglePlayback();
-            return;
-        }
-        if (key === "j" || key === "J") {
-            keyboardEvent.preventDefault();
-            config.seekBySeconds(-LONG_SEEK_STEP_SECONDS);
-            return;
-        }
-        if (key === "l" || key === "L") {
-            keyboardEvent.preventDefault();
-            if (keyboardEvent.shiftKey) {
-                config.toggleLoop();
-            } else {
-                config.seekBySeconds(LONG_SEEK_STEP_SECONDS);
-            }
-            return;
-        }
-        if (key === "ArrowLeft") {
-            keyboardEvent.preventDefault();
-            if (keyboardEvent.shiftKey) {
-                config.navigateSiblingByOffset(-1);
-            } else {
-                config.seekBySeconds(-SEEK_STEP_SECONDS);
-            }
-            return;
-        }
-        if (key === "ArrowRight") {
-            keyboardEvent.preventDefault();
-            if (keyboardEvent.shiftKey) {
-                config.navigateSiblingByOffset(1);
-            } else {
-                config.seekBySeconds(SEEK_STEP_SECONDS);
-            }
-            return;
-        }
-        if (key === "ArrowUp") {
-            keyboardEvent.preventDefault();
-            config.setVolumeLevel((state.muted ? 0 : state.volume) + VOLUME_STEP);
-            return;
-        }
-        if (key === "ArrowDown") {
-            keyboardEvent.preventDefault();
-            config.setVolumeLevel((state.muted ? 0 : state.volume) - VOLUME_STEP);
-            return;
-        }
-        if (key >= "0" && key <= "9" && !keyboardEvent.shiftKey) {
-            keyboardEvent.preventDefault();
-            if (state.durationSeconds > 0) {
-                config.seekToSeconds((Number(key) / 10) * state.durationSeconds);
-            }
-            return;
-        }
-        if (key === "Home") {
-            keyboardEvent.preventDefault();
-            config.seekToSeconds(0);
-            return;
-        }
-        if (key === "End") {
-            keyboardEvent.preventDefault();
-            if (state.durationSeconds > 0) {
-                config.seekToSeconds(state.durationSeconds);
-            }
-            return;
-        }
         if (key === ",") {
             keyboardEvent.preventDefault();
             config.stepFrame(-1);
-            return;
-        }
-        if (key === ".") {
+        } else if (key === ".") {
             keyboardEvent.preventDefault();
             config.stepFrame(1);
-            return;
-        }
-        if (key === "[") {
+        } else if ((key === "b" || key === "B") && keyboardEvent.shiftKey) {
             keyboardEvent.preventDefault();
-            config.setPlaybackRate(stepPlaybackRate(state.playbackRate, -1));
-            return;
-        }
-        if (key === "]") {
-            keyboardEvent.preventDefault();
-            config.setPlaybackRate(stepPlaybackRate(state.playbackRate, 1));
-            return;
-        }
-        if (key === "m" || key === "M") {
-            keyboardEvent.preventDefault();
-            config.toggleMute();
-            return;
-        }
-        if (key === "a" || key === "A") {
-            keyboardEvent.preventDefault();
-            config.setAbLoopPoint(keyboardEvent.shiftKey ? "clear" : "a");
-            return;
-        }
-        if (key === "b" || key === "B") {
-            keyboardEvent.preventDefault();
-            if (keyboardEvent.shiftKey) {
-                config.toggleBackdrop();
-            } else {
-                config.setAbLoopPoint("b");
-            }
-            return;
-        }
-        if (key === "f" || key === "F") {
-            keyboardEvent.preventDefault();
-            void config.toggleFullscreen();
-            return;
-        }
-        if (key === "p" || key === "P") {
+            config.toggleBackdrop();
+        } else if (key === "p" || key === "P") {
             keyboardEvent.preventDefault();
             void config.togglePictureInPicture();
-            return;
-        }
-        if (key === "c" || key === "C") {
+        } else if (key === "c" || key === "C") {
             keyboardEvent.preventDefault();
             config.toggleCaptions(true);
-            return;
-        }
-        if (key === "t" || key === "T") {
-            keyboardEvent.preventDefault();
-            void config.copyCurrentTimestamp();
-            return;
-        }
-        if (key === "s" || key === "S") {
+        } else if (key === "s" || key === "S") {
             keyboardEvent.preventDefault();
             void config.captureFrameSnapshot();
-            return;
-        }
-        if (key === "h" || key === "H") {
+        } else if (key === "h" || key === "H") {
             keyboardEvent.preventDefault();
             config.toggleFlipHorizontal();
-            return;
-        }
-        if (key === "v" || key === "V") {
+        } else if (key === "v" || key === "V") {
             keyboardEvent.preventDefault();
             config.toggleFlipVertical();
-            return;
-        }
-        if (key === "r" || key === "R") {
+        } else if (key === "r" || key === "R") {
             keyboardEvent.preventDefault();
             config.rotateBy(keyboardEvent.shiftKey ? -90 : 90);
-            return;
-        }
-        if (key === "i" || key === "I") {
-            keyboardEvent.preventDefault();
-            config.toggleInfo();
         }
     });
 
@@ -1944,76 +1516,4 @@ async function extractCanvasPngBytes(canvas) {
         }
     }
     return null;
-}
-
-/**
- * Returns true strictly for text-entry controls so sliders and video elements do not block shortcuts.
- * @param {EventTarget | null} target Event target node.
- * @returns {boolean}
- */
-function isTextInputEventTarget(target) {
-    const element = /** @type {HTMLInputElement | null} */ (target);
-    if (!element) {
-        return false;
-    }
-    if (element.isContentEditable) {
-        return true;
-    }
-    const tag = String(element.tagName ?? "").toUpperCase();
-    if (tag === "TEXTAREA" || tag === "SELECT") {
-        return true;
-    }
-    if (tag === "INPUT") {
-        const type = String(element.type ?? "text").toLowerCase();
-        return type !== "range" && type !== "button" && type !== "checkbox";
-    }
-    return false;
-}
-
-/**
- * Normalizes a partial vault or host-granted system video descriptor.
- * @param {any} file Candidate file metadata.
- */
-function normalizeFileDescriptor(file) {
-    const sourceKind = file?.sourceKind === "system" ? "system" : "vault";
-    const relativePath = String(file?.relativePath ?? "").trim();
-    const displayPath =
-        typeof file?.displayPath === "string" && file.displayPath.trim().length > 0
-            ? file.displayPath.trim()
-            : relativePath;
-    const fileName =
-        typeof file?.fileName === "string" && file.fileName.length > 0
-            ? file.fileName
-            : extractFileName(displayPath);
-    const sizeBytes =
-        typeof file?.sizeBytes === "number" && Number.isFinite(file.sizeBytes)
-            ? file.sizeBytes
-            : 0;
-    const siblingCount =
-        Number.isInteger(file?.siblingCount) && file.siblingCount >= 1 ? file.siblingCount : 1;
-    const siblingIndex =
-        Number.isInteger(file?.siblingIndex) &&
-        file.siblingIndex >= 0 &&
-        file.siblingIndex < siblingCount
-            ? file.siblingIndex
-            : 0;
-    return {
-        canNavigateSiblings: Boolean(file?.canNavigateSiblings),
-        displayPath,
-        fileName,
-        fileUrl: typeof file?.fileUrl === "string" && file.fileUrl.length > 0 ? file.fileUrl : null,
-        grantToken:
-            typeof file?.grantToken === "string" && file.grantToken.length > 0
-                ? file.grantToken
-                : null,
-        mimeType: typeof file?.mimeType === "string" ? file.mimeType : "",
-        readBase64: typeof file?.readBase64 === "function" ? file.readBase64 : null,
-        relativePath,
-        resolveMediaUrl:
-            typeof file?.resolveMediaUrl === "function" ? file.resolveMediaUrl : null,
-        siblingCount,
-        siblingIndex,
-        sizeBytes,
-        sourceKind,
-    };
 }

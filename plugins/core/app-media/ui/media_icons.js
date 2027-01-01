@@ -16,6 +16,11 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["path", Object.freeze({ d: "M14 8h3a2 2 0 0 1 0 4h-3V8Z" })]),
         Object.freeze(["path", Object.freeze({ d: "M14 12h3.5a2 2 0 0 1 0 4H14v-4Z" })]),
     ]),
+    "app-fullscreen": Object.freeze([
+        Object.freeze(["rect", Object.freeze({ height: "16", rx: "2", width: "18", x: "3", y: "4" })]),
+        Object.freeze(["polyline", Object.freeze({ points: "7 11 7 8 10 8" })]),
+        Object.freeze(["polyline", Object.freeze({ points: "17 13 17 16 14 16" })]),
+    ]),
     annotate: Object.freeze([
         Object.freeze(["path", Object.freeze({ d: "M12 20h9" })]),
         Object.freeze(["path", Object.freeze({ d: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" })]),
@@ -148,6 +153,11 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["circle", Object.freeze({ cx: "12", cy: "12", r: "8.5" })]),
         Object.freeze(["path", Object.freeze({ d: "M10.5 9.5 12 8v8" })]),
     ]),
+    monitor: Object.freeze([
+        Object.freeze(["rect", Object.freeze({ height: "13", rx: "2", width: "18", x: "3", y: "4" })]),
+        Object.freeze(["line", Object.freeze({ x1: "8", x2: "16", y1: "20", y2: "20" })]),
+        Object.freeze(["line", Object.freeze({ x1: "12", x2: "12", y1: "17", y2: "20" })]),
+    ]),
     more: Object.freeze([
         Object.freeze(["circle", Object.freeze({ cx: "5", cy: "12", r: "1.4" })]),
         Object.freeze(["circle", Object.freeze({ cx: "12", cy: "12", r: "1.4" })]),
@@ -155,6 +165,11 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
     ]),
     next: Object.freeze([
         Object.freeze(["polyline", Object.freeze({ points: "9 6 15 12 9 18" })]),
+    ]),
+    "pane-full": Object.freeze([
+        Object.freeze(["rect", Object.freeze({ height: "16", rx: "2", width: "18", x: "3", y: "4" })]),
+        Object.freeze(["line", Object.freeze({ x1: "3", x2: "21", y1: "8", y2: "8" })]),
+        Object.freeze(["polyline", Object.freeze({ points: "9 15 12 12 15 15" })]),
     ]),
     pause: Object.freeze([
         Object.freeze(["rect", Object.freeze({ height: "14", rx: "1", width: "4", x: "6", y: "5" })]),
