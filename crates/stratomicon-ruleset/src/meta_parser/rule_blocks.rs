@@ -192,7 +192,7 @@ fn parse_block_rule_field<'a>(
             }
             state.applies_to = parse_target_selector_field(field, context.entity_id, rule_id, sink);
         }
-        "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
+        "embed_blocks" | "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
             parse_sub_block_container_field(
                 field,
                 context.entity_id,
@@ -451,7 +451,7 @@ fn parse_sub_block_rule_field<'a>(
             }
             state.parents = parse_target_selector_field(field, context.entity_id, rule_id, sink);
         }
-        "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
+        "embed_blocks" | "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
             parse_sub_block_container_field(
                 field,
                 context.entity_id,
@@ -807,6 +807,109 @@ ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
                 (CompileErrorCode::MissingMetaField, 6),
             ],
             "invalid sub_blocks must still report missing required applies_to"
+        );
+    }
+
+    #[test]
+    fn embed_blocks_requires_open_sub_blocks_and_parses_booleans_deterministically() {
+        let valid_source = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive container
+        applies_to doc
+        embed_blocks true
+        sub_blocks open
+        unknown_sub_blocks preserve
+    }
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive slot
+        parent container
+        sub_blocks open
+        embed_blocks true
+    }
+    sub_block_rule s2 2026-12-05T12:00:00Z {
+        directive plain
+        parent container
+        sub_blocks open
+        embed_blocks false
+    }
+}
+";
+        let registry = compile_core(valid_source).expect("embed_blocks with open sub_blocks");
+        assert!(registry
+            .resolve_block_rule("doc", "container", true)
+            .expect("block rule")
+            .embed_blocks());
+        assert!(registry
+            .resolve_sub_block_rule("core", "container", "slot", true)
+            .expect("slot rule")
+            .embed_blocks());
+        assert!(!registry
+            .resolve_sub_block_rule("core", "container", "plain", true)
+            .expect("plain rule")
+            .embed_blocks());
+
+        let closed_source = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive container
+        applies_to doc
+        sub_block slot 0 1
+        embed_blocks true
+    }
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive slot
+        parent container
+        sub_blocks closed
+        embed_blocks false
+    }
+}
+";
+        let closed_errors = check_core(closed_source).expect_err("must reject closed embed_blocks");
+        assert_eq!(
+            error_pairs(&closed_errors),
+            vec![
+                (CompileErrorCode::InvalidRuleConstraint, 10),
+                (CompileErrorCode::InvalidRuleConstraint, 16),
+            ]
+        );
+
+        let invalid_and_dup_source = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    entity_rule e1 2026-12-05T12:00:00Z {
+        directive doc
+        blocks open
+        embed_blocks true
+    }
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive container
+        applies_to doc
+        sub_blocks open
+        embed_blocks bogus
+        embed_blocks true
+    }
+}
+";
+        let invalid_errors = check_core(invalid_and_dup_source).expect_err("must fail");
+        assert_eq!(
+            error_pairs(&invalid_errors),
+            vec![
+                (CompileErrorCode::UnknownMetaDirective, 9),
+                (CompileErrorCode::InvalidMetaArgument, 15),
+                (CompileErrorCode::DuplicateMetaField, 16),
+            ]
         );
     }
 }

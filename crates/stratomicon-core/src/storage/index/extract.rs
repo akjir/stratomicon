@@ -69,6 +69,54 @@ impl<'a> ActiveRuleContext<'a> {
         }
     }
 
+    /// Returns true when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+    const fn embed_blocks(self) -> bool {
+        match self {
+            Self::Entity(_) => false,
+            Self::Block(rule) => rule.embed_blocks(),
+            Self::SubBlock(rule) => rule.embed_blocks(),
+        }
+    }
+
+    /// Resolves the active child [`ActiveRuleContext`] and `embed_depth` for `child_directive`,
+    /// preferring explicit/wildcard `sub_block_rule`s and falling back to active Top-Level
+    /// `block_rule`s when `embed_blocks` is enabled at `embed_depth == 0`.
+    fn resolve_child_context(
+        self,
+        parent: &FlattenedBlock<'a>,
+        embed_context: ChildEmbedContext<'a>,
+        child_directive: &str,
+    ) -> Option<(Self, usize)> {
+        if let Some(sub_rule) =
+            self.resolve_child_sub_block(embed_context.registry, child_directive)
+        {
+            return Some((Self::SubBlock(sub_rule), parent.embed_depth));
+        }
+        if !self.embed_blocks()
+            || parent.embed_depth > 0
+            || child_directive == parent.block.directive
+            || child_directive == parent.enclosing_top_directive
+        {
+            return None;
+        }
+        let allow_wildcard = embed_context
+            .entity_rule
+            .is_none_or(|rule| rule.blocks_mode() == BlocksMode::Open);
+        resolve_top_block_rule(
+            embed_context.registry,
+            embed_context.entity_rule,
+            embed_context.entity_directive,
+            child_directive,
+            allow_wildcard,
+        )
+        .map(|block_rule| {
+            (
+                Self::Block(block_rule),
+                parent.embed_depth.saturating_add(1),
+            )
+        })
+    }
+
     /// Resolves the active child [`SubBlockRule`] for `child_directive`, if governed by a rule.
     fn resolve_child_sub_block(
         self,
@@ -103,6 +151,14 @@ impl<'a> ActiveRuleContext<'a> {
             }
         }
     }
+}
+
+/// Entity-scoped registry context passed when resolving embedded Top-Level `block_rule`s.
+#[derive(Clone, Copy)]
+struct ChildEmbedContext<'a> {
+    entity_directive: &'a str,
+    entity_rule: Option<&'a EntityRule>,
+    registry: &'a CompiledRegistry,
 }
 
 /// Mutable accumulators populated while extracting one flattened block's fields, links, and FTS text.
@@ -143,6 +199,8 @@ impl InlineScratch {
 struct FlattenedBlock<'a> {
     block: &'a BlockNode,
     block_path: String,
+    embed_depth: usize,
+    enclosing_top_directive: &'a str,
     parent_path: Option<String>,
     position: usize,
     rule_context: Option<ActiveRuleContext<'a>>,
@@ -714,14 +772,21 @@ fn flatten_entity_blocks_with_rules<'a>(
         stack.push(FlattenedBlock {
             block,
             block_path: block.id.clone(),
+            embed_depth: 0,
+            enclosing_top_directive: block.directive.as_str(),
             parent_path: None,
             position,
             rule_context: block_rule.map(ActiveRuleContext::Block),
         });
     }
 
+    let embed_context = ChildEmbedContext {
+        entity_directive: &entity.directive,
+        entity_rule,
+        registry,
+    };
     while let Some(item) = stack.pop() {
-        push_child_sub_blocks(&item, registry, &mut stack);
+        push_child_sub_blocks(&item, embed_context, &mut stack);
         flattened.push(item);
     }
     flattened
@@ -784,31 +849,35 @@ fn maybe_push_field_ref_link(
 /// Pushes direct Nested Sub-Blocks of `parent_item` onto `stack` in reverse declaration order.
 fn push_child_sub_blocks<'a>(
     parent_item: &FlattenedBlock<'a>,
-    registry: &'a CompiledRegistry,
+    embed_context: ChildEmbedContext<'a>,
     stack: &mut Vec<FlattenedBlock<'a>>,
 ) {
     let mut child_sub_blocks: Vec<FlattenedBlock<'a>> = Vec::new();
     let mut child_position: usize = 0;
-    let mut last_sub_rule: Option<(&str, Option<&'a SubBlockRule>)> = None;
+    let mut last_child_resolution: Option<(&str, Option<(ActiveRuleContext<'a>, usize)>)> = None;
     for member in &parent_item.block.children {
         if let BlockMember::SubBlock(sub_block) = member {
             let sub_path = format!("{}:{}", parent_item.block_path, sub_block.id);
-            let child_context = parent_item
-                .rule_context
-                .and_then(|context| {
-                    if let Some((cached_directive, cached_rule)) = last_sub_rule {
-                        if cached_directive == sub_block.directive.as_str() {
-                            return cached_rule;
-                        }
+            let resolved_child = parent_item.rule_context.and_then(|context| {
+                if let Some((cached_directive, cached_resolution)) = last_child_resolution {
+                    if cached_directive == sub_block.directive.as_str() {
+                        return cached_resolution;
                     }
-                    let resolved = context.resolve_child_sub_block(registry, &sub_block.directive);
-                    last_sub_rule = Some((sub_block.directive.as_str(), resolved));
-                    resolved
-                })
-                .map(ActiveRuleContext::SubBlock);
+                }
+                let resolved =
+                    context.resolve_child_context(parent_item, embed_context, &sub_block.directive);
+                last_child_resolution = Some((sub_block.directive.as_str(), resolved));
+                resolved
+            });
+            let (child_context, child_embed_depth) = match resolved_child {
+                Some((context, next_embed_depth)) => (Some(context), next_embed_depth),
+                None => (None, parent_item.embed_depth),
+            };
             child_sub_blocks.push(FlattenedBlock {
                 block: sub_block,
                 block_path: sub_path,
+                embed_depth: child_embed_depth,
+                enclosing_top_directive: parent_item.enclosing_top_directive,
                 parent_path: Some(parent_item.block_path.clone()),
                 position: child_position,
                 rule_context: child_context,
@@ -1147,5 +1216,119 @@ acme::board 4bOaRd0001 2026-12-06T12:00:00Z {
         assert!(prepared.fts_body_lower.contains("drop old"));
         assert!(prepared.fts_body_lower.contains("keep 6tskmv01ab"));
         assert!(prepared.fts_body_lower.contains("a == 1 and b == 2"));
+    }
+
+    #[test]
+    fn prepare_entity_rows_extracts_field_ref_and_inline_links_inside_embedded_blocks() {
+        let host_rs = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "ruleset 9hOsTrS001 2026-12-06T00:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 0.1.0\n",
+            "    namespace acme\n",
+            "    entity_rule ent-board 2026-12-06T00:00:00Z {\n",
+            "        directive acme::board\n",
+            "        blocks open\n",
+            "    }\n",
+            "    block_rule blk-panel 2026-12-06T00:00:00Z {\n",
+            "        directive acme::panel\n",
+            "        applies_to acme::board\n",
+            "        sub_blocks closed\n",
+            "        sub_block slot 0 4\n",
+            "    }\n",
+            "    sub_block_rule sub-slot 2026-12-06T00:00:00Z {\n",
+            "        directive slot\n",
+            "        parent acme::panel\n",
+            "        sub_blocks open\n",
+            "        embed_blocks true\n",
+            "        unknown_sub_blocks preserve\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("host ruleset parses");
+        let embed_rs = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "ruleset 9eMbErS001 2026-12-06T00:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 0.1.0\n",
+            "    namespace widget\n",
+            "    block_rule blk-refcard 2026-12-06T00:00:00Z {\n",
+            "        directive widget::refcard\n",
+            "        applies_to *\n",
+            "        field target_entity {\n",
+            "            name target_entity\n",
+            "            cardinality 1 1\n",
+            "            arg 1 {\n",
+            "                type entity_id\n",
+            "            }\n",
+            "        }\n",
+            "        field caption {\n",
+            "            name caption\n",
+            "            cardinality 0 1\n",
+            "            arg 1 {\n",
+            "                type string\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("embed ruleset parses");
+        let registry = compile(&[
+            RulesetInput {
+                file_node: &host_rs,
+                origin: RulesetOrigin::External,
+                verified_namespace: "acme",
+            },
+            RulesetInput {
+                file_node: &embed_rs,
+                origin: RulesetOrigin::External,
+                verified_namespace: "widget",
+            },
+        ])
+        .expect("compile rulesets");
+
+        let source = concat!(
+            "NOM 1.0.0\n",
+            "acme::board 4bOaRd0001 2026-12-06T12:00:00Z {\n",
+            "    acme::panel p1 2026-12-06T12:00:00Z {\n",
+            "        slot s1 {\n",
+            "            widget::refcard w1 {\n",
+            "                target_entity 5cOrEdEs1g\n",
+            "                caption \"Linked [[6tSkMv01aB|Target]]\"\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let parsed = parse_nom_base_str(source).expect("board parses");
+        let path = RelativeNomPath::parse("boards/Embedded.nom").expect("path");
+        let prepared = prepare_entity_rows(
+            &path,
+            &parsed,
+            &registry,
+            FileStatSignature::default(),
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        assert_eq!(
+            prepared.links,
+            vec![
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::FieldRef,
+                    source_block_path: Some("p1:s1:w1".to_owned()),
+                    source_field: "target_entity".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "5cOrEdEs1g".to_owned(),
+                },
+                EntityLink {
+                    label: Some("Target".to_owned()),
+                    link_kind: LinkKind::Inline,
+                    source_block_path: Some("p1:s1:w1".to_owned()),
+                    source_field: "caption".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "6tSkMv01aB".to_owned(),
+                },
+            ]
+        );
     }
 }

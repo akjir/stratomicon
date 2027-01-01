@@ -89,6 +89,14 @@ pub(super) enum BlockNodeRuleRef<'a> {
 }
 
 impl<'a> BlockNodeRuleRef<'a> {
+    /// Returns true when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+    pub(super) const fn embed_blocks(self) -> bool {
+        match self {
+            Self::Block(rule) => rule.embed_blocks(),
+            Self::SubBlock(rule) => rule.embed_blocks(),
+        }
+    }
+
     /// Returns the [`FieldRuleScope`] for validating direct Fields of this Block/Sub-Block.
     pub(super) const fn field_scope(self) -> FieldRuleScope<'a> {
         match self {

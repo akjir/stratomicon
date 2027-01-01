@@ -1,6 +1,6 @@
 # Stratomicon Ruleset Meta-Specification
 
-**Version:** 0.13.0
+**Version:** 0.14.0
 **Status:** Active (Layer 2 Meta-Specification on top of [NOM Base 1.0.0](nom-base-spec.md); wire header `ruleset_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Meta-Entity Directive:** `ruleset`
@@ -117,6 +117,7 @@ Every target directive reference (`directive`, `allow_block`, `sub_block`, `appl
 | `block_rule` & `sub_block_rule` | `sub_blocks` | `0..=1` | 1 `BareWord` | `open` \| `closed` (default `closed`). Same semantics as `entity_rule.blocks`. |
 | `block_rule` & `sub_block_rule` | `sub_block` | `0..=64` | 3 `BareWord`s (`<dir> <min> <max>`) | Direct child Sub-Block + count (`0 <= min <= max`, `1 <= max <= 2_048`; `DuplicateBlockRef` on duplicate `<dir>`). |
 | `block_rule` & `sub_block_rule` | `unknown_sub_blocks` | `0..=1` | 1 `BareWord` | `preserve` \| `warn` \| `reject` (default `preserve`). Allowed ONLY when `sub_blocks open` (`InvalidRuleConstraint` when effective `sub_blocks` is `closed`). |
+| `block_rule` & `sub_block_rule` | `embed_blocks` | `0..=1` | 1 `BareWord` (`bool`) | `true` \| `false` (default `false`). When `true`, direct child blocks that do not match an active `sub_block_rule` resolve against active Top-Level `block_rule`s for the enclosing Entity (bounded to embed depth `1`, forbidding self-embedding). Allowed ONLY when `sub_blocks open` (`InvalidRuleConstraint` when effective `sub_blocks` is `closed`). |
 
 Child Sub-Blocks (`depth == 3`): ONLY `field` (`0..=128`) and `any_field` (`0..=1`; second fails with `DuplicateWildcardField`); other directives fail with `UnknownMetaDirective`.
 
@@ -148,8 +149,8 @@ Legal containment tree of `STRAT-RULESET 0.5.0` (strict max `depth == 4`):
 | :--- | :--- | :--- | :--- | :--- |
 | `1` | `ruleset` *(Entity)* | `ruleset_spec`, `version`, `namespace` | `description` | `entity_rule`, `block_rule`, `sub_block_rule` *(Top-Level)* |
 | `2` | `entity_rule` | `directive`, `blocks` | `description`, `allow_block` *(rep.)*, `unknown_blocks` *(if `open`)*, `unknown_fields`, `max_blocks`, `max_stmts` | `field`, `any_field` (`0..=1`) |
-| `2` | `block_rule` | `directive`, `applies_to` | `description`, `sub_blocks`, `sub_block` *(rep.)*, `unknown_sub_blocks` *(if `open`)*, `unknown_fields`, `max_stmts` | `field`, `any_field` (`0..=1`) |
-| `2` | `sub_block_rule` | `directive`, `parent` | `description`, `sub_blocks`, `sub_block` *(rep.)*, `unknown_sub_blocks` *(if `open`)*, `unknown_fields`, `max_stmts` | `field`, `any_field` (`0..=1`) |
+| `2` | `block_rule` | `directive`, `applies_to` | `description`, `sub_blocks`, `sub_block` *(rep.)*, `unknown_sub_blocks` *(if `open`)*, `embed_blocks` *(if `open`)*, `unknown_fields`, `max_stmts` | `field`, `any_field` (`0..=1`) |
+| `2` | `sub_block_rule` | `directive`, `parent` | `description`, `sub_blocks`, `sub_block` *(rep.)*, `unknown_sub_blocks` *(if `open`)*, `embed_blocks` *(if `open`)*, `unknown_fields`, `max_stmts` | `field`, `any_field` (`0..=1`) |
 | `3` | `field` | `name`, `cardinality` | `description` | `arg` (`1..=64`) |
 | `3` | `any_field` | `cardinality` | `unique_keys`, `description` | `arg` (`1..=64`) |
 | `4` | `arg` | `type` (`+ values` if `enum`; `+ min_args, max_args` if `rest`) | `optional`, `range`, `length`, `default`, `description` | None |
@@ -300,7 +301,7 @@ Evaluate in strict input traversal order. If a 257th diagnostic would emit at `l
    - For matched `node` (`rule`, owning namespace `rule.namespace`) at `addr`:
      - Check `rule.max_stmts` (`len(node.children)`) -> `MaxStatementsExceeded` at `addr`.
      - Iterate `node.children` in declared order: run Field Steps 1..4 on direct `FieldNode`s.
-     - For each direct child `BlockNode` `child` at `addr:<child.id>`, apply `sub_blocks`: `closed` -> `DisallowedSubBlock` or explicit owner-scoped `sub_block_rule`; `open` -> matching `sub_block_rule` (explicit/`*`), else `sub_block` entry, else `unknown_sub_blocks` (`UnknownSubBlock`).
+     - For each direct child `BlockNode` `child` at `addr:<child.id>`, apply `sub_blocks`: `closed` -> `DisallowedSubBlock` or explicit owner-scoped `sub_block_rule`; `open` -> matching `sub_block_rule` (explicit/`*`), else if `embed_blocks == true` reject self-embedding (`DisallowedSubBlock`) and resolve an active Top-Level `block_rule` permitted by the enclosing `entity_rule` (rejecting nested embed depth `> 1` with `DisallowedSubBlock`), else `sub_block` entry, else `unknown_sub_blocks` (`UnknownSubBlock`).
      - After all children, run Field Step 5 (`field` cardinalities, then `any_field`), then check `sub_block` cardinalities -> `MissingRequiredSubBlock` / `TooManySubBlocks` at `addr`.
 
 #### Field Matching Algorithm (Entity, Block, and Sub-Block)

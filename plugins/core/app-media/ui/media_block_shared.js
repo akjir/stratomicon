@@ -250,6 +250,42 @@ export function buildBlockRestingHeader(documentObject, options) {
 }
 
 /**
+ * Builds a compact corner `Open` button used when an `app-media::*` block renders with
+ * `nom.embedded === true` inside a parent container slot (such as `app-infobox`).
+ * @param {Document} documentObject DOM factory.
+ * @param {{
+ *   activeShellHandle: Readonly<ShellPluginApi> | null,
+ *   isSafePath: (path: string) => boolean,
+ *   openTitle: string,
+ *   sourcePath: string,
+ * }} options Open action options.
+ * @returns {HTMLButtonElement | null}
+ */
+export function buildEmbeddedOpenButton(documentObject, options) {
+    const { activeShellHandle, isSafePath, openTitle, sourcePath } = options;
+    if (sourcePath.length === 0 || activeShellHandle === null || !isSafePath(sourcePath)) {
+        return null;
+    }
+    const openButton = documentObject.createElement("button");
+    openButton.type = "button";
+    openButton.className = "btn btn-xs media-block-embedded-open-btn";
+    openButton.textContent = "Open";
+    openButton.title = `${openTitle} (Ctrl+Click for new window)`;
+    openButton.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+    });
+    openButton.addEventListener("click", (event) => {
+        const mouseEvent = /** @type {MouseEvent} */ (event);
+        mouseEvent.stopPropagation();
+        const openOptions =
+            mouseEvent.ctrlKey || mouseEvent.metaKey ? { newWindow: true } : undefined;
+        void activeShellHandle?.openVaultFile?.(sourcePath, openOptions);
+    });
+    return openButton;
+}
+
+/**
  * Builds one labeled text or numeric input field group.
  * @param {Document} documentObject DOM factory.
  * @param {{

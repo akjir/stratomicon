@@ -259,6 +259,18 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         element,
         pluginId: match.plugin.id,
         tagName,
+        trimMemory() {
+            if (disposed || mountedElement === null) {
+                return;
+            }
+            if (typeof mountedElement.trimMemory === "function") {
+                try {
+                    mountedElement.trimMemory();
+                } catch {
+                    // Isolate custom element trimMemory failures.
+                }
+            }
+        },
         update(nextNomContext) {
             if (isStale() || mountedElement === null) {
                 return;
@@ -749,6 +761,12 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         },
         pluginId: match.plugin.id,
         tagName,
+        trimMemory() {
+            if (disposed) {
+                return;
+            }
+            handle.sendEvent("memory:trim", { reason: "host" });
+        },
         update(nextNomContext) {
             if (isStale()) {
                 return;

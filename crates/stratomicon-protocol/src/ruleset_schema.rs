@@ -124,6 +124,9 @@ pub struct BlockRuleDto {
     pub description: Option<String>,
     /// Target Top-Level Block directive name.
     pub directive: String,
+    /// True when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embed_blocks: bool,
     /// Named direct field rules in rule declaration order.
     pub fields: Vec<FieldRuleDto>,
     /// Optional tightened maximum direct statements bound.
@@ -153,6 +156,7 @@ impl From<&BlockRule> for BlockRuleDto {
             applies_to: TargetSelectorDto::from(rule.applies_to()),
             description: rule.description().map(str::to_owned),
             directive: rule.directive().to_owned(),
+            embed_blocks: rule.embed_blocks(),
             fields: map_slice(rule.fields(), FieldRuleDto::from),
             max_stmts: rule.max_stmts(),
             namespace: rule.namespace().to_owned(),
@@ -394,6 +398,9 @@ pub struct SubBlockRuleDto {
     pub description: Option<String>,
     /// Target Nested Sub-Block directive name.
     pub directive: String,
+    /// True when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embed_blocks: bool,
     /// Named direct field rules in declaration order.
     pub fields: Vec<FieldRuleDto>,
     /// True when this unprefixed External rule binds strictly to parents of the same namespace.
@@ -426,6 +433,7 @@ impl From<&SubBlockRule> for SubBlockRuleDto {
             any_field: rule.any_field().map(WildcardFieldRuleDto::from),
             description: rule.description().map(str::to_owned),
             directive: rule.directive().to_owned(),
+            embed_blocks: rule.embed_blocks(),
             fields: map_slice(rule.fields(), FieldRuleDto::from),
             is_plugin_private: rule.is_plugin_private(),
             max_stmts: rule.max_stmts(),

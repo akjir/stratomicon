@@ -97,6 +97,12 @@ macro_rules! impl_sub_block_container_accessors {
             self.sub_blocks.ref_index.contains_key(child_directive)
         }
 
+        /// Returns true when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+        #[must_use]
+        pub const fn embed_blocks(&self) -> bool {
+            self.sub_blocks.embed_blocks
+        }
+
         /// Returns explicit `sub_block` cardinality bounds in declaration order.
         #[must_use]
         pub fn sub_block_refs(&self) -> &[BlockRefBound] {
@@ -294,6 +300,7 @@ pub(crate) struct RuleCommonParts {
 
 /// Internal builder payload for child block or sub-block containment rules.
 pub(crate) struct SubBlockContainerParts {
+    pub(crate) embed_blocks: bool,
     pub(crate) mode: BlocksMode,
     pub(crate) refs: Vec<BlockRefBound>,
     pub(crate) unknown_policy: UnknownMemberPolicy,
@@ -353,6 +360,7 @@ impl RuleCommon {
 /// Shared child block or sub-block containment policy and precomputed reference index.
 #[derive(Clone, Debug, PartialEq)]
 struct SubBlockContainer {
+    embed_blocks: bool,
     mode: BlocksMode,
     ref_index: BTreeMap<String, usize>,
     refs: Vec<BlockRefBound>,
@@ -364,6 +372,7 @@ impl SubBlockContainer {
     fn from_parts(parts: SubBlockContainerParts) -> Self {
         let ref_index = build_block_ref_index(&parts.refs);
         Self {
+            embed_blocks: parts.embed_blocks,
             mode: parts.mode,
             ref_index,
             refs: parts.refs,

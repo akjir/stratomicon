@@ -39,6 +39,9 @@ pub(super) const SEEN_RULE_DESCRIPTION: u16 = 1 << 2;
 /// Bitflag indicating `directive` was encountered on a Top-Level Rule Block.
 pub(super) const SEEN_RULE_DIRECTIVE: u16 = 1 << 3;
 
+/// Bitflag indicating `embed_blocks` was encountered on a `block_rule` or `sub_block_rule`.
+pub(super) const SEEN_RULE_EMBED_BLOCKS: u16 = 1 << 11;
+
 /// Bitflag indicating `max_blocks` was encountered on an `entity_rule`.
 pub(super) const SEEN_RULE_MAX_BLOCKS: u16 = 1 << 4;
 
@@ -64,7 +67,7 @@ pub(super) const SEEN_RULE_UNKNOWN_SUB_BLOCKS: u16 = 1 << 10;
 const SEEN_HEADER_FLAG_COUNT: u32 = 4;
 
 /// Total distinct singleton `SEEN_RULE_*` bitflags tracked in `u16`.
-const SEEN_RULE_FLAG_COUNT: u32 = 11;
+const SEEN_RULE_FLAG_COUNT: u32 = 12;
 
 const _: () = assert!(SEEN_HEADER_FLAG_COUNT <= u16::BITS);
 const _: () = assert!(SEEN_RULE_FLAG_COUNT <= u16::BITS);
@@ -148,6 +151,7 @@ impl EntityBlockFields<'_> {
             return None;
         };
         Some(SubBlockContainerParts {
+            embed_blocks: false,
             mode,
             refs: self.allow_blocks,
             unknown_policy: self.unknown_blocks,
@@ -254,9 +258,11 @@ pub(super) struct RulesetContext<'a> {
     pub(super) origin: Option<RulesetOrigin>,
 }
 
-/// Shared sub-block containment fields (`sub_blocks`, `sub_block`, `unknown_sub_blocks`).
+/// Shared sub-block containment fields (`sub_blocks`, `sub_block`, `unknown_sub_blocks`, `embed_blocks`).
 #[derive(Default)]
 pub(super) struct SubBlockContainerFields<'a> {
+    /// True when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+    pub(super) embed_blocks: bool,
     /// Total encountered `sub_block` fields (valid or invalid) for `MAX_SUB_BLOCK_REFS_PER_RULE`.
     pub(super) encountered_refs: usize,
     /// Pre-scanned outcome of the rule's first `sub_blocks` field.
@@ -288,6 +294,7 @@ impl SubBlockContainerFields<'_> {
             PrescannedBlocksMode::Valid(mode) => mode,
         };
         Some(SubBlockContainerParts {
+            embed_blocks: self.embed_blocks,
             mode,
             refs: self.sub_block_refs,
             unknown_policy: self.unknown_sub_blocks,

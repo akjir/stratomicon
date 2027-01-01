@@ -89,6 +89,9 @@ pub struct InspectBlockRule {
     pub description: Option<String>,
     /// Target Top-Level Block directive.
     pub directive: String,
+    /// True when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embed_blocks: bool,
     /// Ordered named field rules.
     pub fields: Vec<InspectFieldRule>,
     /// Optional tightened `max_stmts` bound.
@@ -241,6 +244,9 @@ pub struct InspectSubBlockRule {
     pub description: Option<String>,
     /// Target sub-block directive.
     pub directive: String,
+    /// True when active Top-Level `block_rule`s for the enclosing Entity may embed as direct children.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embed_blocks: bool,
     /// Ordered named field rules.
     pub fields: Vec<InspectFieldRule>,
     /// True when this unprefixed external sub-block binds strictly within its owning namespace.
@@ -466,6 +472,7 @@ fn convert_block_rule(rule: &BlockRule) -> InspectBlockRule {
         applies_to: convert_target_selector(rule.applies_to()),
         description: rule.description().map(str::to_owned),
         directive: rule.directive().to_owned(),
+        embed_blocks: rule.embed_blocks(),
         fields: rule.fields().iter().map(convert_field_rule).collect(),
         max_stmts: rule.max_stmts(),
         rule_id: rule.rule_id().to_owned(),
@@ -557,6 +564,7 @@ fn convert_sub_block_rule(rule: &SubBlockRule) -> InspectSubBlockRule {
         any_field: rule.any_field().map(convert_wildcard_field),
         description: rule.description().map(str::to_owned),
         directive: rule.directive().to_owned(),
+        embed_blocks: rule.embed_blocks(),
         fields: rule.fields().iter().map(convert_field_rule).collect(),
         is_plugin_private: rule.is_plugin_private(),
         max_stmts: rule.max_stmts(),

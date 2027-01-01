@@ -18,8 +18,9 @@ use crate::arg_parser::{
 use crate::diagnostics::{CompileError, CompileErrorCode};
 use crate::meta_parser::types::{
     PrescannedBlocksMode, RuleCommonFields, RuleFieldContainer, RulesetContext,
-    SubBlockContainerFields, SEEN_RULE_DESCRIPTION, SEEN_RULE_DIRECTIVE, SEEN_RULE_MAX_STMTS,
-    SEEN_RULE_SUB_BLOCKS, SEEN_RULE_UNKNOWN_FIELDS, SEEN_RULE_UNKNOWN_SUB_BLOCKS,
+    SubBlockContainerFields, SEEN_RULE_DESCRIPTION, SEEN_RULE_DIRECTIVE, SEEN_RULE_EMBED_BLOCKS,
+    SEEN_RULE_MAX_STMTS, SEEN_RULE_SUB_BLOCKS, SEEN_RULE_UNKNOWN_FIELDS,
+    SEEN_RULE_UNKNOWN_SUB_BLOCKS,
 };
 use crate::model::{
     BlockRefBound, BlocksMode, RulesetOrigin, TargetSelector, UnknownMemberPolicy,
@@ -27,7 +28,7 @@ use crate::model::{
 };
 use crate::primitives::{
     bare_word, is_reserved_directive, is_valid_lowercase_directive, is_validly_prefixed_directive,
-    parse_int,
+    parse_bool, parse_int,
 };
 
 /// Outcome of validating one token inside an `applies_to` or `parent` target list.
@@ -296,7 +297,8 @@ pub(super) fn parse_rule_child_sub_block<'a>(
     }
 }
 
-/// Parses one `sub_blocks`, `sub_block`, or `unknown_sub_blocks` field on a block or sub-block rule.
+/// Parses one `embed_blocks`, `sub_blocks`, `sub_block`, or `unknown_sub_blocks` field on a block
+/// or sub-block rule.
 pub(super) fn parse_sub_block_container_field<'a>(
     field: &'a FieldNode,
     entity_id: &str,
@@ -306,6 +308,36 @@ pub(super) fn parse_sub_block_container_field<'a>(
     sink: &mut ErrorSink,
 ) {
     match field.name.as_str() {
+        "embed_blocks" => {
+            if !common.mark_seen(SEEN_RULE_EMBED_BLOCKS) {
+                push_duplicate_field(sink, field, entity_id, Some(rule_id));
+                return;
+            }
+            if matches!(
+                sub_container.prescanned_mode,
+                PrescannedBlocksMode::Omitted | PrescannedBlocksMode::Valid(BlocksMode::Closed)
+            ) {
+                push_constraint_error(
+                    sink,
+                    field.location(),
+                    entity_id,
+                    rule_id,
+                    "Field embed_blocks is forbidden when sub_blocks is closed.",
+                );
+                return;
+            }
+            if let Some(enabled) = extract_single_bare_word(field).and_then(parse_bool) {
+                sub_container.embed_blocks = enabled;
+            } else {
+                push_meta_arg_error(
+                    sink,
+                    single_arg_or_field_span(field),
+                    entity_id,
+                    rule_id,
+                    "Field embed_blocks must be bare true or false.",
+                );
+            }
+        }
         "sub_blocks" => {
             if !common.mark_seen(SEEN_RULE_SUB_BLOCKS) {
                 push_duplicate_field(sink, field, entity_id, Some(rule_id));

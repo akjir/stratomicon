@@ -21,8 +21,10 @@ use crate::validator::fields::{check_field_cardinalities, validate_one_field};
 
 /// Immutable parent Sub-Block resolution context hoisted once per parent block with sub-blocks.
 #[derive(Clone, Copy)]
-struct ParentSubBlockContext<'r> {
+struct ParentSubBlockContext<'a, 'r> {
     depth: usize,
+    embed_depth: usize,
+    enclosing_top_directive: &'a str,
     lookup: ParentSubBlockRuleLookup<'r>,
     rule: BlockNodeRuleRef<'r>,
 }
@@ -30,15 +32,24 @@ struct ParentSubBlockContext<'r> {
 /// Zero-allocation tree validation state shared across Entity, Block, and Sub-Block descent.
 struct TreeValidator<'a, 'r> {
     address: AddressPath<'a>,
+    block_lookup: EntityBlockRuleLookup<'r>,
+    entity_rule: &'r EntityRule,
     registry: &'r CompiledRegistry,
     sink: DiagnosticSink,
 }
 
 impl<'a, 'r> TreeValidator<'a, 'r> {
     /// Creates a new validator rooted at `entity_id` without heap allocations.
-    fn new(entity_id: &'a str, registry: &'r CompiledRegistry) -> Self {
+    fn new(
+        entity_id: &'a str,
+        entity_directive: &'a str,
+        entity_rule: &'r EntityRule,
+        registry: &'r CompiledRegistry,
+    ) -> Self {
         Self {
             address: AddressPath::from_entity_id(entity_id),
+            block_lookup: registry.block_rule_lookup(entity_directive),
+            entity_rule,
             registry,
             sink: DiagnosticSink::new(),
         }
@@ -50,7 +61,7 @@ impl<'a, 'r> TreeValidator<'a, 'r> {
         parent_directive: &str,
         child: &'a BlockNode,
         is_explicitly_allowed: bool,
-        parent_context: ParentSubBlockContext<'r>,
+        parent_context: ParentSubBlockContext<'a, 'r>,
     ) {
         let parent_rule = parent_context.rule;
         let parent_meta = parent_rule.meta();
@@ -78,6 +89,8 @@ impl<'a, 'r> TreeValidator<'a, 'r> {
                         child,
                         parent_context.depth.saturating_add(1),
                         BlockNodeRuleRef::SubBlock(sub_rule),
+                        parent_context.embed_depth,
+                        parent_context.enclosing_top_directive,
                     );
                 }
             }
@@ -87,8 +100,22 @@ impl<'a, 'r> TreeValidator<'a, 'r> {
                         child,
                         parent_context.depth.saturating_add(1),
                         BlockNodeRuleRef::SubBlock(sub_rule),
+                        parent_context.embed_depth,
+                        parent_context.enclosing_top_directive,
                     );
-                } else if !is_explicitly_allowed {
+                    return;
+                }
+                if parent_rule.embed_blocks()
+                    && self.try_evaluate_embedded_block(
+                        parent_directive,
+                        child,
+                        parent_meta,
+                        parent_context,
+                    )
+                {
+                    return;
+                }
+                if !is_explicitly_allowed {
                     emit_unknown_block_policy(
                         parent_rule.unknown_sub_blocks(),
                         DiagnosticCode::UnknownSubBlock,
@@ -137,12 +164,24 @@ impl<'a, 'r> TreeValidator<'a, 'r> {
                     return;
                 }
                 if let Some(block_rule) = block_lookup.resolve(&block.directive, false) {
-                    self.validate_block_node(block, 2, BlockNodeRuleRef::Block(block_rule));
+                    self.validate_block_node(
+                        block,
+                        2,
+                        BlockNodeRuleRef::Block(block_rule),
+                        0,
+                        &block.directive,
+                    );
                 }
             }
             BlocksMode::Open => {
                 if let Some(block_rule) = block_lookup.resolve(&block.directive, true) {
-                    self.validate_block_node(block, 2, BlockNodeRuleRef::Block(block_rule));
+                    self.validate_block_node(
+                        block,
+                        2,
+                        BlockNodeRuleRef::Block(block_rule),
+                        0,
+                        &block.directive,
+                    );
                 } else if !is_explicitly_allowed {
                     emit_unknown_block_policy(
                         entity_rule.unknown_blocks(),
@@ -160,12 +199,79 @@ impl<'a, 'r> TreeValidator<'a, 'r> {
         }
     }
 
+    /// Evaluates one direct child against active Top-Level `block_rule`s inside an `embed_blocks`
+    /// container, rejecting self-embedding and nested embedding beyond depth 1.
+    fn try_evaluate_embedded_block(
+        &mut self,
+        parent_directive: &str,
+        child: &'a BlockNode,
+        parent_meta: RuleOriginMeta<'r>,
+        parent_context: ParentSubBlockContext<'a, 'r>,
+    ) -> bool {
+        if child.directive == parent_directive
+            || child.directive == parent_context.enclosing_top_directive
+        {
+            self.sink.emit(build_diagnostic(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::DisallowedSubBlock,
+                DiagnosticAnchor {
+                    address: &self.address,
+                    meta: parent_meta,
+                    span: child.location(),
+                },
+                FieldSlotTarget::NONE,
+                format!(
+                    "Embedded block `{}` cannot embed itself recursively.",
+                    child.directive
+                ),
+            ));
+            return true;
+        }
+        let allow_wildcard = self.entity_rule.blocks_mode() == BlocksMode::Open;
+        let resolved_embedded = if allow_wildcard || self.entity_rule.allows_block(&child.directive)
+        {
+            self.block_lookup.resolve(&child.directive, allow_wildcard)
+        } else {
+            None
+        };
+        let Some(embedded_block_rule) = resolved_embedded else {
+            return false;
+        };
+        if parent_context.embed_depth > 0 {
+            self.sink.emit(build_diagnostic(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::DisallowedSubBlock,
+                DiagnosticAnchor {
+                    address: &self.address,
+                    meta: parent_meta,
+                    span: child.location(),
+                },
+                FieldSlotTarget::NONE,
+                format!(
+                    "Embedded block `{}` exceeds maximum nested embed depth (1).",
+                    child.directive
+                ),
+            ));
+            return true;
+        }
+        self.validate_block_node(
+            child,
+            parent_context.depth.saturating_add(1),
+            BlockNodeRuleRef::Block(embedded_block_rule),
+            parent_context.embed_depth.saturating_add(1),
+            parent_context.enclosing_top_directive,
+        );
+        true
+    }
+
     /// Recursively validates a matched Top-Level Block or Nested Sub-Block (`depth 2..=8`).
     fn validate_block_node(
         &mut self,
         node: &'a BlockNode,
         depth: usize,
         rule: BlockNodeRuleRef<'r>,
+        embed_depth: usize,
+        enclosing_top_directive: &'a str,
     ) {
         if depth > MAX_NESTING_DEPTH || self.sink.is_truncated() {
             return;
@@ -232,6 +338,8 @@ impl<'a, 'r> TreeValidator<'a, 'r> {
                         explicit_sub_index.is_some(),
                         ParentSubBlockContext {
                             depth,
+                            embed_depth,
+                            enclosing_top_directive,
                             lookup,
                             rule,
                         },
@@ -329,8 +437,7 @@ impl<'a, 'r> TreeValidator<'a, 'r> {
         entity_rule: &'r EntityRule,
         top_block_counts: &mut InlineCounts,
     ) {
-        let registry = self.registry;
-        let block_lookup = registry.block_rule_lookup(&entity.directive);
+        let block_lookup = self.block_lookup;
         for block in &entity.blocks {
             if self.sink.is_truncated() {
                 break;
@@ -367,7 +474,7 @@ pub(super) fn validate_matched_entity(
         ruleset_id: entity_rule.ruleset_id().to_owned(),
     };
     let entity_scope = FieldRuleScope::Entity(entity_rule);
-    let mut validator = TreeValidator::new(&entity.id, registry);
+    let mut validator = TreeValidator::new(&entity.id, &entity.directive, entity_rule, registry);
     validator.validate_entity_limits_and_fields(entity, entity_rule, entity_scope);
 
     // Step 3: Top-Level Blocks in declared order, followed by allow_block cardinalities.
@@ -654,6 +761,209 @@ mod tests {
                 (DiagnosticCode::MaxBlocksExceeded, "8jKaCdOkD2"),
                 (DiagnosticCode::DisallowedSubBlock, "8jKaCdOkD2:sec1:i1:r1"),
                 (DiagnosticCode::DisallowedBlock, "8jKaCdOkD2:x1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn embed_blocks_validates_active_embedded_block_rules_and_guards_recursion_and_degradation() {
+        let core_rs = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "ruleset 1cOrErS001 2026-12-05T12:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 1.0.0\n",
+            "    namespace core\n",
+            "    entity_rule ent-doc 2026-12-05T12:00:00Z {\n",
+            "        directive document\n",
+            "        blocks open\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("core ruleset parses");
+        let infobox_rs = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "ruleset 2iNfOrS001 2026-12-05T12:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 0.1.0\n",
+            "    namespace app-infobox\n",
+            "    block_rule blk-infobox 2026-12-05T12:00:00Z {\n",
+            "        directive app-infobox::infobox\n",
+            "        applies_to *\n",
+            "        sub_blocks closed\n",
+            "        sub_block slot 0 8\n",
+            "    }\n",
+            "    sub_block_rule sub-slot 2026-12-05T12:00:00Z {\n",
+            "        directive slot\n",
+            "        parent app-infobox::infobox\n",
+            "        sub_blocks open\n",
+            "        embed_blocks true\n",
+            "        unknown_sub_blocks preserve\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("infobox ruleset parses");
+        let media_rs = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "ruleset 3mEdIaR001 2026-12-05T12:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 0.1.0\n",
+            "    namespace app-media\n",
+            "    block_rule blk-image 2026-12-05T12:00:00Z {\n",
+            "        directive app-media::image\n",
+            "        applies_to *\n",
+            "        sub_blocks closed\n",
+            "        field src {\n",
+            "            name src\n",
+            "            cardinality 1 1\n",
+            "            arg 1 {\n",
+            "                type string\n",
+            "                length 1 512\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("media ruleset parses");
+        let nested_rs = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "ruleset 4mErMdR001 2026-12-05T12:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 0.1.0\n",
+            "    namespace mermaid\n",
+            "    block_rule blk-diagram 2026-12-05T12:00:00Z {\n",
+            "        directive mermaid::diagram\n",
+            "        applies_to *\n",
+            "        sub_blocks open\n",
+            "        embed_blocks true\n",
+            "        unknown_sub_blocks preserve\n",
+            "        field code {\n",
+            "            name code\n",
+            "            cardinality 1 1\n",
+            "            arg 1 {\n",
+            "                type string\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "    sub_block_rule sub-note 2026-12-05T12:00:00Z {\n",
+            "        directive note\n",
+            "        parent mermaid::diagram\n",
+            "        field text {\n",
+            "            name text\n",
+            "            cardinality 1 1\n",
+            "            arg 1 {\n",
+            "                type string\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("mermaid ruleset parses");
+
+        let registry = compile(&[
+            RulesetInput {
+                file_node: &core_rs,
+                origin: RulesetOrigin::Core,
+                verified_namespace: "core",
+            },
+            RulesetInput {
+                file_node: &infobox_rs,
+                origin: RulesetOrigin::External,
+                verified_namespace: "app-infobox",
+            },
+            RulesetInput {
+                file_node: &media_rs,
+                origin: RulesetOrigin::External,
+                verified_namespace: "app-media",
+            },
+            RulesetInput {
+                file_node: &nested_rs,
+                origin: RulesetOrigin::External,
+                verified_namespace: "mermaid",
+            },
+        ])
+        .expect("compile rulesets");
+
+        // 1. Valid embedded app-media::image, valid embedded mermaid::diagram with its own
+        //    native sub-block `note`, and an inactive/unknown plugin block preserved silently.
+        let valid_doc = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z {\n",
+            "    app-infobox::infobox ib1 2026-12-05T12:00:00Z {\n",
+            "        slot hero {\n",
+            "            app-media::image img1 {\n",
+            "                src \"assets/portrait.png\"\n",
+            "            }\n",
+            "        }\n",
+            "        slot diag {\n",
+            "            mermaid::diagram m1 {\n",
+            "                code \"graph TD; A-->B;\"\n",
+            "                note n1 {\n",
+            "                    text \"Native sub-block stays valid at embed_depth 1\"\n",
+            "                }\n",
+            "            }\n",
+            "        }\n",
+            "        slot disabled {\n",
+            "            offline::widget w1 {\n",
+            "                payload \"preserved\"\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("valid doc parses");
+        let valid_report = validate(&valid_doc, &registry);
+        assert_eq!(
+            valid_report.diagnostics,
+            Vec::new(),
+            "valid embedded blocks, native child sub-blocks, and disabled plugins must validate cleanly"
+        );
+
+        // 2. Invalid field inside embedded block, self-embedding, and nested embed_depth > 1.
+        let invalid_doc = parse_nom_base_str(concat!(
+            "NOM 1.0.0\n",
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z {\n",
+            "    app-infobox::infobox ib1 2026-12-05T12:00:00Z {\n",
+            "        slot bad_img {\n",
+            "            app-media::image img1 {\n",
+            "            }\n",
+            "        }\n",
+            "        slot self_emb {\n",
+            "            app-infobox::infobox ib2 {\n",
+            "            }\n",
+            "        }\n",
+            "        slot deep_emb {\n",
+            "            mermaid::diagram m1 {\n",
+            "                code \"graph LR; A-->B;\"\n",
+            "                app-media::image img2 {\n",
+            "                    src \"assets/nested.png\"\n",
+            "                }\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ))
+        .expect("invalid doc parses");
+        let invalid_report = validate(&invalid_doc, &registry);
+        let pairs: Vec<(DiagnosticCode, &str)> = invalid_report
+            .diagnostics
+            .iter()
+            .map(|diag| (diag.code, diag.address.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    DiagnosticCode::MissingRequiredField,
+                    "8jKaCdOkD2:ib1:bad_img:img1"
+                ),
+                (
+                    DiagnosticCode::DisallowedSubBlock,
+                    "8jKaCdOkD2:ib1:self_emb:ib2"
+                ),
+                (
+                    DiagnosticCode::DisallowedSubBlock,
+                    "8jKaCdOkD2:ib1:deep_emb:m1:img2"
+                ),
             ]
         );
     }

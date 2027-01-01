@@ -10,6 +10,7 @@ import { buildBlockReorderHandle } from "./block_drag.js";
 import { buildBlockInsertHandle, buildInlineBlockPickerCard } from "./block_insert_picker.js";
 import { preventMouseDownFocusLoss } from "./block_ui_helpers.js";
 import { MAX_HEADING_LEVEL, MIN_HEADING_LEVEL } from "./editor_model.js";
+import { createEmbeddedChildBlockApi } from "./embedded_child_block_mount.js";
 import {
     computeFixedBlockPolicy,
     formatBlockFixedLabel,
@@ -198,6 +199,21 @@ export async function mountDisplayBlockCard(parameters) {
     const resolvedEntities = Array.isArray(entities)
         ? entities
         : Array.from(entityLookup.values());
+    const embeddedChildApi = createEmbeddedChildBlockApi({
+        activeEntity,
+        activeFile,
+        callbacks,
+        detail,
+        documentObject,
+        entities: resolvedEntities,
+        entityLookup,
+        getCurrentTheme,
+        isRenderStale,
+        parentBlock: block,
+        parentDiagnostics: blockDiagnostics,
+        readOnly,
+        viewState,
+    });
     /** @type {NomHandlerViewContext} */
     const blockNomContext = {
         activeSchema: viewState.activeSchema ?? null,
@@ -207,6 +223,7 @@ export async function mountDisplayBlockCard(parameters) {
         createIcon: viewState.createIcon ?? null,
         detail,
         diagnostics: /** @type {Array<ValidationDiagnostic>} */ (blockDiagnostics),
+        embedded: false,
         entities: resolvedEntities,
         entityLookup,
         file: activeFile,
@@ -216,6 +233,7 @@ export async function mountDisplayBlockCard(parameters) {
         headingNumberLabel: headingNumberMap.get(block.id) ?? null,
         inlineToDisplayText: (input) => inlineToDisplayText(input, entityLookup),
         isEditing: isBlockEditing,
+        mountChildBlock: embeddedChildApi.mountChildBlock,
         onApplyFormat: callbacks.onApplyFormat,
         onCancelInline: callbacks.onCancelInline,
         onCommitInline: callbacks.onCommitInline,
@@ -255,6 +273,8 @@ export async function mountDisplayBlockCard(parameters) {
                 }
             ),
         rerenderSeq: 0,
+        resolveChildBlockHandler: embeddedChildApi.resolveChildBlockHandler,
+        resolveInactiveChildBlockHandler: embeddedChildApi.resolveInactiveChildBlockHandler,
         theme: getCurrentTheme(),
         vaultEpoch: viewState.vaultEpoch ?? null,
     };
@@ -338,17 +358,47 @@ export async function mountDisplayBlockCard(parameters) {
             { isCurrentEpoch: () => !isRenderStale() }
         );
         if (isRenderStale()) {
+            embeddedChildApi.disposeAll();
             handle?.dispose();
             return;
         }
         if (handle !== null) {
-            const entry = { handle, nomContext: blockNomContext };
+            let lastHandledTheme = blockNomContext.theme;
+            /** @type {MountedNomPluginViewHandle} */
+            const wrappedHandle = {
+                directive: handle.directive,
+                dispose() {
+                    embeddedChildApi.disposeAll();
+                    handle.dispose();
+                },
+                get element() {
+                    return handle.element;
+                },
+                pluginId: handle.pluginId,
+                tagName: handle.tagName,
+                trimMemory() {
+                    embeddedChildApi.trimAll();
+                    handle.trimMemory?.();
+                },
+                update(nextContext) {
+                    handle.update?.(nextContext);
+                    if (
+                        typeof nextContext?.theme === "string" &&
+                        nextContext.theme.length > 0 &&
+                        nextContext.theme !== lastHandledTheme
+                    ) {
+                        lastHandledTheme = nextContext.theme;
+                        embeddedChildApi.updateThemeAll(nextContext.theme);
+                    }
+                },
+            };
+            const entry = { handle: wrappedHandle, nomContext: blockNomContext };
             mountedHandles.push(entry);
             onMountHandle?.(entry);
             const latestTheme = getCurrentTheme();
             if (latestTheme !== blockNomContext.theme) {
                 entry.nomContext = { ...entry.nomContext, theme: latestTheme };
-                handle.update?.(entry.nomContext);
+                wrappedHandle.update(entry.nomContext);
             }
             if (!isBlockEditing && typeof registerMountedBlock === "function") {
                 registerMountedBlock({
@@ -366,7 +416,7 @@ export async function mountDisplayBlockCard(parameters) {
                             readOnly: Boolean(nextReadOnly),
                             theme: getCurrentTheme(),
                         };
-                        handle.update?.(entry.nomContext);
+                        wrappedHandle.update(entry.nomContext);
                     },
                 });
             }
@@ -391,7 +441,7 @@ export async function mountDisplayBlockCard(parameters) {
                             };
                             entry.nomContext = updatedContext;
                             try {
-                                handle.update?.(updatedContext);
+                                wrappedHandle.update(updatedContext);
                             } finally {
                                 entry.nomContext = {
                                     ...entry.nomContext,

@@ -671,6 +671,7 @@ export function serializeNomContextSnapshot(nomContext, surface = null) {
         detail: safeDetail,
         diagnostics: Array.isArray(nomContext.diagnostics) ? nomContext.diagnostics : [],
         editingTarget: nomContext.editingTarget ?? null,
+        embedded: Boolean(nomContext.embedded),
         entityRule: nomContext.entityRule ?? null,
         focusHint: nomContext.focusHint ?? null,
         headingNumberLabel:

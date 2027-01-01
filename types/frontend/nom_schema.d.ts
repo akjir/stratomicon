@@ -237,6 +237,7 @@ interface BlockRule {
     appliesTo: TargetSelector;
     description: string | null;
     directive: string;
+    embedBlocks?: boolean;
     fields: FieldRule[];
     maxStmts: number | null;
     namespace: string;
@@ -254,6 +255,7 @@ interface SubBlockRule {
     anyField: WildcardFieldRule | null;
     description: string | null;
     directive: string;
+    embedBlocks?: boolean;
     fields: FieldRule[];
     isPluginPrivate: boolean;
     maxStmts: number | null;

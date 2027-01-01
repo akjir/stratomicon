@@ -224,7 +224,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         getThumbnailDiagnostics: null,
         lastFocusNotifyMs: -Infinity,
         lastFocusNotifyType: "",
-        /** @type {{ disconnectedCallback?: () => void, isConnected?: boolean, pluginContext?: unknown, setPluginContext?: (context: unknown) => void, tagName?: string, updateNomContext?: (nom: unknown) => void } | null} */
+        /** @type {{ disconnectedCallback?: () => void, isConnected?: boolean, pluginContext?: unknown, setPluginContext?: (context: unknown) => void, tagName?: string, trimMemory?: () => void, updateNomContext?: (nom: unknown) => void } | null} */
         mountedElement: null,
         mountedTagName: "",
         nextRequestId: 1,
@@ -692,6 +692,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         },
         "memory:trim": () => {
             runIsolated(() => runtime.trimThumbnailsMemory?.());
+            runIsolated(() => runtime.mountedElement?.trimMemory?.());
             emitLocalEvent("memory:trim", {});
         },
         "nom:update": (payload) => {

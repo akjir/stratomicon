@@ -8,6 +8,7 @@
 
 import { mountEntityBlockSlots } from "./block_ui_helpers.js";
 import {
+    findBlockRuleForEntityNode,
     findSubBlockRule,
     formatDirectiveLabel,
     getBlockDirectFields,
@@ -333,7 +334,15 @@ function renderBlockRestingContents(
         return;
     }
     for (const subBlock of subBlocks) {
-        const subRule = findSubBlockRule(nomContext.activeSchema, blockRule, subBlock.directive);
+        const subRule =
+            findSubBlockRule(nomContext.activeSchema, blockRule, subBlock.directive) ??
+            (blockRule?.embedBlocks && !nomContext.embedded
+                ? findBlockRuleForEntityNode(
+                      nomContext.activeSchema,
+                      nomContext.file?.entity,
+                      subBlock.directive
+                  )
+                : null);
         const subBox = documentObject.createElement("div");
         subBox.className = "schema-subblock-resting";
         renderBlockRestingContents(
@@ -344,6 +353,10 @@ function renderBlockRestingContents(
                 ...nomContext,
                 block: subBlock,
                 blockRule: /** @type {BlockRule | null} */ (/** @type {unknown} */ (subRule)),
+                embedded: Boolean(
+                    nomContext.embedded ||
+                        (blockRule?.embedBlocks && subRule !== null && "appliesTo" in subRule)
+                ),
             },
             true,
             depth + 1

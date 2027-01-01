@@ -2172,13 +2172,20 @@ function stripCorePrivilegedNomCallbacks(nomContext) {
     if (
         !nomContext ||
         typeof nomContext !== "object" ||
-        (!("onCopyText" in nomContext) && !("onOpenPluginSettings" in nomContext))
+        (!("mountChildBlock" in nomContext) &&
+            !("onCopyText" in nomContext) &&
+            !("onOpenPluginSettings" in nomContext) &&
+            !("resolveChildBlockHandler" in nomContext) &&
+            !("resolveInactiveChildBlockHandler" in nomContext))
     ) {
         return nomContext;
     }
     const {
+        mountChildBlock: _strippedMountChildBlock,
         onCopyText: _strippedCopyText,
         onOpenPluginSettings: _strippedOpenPluginSettings,
+        resolveChildBlockHandler: _strippedResolveChildBlockHandler,
+        resolveInactiveChildBlockHandler: _strippedResolveInactiveChildBlockHandler,
         ...sanitized
     } = nomContext;
     return sanitized;

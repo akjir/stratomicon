@@ -21,6 +21,7 @@ import {
     buildBlockEnumSelect,
     buildBlockRestingHeader,
     buildBlockTextFieldControl,
+    buildEmbeddedOpenButton,
     buildVaultMediaPickerSection,
     getBlockFieldValue,
     isSameInlineEditSession,
@@ -444,31 +445,37 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
     const pluginContext = state.pluginContext;
     const nom = pluginContext.nom;
     const ui = pluginContext.ui ?? null;
-    nom.onRegisterCardChrome?.("framed");
+    const isEmbedded = Boolean(nom.embedded);
+    nom.onRegisterCardChrome?.(isEmbedded ? "default" : "framed");
 
     const fields = readVideoBlockFields(block);
     const sourcePath = fields.src.trim();
     const captionText = fields.caption.trim();
 
     const wrapper = documentObject.createElement("div");
-    wrapper.className = "media-block-resting video-block-resting";
-
-    const header = buildBlockRestingHeader(documentObject, {
-        activeShellHandle,
-        clearCopyTimer: () => clearCopyTimer(state),
-        copyLabel: "video path",
-        emptyBadgeLabel: "Video",
-        isSafePath: isSafeVaultVideoPath,
-        nom,
-        openTitle: "Open video",
-        renderGeneration,
-        setCopyTimer: (timerId) => {
-            state.copyFeedbackTimerId = timerId;
-        },
-        sourcePath,
-        state,
-    });
-    wrapper.appendChild(header);
+    wrapper.className = isEmbedded
+        ? "media-block-resting video-block-resting media-block-embedded"
+        : "media-block-resting video-block-resting";
+    if (isEmbedded) {
+        wrapper.setAttribute("data-embedded", "true");
+    } else {
+        const header = buildBlockRestingHeader(documentObject, {
+            activeShellHandle,
+            clearCopyTimer: () => clearCopyTimer(state),
+            copyLabel: "video path",
+            emptyBadgeLabel: "Video",
+            isSafePath: isSafeVaultVideoPath,
+            nom,
+            openTitle: "Open video",
+            renderGeneration,
+            setCopyTimer: (timerId) => {
+                state.copyFeedbackTimerId = timerId;
+            },
+            sourcePath,
+            state,
+        });
+        wrapper.appendChild(header);
+    }
 
     const stage = documentObject.createElement("div");
     stage.className = "media-block-stage video-block-stage";
@@ -476,6 +483,18 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
     stage.setAttribute("data-width", fields.width);
     stage.setAttribute("data-backdrop", fields.backdrop);
     wrapper.appendChild(stage);
+
+    if (isEmbedded) {
+        const embeddedOpenButton = buildEmbeddedOpenButton(documentObject, {
+            activeShellHandle,
+            isSafePath: isSafeVaultVideoPath,
+            openTitle: "Open video",
+            sourcePath,
+        });
+        if (embeddedOpenButton !== null) {
+            wrapper.appendChild(embeddedOpenButton);
+        }
+    }
 
     if (sourcePath.length === 0) {
         const placeholder = documentObject.createElement("span");
@@ -1035,6 +1054,7 @@ function isSameRestingVideoSession(previousNom, nextNom) {
         !nextNom ||
         previousNom.isEditing ||
         nextNom.isEditing ||
+        Boolean(previousNom.embedded) !== Boolean(nextNom.embedded) ||
         !nextNom.block ||
         previousNom.block !== nextNom.block ||
         (previousNom.vaultEpoch ?? null) !== (nextNom.vaultEpoch ?? null)

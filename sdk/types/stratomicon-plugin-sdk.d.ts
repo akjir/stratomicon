@@ -229,6 +229,7 @@ interface BlockRule {
     appliesTo: TargetSelector;
     description: string | null;
     directive: string;
+    embedBlocks?: boolean;
     fields: FieldRule[];
     maxStmts: number | null;
     namespace: string;
@@ -246,6 +247,7 @@ interface SubBlockRule {
     anyField: WildcardFieldRule | null;
     description: string | null;
     directive: string;
+    embedBlocks?: boolean;
     fields: FieldRule[];
     isPluginPrivate: boolean;
     maxStmts: number | null;
@@ -4381,6 +4383,57 @@ interface ShellOpenLinkPayload {
     windowId: string;
 }
 
+/** Options passed to `nom.mountChildBlock(...)` for host-mediated embedded block mounting. */
+interface EmbeddedChildBlockMountOptions {
+    diagnosticsAddress?: string | null;
+    fallbackGeneric?: boolean;
+    focusHint?: {
+        col?: number;
+        entryIndex?: number;
+        field?: string;
+        row?: number;
+        section?: string;
+        [key: string]: unknown;
+    } | null;
+    isEditing?: boolean;
+    onCancelInline?: () => void;
+    onCommitInline?: () => Promise<boolean> | boolean | void;
+    onDirtyChange?: () => void;
+    onInputBlock?: (updatedChildBlock: NomBlock) => void;
+    onMutateBlock?: (updatedChildBlock: NomBlock) => Promise<boolean> | boolean | void;
+    onRegisterCommitMode?: (mode: "ctrl-enter" | "enter") => void;
+    onRegisterFocusTarget?: (element: HTMLElement | null) => void;
+    onRegisterFormatHandler?: (
+        applyFormat: (
+            formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough"
+        ) => void
+    ) => void;
+    onRerender?: (nextFocusHint?: Record<string, unknown> | null) => void;
+    onStartEdit?: (focusHint?: Record<string, unknown> | null) => void;
+    readOnly?: boolean;
+}
+
+/** Patch accepted by `MountedEmbeddedChildBlockHandle.update(...)`. */
+interface EmbeddedChildBlockUpdatePatch {
+    block?: NomBlock;
+    diagnostics?: ValidationDiagnostic[];
+    focusHint?: EmbeddedChildBlockMountOptions["focusHint"];
+    isEditing?: boolean;
+    readOnly?: boolean;
+    theme?: string;
+}
+
+/** Live handle returned by `nom.mountChildBlock(...)` for a mounted embedded child block. */
+interface MountedEmbeddedChildBlockHandle {
+    directive: string;
+    dispose: () => void;
+    element: HTMLElement | null;
+    pluginId: string | null;
+    tagName: string | null;
+    trimMemory: () => void;
+    update: (patch: EmbeddedChildBlockUpdatePatch) => void;
+}
+
 /** Metadata describing a discovered but currently inactive `.nom` entity or block handler. */
 interface InactiveNomHandlerMatch {
     handler: Readonly<EntityHandlerSpec | BlockHandlerSpec>;
@@ -4405,6 +4458,7 @@ interface NomHandlerViewContext {
         focusHint?: { entryIndex?: number; field?: string } | null;
         kind: "aliases" | "block" | "tags" | "title";
     } | null;
+    embedded?: boolean;
     entities?: EntitySummary[];
     entityLookup?: Map<string, EntitySummary>;
     entityRule?: EntityRule | null;
@@ -4422,6 +4476,11 @@ interface NomHandlerViewContext {
         block: NomBlock,
         blockIndex: number
     ) => Promise<{ dispose: () => void; update?: (nextBlock: NomBlock, nextIndex: number) => void } | null>;
+    mountChildBlock?: (
+        container: HTMLElement,
+        childBlock: NomBlock,
+        options?: EmbeddedChildBlockMountOptions
+    ) => Promise<MountedEmbeddedChildBlockHandle | null>;
     onApplyFormat?: (
         inputElement: HTMLInputElement | HTMLTextAreaElement,
         formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough"
@@ -4489,6 +4548,17 @@ interface NomHandlerViewContext {
     ) => void;
     renderInline?: (input: string) => DocumentFragment;
     reportHeight?: (heightPx: number) => Promise<boolean>;
+    resolveChildBlockHandler?: (
+        blockDirective: string
+    ) => Readonly<{
+        handler: Readonly<BlockHandlerSpec>;
+        matchedWildcard: boolean;
+        origin: string;
+        pluginId: string;
+    }> | null;
+    resolveInactiveChildBlockHandler?: (
+        blockDirective: string
+    ) => Readonly<InactiveNomHandlerMatch> | null;
     theme?: string;
     vaultEpoch?: number | null;
     [key: string]: unknown;

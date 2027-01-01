@@ -8,6 +8,7 @@
 import { preventMouseDownFocusLoss } from "./block_ui_helpers.js";
 import {
     allocateBase62BlockId,
+    findBlockRuleForEntityNode,
     findSubBlockRule,
     findSubBlockRulesForParent,
     formatDirectiveLabel,
@@ -112,7 +113,15 @@ export function buildEditableSubBlockCard(
     tracker,
     depth = 2
 ) {
-    const subRule = findSubBlockRule(nomContext.activeSchema, parentRule, subBlock.directive);
+    const subRule =
+        findSubBlockRule(nomContext.activeSchema, parentRule, subBlock.directive) ??
+        (parentRule?.embedBlocks && !nomContext.embedded
+            ? findBlockRuleForEntityNode(
+                  nomContext.activeSchema,
+                  nomContext.file?.entity,
+                  subBlock.directive
+              )
+            : null);
     const card = documentObject.createElement("div");
     card.className = "schema-subblock-card";
 

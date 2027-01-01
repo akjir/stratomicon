@@ -104,6 +104,11 @@ fn hash_block_rule(hasher: &mut Sha256, rule: &BlockRule) {
     hash_str(hasher, rule.namespace());
     hash_target_selector(hasher, rule.applies_to());
     hash_blocks_mode(hasher, rule.sub_blocks_mode());
+    hasher.update(if rule.embed_blocks() {
+        b"\x01"
+    } else {
+        b"\x00"
+    });
     hash_unknown_policy(hasher, rule.unknown_sub_blocks());
     hash_unknown_policy(hasher, rule.unknown_fields());
     hash_opt_usize(hasher, rule.max_stmts());
@@ -209,6 +214,11 @@ fn hash_sub_block_rule(hasher: &mut Sha256, rule: &SubBlockRule) {
     });
     hash_target_selector(hasher, rule.parents());
     hash_blocks_mode(hasher, rule.sub_blocks_mode());
+    hasher.update(if rule.embed_blocks() {
+        b"\x01"
+    } else {
+        b"\x00"
+    });
     hash_unknown_policy(hasher, rule.unknown_sub_blocks());
     hash_unknown_policy(hasher, rule.unknown_fields());
     hash_opt_usize(hasher, rule.max_stmts());
