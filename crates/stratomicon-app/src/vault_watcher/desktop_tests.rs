@@ -190,6 +190,9 @@ fn live_watcher_reconciles_external_create_modify_move_delete_and_folders() {
         }),
         "watcher must track externally renamed .nom entity path"
     );
+    // CoreBridge::get_entity reads lock-free via SQLite WAL; acquire CoreApi briefly so Stage 5
+    // event dispatch has finished before inspecting `recorded`.
+    drop(bridge.lock_core().expect("lock core after move"));
     let move_events: Vec<CoreEventEnvelope> = recorded
         .lock()
         .expect("lock")
@@ -410,6 +413,7 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
         wait_until(WAIT_TIMEOUT, || { bridge.get_entity("8sYnCdEf01").is_ok() }),
         "buffered watcher edits must reconcile automatically once sync completes"
     );
+    drop(bridge.lock_core().expect("lock core after sync catchup"));
 
     // 2. Bulk burst exceeding MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS escalates to IndexRebuilt.
     let count_before_burst = recorded.lock().expect("lock").len();
@@ -424,6 +428,17 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
         wait_until(WAIT_TIMEOUT, || bridge.get_entity(&last_id).is_ok()),
         "bulk burst must index all files via rescan escalation"
     );
+    // CoreBridge::get_entity reads lock-free via SQLite WAL; acquire CoreApi briefly so Stage 5
+    // IndexRebuilt emission completes before inspecting `recorded`.
+    drop(bridge.lock_core().expect("lock core after burst"));
+    let _ = wait_until(WAIT_TIMEOUT, || {
+        recorded
+            .lock()
+            .expect("lock")
+            .iter()
+            .skip(count_before_burst)
+            .any(|env| env.source == MutationSource::FileWatcher)
+    });
     let burst_events: Vec<CoreEventEnvelope> = recorded
         .lock()
         .expect("lock")

@@ -1710,9 +1710,11 @@ mod tests {
             "unmodified ancestor directories must pass identity verification"
         );
 
-        // Recreating nested/ at the same path (modeling symlink swap-and-restore) changes its inode.
-        fs::remove_dir(&nested_dir).expect("remove nested dir");
-        fs::create_dir(&nested_dir).expect("recreate nested dir");
+        // Rename the original nested/ aside (keeping its inode allocated so the filesystem cannot
+        // recycle the freed inode number on ext4/tmpfs) before creating a fresh directory at nested/.
+        let original_nested_aside = vault_dir.join("nested-original-aside");
+        fs::rename(&nested_dir, &original_nested_aside).expect("rename original nested dir aside");
+        fs::create_dir(&nested_dir).expect("create replacement nested dir");
         assert!(
             matches!(
                 verify_directory_identities(&pinned),

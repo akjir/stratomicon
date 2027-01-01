@@ -1070,7 +1070,12 @@ test("iframe_host shared pending reverse-RPC tracker settles replies, rearms dur
     const container = doc.createElement("div");
     doc.body.appendChild(container);
     let modalOpen = true;
+    let modalCheckCount = 0;
     let releaseBeforeClose = null;
+    const isModalOpen = () => {
+        modalCheckCount += 1;
+        return modalOpen;
+    };
     const harness = createSandboxTestHarness({
         resolveModule: async () => ({
             activate(ctx) {
@@ -1096,7 +1101,7 @@ test("iframe_host shared pending reverse-RPC tracker settles replies, rearms dur
         entryPath: "ui/rev.js",
         entrySource: "export function activate() {}",
         globalObject: harness.globalObject,
-        isModalOpen: () => modalOpen,
+        isModalOpen,
         onIframeMounted: harness.onSandboxIframeMounted,
         plugin: {
             id: "ext-rev-tracker",
@@ -1104,7 +1109,7 @@ test("iframe_host shared pending reverse-RPC tracker settles replies, rearms dur
             permissions: [],
             uiSlots: [{ id: "main", region: "window", title: "Main" }],
         },
-        shellApi: { isModalOpen: () => modalOpen },
+        shellApi: { isModalOpen },
         slotId: "main",
         surface: "window",
         transport: { kind: "tauri" },
@@ -1121,11 +1126,11 @@ test("iframe_host shared pending reverse-RPC tracker settles replies, rearms dur
 
     // 2. Before-close check rearms while modalOpen is true (> 25ms) and settles when sandbox replies false.
     const beforeClosePromise = handle.requestBeforeClose(25);
-    await new Promise((resolve) => setTimeout(resolve, 45));
+    await waitForSandboxCondition(() => modalCheckCount >= 1 && typeof releaseBeforeClose === "function");
     assert.equal(typeof releaseBeforeClose, "function", "before-close check must remain pending while modal is open");
-    modalOpen = false;
     releaseBeforeClose(false);
     assert.equal(await beforeClosePromise, false);
+    modalOpen = false;
 
     // 3. Pending reverse-RPC resolves cleanly to fallback when handle is disposed.
     releaseBeforeClose = null;
