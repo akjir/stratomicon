@@ -55,6 +55,9 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["path", Object.freeze({ d: "M10.5 10a2.2 2.2 0 1 0 0 4" })]),
         Object.freeze(["path", Object.freeze({ d: "M16.5 10a2.2 2.2 0 1 0 0 4" })]),
     ]),
+    check: Object.freeze([
+        Object.freeze(["polyline", Object.freeze({ points: "5 12.5 9.5 17 19 7.5" })]),
+    ]),
     clock: Object.freeze([
         Object.freeze(["circle", Object.freeze({ cx: "12", cy: "12", r: "9" })]),
         Object.freeze(["polyline", Object.freeze({ points: "12 7 12 12 15.5 14" })]),

@@ -52,13 +52,126 @@
 }
 
 .media-viewer-meta-bar {
-    padding: 4px 8px;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    min-height: 28px;
+    padding: 3px 8px;
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--surface);
     overflow: hidden;
+    white-space: nowrap;
+}
+
+.media-meta-bar-prefix {
+    flex: 0 1 auto;
+    max-width: calc(100% - 48px);
+    overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    line-height: 20px;
+}
+
+.media-meta-bar-sep {
+    flex: 0 0 auto;
+    white-space: pre;
+    line-height: 20px;
+}
+
+.media-meta-bar-path-group {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow: hidden;
+}
+
+.media-meta-bar-path {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 20px;
+    border-radius: var(--radius-sm);
+    transition: color 110ms ease;
+}
+
+.media-viewer-meta-bar[data-path-truncated="true"] .media-meta-bar-path {
+    cursor: default;
+}
+
+.media-viewer-meta-bar[data-path-truncated="true"] .media-meta-bar-path:hover,
+.media-meta-bar-path:focus-visible {
+    color: var(--text);
+}
+
+.media-meta-bar-path:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.media-meta-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.media-meta-copy-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--border);
+    color: var(--text);
+}
+
+.media-meta-copy-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.media-meta-copy-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+}
+
+.media-meta-copy-btn[data-copied="true"] {
+    color: var(--text);
+}
+
+.media-meta-path-overlay {
+    position: fixed;
+    z-index: 1200;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: min(560px, calc(100vw - 16px));
+    padding: 5px 7px 5px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+}
+
+.media-meta-path-overlay-text {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--text);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    user-select: text;
 }
 
 .media-viewer-status {
@@ -391,6 +504,7 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
 .media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-toolbar:hover,
 .media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-toolbar:focus-within,
 .media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-meta-bar:hover,
+.media-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .media-viewer-meta-bar:focus-within,
 .media-viewer-shell.video-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .video-viewer-hud:hover,
 .media-viewer-shell.video-viewer-shell[data-overlay-ui="true"][data-overlay-visible="false"] .video-viewer-hud:focus-within {
     opacity: 1;
@@ -1496,6 +1610,7 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
     .media-viewer-shell *,
     .media-viewer-shell *::before,
     .media-viewer-shell *::after,
+    .media-meta-path-overlay *,
     .media-block-embedded-open-btn {
         transition-duration: 0.01ms !important;
         animation-duration: 0.01ms !important;
@@ -1506,6 +1621,8 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
     .media-annotator-toolbar,
     .media-annotator-swatch,
     .media-annotator-text-editor,
+    .media-meta-path-overlay,
+    .media-meta-copy-btn,
     .media-block-embedded-open-btn {
         forced-color-adjust: auto;
         border: 1px solid CanvasText;

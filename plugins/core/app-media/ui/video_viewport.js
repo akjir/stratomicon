@@ -12,6 +12,7 @@
  * unified keyboard shortcuts.
  */
 
+import { createMediaMetaBarController } from "./media_meta_bar.js";
 import {
     DEFAULT_ZOOM_PERCENT,
     VIDEO_FRAME_STEP_SECONDS,
@@ -303,12 +304,16 @@ export function createVideoViewportController(options) {
         );
     };
 
+    /** @type {ReturnType<typeof createMediaMetaBarController> | null} */
+    let metaBarController = null;
+
     const presentationOverlay = createPresentationOverlayController({
         autoHideMs: hudAutoHideMs,
         chromeElements: [dom.toolbar, dom.hud, dom.metaBar],
         documentObject,
         fullscreenButton: dom.fullscreenButton,
-        isKeepVisible: () => !state.playing || activePopover !== null,
+        isKeepVisible: () =>
+            !state.playing || activePopover !== null || metaBarController?.isOverlayOpen() === true,
         onModeChange: (nextMode) => {
             state.presentationMode = nextMode;
             state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
@@ -323,6 +328,23 @@ export function createVideoViewportController(options) {
     state.presentationMode = presentationOverlay.getMode();
     state.isFullscreen = presentationOverlay.isFullscreen();
     disposers.push(() => presentationOverlay.dispose());
+
+    metaBarController = createMediaMetaBarController({
+        documentObject,
+        globalObject,
+        log,
+        metaBar: dom.metaBar,
+        onOverlayOpenChange: (open) => {
+            if (open) {
+                presentationOverlay.revealOverlay();
+            } else {
+                presentationOverlay.scheduleAutoHide();
+            }
+        },
+        shell,
+        ui,
+    });
+    disposers.push(() => metaBarController?.dispose());
 
     const reportPlaybackPosition = (force = false) => {
         if (
@@ -582,22 +604,26 @@ export function createVideoViewportController(options) {
     });
 
     const updateMetadataBar = () => {
-        dom.metaBar.hidden = !state.showMeta;
-        const parts = [];
+        const prefixParts = [];
         const dims = formatVideoDimensionsSummary(
             state.naturalWidth,
             state.naturalHeight,
             state.durationSeconds
         );
         if (dims.length > 0) {
-            parts.push(dims);
+            prefixParts.push(dims);
         }
-        parts.push(getMediaFormatBadge(currentFile.fileName || currentFile.displayPath));
+        prefixParts.push(getMediaFormatBadge(currentFile.fileName || currentFile.displayPath));
         if (typeof currentFile.sizeBytes === "number" && currentFile.sizeBytes >= 0) {
-            parts.push(formatByteSize(currentFile.sizeBytes));
+            prefixParts.push(formatByteSize(currentFile.sizeBytes));
         }
-        parts.push(currentFile.displayPath);
-        dom.metaBar.textContent = parts.join(" · ");
+        metaBarController.update({
+            displayPath: currentFile.displayPath,
+            prefixParts,
+            sourceKey: getMediaSourceKey(currentFile),
+            sourceKind: currentFile.sourceKind,
+            visible: state.showMeta,
+        });
     };
 
     const computeEffectiveScalePercent = () =>
@@ -887,6 +913,7 @@ export function createVideoViewportController(options) {
     };
 
     const openMoreMenu = () => {
+        metaBarController.closeOverlay();
         if (activePopover !== null) {
             closeActivePopover();
             return;
@@ -986,6 +1013,7 @@ export function createVideoViewportController(options) {
             syncSubtitleTrackModes();
             return;
         }
+        metaBarController.closeOverlay();
         if (activePopover !== null) {
             closeActivePopover();
             return;

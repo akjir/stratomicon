@@ -16,6 +16,7 @@
 import { createImageAnnotatorController } from "./image_annotator_controller.js";
 import { buildImageExportErrorDiagnostics } from "./image_export_diagnostics.js";
 import { createManagedImageLoader } from "./image_source_loader.js";
+import { createMediaMetaBarController } from "./media_meta_bar.js";
 import {
     DEFAULT_ZOOM_PERCENT,
     buildTransformCss,
@@ -297,11 +298,17 @@ export function createImageViewportController(options) {
         }
     };
 
+    /** @type {ReturnType<typeof createMediaMetaBarController> | null} */
+    let metaBarController = null;
+
     const presentationOverlay = createPresentationOverlayController({
         chromeElements: [dom.toolbar, dom.annotatorToolbarHost, dom.metaBar],
         documentObject,
         fullscreenButton: dom.fullscreenButton,
-        isKeepVisible: () => annotatorController !== null || activePopover !== null,
+        isKeepVisible: () =>
+            annotatorController !== null ||
+            activePopover !== null ||
+            metaBarController?.isOverlayOpen() === true,
         onModeChange: (nextMode) => {
             state.presentationMode = nextMode;
             state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
@@ -316,6 +323,23 @@ export function createImageViewportController(options) {
     state.presentationMode = presentationOverlay.getMode();
     state.isFullscreen = presentationOverlay.isFullscreen();
     disposers.push(() => presentationOverlay.dispose());
+
+    metaBarController = createMediaMetaBarController({
+        documentObject,
+        globalObject,
+        log,
+        metaBar: dom.metaBar,
+        onOverlayOpenChange: (open) => {
+            if (open) {
+                presentationOverlay.revealOverlay();
+            } else {
+                presentationOverlay.scheduleAutoHide();
+            }
+        },
+        shell,
+        ui,
+    });
+    disposers.push(() => metaBarController?.dispose());
 
     const loader = createManagedImageLoader({
         canRestore: options.canRestore ?? null,
@@ -349,18 +373,22 @@ export function createImageViewportController(options) {
     });
 
     const updateMetadataBar = () => {
-        dom.metaBar.hidden = !state.showMeta;
-        const parts = [];
+        const prefixParts = [];
         const dims = formatDimensionsSummary(state.naturalWidth, state.naturalHeight);
         if (dims.length > 0) {
-            parts.push(dims);
+            prefixParts.push(dims);
         }
-        parts.push(getMediaFormatBadge(currentFile.fileName || currentFile.displayPath));
+        prefixParts.push(getMediaFormatBadge(currentFile.fileName || currentFile.displayPath));
         if (typeof currentFile.sizeBytes === "number" && currentFile.sizeBytes >= 0) {
-            parts.push(formatByteSize(currentFile.sizeBytes));
+            prefixParts.push(formatByteSize(currentFile.sizeBytes));
         }
-        parts.push(currentFile.displayPath);
-        dom.metaBar.textContent = parts.join(" · ");
+        metaBarController.update({
+            displayPath: currentFile.displayPath,
+            prefixParts,
+            sourceKey: getMediaSourceKey(currentFile),
+            sourceKind: currentFile.sourceKind,
+            visible: state.showMeta,
+        });
     };
 
     const syncAnnotateButtonState = () => {
@@ -659,6 +687,7 @@ export function createImageViewportController(options) {
     };
 
     const openMoreMenu = () => {
+        metaBarController.closeOverlay();
         if (activePopover !== null) {
             closeActivePopover();
             return;

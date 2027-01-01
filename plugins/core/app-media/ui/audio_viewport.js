@@ -13,6 +13,7 @@
 
 import { buildAudioViewportDom, mountAudioMoreMenu, syncAudioHudDom } from "./audio_hud.js";
 import { createManagedAudioLoader } from "./audio_source_loader.js";
+import { createMediaMetaBarController } from "./media_meta_bar.js";
 import {
     MEDIA_PLAYBACK_RATES,
     extractFileName,
@@ -194,11 +195,14 @@ export function createAudioViewportController(options) {
         );
     };
 
+    /** @type {ReturnType<typeof createMediaMetaBarController> | null} */
+    let metaBarController = null;
+
     const presentationOverlay = createPresentationOverlayController({
         chromeElements: [dom.toolbar, dom.metaBar],
         documentObject,
         fullscreenButton: dom.fullscreenButton,
-        isKeepVisible: () => activePopover !== null,
+        isKeepVisible: () => activePopover !== null || metaBarController?.isOverlayOpen() === true,
         onModeChange: (nextMode) => {
             state.presentationMode = nextMode;
             state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
@@ -213,6 +217,23 @@ export function createAudioViewportController(options) {
     state.presentationMode = presentationOverlay.getMode();
     state.isFullscreen = presentationOverlay.isFullscreen();
     disposers.push(() => presentationOverlay.dispose());
+
+    metaBarController = createMediaMetaBarController({
+        documentObject,
+        globalObject,
+        log,
+        metaBar: dom.metaBar,
+        onOverlayOpenChange: (open) => {
+            if (open) {
+                presentationOverlay.revealOverlay();
+            } else {
+                presentationOverlay.scheduleAutoHide();
+            }
+        },
+        shell,
+        ui,
+    });
+    disposers.push(() => metaBarController?.dispose());
 
     const reportPlaybackPosition = (force = false) => {
         if (
@@ -373,23 +394,27 @@ export function createAudioViewportController(options) {
     };
 
     const updateMetadataBar = () => {
-        dom.metaBar.hidden = !state.showMeta;
         /** @type {Array<string>} */
-        const parts = [];
+        const prefixParts = [];
         const formattedDuration = formatDuration(state.durationSeconds);
         if (formattedDuration.length > 0) {
-            parts.push(formattedDuration);
+            prefixParts.push(formattedDuration);
         }
         const bitrate = formatBitrate(currentFile.sizeBytes, state.durationSeconds);
         if (bitrate.length > 0) {
-            parts.push(bitrate);
+            prefixParts.push(bitrate);
         }
-        parts.push(getMediaFormatBadge(currentFile.fileName || currentFile.displayPath));
+        prefixParts.push(getMediaFormatBadge(currentFile.fileName || currentFile.displayPath));
         if (typeof currentFile.sizeBytes === "number" && currentFile.sizeBytes >= 0) {
-            parts.push(formatByteSize(currentFile.sizeBytes));
+            prefixParts.push(formatByteSize(currentFile.sizeBytes));
         }
-        parts.push(currentFile.displayPath);
-        dom.metaBar.textContent = parts.join(" · ");
+        metaBarController.update({
+            displayPath: currentFile.displayPath,
+            prefixParts,
+            sourceKey: getMediaSourceKey(currentFile),
+            sourceKind: currentFile.sourceKind,
+            visible: state.showMeta,
+        });
     };
 
     const loader = createManagedAudioLoader({
@@ -506,6 +531,7 @@ export function createAudioViewportController(options) {
     };
 
     const openMoreMenu = () => {
+        metaBarController.closeOverlay();
         if (activePopover !== null) {
             closeActivePopover();
             return;

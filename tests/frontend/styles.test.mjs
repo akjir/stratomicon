@@ -3164,3 +3164,68 @@ test("Wave 3C CSS guardrails: composited drop preview, zero backdrop-filter, sta
         );
     }
 });
+
+test("app-media metadata bar path overlay and subtle copy button obey Tier 2 tokens and non-blue subtle styling", () => {
+    const appMediaCss = readFileSync(APP_MEDIA_CSS_URL, "utf8");
+
+    const metaBarBody = extractRuleBody(
+        appMediaCss,
+        /(?:^|\n)\.media-viewer-meta-bar\s*\{([^}]*)\}/,
+        ".media-viewer-meta-bar"
+    );
+    assert.equal(metaBarBody.includes("display: flex;"), true);
+    assert.equal(metaBarBody.includes("align-items: center;"), true);
+
+    const copyBtnBody = extractRuleBody(
+        appMediaCss,
+        /(?:^|\n)\.media-meta-copy-btn\s*\{([^}]*)\}/,
+        ".media-meta-copy-btn"
+    );
+    assert.equal(copyBtnBody.includes("background: transparent;"), true);
+    assert.equal(copyBtnBody.includes("color: var(--text-muted);"), true);
+    assert.equal(
+        copyBtnBody.includes("var(--accent)"),
+        false,
+        "Metadata bar copy button must be subtle and must not use blue --accent fill or border"
+    );
+
+    const copyBtnHoverBody = extractRuleBody(
+        appMediaCss,
+        /(?:^|\n)\.media-meta-copy-btn:hover:not\(:disabled\)\s*\{([^}]*)\}/,
+        ".media-meta-copy-btn:hover:not(:disabled)"
+    );
+    assert.equal(copyBtnHoverBody.includes("background: var(--surface-hover);"), true);
+    assert.equal(copyBtnHoverBody.includes("color: var(--text);"), true);
+    assert.equal(
+        copyBtnHoverBody.includes("var(--accent)"),
+        false,
+        "Metadata bar copy button hover must remain neutral and not turn blue"
+    );
+
+    const overlayBody = extractRuleBody(
+        appMediaCss,
+        /(?:^|\n)\.media-meta-path-overlay\s*\{([^}]*)\}/,
+        ".media-meta-path-overlay"
+    );
+    assert.equal(overlayBody.includes("position: fixed;"), true);
+    assert.equal(overlayBody.includes("background: var(--surface);"), true);
+    assert.equal(overlayBody.includes("border: 1px solid var(--border);"), true);
+    assert.equal(overlayBody.includes("box-shadow: var(--shadow-popover);"), true);
+    assert.equal(
+        overlayBody.includes("backdrop-filter"),
+        false,
+        "Path overlay must never use backdrop-filter"
+    );
+
+    assert.equal(appMediaCss.includes(".media-meta-copy-btn:focus-visible"), true);
+    assert.equal(appMediaCss.includes(".media-meta-bar-path:focus-visible"), true);
+    assert.equal(appMediaCss.includes(".media-viewer-meta-bar:focus-within"), true);
+    assert.equal(
+        appMediaCss.includes(".media-meta-path-overlay,\n    .media-meta-copy-btn") ||
+            (appMediaCss.includes("@media (forced-colors: active)") &&
+                appMediaCss.slice(appMediaCss.indexOf("@media (forced-colors: active)")).includes(".media-meta-path-overlay") &&
+                appMediaCss.slice(appMediaCss.indexOf("@media (forced-colors: active)")).includes(".media-meta-copy-btn")),
+        true,
+        "Forced-colors media query must cover path overlay and copy button"
+    );
+});

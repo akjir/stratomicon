@@ -45,6 +45,7 @@ import { createAudioViewportController } from "../../plugins/core/app-media/ui/a
 import { createManagedImageLoader } from "../../plugins/core/app-media/ui/image_source_loader.js";
 import { createImageViewportController } from "../../plugins/core/app-media/ui/image_viewport.js";
 import { renderMediaInspectorDrawer } from "../../plugins/core/app-media/ui/media_inspector_drawer.js";
+import { createMediaMetaBarController } from "../../plugins/core/app-media/ui/media_meta_bar.js";
 import {
     buildCompanionSubtitleTracks,
     buildMediaBlockSnippet,
@@ -4914,4 +4915,447 @@ test("app-media image, video, and audio viewports activate hover-reveal overlay 
     assert.equal(audioRoot.getAttribute("data-presentation-mode"), "os-fullscreen");
     audioShell.setPresentationMode("normal");
     assert.equal(audioRoot.getAttribute("data-overlay-ui"), "false");
+});
+
+test("createMediaMetaBarController handles inline subtle copy, truncated hover overlay, hysteresis, XSS safety, and epoch guards", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ callback: () => void, cancelled: boolean, delay: number, id: number }>} */
+    const scheduledTimers = [];
+    let nextTimerId = 1;
+    const fakeGlobal = {
+        clearTimeout(id) {
+            for (const entry of scheduledTimers) {
+                if (entry.id === id) {
+                    entry.cancelled = true;
+                }
+            }
+        },
+        document: doc,
+        innerHeight: 720,
+        innerWidth: 1024,
+        setTimeout(callback, delay = 0) {
+            const id = nextTimerId++;
+            scheduledTimers.push({ callback, cancelled: false, delay, id });
+            return id;
+        },
+    };
+    const runDueTimers = (maxDelay = Number.POSITIVE_INFINITY) => {
+        const snapshot = [...scheduledTimers];
+        for (const entry of snapshot) {
+            if (!entry.cancelled && entry.delay <= maxDelay) {
+                entry.cancelled = true;
+                entry.callback();
+            }
+        }
+    };
+
+    /** @type {Array<string>} */
+    const copiedTexts = [];
+    /** @type {Array<{ level: string, message: string }>} */
+    const notices = [];
+    /** @type {Array<{ event: string, fields: Record<string, any>, message?: string }>} */
+    const warnLogs = [];
+    let vaultEpoch = 1;
+    let copyShouldThrow = false;
+    let pendingCopyResolve = null;
+
+    const metaBar = doc.createElement("div");
+    metaBar.className = "media-viewer-meta-bar media-viewer-meta";
+    doc.body.appendChild(metaBar);
+
+    const controller = createMediaMetaBarController({
+        closeDelayMs: 180,
+        copiedResetMs: 1400,
+        documentObject: doc,
+        globalObject: fakeGlobal,
+        log: {
+            warn(event, fields, message) {
+                warnLogs.push({ event, fields: fields ?? {}, message });
+            },
+        },
+        metaBar,
+        openDelayMs: 120,
+        shell: {
+            async copyText(text) {
+                if (copyShouldThrow) {
+                    throw new Error("Clipboard unavailable for /home/stefan/secret/clip.mp4");
+                }
+                if (pendingCopyResolve !== null) {
+                    const resolver = pendingCopyResolve;
+                    pendingCopyResolve = null;
+                    return await new Promise((resolve) => {
+                        resolver(() => {
+                            copiedTexts.push(text);
+                            resolve(true);
+                        });
+                    });
+                }
+                copiedTexts.push(text);
+                return true;
+            },
+            getVaultEpoch: () => vaultEpoch,
+            notify(message, level = "info") {
+                notices.push({ level, message });
+            },
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    // 1. Untruncated path shows inline subtle copy button directly in the bar and does not open hover overlay.
+    controller.update({
+        displayPath: "assets/hero.png",
+        prefixParts: ["1920 × 1080", "16:9", "PNG", "2.0 KiB"],
+        sourceKey: "vault:assets/hero.png",
+        sourceKind: "vault",
+        visible: true,
+    });
+    const pathGroup = metaBar.querySelector(".media-meta-bar-path-group");
+    const pathNode = metaBar.querySelector(".media-meta-bar-path");
+    const inlineCopyBtn = metaBar.querySelector(".media-meta-copy-btn");
+    assert.equal(pathGroup !== null, true);
+    assert.equal(pathNode !== null, true);
+    assert.equal(inlineCopyBtn !== null, true);
+    assert.equal(
+        metaBar.textContent,
+        "1920 × 1080 · 16:9 · PNG · 2.0 KiB · assets/hero.png",
+        "Structured metadata bar must preserve exact textContent parity"
+    );
+    assert.equal(metaBar.getAttribute("data-path-truncated"), "false");
+    assert.equal(inlineCopyBtn.hidden, false);
+    assert.equal(inlineCopyBtn.getAttribute("data-action"), "copy-path");
+
+    pathNode.dispatchEvent({ type: "pointerenter" });
+    runDueTimers(200);
+    assert.equal(
+        doc.querySelector(".media-meta-path-overlay") === null,
+        true,
+        "Untruncated path hover must not open redundant overlay"
+    );
+
+    inlineCopyBtn.click();
+    await flushMicrotasks();
+    assert.equal(copiedTexts.length, 1);
+    assert.equal(copiedTexts[0], "assets/hero.png");
+    assert.equal(inlineCopyBtn.getAttribute("data-copied"), "true");
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].message, "Copied media path.");
+    runDueTimers(1400);
+    assert.equal(inlineCopyBtn.getAttribute("data-copied"), "false");
+
+    // 2. Truncated path hides inline button, opens hover overlay with bridge grace, and copies full path safely.
+    const longPath = "/home/stefan/Documents/<img src=x onerror=1>/very-long-video-file.mp4";
+    inlineCopyBtn.offsetWidth = 20;
+    pathGroup.clientWidth = 180;
+    pathNode.clientWidth = 156;
+    pathNode.scrollWidth = 350;
+    controller.update({
+        displayPath: longPath,
+        prefixParts: ["1920 × 1080", "16:9", "3:21", "MP4", "33.70 MiB"],
+        sourceKey: "system:grant-1",
+        sourceKind: "system",
+        visible: true,
+    });
+    assert.equal(metaBar.getAttribute("data-path-truncated"), "true");
+    assert.equal(inlineCopyBtn.hidden, true);
+
+    pathNode.dispatchEvent({ type: "pointerenter" });
+    assert.equal(
+        doc.querySelector(".media-meta-path-overlay") === null,
+        true,
+        "Pointer hover must respect short open delay before mounting overlay"
+    );
+    runDueTimers(120);
+    const overlay = doc.querySelector(".media-meta-path-overlay");
+    assert.equal(overlay !== null, true, "Hovering truncated path must open path overlay");
+    assert.equal(controller.isOverlayOpen(), true);
+    const overlayText = overlay.querySelector(".media-meta-path-overlay-text");
+    const overlayCopyBtn = overlay.querySelector(".media-meta-copy-btn");
+    assert.equal(overlayText?.textContent, longPath);
+    assert.equal(
+        overlay.querySelectorAll("img").length,
+        0,
+        "Overlay path text must never parse HTML markup"
+    );
+    assert.equal(overlayCopyBtn !== null, true);
+
+    // Moving pointer off path into overlay within close grace keeps overlay open.
+    pathNode.dispatchEvent({ relatedTarget: null, type: "pointerleave" });
+    overlay.dispatchEvent({ type: "pointerenter" });
+    runDueTimers(200);
+    assert.equal(controller.isOverlayOpen(), true);
+
+    overlayCopyBtn.click();
+    await flushMicrotasks();
+    assert.equal(copiedTexts.length, 2);
+    assert.equal(copiedTexts[1], longPath);
+    assert.equal(notices[1].message, "Copied file path.");
+    assert.equal(overlayCopyBtn.getAttribute("data-copied"), "true");
+
+    // Leaving overlay closes it after close delay.
+    overlay.dispatchEvent({ relatedTarget: null, type: "pointerleave" });
+    assert.equal(controller.isOverlayOpen(), true);
+    runDueTimers(180);
+    assert.equal(controller.isOverlayOpen(), false);
+    assert.equal(doc.querySelector(".media-meta-path-overlay") === null, true);
+    runDueTimers(1400);
+    assert.equal(inlineCopyBtn.getAttribute("data-copied"), "false");
+
+    // 3. Keyboard focus opens immediately and Escape closes cleanly without re-opening on focus restore.
+    pathNode.dispatchEvent({ type: "focus" });
+    assert.equal(controller.isOverlayOpen(), true);
+    const focusedOverlayBtn = doc.querySelector(".media-meta-path-overlay .media-meta-copy-btn");
+    doc.activeElement = focusedOverlayBtn;
+    let escapePrevented = false;
+    let escapeImmediateStopped = false;
+    doc.dispatchEvent({
+        key: "Escape",
+        preventDefault() {
+            escapePrevented = true;
+        },
+        stopImmediatePropagation() {
+            escapeImmediateStopped = true;
+        },
+        stopPropagation() {},
+        type: "keydown",
+    });
+    assert.equal(escapePrevented, true);
+    assert.equal(escapeImmediateStopped, true);
+    assert.equal(controller.isOverlayOpen(), false);
+    assert.equal(doc.activeElement === pathNode, true);
+
+    // 4. Hysteresis prevents flip-flop in the button-reserve transition band (350 <= 360 < 350 + 24).
+    pathGroup.clientWidth = 360;
+    pathNode.clientWidth = 350;
+    pathNode.scrollWidth = 350;
+    controller.measure();
+    assert.equal(
+        metaBar.getAttribute("data-path-truncated"),
+        "true",
+        "Must stay in overlay mode when path + button reserve exceeds available width"
+    );
+    assert.equal(inlineCopyBtn.hidden, true);
+
+    // Widening past path + button reserve (350 + 24 <= 390) restores inline button and closes overlay.
+    pathNode.dispatchEvent({ type: "click" });
+    assert.equal(controller.isOverlayOpen(), true);
+    pathGroup.clientWidth = 390;
+    pathNode.clientWidth = 350;
+    pathNode.scrollWidth = 350;
+    controller.measure();
+    assert.equal(metaBar.getAttribute("data-path-truncated"), "false");
+    assert.equal(inlineCopyBtn.hidden, false);
+    assert.equal(controller.isOverlayOpen(), false);
+
+    // 5. Fullscreen top-layer mounting mounts overlay inside fullscreenElement when active.
+    const fsRoot = doc.createElement("div");
+    doc.body.appendChild(fsRoot);
+    fsRoot.appendChild(metaBar);
+    doc.fullscreenElement = fsRoot;
+    pathGroup.clientWidth = 140;
+    pathNode.clientWidth = 140;
+    pathNode.scrollWidth = 350;
+    controller.measure();
+    pathNode.dispatchEvent({ type: "click" });
+    const fsOverlay = fsRoot.querySelector(".media-meta-path-overlay");
+    assert.equal(
+        fsOverlay !== null,
+        true,
+        "Path overlay must mount inside active fullscreenElement so top-layer renders it"
+    );
+    doc.fullscreenElement = null;
+    controller.closeOverlay();
+
+    // 6. Clipboard error logs redacted warning (no raw path) and shows warn toast.
+    copyShouldThrow = true;
+    pathGroup.clientWidth = 420;
+    pathNode.clientWidth = 350;
+    pathNode.scrollWidth = 350;
+    controller.measure();
+    inlineCopyBtn.click();
+    await flushMicrotasks();
+    copyShouldThrow = false;
+    assert.equal(warnLogs.length, 1);
+    assert.equal(warnLogs[0].event, "media.meta_path_copy_failed");
+    assert.equal(
+        JSON.stringify(warnLogs[0].fields).includes("/home/stefan"),
+        false,
+        "Diagnostic log must never include raw OS paths"
+    );
+    assert.equal(notices[notices.length - 1].level, "warn");
+
+    // 7. Stale async copy after vault_epoch change suppresses stale notification and checkmark.
+    let releaseStaleCopy = null;
+    pendingCopyResolve = (releaseFn) => {
+        releaseStaleCopy = releaseFn;
+    };
+    const noticeCountBeforeStale = notices.length;
+    inlineCopyBtn.click();
+    vaultEpoch += 1;
+    releaseStaleCopy?.();
+    await flushMicrotasks();
+    assert.equal(
+        notices.length,
+        noticeCountBeforeStale,
+        "Stale async copy across vault_epoch must not emit notification"
+    );
+    assert.equal(inlineCopyBtn.getAttribute("data-copied"), "false");
+
+    // 8. Hiding bar closes overlay cleanly.
+    pathGroup.clientWidth = 120;
+    pathNode.clientWidth = 120;
+    pathNode.scrollWidth = 350;
+    controller.measure();
+    pathNode.dispatchEvent({ type: "click" });
+    assert.equal(controller.isOverlayOpen(), true);
+    controller.update({
+        displayPath: longPath,
+        prefixParts: ["MP4"],
+        sourceKey: "system:grant-1",
+        sourceKind: "system",
+        visible: false,
+    });
+    assert.equal(controller.isOverlayOpen(), false);
+    assert.equal(metaBar.hidden, true);
+});
+
+test("app-media image, video, and audio viewports integrate metadata bar path copy overlay and keep presentation overlay visible", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<string>} */
+    const copiedTexts = [];
+    const shell = {
+        async copyText(text) {
+            copiedTexts.push(text);
+            return true;
+        },
+        getVaultEpoch: () => 1,
+        notify() {},
+    };
+    const transport = {
+        readVaultFileBase64: async () => ({
+            bytesBase64: PNG_HEADER_BASE64,
+            mimeType: "image/png",
+            relativePath: "assets/photo.png",
+            sizeBytes: 1024,
+        }),
+        resolveVaultFileUrl: (path) => `http://127.0.0.1:4312/files/${path}`,
+    };
+
+    const makeMockWindowShell = () => {
+        let mode = "pane-full";
+        return {
+            exitPresentationMode: () => "normal",
+            getPresentationMode: () => mode,
+            onPresentationModeChange: () => () => {},
+            setPresentationMode(nextMode) {
+                mode = nextMode;
+                return mode;
+            },
+        };
+    };
+
+    // 1. Video viewport: truncated system path opens overlay on tap/focus, copies full path, and keeps presentation overlay visible.
+    const videoHost = doc.createElement("div");
+    doc.body.appendChild(videoHost);
+    const videoViewport = createVideoViewportController({
+        container: videoHost,
+        documentObject: doc,
+        file: {
+            displayPath: "/home/stefan/Documents/movies/sample-clip.mp4",
+            fileName: "sample-clip.mp4",
+            fileUrl: "stratomicon-plugin://localhost/system-file/token-video",
+            grantToken: "token-video",
+            mimeType: "video/mp4",
+            sizeBytes: 35_337_011,
+            sourceKind: "system",
+        },
+        globalObject: { document: doc, innerHeight: 800, innerWidth: 1000 },
+        hudAutoHideMs: 0,
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        shell,
+        transport,
+        ui: STRATOMICON_UI,
+        windowShell: makeMockWindowShell(),
+    });
+    t.after(() => videoViewport.dispose());
+
+    const videoMetaBar = videoHost.querySelector(".media-viewer-meta-bar");
+    const videoPathGroup = videoMetaBar.querySelector(".media-meta-bar-path-group");
+    const videoPathEl = videoMetaBar.querySelector(".media-meta-bar-path");
+    const videoInlineBtn = videoMetaBar.querySelector(".media-meta-copy-btn");
+    assert.equal(videoPathEl !== null, true);
+    assert.equal(videoInlineBtn !== null, true);
+
+    videoPathGroup.clientWidth = 120;
+    videoPathEl.clientWidth = 120;
+    videoPathEl.scrollWidth = 420;
+    videoHost.querySelector('[data-action="info"]').click(); // hide
+    videoHost.querySelector('[data-action="info"]').click(); // re-show triggers measure
+    assert.equal(videoMetaBar.getAttribute("data-path-truncated"), "true");
+    assert.equal(videoInlineBtn.hidden, true);
+
+    videoPathEl.dispatchEvent({ type: "click" });
+    const videoOverlay = doc.querySelector(".media-meta-path-overlay");
+    assert.equal(videoOverlay !== null, true);
+    assert.equal(
+        videoHost.querySelector(".media-viewer-shell").getAttribute("data-overlay-visible"),
+        "true"
+    );
+    videoOverlay.querySelector(".media-meta-copy-btn").click();
+    await flushMicrotasks();
+    assert.equal(copiedTexts[copiedTexts.length - 1], "/home/stefan/Documents/movies/sample-clip.mp4");
+
+    // Toggling metadata bar off closes the path overlay.
+    videoHost.querySelector('[data-action="info"]').click();
+    assert.equal(doc.querySelector(".media-meta-path-overlay") === null, true);
+
+    // 2. Image viewport: untruncated vault path copies inline directly from metadata bar.
+    const imageHost = doc.createElement("div");
+    doc.body.appendChild(imageHost);
+    const imageViewport = createImageViewportController({
+        container: imageHost,
+        documentObject: doc,
+        file: makeImageEntry("assets/photo.png", 1024),
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        shell,
+        transport,
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => imageViewport.dispose());
+    const imageInlineBtn = imageHost.querySelector(".media-viewer-meta-bar .media-meta-copy-btn");
+    assert.equal(imageInlineBtn !== null, true);
+    assert.equal(imageInlineBtn.hidden, false);
+    imageInlineBtn.click();
+    await flushMicrotasks();
+    assert.equal(copiedTexts[copiedTexts.length - 1], "assets/photo.png");
+
+    // 3. Audio viewport: untruncated vault path copies inline directly from metadata bar.
+    const audioHost = doc.createElement("div");
+    doc.body.appendChild(audioHost);
+    const audioViewport = createAudioViewportController({
+        container: audioHost,
+        documentObject: doc,
+        file: {
+            fileName: "track.mp3",
+            mimeType: "audio/mpeg",
+            relativePath: "audio/track.mp3",
+            sizeBytes: 4096,
+        },
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        shell,
+        transport,
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => audioViewport.dispose());
+    const audioInlineBtn = audioHost.querySelector(".media-viewer-meta-bar .media-meta-copy-btn");
+    assert.equal(audioInlineBtn !== null, true);
+    assert.equal(audioInlineBtn.hidden, false);
+    audioInlineBtn.click();
+    await flushMicrotasks();
+    assert.equal(copiedTexts[copiedTexts.length - 1], "audio/track.mp3");
 });
