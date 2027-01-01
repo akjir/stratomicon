@@ -33,7 +33,8 @@ pub(super) const MAX_SUBPROCESS_STDOUT_BYTES: usize = 256 * 1024;
 /// Maximum storage or removable device entries returned by `listDevices`.
 pub(super) const MAX_SYSTEM_DEVICES: usize = 256;
 
-/// Maximum duration permitted for a read-only disk-space or device-inventory subprocess (`3 seconds`).
+/// Maximum duration permitted for a read-only Linux disk-space or device-inventory probe (`3 seconds`).
+#[cfg(target_os = "linux")]
 pub(super) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Maximum stderr bytes drained from a bounded subprocess to prevent pipe blocking (`8 KiB`).
@@ -246,6 +247,23 @@ pub(super) fn normalize_bus_type(raw: &str) -> &'static str {
     "unknown"
 }
 
+/// Strips optional Windows verbatim prefixes (`\\?\UNC\` to `\\`, `\\?\` to empty) before passing
+/// a validated path to `.NET` `Path.GetPathRoot` and `DriveInfo`.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) fn normalize_windows_probe_path(raw_path: &str) -> String {
+    if let Some(unc_tail) = raw_path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw_path.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc_tail}");
+    }
+    if let Some(verbatim_tail) = raw_path.strip_prefix(r"\\?\") {
+        return verbatim_tail.to_owned();
+    }
+    raw_path.to_owned()
+}
+
 /// Parses a Windows `win-drive:<LETTER>` device identifier into an uppercase ASCII drive letter.
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn parse_windows_drive_device_id(device_id: &str) -> Result<char, IpcError> {
@@ -270,6 +288,7 @@ pub(super) fn parse_windows_devices_json(
 ) -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
     let trimmed = std::str::from_utf8(stdout)
         .map_err(|_| IpcError::SystemFsOperationFailed)?
+        .trim_start_matches('\u{feff}')
         .trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -300,6 +319,7 @@ pub(super) fn parse_windows_disk_space_json(
 ) -> Result<SystemDiskSpaceDto, IpcError> {
     let trimmed = std::str::from_utf8(stdout)
         .map_err(|_| IpcError::SystemFsOperationFailed)?
+        .trim_start_matches('\u{feff}')
         .trim();
     let parsed: serde_json::Value =
         serde_json::from_str(trimmed).map_err(|_| IpcError::SystemFsOperationFailed)?;
@@ -755,13 +775,26 @@ mod tests {
             Err(IpcError::SystemFsInvalidPath)
         ));
 
-        let disk_json = br#"{"isReady":true,"totalBytes":500,"freeBytes":200,"availableBytes":180,"fsType":"NTFS","isReadOnly":false}"#;
+        let disk_json = "\u{feff}{\"isReady\":true,\"totalBytes\":500,\"freeBytes\":200,\"availableBytes\":180,\"fsType\":\"NTFS\",\"isReadOnly\":false}".as_bytes();
         let space =
             parse_windows_disk_space_json(disk_json, "C:\\Users").expect("parse disk space");
         assert_eq!(space.total_bytes, 500);
         assert_eq!(space.free_bytes, 200);
         assert_eq!(space.available_bytes, 180);
         assert_eq!(space.fs_type.as_deref(), Some("ntfs"));
+
+        assert_eq!(
+            normalize_windows_probe_path(r"\\?\C:\Users\runneradmin\Temp"),
+            r"C:\Users\runneradmin\Temp"
+        );
+        assert_eq!(
+            normalize_windows_probe_path(r"\\?\UNC\server\share\vault"),
+            r"\\server\share\vault"
+        );
+        assert_eq!(
+            normalize_windows_probe_path(r"C:\Users\runneradmin\Temp"),
+            r"C:\Users\runneradmin\Temp"
+        );
     }
 
     #[test]

@@ -16,18 +16,12 @@ use std::time::{Duration, Instant};
 use crate::error::IpcError;
 
 use super::devices_common::{
-    is_protected_windows_drive, is_windows_drive_detach_error, parse_windows_devices_json,
-    parse_windows_disk_space_json, parse_windows_drive_device_id, run_command_bounded_stdout,
-    DEVICE_ACTION_TIMEOUT, MAX_SUBPROCESS_STDOUT_BYTES, SUBPROCESS_TIMEOUT,
+    is_protected_windows_drive, is_windows_drive_detach_error, normalize_windows_probe_path,
+    parse_windows_devices_json, parse_windows_disk_space_json, parse_windows_drive_device_id,
+    run_command_bounded_stdout, DEVICE_ACTION_TIMEOUT, MAX_SUBPROCESS_STDOUT_BYTES,
 };
 use super::dto::{SystemDeviceEntryDto, SystemDiskSpaceDto};
 use super::shared::validate_system_path;
-
-/// Maximum poll window verifying a removable drive detached after Shell COM `Eject`.
-const WINDOWS_EJECT_VERIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
-
-/// Polling interval while confirming a removable drive became unready after eject.
-const WINDOWS_EJECT_VERIFY_POLL: Duration = Duration::from_millis(150);
 
 /// Win32 `CREATE_NO_WINDOW` flag preventing console window flashes.
 const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -35,23 +29,53 @@ const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Static PowerShell script returning JSON capacity metadata for `$env:STRATOMICON_TARGET_PATH`.
 const WINDOWS_DISK_SPACE_SCRIPT: &str = r"
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 $root = [System.IO.Path]::GetPathRoot($env:STRATOMICON_TARGET_PATH)
 if ([string]::IsNullOrWhiteSpace($root)) { exit 1 }
-$drive = [System.IO.DriveInfo]::new($root)
+$drive = New-Object System.IO.DriveInfo($root)
+$isReady = [bool]$drive.IsReady
+$totalBytes = [uint64]0
+$freeBytes = [uint64]0
+$availableBytes = [uint64]0
+$fsType = ''
+if ($isReady) {
+    $totalBytes = [uint64]$drive.TotalSize
+    $freeBytes = [uint64]$drive.TotalFreeSpace
+    $availableBytes = [uint64]$drive.AvailableFreeSpace
+    $fsType = [string]$drive.DriveFormat
+}
 $result = [ordered]@{
-    isReady = [bool]$drive.IsReady
-    totalBytes = if ($drive.IsReady) { [uint64]$drive.TotalSize } else { 0 }
-    freeBytes = if ($drive.IsReady) { [uint64]$drive.TotalFreeSpace } else { 0 }
-    availableBytes = if ($drive.IsReady) { [uint64]$drive.AvailableFreeSpace } else { 0 }
-    fsType = if ($drive.IsReady) { [string]$drive.DriveFormat } else { '' }
+    isReady = $isReady
+    totalBytes = $totalBytes
+    freeBytes = $freeBytes
+    availableBytes = $availableBytes
+    fsType = $fsType
     isReadOnly = ($drive.DriveType -eq [System.IO.DriveType]::CDRom)
 }
 $result | ConvertTo-Json -Compress
 ";
 
+/// Static PowerShell script invoking Shell COM `Eject` on `$env:STRATOMICON_DRIVE_LETTER`.
+const WINDOWS_EJECT_DRIVE_SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+$letter = $env:STRATOMICON_DRIVE_LETTER
+if ($letter -notmatch '^[A-Z]$') { exit 2 }
+$shell = New-Object -ComObject Shell.Application
+$driveItem = $shell.NameSpace(17).ParseName($letter + ':')
+if ($null -eq $driveItem) { exit 3 }
+$driveItem.InvokeVerb('Eject')
+";
+
+/// Polling interval while confirming a removable drive became unready after eject.
+const WINDOWS_EJECT_VERIFY_POLL: Duration = Duration::from_millis(150);
+
+/// Maximum poll window verifying a removable drive detached after Shell COM `Eject`.
+const WINDOWS_EJECT_VERIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 /// Static PowerShell script returning compact JSON inventory for all mounted/attached drives.
-const WINDOWS_LIST_DEVICES_SCRIPT: &str = r#"
+const WINDOWS_LIST_DEVICES_SCRIPT: &str = r"
 $ErrorActionPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 $diskMeta = @{}
 try {
     $partitions = Get-CimInstance -ClassName Win32_LogicalDiskToPartition
@@ -85,36 +109,50 @@ foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
     $name = [string]$drive.Name
     if ($name.Length -lt 1) { continue }
     $letter = $name.Substring(0, 1).ToUpperInvariant()
-    $key = "${letter}:"
+    $key = $letter + ':'
     $meta = $diskMeta[$key]
     $isReady = [bool]$drive.IsReady
+    $label = ''
+    $fsType = ''
+    $totalBytes = $null
+    $freeBytes = $null
+    $availableBytes = $null
+    if ($isReady) {
+        try {
+            $label = [string]$drive.VolumeLabel
+            $fsType = [string]$drive.DriveFormat
+            $totalBytes = [uint64]$drive.TotalSize
+            $freeBytes = [uint64]$drive.TotalFreeSpace
+            $availableBytes = [uint64]$drive.AvailableFreeSpace
+        } catch {
+            $isReady = $false
+        }
+    }
+    $busType = ''
+    $model = ''
+    if ($meta) {
+        $busType = [string]$meta.busType
+        $model = [string]$meta.model
+    }
     $entries += [ordered]@{
         letter = $letter
-        label = if ($isReady) { [string]$drive.VolumeLabel } else { '' }
-        fsType = if ($isReady) { [string]$drive.DriveFormat } else { '' }
-        totalBytes = if ($isReady) { [uint64]$drive.TotalSize } else { $null }
-        freeBytes = if ($isReady) { [uint64]$drive.TotalFreeSpace } else { $null }
-        availableBytes = if ($isReady) { [uint64]$drive.AvailableFreeSpace } else { $null }
+        label = $label
+        fsType = $fsType
+        totalBytes = $totalBytes
+        freeBytes = $freeBytes
+        availableBytes = $availableBytes
         driveType = [string]$drive.DriveType
-        busType = if ($meta) { [string]$meta.busType } else { '' }
-        model = if ($meta) { [string]$meta.model } else { '' }
+        busType = $busType
+        model = $model
         isReady = $isReady
         isReadOnly = ($drive.DriveType -eq [System.IO.DriveType]::CDRom)
     }
 }
 ConvertTo-Json -InputObject $entries -Compress
-"#;
+";
 
-/// Static PowerShell script invoking Shell COM `Eject` on `$env:STRATOMICON_DRIVE_LETTER`.
-const WINDOWS_EJECT_DRIVE_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$letter = $env:STRATOMICON_DRIVE_LETTER
-if ($letter -notmatch '^[A-Z]$') { exit 2 }
-$shell = New-Object -ComObject Shell.Application
-$driveItem = $shell.NameSpace(17).ParseName("${letter}:")
-if ($null -eq $driveItem) { exit 3 }
-$driveItem.InvokeVerb('Eject')
-"#;
+/// Maximum duration permitted for read-only Windows PowerShell capacity and device probes (`12 seconds`).
+const WINDOWS_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Maps disk space for multiple Windows paths directly from a pre-fetched device slice,
 /// avoiding a redundant second PowerShell spawn during `listPlaces`.
@@ -201,15 +239,6 @@ pub(super) fn eject_device(device_id: &str) -> Result<(), IpcError> {
     Ok(())
 }
 
-/// Probes `drive_root` via `symlink_metadata` so transient antivirus access denials do not
-/// falsely report a still-mounted removable drive as ejected.
-fn is_windows_drive_detached(drive_root: &Path) -> bool {
-    match fs::symlink_metadata(drive_root) {
-        Ok(_) => false,
-        Err(error) => is_windows_drive_detach_error(&error),
-    }
-}
-
 /// Queries total, free, and available disk space for one validated Windows path.
 ///
 /// # Errors
@@ -221,11 +250,12 @@ pub(super) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcEr
         return Err(IpcError::SystemFsNotFound);
     }
     let path_text = validated.to_string_lossy().into_owned();
+    let probe_path = normalize_windows_probe_path(&path_text);
     let mut command = build_powershell_command(WINDOWS_DISK_SPACE_SCRIPT);
-    command.env("STRATOMICON_TARGET_PATH", &path_text);
+    command.env("STRATOMICON_TARGET_PATH", &probe_path);
     let (success, stdout, _stderr) = run_command_bounded_stdout(
         &mut command,
-        SUBPROCESS_TIMEOUT,
+        WINDOWS_PROBE_TIMEOUT,
         MAX_SUBPROCESS_STDOUT_BYTES,
     )?;
     if !success {
@@ -243,7 +273,7 @@ pub(super) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
     let mut command = build_powershell_command(WINDOWS_LIST_DEVICES_SCRIPT);
     let (success, stdout, _stderr) = run_command_bounded_stdout(
         &mut command,
-        SUBPROCESS_TIMEOUT,
+        WINDOWS_PROBE_TIMEOUT,
         MAX_SUBPROCESS_STDOUT_BYTES,
     )?;
     if !success {
@@ -263,8 +293,9 @@ pub(super) fn unmount_device(device_id: &str) -> Result<(), IpcError> {
 
 /// Builds a hidden non-interactive `powershell.exe` command executing static `script`.
 fn build_powershell_command(script: &str) -> Command {
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(resolve_windows_powershell_path());
     command.creation_flags(WINDOWS_CREATE_NO_WINDOW).args([
+        "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -294,5 +325,33 @@ fn extract_windows_drive_letter(path: &Path) -> Option<char> {
         Some(first.to_ascii_uppercase())
     } else {
         None
+    }
+}
+
+/// Probes `drive_root` via `symlink_metadata` so transient antivirus access denials do not
+/// falsely report a still-mounted removable drive as ejected.
+fn is_windows_drive_detached(drive_root: &Path) -> bool {
+    match fs::symlink_metadata(drive_root) {
+        Ok(_) => false,
+        Err(error) => is_windows_drive_detach_error(&error),
+    }
+}
+
+/// Resolves the canonical built-in Windows PowerShell 5.1 binary under `%SystemRoot%`, falling
+/// back to `powershell.exe` if the expected path is absent.
+fn resolve_windows_powershell_path() -> PathBuf {
+    let system_root = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let candidate = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from("powershell.exe")
     }
 }

@@ -1030,25 +1030,13 @@ MimeType=image/png;image/jpeg;image/webp;
         assert!(matches!(outcome, OsThumbnailOutcome::Generated { .. }));
         assert_eq!(fs::read(&output_path).expect("read out"), png);
 
-        // Timeout descriptor using an executable script verifies strict timeout + kill + reap.
+        // Timeout descriptor invoking `/bin/sh -c "sleep 5"` avoids executing a freshly written
+        // temp script (preventing Linux ETXTBSY races under parallel `cargo test` forks).
         let slow_dir = workspace.join("slow-thumbnailers");
         fs::create_dir_all(&slow_dir).expect("create slow dir");
-        let slow_script = workspace.join("slow-thumb.sh");
-        fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").expect("write slow script");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&slow_script)
-                .expect("stat slow script")
-                .permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&slow_script, perms).expect("chmod slow script");
-        }
-        let slow_script_str = slow_script.to_string_lossy();
         fs::write(
             slow_dir.join("slow.thumbnailer"),
-            format!(
-                "[Thumbnailer Entry]\nTryExec={slow_script_str}\nExec={slow_script_str} %i %o\nMimeType=image/png;\n"
-            ),
+            "[Thumbnailer Entry]\nTryExec=/bin/sh\nExec=/bin/sh -c \"sleep 5\" _ %i %o\nMimeType=image/png;\n",
         )
         .expect("write slow descriptor");
         let slow_backend = LinuxOsThumbnailBackend::with_directories_for_test(

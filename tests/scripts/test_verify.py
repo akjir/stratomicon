@@ -558,7 +558,7 @@ class VerifySinceScopedTests(unittest.TestCase):
             {
                 "cargo": "#!/usr/bin/env bash\nexit 0\n",
                 "rustc": "#!/usr/bin/env bash\necho 'rustc 1.101.0 (stub)'\n",
-                "rustup": "#!/usr/bin/env bash\necho 'x86_64-unknown-linux-gnu'\n",
+                "rustup": "#!/usr/bin/env bash\necho 'wasm32-unknown-unknown'\n",
             }
         )
         stub_path = f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}"

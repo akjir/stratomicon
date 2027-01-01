@@ -1372,9 +1372,14 @@ impl DesktopVaultWatcher {
             worker.pending.clear();
             return;
         };
-        if worker.sync_in_progress {
+        if worker.sync_in_progress || worker.pending.is_empty() {
             return;
         }
+        let Some(flush_now) =
+            self.synchronize_inflight_core_mutations_before_flush(worker, &target, now)
+        else {
+            return;
+        };
 
         let check_vault_shared = std::mem::replace(&mut worker.pending.vault_shared_changed, false);
         if check_vault_shared {
@@ -1386,7 +1391,7 @@ impl DesktopVaultWatcher {
             }
         }
 
-        let batch = worker.take_filtered_batch(&target, now);
+        let batch = worker.take_filtered_batch(&target, flush_now);
         if batch.is_empty() {
             return;
         }
@@ -1404,7 +1409,10 @@ impl DesktopVaultWatcher {
                     self.sync_vault_shared_dir_watch(worker, &target);
                 }
                 if !report.retry_paths.is_empty() {
-                    worker.schedule_retry_paths(report.retry_paths, now + TRANSIENT_IO_RETRY_DELAY);
+                    worker.schedule_retry_paths(
+                        report.retry_paths,
+                        flush_now + TRANSIENT_IO_RETRY_DELAY,
+                    );
                 }
             }
             Ok(None) | Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch)) => {
@@ -1418,6 +1426,50 @@ impl DesktopVaultWatcher {
                 worker.needs_focus_catchup = true;
             }
         }
+    }
+
+    /// Waits for any in-flight `CoreApi` mutation to release `Mutex<CoreApi>`, then drains newly
+    /// emitted self-echo records, vault-shared digest refreshes, and sync-in-progress hints before
+    /// filtering `worker.pending`. Returns `None` when the flush must abort or defer.
+    fn synchronize_inflight_core_mutations_before_flush(
+        &self,
+        worker: &mut WorkerState,
+        target: &VaultWatchTarget,
+        fallback_now: Instant,
+    ) -> Option<Instant> {
+        let shared_core = self.bridge.shared_core();
+        if let Ok(core_guard) = shared_core.lock() {
+            drop(core_guard);
+        }
+        if !self.is_watching_flag.load(Ordering::Acquire) {
+            worker.pending.clear();
+            return None;
+        }
+        let Ok(mut guard) = self.inbox.lock() else {
+            return Some(fallback_now);
+        };
+        let incoming_echoes = std::mem::take(&mut guard.echo_records);
+        let refresh_digest = std::mem::replace(&mut guard.refresh_vault_shared_digest, false);
+        let sync_hint = guard.sync_in_progress_hint.take();
+        drop(guard);
+
+        let flush_now = Instant::now();
+        if !incoming_echoes.is_empty() {
+            self.apply_echo_records(worker, incoming_echoes, flush_now);
+        }
+        if refresh_digest {
+            #[cfg(not(windows))]
+            self.sync_vault_shared_dir_watch(worker, target);
+            worker.last_vault_shared_digest =
+                probe_vault_shared_config_digest(&target.canonical_root);
+        }
+        if let Some(in_progress) = sync_hint {
+            worker.sync_in_progress = in_progress;
+            if in_progress {
+                return None;
+            }
+        }
+        Some(flush_now)
     }
 
     /// Performs a single delayed retry for file paths that previously hit a transient OS lock.
@@ -1795,6 +1847,125 @@ mod tests {
             .settings_document()
             .get_global_i64("editor", "tab_width");
         assert_eq!(reloaded_tab_width, Some(2));
+
+        watcher.shutdown();
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn flush_pending_changes_waits_for_inflight_core_mutation_before_filtering_echoes() {
+        use std::sync::mpsc;
+
+        use stratomicon_core::LOCAL_SETTINGS_FILE_NAME;
+
+        let workspace = unique_desktop_temp_dir("inflight-echo-barrier");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
+        let vault_root = workspace.join("vault");
+        fs::create_dir_all(&vault_root).expect("create vault root");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let _ = bridge
+            .configure_settings_path(&settings_path)
+            .expect("configure settings");
+        let _ = bridge
+            .open_vault(vault_root.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        let _ = bridge
+            .create_folder("Beta/Nested")
+            .expect("create Beta/Nested");
+        let _ = bridge
+            .create_raw_text_file("Beta/Nested/extra.txt", "nested text")
+            .expect("create Beta/Nested/extra.txt");
+        let target = bridge
+            .vault_watch_target()
+            .expect("watch target")
+            .expect("open vault target");
+
+        let recorded = Arc::new(Mutex::new(Vec::<CoreEventEnvelope>::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let _ = bridge
+            .subscribe_events(Arc::new(move |envelope| {
+                if let Ok(mut list) = recorded_clone.lock() {
+                    list.push(envelope.clone());
+                }
+            }))
+            .expect("subscribe events");
+
+        let watcher = DesktopVaultWatcher::new_with_debounce(&bridge, Duration::from_millis(25));
+        // Stop the live worker thread so this unit test drives `flush_pending_changes`
+        // deterministically against an active in-flight CoreApi mutation.
+        watcher.shutdown();
+        watcher.is_watching_flag.store(true, Ordering::Release);
+
+        // Simulate OS notifications arriving during Stage 3 of a slow copy_folder while Mutex<CoreApi>
+        // is still held and before Stage 5 pushes FolderCreated/VaultFileChanged echo records.
+        let mut worker = WorkerState::new();
+        worker.active_target = Some(target);
+        worker.pending.created_folders.insert("Gamma".to_owned());
+        worker
+            .pending
+            .created_folders
+            .insert("Gamma/Nested".to_owned());
+        worker.pending.record_file_event(
+            "Gamma/Nested/extra.txt".to_owned(),
+            EventKind::Create(CreateKind::File),
+        );
+
+        let (lock_acquired_tx, lock_acquired_rx) = mpsc::channel();
+        let bridge_for_copy = bridge.clone();
+        let watcher_for_copy = Arc::clone(&watcher);
+        let copy_thread = thread::spawn(move || {
+            let mut core = bridge_for_copy.lock_core().expect("lock core");
+            let _ = lock_acquired_tx.send(());
+            // Hold CoreApi longer than the test debounce window before completing Stage 3..5.
+            thread::sleep(Duration::from_millis(40));
+            let _ = core
+                .copy_folder("Beta", "Gamma")
+                .expect("copy Beta to Gamma");
+            // Manually forward the emitted UI events as handle_core_event would while the watcher
+            // was subscribed (since shutdown unsubscribed the callback before this unit test).
+            let now = Instant::now();
+            let copied_revision = super::super::platform::hash_regular_file_if_bounded(
+                &fs::canonicalize(&vault_root).expect("canonical vault"),
+                "Gamma/Nested/extra.txt",
+            );
+            if let Ok(mut guard) = watcher_for_copy.inbox.lock() {
+                guard
+                    .echo_records
+                    .push_back(SelfEchoRecord::folder(1, "Gamma", false, now));
+                guard
+                    .echo_records
+                    .push_back(SelfEchoRecord::folder(1, "Gamma/Nested", false, now));
+                guard.echo_records.push_back(SelfEchoRecord::file(
+                    1,
+                    "Gamma/Nested/extra.txt",
+                    false,
+                    copied_revision,
+                    now,
+                ));
+            }
+        });
+
+        lock_acquired_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("copy thread must acquire CoreApi lock");
+        let count_before_flush = recorded.lock().expect("lock").len();
+
+        watcher.flush_pending_changes(&mut worker, Instant::now());
+        copy_thread.join().expect("join copy thread");
+
+        let watcher_events: Vec<CoreEventEnvelope> = recorded
+            .lock()
+            .expect("lock")
+            .iter()
+            .skip(count_before_flush)
+            .filter(|env| env.source == MutationSource::FileWatcher)
+            .cloned()
+            .collect();
+        assert!(
+            watcher_events.is_empty(),
+            "flush_pending_changes firing mid-mutation must wait for Stage 5 echoes and emit zero FileWatcher events: {watcher_events:?}"
+        );
 
         watcher.shutdown();
         let _ = fs::remove_dir_all(&workspace);

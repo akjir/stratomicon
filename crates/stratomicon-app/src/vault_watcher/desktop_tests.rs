@@ -24,6 +24,7 @@ use super::VaultWatcherRuntime;
 
 static WATCHER_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const BURST_TEST_DEBOUNCE: Duration = Duration::from_millis(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const TEST_DEBOUNCE: Duration = Duration::from_millis(15);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,8 +70,41 @@ fn assert_condition_holds(duration: Duration, mut predicate: impl FnMut() -> boo
     assert!(predicate(), "{message}");
 }
 
+fn assert_no_file_watcher_events_for(
+    recorded: &Arc<Mutex<Vec<CoreEventEnvelope>>>,
+    start_index: usize,
+    duration: Duration,
+    message: &str,
+) {
+    let deadline = Instant::now() + duration;
+    loop {
+        let lock_result = recorded.lock();
+        assert!(lock_result.is_ok(), "recorded event mutex poisoned");
+        if let Ok(events) = lock_result {
+            let leaked: Vec<CoreEventEnvelope> = events
+                .iter()
+                .skip(start_index)
+                .filter(|env| env.source == MutationSource::FileWatcher)
+                .cloned()
+                .collect();
+            assert!(leaked.is_empty(), "{message}: {leaked:?}");
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 fn open_test_vault_with_watcher(
     tag: &str,
+) -> Result<WatcherTestHarness, Box<dyn std::error::Error>> {
+    open_test_vault_with_debounce(tag, TEST_DEBOUNCE)
+}
+
+fn open_test_vault_with_debounce(
+    tag: &str,
+    debounce: Duration,
 ) -> Result<WatcherTestHarness, Box<dyn std::error::Error>> {
     let workspace = unique_temp_dir(tag)?;
     let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
@@ -79,7 +113,7 @@ fn open_test_vault_with_watcher(
 
     let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
     let _ = bridge.configure_settings_path(&settings_path)?;
-    let watcher = VaultWatcherRuntime::new_with_debounce(&bridge, TEST_DEBOUNCE);
+    let watcher = VaultWatcherRuntime::new_with_debounce(&bridge, debounce);
     let recorded = Arc::new(Mutex::new(Vec::<CoreEventEnvelope>::new()));
     let recorded_clone = Arc::clone(&recorded);
     let _ = bridge.subscribe_events(Arc::new(move |envelope| {
@@ -329,7 +363,8 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
         vault_dir,
         watcher,
         workspace,
-    } = open_test_vault_with_watcher("burst-sync-toggle").expect("open watcher harness");
+    } = open_test_vault_with_debounce("burst-sync-toggle", BURST_TEST_DEBOUNCE)
+        .expect("open watcher harness");
 
     // 1. Pause while WebDAV sync is in progress, then flush automatically after sync ends.
     let prepared_sync = {
@@ -357,7 +392,7 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
     )
     .expect("write DuringSync.nom");
     assert_condition_holds(
-        TEST_DEBOUNCE * 2,
+        BURST_TEST_DEBOUNCE + Duration::from_millis(100),
         || bridge.get_entity("8sYnCdEf01").is_err(),
         "watcher must defer reconciliation while WebDAV sync is in progress",
     );
@@ -427,7 +462,7 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
     )
     .expect("write WhilePaused.nom");
     assert_condition_holds(
-        TEST_DEBOUNCE * 2,
+        BURST_TEST_DEBOUNCE + Duration::from_millis(100),
         || bridge.get_entity("8pAuSeD001").is_err(),
         "disabled watcher must not reconcile external edits",
     );
@@ -605,16 +640,10 @@ fn in_app_folder_rename_copy_and_delete_preserve_watch_counts_with_zero_watcher_
         "Linux watcher must watch root + Beta/Nested + Gamma/Nested (count 5), got {}",
         watcher.watched_dir_count()
     );
-    assert_condition_holds(
+    assert_no_file_watcher_events_for(
+        &recorded,
+        count_before_copy,
         TEST_DEBOUNCE * 3,
-        || {
-            !recorded
-                .lock()
-                .expect("lock")
-                .iter()
-                .skip(count_before_copy)
-                .any(|env| env.source == MutationSource::FileWatcher)
-        },
         "in-app copy_folder must emit zero FileWatcher events",
     );
 
