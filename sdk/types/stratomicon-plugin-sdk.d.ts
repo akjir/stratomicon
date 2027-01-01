@@ -4013,6 +4013,7 @@ interface WindowDrawerViewSpec {
 interface WindowMetrics {
     drawerMode: "docked" | "overlay";
     height: number;
+    presentationMode?: WindowPresentationMode;
     sizeClass: "compact" | "medium" | "wide";
     width: number;
 }
@@ -4257,15 +4258,30 @@ type WindowStateProviderHandle = (() => void) & {
     markDirty: () => void;
 };
 
+/** Supported per-window and Shell-wide presentation modes. */
+type WindowPresentationMode = "normal" | "pane-full" | "app-fullscreen" | "os-fullscreen";
+
+/** Event detail delivered when a window presentation mode transitions. */
+interface WindowPresentationModeChangeEvent {
+    mode: WindowPresentationMode;
+    previousMode: WindowPresentationMode;
+}
+
 /** Frozen per-window mini-shell API injected as `windowContext.windowShell`. */
 interface WindowShellApi {
     activateDrawerView: (side: WindowDrawerSide, viewId: string) => void;
     close: () => void;
+    exitPresentationMode?: () => Promise<WindowPresentationMode>;
     focus: () => void;
     getMetrics: () => WindowMetrics;
+    getPresentationMode?: () => WindowPresentationMode;
     onBeforeClose: (guard: () => Promise<boolean> | boolean) => () => void;
     onCaptureCloseState: (handler: () => unknown) => () => void;
     onExternalFileDrop: (handler: (event: ExternalFileDropEvent) => void) => () => void;
+    onPresentationModeChange?: (
+        listener: (detail: Readonly<WindowPresentationModeChangeEvent>) => void,
+        options?: { suppressShellExitControl?: boolean }
+    ) => () => void;
     registerClipboardTarget?: (spec: ClipboardTargetSpec) => () => void;
     registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
     registerDropTarget: (spec: WindowDropTargetSpec) => () => void;
@@ -4275,6 +4291,7 @@ interface WindowShellApi {
     setHeaderActions: (elements: Array<HTMLElement | WindowHeaderActionDescriptor>) => void;
     setHeaderBadge: (text: string | null, tone?: "error" | "info" | "success" | "warn") => void;
     setIcon: (iconName: string) => void;
+    setPresentationMode?: (mode: WindowPresentationMode) => Promise<WindowPresentationMode>;
     setSubtitle: (subtitle: string | null) => void;
     setTitle: (nextTitle: string) => void;
     startDrag: (

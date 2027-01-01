@@ -39,22 +39,25 @@ const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, getActiveFullscreenSession?: () => { mode: "app-fullscreen" | "os-fullscreen", windowId: string } | null, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: (windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSetPresentationMode?: (windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
  */
 export function createTilingStage(options) {
     const {
         container,
         documentObject,
+        getActiveFullscreenSession = null,
         globalObject,
         isHoverFocusBlocked,
         onBeforeCloseError,
         onDropTargetsChanged,
         onError,
+        onExitPresentationMode = null,
         onFocusWindow,
         onKeyboardResizeSplit,
         onRegisterClipboardTarget,
         onRegisterStateProvider,
         onResetSplitRatio,
+        onSetPresentationMode = null,
         onSpawnType,
         onStartDrawerResize,
         onStartGutterResize,
@@ -386,6 +389,44 @@ export function createTilingStage(options) {
             isMaximized ? "restore" : "maximize",
             () => onWindowAction("toggle-maximize", windowId)
         );
+        const currentPresentationMode = shell.getPresentationMode?.() ?? "normal";
+        addSeparator();
+        addItem(
+            currentPresentationMode === "pane-full"
+                ? "Exit window full mode (Alt+F)"
+                : "Window full mode (Alt+F)",
+            currentPresentationMode === "pane-full" ? "restore" : "maximize",
+            () =>
+                onWindowAction(
+                    "toggle-presentation-mode",
+                    windowId,
+                    "pane-full"
+                )
+        );
+        addItem(
+            currentPresentationMode === "app-fullscreen"
+                ? "Exit app fullscreen (Alt+Shift+F)"
+                : "App fullscreen (Alt+Shift+F)",
+            currentPresentationMode === "app-fullscreen" ? "restore" : "maximize",
+            () =>
+                onWindowAction(
+                    "toggle-presentation-mode",
+                    windowId,
+                    "app-fullscreen"
+                )
+        );
+        addItem(
+            currentPresentationMode === "os-fullscreen"
+                ? "Exit screen fullscreen (F11)"
+                : "Screen fullscreen (F11)",
+            currentPresentationMode === "os-fullscreen" ? "restore" : "monitor",
+            () =>
+                onWindowAction(
+                    "toggle-presentation-mode",
+                    windowId,
+                    "os-fullscreen"
+                )
+        );
         addSeparator();
 
         const wsRow = documentObject.createElement("div");
@@ -459,10 +500,12 @@ export function createTilingStage(options) {
                     store.updateWindowDrawerState(id, patch, changeOptions),
                 onDropTargetsChanged,
                 onError,
+                onExitPresentationMode,
                 onFocus: (id) => onFocusWindow(id),
                 onOpenActionMenu: openActionMenuForWindow,
                 onRegisterClipboardTarget,
                 onRegisterStateProvider,
+                onSetPresentationMode,
                 onStartDrawerResize,
                 onStartTransferDrag,
                 onStartWindowDrag,
@@ -713,8 +756,15 @@ export function createTilingStage(options) {
         }
 
         emptyLaunchpad.hidden = true;
-        const isMaximized = policy.effectiveMode !== "tiled";
-        const focusedWindowId = activeWorkspace?.focusedWindowId ?? null;
+        const fullscreenSession = getActiveFullscreenSession?.() ?? null;
+        const activeFullscreenId =
+            fullscreenSession !== null &&
+            aliveById.has(fullscreenSession.windowId) &&
+            mountedShells.has(fullscreenSession.windowId)
+                ? fullscreenSession.windowId
+                : null;
+        const isMaximized = activeFullscreenId !== null || policy.effectiveMode !== "tiled";
+        const focusedWindowId = activeFullscreenId ?? activeWorkspace?.focusedWindowId ?? null;
 
         if (isMaximized) {
             const maxRect = {
@@ -729,7 +779,8 @@ export function createTilingStage(options) {
             if (
                 focusedWindowId &&
                 focusedRecord !== null &&
-                focusedRecord.workspaceId === activeWorkspaceId &&
+                (activeFullscreenId === focusedWindowId ||
+                    focusedRecord.workspaceId === activeWorkspaceId) &&
                 mountedShells.has(focusedWindowId)
             ) {
                 maxLeafRects.set(focusedWindowId, maxRect);

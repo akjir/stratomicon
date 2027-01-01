@@ -106,8 +106,10 @@ export function createSandboxWindowController(runtimeDeps) {
     const clipboardTargets = [];
     const externalFileDropHandlers = new Set();
     const captureCloseStateHandlers = new Set();
+    const presentationModeListeners = new Set();
     const headerActionHandlers = new Map();
     const windowStateProviders = [];
+    let presentationMode = "normal";
     let windowStateDirty = false;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let windowStateSaveTimerId = null;
@@ -498,11 +500,13 @@ export function createSandboxWindowController(runtimeDeps) {
         if (isDisposed()) {
             return;
         }
-        const leftOpen = drawerViews.left.length > 0 && drawerState.leftOpen;
-        const rightOpen = drawerViews.right.length > 0 && drawerState.rightOpen;
-        const bottomOpen = drawerViews.bottom.length > 0 && drawerState.bottomOpen;
+        const suppressed = presentationMode !== "normal";
+        const leftOpen = !suppressed && drawerViews.left.length > 0 && drawerState.leftOpen;
+        const rightOpen = !suppressed && drawerViews.right.length > 0 && drawerState.rightOpen;
+        const bottomOpen = !suppressed && drawerViews.bottom.length > 0 && drawerState.bottomOpen;
         const overlay = computeOverlayMode(leftOpen, rightOpen);
         body.dataset.drawerMode = overlay ? "overlay" : "docked";
+        body.dataset.presentationMode = presentationMode;
         applyDrawerDimensionVars();
         leftDrawer.root.hidden = !leftOpen;
         rightDrawer.root.hidden = !rightOpen;
@@ -972,16 +976,19 @@ export function createSandboxWindowController(runtimeDeps) {
             syncDrawersLayout();
         },
         close: () => sendRpcRequest("windowShell.close", {}),
+        exitPresentationMode: () => sendRpcRequest("windowShell.exitPresentationMode", {}),
         focus: () => sendRpcRequest("windowShell.focus", {}),
         getMetrics: () => {
             const { height, width } = getDimensions();
             return {
                 drawerMode: body.dataset.drawerMode === "overlay" ? "overlay" : "docked",
                 height,
+                presentationMode,
                 sizeClass: width >= 760 ? "wide" : width >= 520 ? "medium" : "compact",
                 width,
             };
         },
+        getPresentationMode: () => presentationMode,
         onBeforeClose(guard) {
             if (typeof guard !== "function") {
                 return () => {};
@@ -1021,6 +1028,15 @@ export function createSandboxWindowController(runtimeDeps) {
             externalFileDropHandlers.add(handler);
             return () => {
                 externalFileDropHandlers.delete(handler);
+            };
+        },
+        onPresentationModeChange(listener) {
+            if (typeof listener !== "function") {
+                return () => {};
+            }
+            presentationModeListeners.add(listener);
+            return () => {
+                presentationModeListeners.delete(listener);
             };
         },
         registerClipboardTarget(spec) {
@@ -1220,6 +1236,8 @@ export function createSandboxWindowController(runtimeDeps) {
             const normalized = String(icon ?? "");
             return enqueueDedupedHeaderRpc("icon", "windowShell.setIcon", { icon: normalized }, normalized);
         },
+        setPresentationMode: (mode) =>
+            sendRpcRequest("windowShell.setPresentationMode", { mode: String(mode ?? "normal") }),
         setSubtitle: (subtitle) => {
             const normalized = typeof subtitle === "string" ? subtitle : null;
             return enqueueDedupedHeaderRpc(
@@ -1286,6 +1304,7 @@ export function createSandboxWindowController(runtimeDeps) {
         clipboardTargets.length = 0;
         externalFileDropHandlers.clear();
         captureCloseStateHandlers.clear();
+        presentationModeListeners.clear();
         headerActionHandlers.clear();
         transferController?.dispose();
         for (const side of drawerSides) {
@@ -1444,6 +1463,38 @@ export function createSandboxWindowController(runtimeDeps) {
                 });
             } else if (command.type === "activate-view" && typeof command.viewId === "string") {
                 windowShellApi.activateDrawerView(command.side, command.viewId);
+            }
+        },
+        handlePresentationModeChange(payload) {
+            if (isDisposed()) {
+                return;
+            }
+            const rawMode = payload?.mode;
+            const nextMode =
+                rawMode === "pane-full" ||
+                rawMode === "app-fullscreen" ||
+                rawMode === "os-fullscreen"
+                    ? rawMode
+                    : "normal";
+            const rawPrev = payload?.previousMode;
+            const previousMode =
+                rawPrev === "pane-full" ||
+                rawPrev === "app-fullscreen" ||
+                rawPrev === "os-fullscreen"
+                    ? rawPrev
+                    : presentationMode;
+            if (nextMode === presentationMode && body.dataset.presentationMode === nextMode) {
+                return;
+            }
+            presentationMode = nextMode;
+            syncDrawersLayout();
+            const detail = Object.freeze({ mode: nextMode, previousMode });
+            for (const listener of [...presentationModeListeners]) {
+                try {
+                    listener(detail);
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
             }
         },
         handleTransferComplete(payload) {

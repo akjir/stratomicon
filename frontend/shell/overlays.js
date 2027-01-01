@@ -28,6 +28,7 @@ export function createAndroidBackHandler(deps) {
         elements,
         fastSwitcher,
         overlayController,
+        presentationController = null,
         settingsController,
         shortcutsModal,
         state,
@@ -130,6 +131,9 @@ export function createAndroidBackHandler(deps) {
                     return true;
                 }
             }
+        }
+        if (presentationController?.handleEscape?.()) {
+            return true;
         }
         return false;
     };

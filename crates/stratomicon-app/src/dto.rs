@@ -216,6 +216,8 @@ pub struct WindowStateDto {
     pub decorated: bool,
     /// Configured window frame mode (`"custom"` or `"native"`).
     pub frame_mode: String,
+    /// True when the main desktop window is currently in native OS fullscreen mode.
+    pub fullscreen: bool,
     /// True when the main desktop window is currently maximized.
     pub maximized: bool,
     /// Runtime target platform identifier (`"linux"`, `"windows"`, or `"android"`).

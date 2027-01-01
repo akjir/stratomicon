@@ -1526,6 +1526,12 @@ function attachWindowShellRpcMethods(
     const setAction = (method, handler) =>
         table.set(method, (params) => (handler(params), true));
     setAction("windowShell.close", () => windowShellCallbacks.close?.());
+    table.set("windowShell.exitPresentationMode", async () => {
+        if (typeof windowShellCallbacks.exitPresentationMode !== "function") {
+            return windowShellCallbacks.getPresentationMode?.() ?? "normal";
+        }
+        return windowShellCallbacks.exitPresentationMode();
+    });
     table.set("windowShell.focus", () => {
         if (isModalOpen() || !isInteractiveAuthorized()) {
             recordSilentDenial?.("windowShell.focus", "not_interactive");
@@ -1535,6 +1541,10 @@ function attachWindowShellRpcMethods(
         return true;
     });
     table.set("windowShell.getMetrics", () => windowShellCallbacks.getMetrics?.() ?? null);
+    table.set(
+        "windowShell.getPresentationMode",
+        () => windowShellCallbacks.getPresentationMode?.() ?? "normal"
+    );
     setAction("windowShell.setBeforeCloseGuardActive", (params) => windowShellCallbacks.setBeforeCloseGuardActive?.(Boolean(params.active)));
     setAction("windowShell.setCaptureCloseStateActive", (params) => windowShellCallbacks.setCaptureCloseStateActive?.(Boolean(params.active)));
     setAction("windowShell.setCapturedCloseState", (params) => windowShellCallbacks.setCapturedCloseState?.(params.state ?? null));
@@ -1573,6 +1583,28 @@ function attachWindowShellRpcMethods(
         if (iconName !== null) {
             windowShellCallbacks.setIcon?.(iconName);
         }
+    });
+    table.set("windowShell.setPresentationMode", async (params) => {
+        const requestedMode = typeof params.mode === "string" ? params.mode.trim() : "";
+        if (
+            requestedMode !== "normal" &&
+            requestedMode !== "pane-full" &&
+            requestedMode !== "app-fullscreen" &&
+            requestedMode !== "os-fullscreen"
+        ) {
+            throw bridgeError(
+                "invalid_params",
+                "windowShell.setPresentationMode requires normal, pane-full, app-fullscreen, or os-fullscreen."
+            );
+        }
+        if (requestedMode !== "normal" && (isModalOpen() || !isInteractiveAuthorized())) {
+            recordSilentDenial?.("windowShell.setPresentationMode", "not_interactive");
+            return windowShellCallbacks.getPresentationMode?.() ?? "normal";
+        }
+        if (typeof windowShellCallbacks.setPresentationMode !== "function") {
+            return windowShellCallbacks.getPresentationMode?.() ?? "normal";
+        }
+        return windowShellCallbacks.setPresentationMode(requestedMode);
     });
     setAction("windowShell.setSubtitle", (params) =>
         windowShellCallbacks.setSubtitle?.(typeof params.subtitle === "string" ? clampString(params.subtitle, MAX_TITLE_CHARS) : null)

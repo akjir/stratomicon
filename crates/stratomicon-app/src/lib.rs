@@ -271,13 +271,13 @@ fn handle_desktop_window_geometry_event(window: &tauri::Window) {
             }
         });
     }
-    if tracker.take_maximized_change(sample.is_maximized) {
+    if tracker.take_window_state_change(sample.is_maximized, sample.is_fullscreen) {
         let dto = commands::platform_window::build_window_state_for_window(window, &state);
         let _ = window.emit(WINDOW_STATE_CHANGED_IPC_CHANNEL, dto);
     }
 }
 
-/// Samples current OS outer position, inner size, minimized, and maximized flags from `window`.
+/// Samples current OS outer position, inner size, fullscreen, minimized, and maximized flags from `window`.
 #[cfg(not(target_os = "android"))]
 fn sample_window_state(window: &tauri::Window) -> LiveWindowSample {
     LiveWindowSample {
@@ -285,6 +285,7 @@ fn sample_window_state(window: &tauri::Window) -> LiveWindowSample {
             .inner_size()
             .ok()
             .map(|size| (size.width, size.height)),
+        is_fullscreen: window.is_fullscreen().unwrap_or(false),
         is_maximized: window.is_maximized().unwrap_or(false),
         is_minimized: window.is_minimized().unwrap_or(false),
         outer_position: window

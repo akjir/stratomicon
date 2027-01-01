@@ -29,7 +29,7 @@ import { createShellLinkRouter } from "./link_routing.js";
 
 /**
  * Creates the Tile App Shell action, routing, appearance, command, shortcut, and config handlers.
- * @param {{ clipboardController?: ShellClipboardController | null, closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, elements?: Record<string, any> | null, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
+ * @param {{ clipboardController?: ShellClipboardController | null, closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, elements?: Record<string, any> | null, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getPresentationController?: () => any, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
  */
 export function createShellHostActions(context) {
     const {
@@ -44,6 +44,7 @@ export function createShellHostActions(context) {
         getFastSwitcher,
         getLatestPolicy,
         getPluginManager,
+        getPresentationController = null,
         getSettingsController,
         getStageRect,
         getTilingStage,
@@ -376,6 +377,10 @@ export function createShellHostActions(context) {
         if (action === "toggle-maximize") {
             workspaceStore.focusWindow(windowId);
             workspaceStore.toggleMaximizeMode();
+            return;
+        }
+        if (action === "toggle-presentation-mode" && typeof payload === "string") {
+            void getPresentationController?.()?.togglePresentationMode?.(windowId, payload);
             return;
         }
         if (action === "split-right" || action === "split-bottom") {
@@ -782,6 +787,13 @@ export function createShellHostActions(context) {
         }
     };
 
+    const toggleFocusedPresentationMode = (targetMode) => {
+        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (focusedId) {
+            void getPresentationController?.()?.togglePresentationMode?.(focusedId, targetMode);
+        }
+    };
+
     const builtInCommands = commandRegistry
         ? registerBuiltInShellCommands(commandRegistry, {
               applyLayoutPreset: (presetId, presetName) => {
@@ -903,10 +915,13 @@ export function createShellHostActions(context) {
               savePreset: () => promptSaveLayoutPreset(),
               setSystemTheme: () => appearance.persistThemeOption("system"),
               shrinkWorkspaces: () => Boolean(workspaceStore.shrinkWorkspaces?.()),
+              toggleAppFullscreenMode: () => toggleFocusedPresentationMode("app-fullscreen"),
               toggleHeaders: appearance.toggleHeaderVisibility,
               toggleMaximize: () => {
                   workspaceStore.toggleMaximizeMode();
               },
+              toggleOsFullscreenMode: () => toggleFocusedPresentationMode("os-fullscreen"),
+              togglePaneFullMode: () => toggleFocusedPresentationMode("pane-full"),
               toggleTheme: appearance.toggleTheme,
               undoLayout,
           })
@@ -921,6 +936,8 @@ export function createShellHostActions(context) {
             getFastSwitcher,
             getStageRect,
             getTilingStage,
+            handlePresentationEscape: () =>
+                Boolean(getPresentationController?.()?.handleEscape?.()),
             isModalOpen,
             isShortcutsModalOpen,
             notify,
@@ -930,7 +947,10 @@ export function createShellHostActions(context) {
             resizeFocused,
             splitFocusedWindow,
             state,
+            toggleAppFullscreenMode: () => toggleFocusedPresentationMode("app-fullscreen"),
             toggleHeaderVisibility: appearance.toggleHeaderVisibility,
+            toggleOsFullscreenMode: () => toggleFocusedPresentationMode("os-fullscreen"),
+            togglePaneFullMode: () => toggleFocusedPresentationMode("pane-full"),
             translateMovedWindow: (workspaceId) =>
                 translateUi(state.language, "notify.movedWindowToWorkspace", {
                     workspace: workspaceId,

@@ -17,10 +17,10 @@
 | `stratomicon-ui` version | `1.0.0` |
 | Bridge protocol | `plugin-bridge/1` |
 | WASM ABI version | `2` |
-| `windowShell` methods | `19` |
+| `windowShell` methods | `23` |
 | `context.ui` namespaces / symbols | `7` / `65` |
-| `plugin-bridge/1` RPC allowlist | `184` methods |
-| Host-to-sandbox events | `21` topics |
+| `plugin-bridge/1` RPC allowlist | `187` methods |
+| Host-to-sandbox events | `22` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
 | State quota (per plugin / total) | `65536 B` / `262144 B` |
 | Command / menu / header caps | `32` cmds / `32` items (depth `4`) / `6` header actions |
@@ -73,7 +73,7 @@ Top-level keys: `bridge`, `cache`, `documentObject`, `files`, `globalObject`, `l
 
 ## 4. `windowShell` API
 
-`activateDrawerView`, `close`, `focus`, `getMetrics`, `onBeforeClose`, `onCaptureCloseState`, `onExternalFileDrop`, `registerClipboardTarget`, `registerDrawerView`, `registerDropTarget`, `registerStateProvider`, `setDirty`, `setDrawerOpen`, `setHeaderActions`, `setHeaderBadge`, `setIcon`, `setSubtitle`, `setTitle`, `startDrag`
+`activateDrawerView`, `close`, `exitPresentationMode`, `focus`, `getMetrics`, `getPresentationMode`, `onBeforeClose`, `onCaptureCloseState`, `onExternalFileDrop`, `onPresentationModeChange`, `registerClipboardTarget`, `registerDrawerView`, `registerDropTarget`, `registerStateProvider`, `setDirty`, `setDrawerOpen`, `setHeaderActions`, `setHeaderBadge`, `setIcon`, `setPresentationMode`, `setSubtitle`, `setTitle`, `startDrag`
 
 ## 5. `context.ui` (`stratomicon-ui` v`1.0.0`)
 
@@ -106,8 +106,8 @@ Top-level keys: `bridge`, `cache`, `documentObject`, `files`, `globalObject`, `l
 | `systemFs.*` | `36` | `systemFs.cancelJob`, `systemFs.compressEntries`, `systemFs.copyEntries`, `systemFs.createDirectory`, `systemFs.createFile`, `systemFs.createSymlink`, `systemFs.deletePermanently`, `systemFs.ejectDevice`, `systemFs.emptyTrash`, `systemFs.extractArchive`, `systemFs.getCapabilities`, `systemFs.getDiskSpace`, `systemFs.listDevices`, `systemFs.listDirectory`, `systemFs.listOpenWithApps`, `systemFs.listPlaces`, `systemFs.listRecents`, `systemFs.listTrash`, `systemFs.measureDirectorySize`, `systemFs.mountDevice`, `systemFs.moveEntries`, `systemFs.openTerminal`, `systemFs.openWithApp`, `systemFs.renameEntry`, `systemFs.restoreTrashEntries`, `systemFs.searchDirectory`, `systemFs.setDefaultApp`, `systemFs.setExecutable`, `systemFs.setPermissions`, `systemFs.statPath`, `systemFs.trashEntries`, `systemFs.unmountDevice`, `systemFs.unwatchDevices`, `systemFs.unwatchDirectory`, `systemFs.watchDevices`, `systemFs.watchDirectory` |
 | `thumbnails.*` | `1` | `thumbnails.request` |
 | `transport.*` | `40` | `transport.appendBlock`, `transport.beginChangeGroup`, `transport.call`, `transport.cancelChangeGroup`, `transport.createBinaryVaultFile`, `transport.createEntity`, `transport.createFolder`, `transport.deleteBlock`, `transport.deleteEntity`, `transport.finishChangeGroup`, `transport.getActiveSchema`, `transport.getChangeGroup`, `transport.getEntity`, `transport.getHistorySnapshot`, `transport.getLinkGraph`, `transport.getSyncRulesFor`, `transport.getVaultSnapshot`, `transport.insertBlockAfter`, `transport.invokePluginCommand`, `transport.listDocumentHistory`, `transport.listEntities`, `transport.listEntitiesPage`, `transport.listFolders`, `transport.listVaultFiles`, `transport.listVaultFilesPage`, `transport.moveBlock`, `transport.moveEntity`, `transport.openFileExternally`, `transport.openVaultFile`, `transport.queryVault`, `transport.readVaultFileBase64`, `transport.removeEntityField`, `transport.restoreDocumentVersion`, `transport.saveEntity`, `transport.saveRawNom`, `transport.saveRawNomFile`, `transport.saveRawTextFile`, `transport.setEntityField`, `transport.updateBlock`, `transport.validateRawNom` |
-| `windowShell.*` | `19` | `windowShell.close`, `windowShell.focus`, `windowShell.getMetrics`, `windowShell.setBeforeCloseGuardActive`, `windowShell.setCaptureCloseStateActive`, `windowShell.setCapturedCloseState`, `windowShell.setClipboardTargetConfig`, `windowShell.setDirty`, `windowShell.setDropTargetConfig`, `windowShell.setHeaderActions`, `windowShell.setHeaderBadge`, `windowShell.setIcon`, `windowShell.setSubtitle`, `windowShell.setTitle`, `windowShell.startTransferDrag`, `windowShell.state.clear`, `windowShell.state.load`, `windowShell.state.save`, `windowShell.syncDrawers` |
+| `windowShell.*` | `22` | `windowShell.close`, `windowShell.exitPresentationMode`, `windowShell.focus`, `windowShell.getMetrics`, `windowShell.getPresentationMode`, `windowShell.setBeforeCloseGuardActive`, `windowShell.setCaptureCloseStateActive`, `windowShell.setCapturedCloseState`, `windowShell.setClipboardTargetConfig`, `windowShell.setDirty`, `windowShell.setDropTargetConfig`, `windowShell.setHeaderActions`, `windowShell.setHeaderBadge`, `windowShell.setIcon`, `windowShell.setPresentationMode`, `windowShell.setSubtitle`, `windowShell.setTitle`, `windowShell.startTransferDrag`, `windowShell.state.clear`, `windowShell.state.load`, `windowShell.state.save`, `windowShell.syncDrawers` |
 
 ## 7. Host Events
 
-`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:devices:changed`, `core:event`, `core:file-tags:updated`, `core:fs:changed`, `core:settings:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`, `window:tile-visibility`
+`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:devices:changed`, `core:event`, `core:file-tags:updated`, `core:fs:changed`, `core:settings:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`, `window:presentation-mode`, `window:tile-visibility`

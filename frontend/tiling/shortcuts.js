@@ -44,6 +44,9 @@ export const SHORTCUT_CHEAT_SHEET = Object.freeze([
             { description: "Toggle focused window left drawer", keys: ["Alt+["] },
             { description: "Toggle focused window right drawer", keys: ["Alt+]"] },
             { description: "Toggle focused window bottom drawer", keys: ["Alt+/"] },
+            { description: "Toggle Window Shell full mode", keys: ["Alt+F"] },
+            { description: "Toggle app-window fullscreen", keys: ["Alt+Shift+F"] },
+            { description: "Toggle true screen fullscreen", keys: ["Alt+Ctrl+F"] },
             { description: "Toggle pinned vs hover-reveal window headers", keys: ["Alt+H"] },
             { description: "Close focused window", keys: ["Alt+Q"] },
             { description: "Undo last layout or close action", keys: ["Alt+Z"] },
@@ -76,12 +79,36 @@ export function bindTileShortcuts(options) {
             return;
         }
 
+        if (
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey &&
+            !event.shiftKey &&
+            event.key === "F11"
+        ) {
+            event.preventDefault();
+            actions.toggleOsFullscreenMode?.();
+            return;
+        }
+
         const inEditable = isEditableTarget(
             typeof event.composedPath === "function" ? event : event.target
         );
         if (!inEditable && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === "?") {
             event.preventDefault();
             actions.openShortcuts();
+            return;
+        }
+
+        if (
+            Boolean(event.altKey) &&
+            Boolean(event.ctrlKey) &&
+            !event.metaKey &&
+            !event.shiftKey &&
+            String(event.key ?? "").toLowerCase() === "f"
+        ) {
+            event.preventDefault();
+            actions.toggleOsFullscreenMode?.();
             return;
         }
 
@@ -134,6 +161,16 @@ export function bindTileShortcuts(options) {
         if (!event.shiftKey && lowerKey === "m") {
             event.preventDefault();
             actions.toggleMaximizeMode();
+            return;
+        }
+
+        if (lowerKey === "f") {
+            event.preventDefault();
+            if (event.shiftKey) {
+                actions.toggleAppFullscreenMode?.();
+            } else {
+                actions.togglePaneFullMode?.();
+            }
             return;
         }
 

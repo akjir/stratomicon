@@ -2080,6 +2080,7 @@ test("window controls route through Tauri IPC on desktop, degrade safely in HTTP
         available: true,
         decorated: false,
         frameMode: "custom",
+        fullscreen: false,
         maximized: false,
         platform: "linux",
     });
@@ -2119,10 +2120,12 @@ test("window controls route through Tauri IPC on desktop, degrade safely in HTTP
         available: false,
         decorated: true,
         frameMode: "native",
+        fullscreen: false,
         maximized: false,
         platform: "browser",
     });
     assert.deepEqual(await httpAdapter.toggleMaximizeWindow(), browserWindow);
+    assert.deepEqual(await httpAdapter.setWindowFullscreen(true), browserWindow);
     assert.equal(await httpAdapter.minimizeWindow(), null);
     assert.equal(await httpAdapter.startWindowDragging(), null);
     assert.equal(await httpAdapter.closeWindow(), null);
@@ -3887,6 +3890,7 @@ test("Transport adapters enforce parity for workspace state endpoints and block 
             available: true,
             decorated: false,
             frameMode: "custom",
+            fullscreen: false,
             maximized: true,
             platform: "windows",
         },

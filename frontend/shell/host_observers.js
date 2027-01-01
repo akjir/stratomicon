@@ -703,6 +703,7 @@ export function subscribeTransportStreams(hostDeps, transport) {
                     }
                     state.windowState = nextWindowState;
                     windowChrome.syncWindowChrome();
+                    hostDeps.presentationController?.handleOsWindowStateChanged?.(nextWindowState);
                 },
                 { onDiagnostic: handleTransportDiagnostic }
             );
@@ -717,7 +718,7 @@ export function subscribeTransportStreams(hostDeps, transport) {
 /**
  * Subscribes shell drag cleanup, popover dismissal, session persistence, and `window:focused`
  * emissions to `workspaceStore` mutations.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, getDataTransfer?: () => any, getDragController: () => any, getExternalFileDrop: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, getDataTransfer?: () => any, getDragController: () => any, getExternalFileDrop: () => any, getPresentationController?: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
  * @returns {() => void}
  */
 export function subscribeWorkspaceStore(context) {
@@ -726,6 +727,7 @@ export function subscribeWorkspaceStore(context) {
         getDataTransfer,
         getDragController,
         getExternalFileDrop,
+        getPresentationController,
         getSessionStateController,
         getTilingStage,
         isModalOpen,
@@ -788,6 +790,7 @@ export function subscribeWorkspaceStore(context) {
         if (PRESET_SYNC_REASONS.has(reason)) {
             syncPresetCommands?.();
         }
+        getPresentationController?.()?.syncWithWorkspaceStore?.();
         reconcileShellView();
         if (DIRTY_SESSION_REASONS.has(reason)) {
             getSessionStateController()?.markShellDirty();

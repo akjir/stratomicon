@@ -265,6 +265,12 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizePickedPath(payload);
         },
+        async setWindowFullscreen(fullscreen) {
+            const payload = await invoke("window_set_fullscreen", {
+                fullscreen: Boolean(fullscreen),
+            });
+            return normalizeWindowState(payload, "tauri");
+        },
         async startWindowDragging() {
             await invoke("window_start_dragging");
             return null;

@@ -146,6 +146,8 @@ pub(crate) struct PersistedWindowState {
 pub(crate) struct LiveWindowSample {
     /// Current inner window `(width, height)` in physical pixels when readable.
     pub(crate) inner_size: Option<(u32, u32)>,
+    /// True when the OS reports the window is in native fullscreen mode.
+    pub(crate) is_fullscreen: bool,
     /// True when the OS reports the window is maximized.
     pub(crate) is_maximized: bool,
     /// True when the OS reports the window is minimized.
@@ -186,6 +188,7 @@ struct WindowStateTrackerInner {
     flush_scheduled: bool,
     ignore_passive_events_until: Option<Instant>,
     last_dirty_at: Option<Instant>,
+    last_emitted_fullscreen: Option<bool>,
     last_emitted_maximized: Option<bool>,
     persisted_generation: u64,
 }
@@ -239,6 +242,7 @@ impl WindowStateTracker {
         };
         guard.ignore_passive_events_until =
             Some(Instant::now() + Duration::from_millis(STARTUP_RESTORE_GRACE_MS));
+        guard.last_emitted_fullscreen = Some(false);
         guard.last_emitted_maximized = Some(initial_maximized);
     }
 
@@ -369,6 +373,7 @@ impl WindowStateTracker {
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
+        guard.last_emitted_fullscreen = Some(false);
         guard.last_emitted_maximized = Some(initial_maximized);
         if guard.current.is_some() {
             return;
@@ -391,6 +396,19 @@ impl WindowStateTracker {
         }
     }
 
+    /// Deduplicates `stratomicon://window-state-changed` notifications when OS fullscreen state flips.
+    #[cfg(any(test, not(target_os = "android")))]
+    pub(crate) fn take_fullscreen_change(&self, is_fullscreen: bool) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard.last_emitted_fullscreen == Some(is_fullscreen) {
+            return false;
+        }
+        guard.last_emitted_fullscreen = Some(is_fullscreen);
+        true
+    }
+
     /// Deduplicates `stratomicon://window-state-changed` notifications when OS maximize state flips.
     #[cfg(any(test, not(target_os = "android")))]
     pub(crate) fn take_maximized_change(&self, is_maximized: bool) -> bool {
@@ -402,6 +420,24 @@ impl WindowStateTracker {
         }
         guard.last_emitted_maximized = Some(is_maximized);
         true
+    }
+
+    /// Deduplicates `stratomicon://window-state-changed` notifications when either maximize or fullscreen flips.
+    #[cfg(any(test, not(target_os = "android")))]
+    pub(crate) fn take_window_state_change(&self, is_maximized: bool, is_fullscreen: bool) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let mut changed = false;
+        if guard.last_emitted_maximized != Some(is_maximized) {
+            guard.last_emitted_maximized = Some(is_maximized);
+            changed = true;
+        }
+        if guard.last_emitted_fullscreen != Some(is_fullscreen) {
+            guard.last_emitted_fullscreen = Some(is_fullscreen);
+            changed = true;
+        }
+        changed
     }
 
     /// Atomically claims the single coalesced debouncer slot when dirty state is pending.
@@ -529,9 +565,13 @@ pub(crate) fn serialize_window_state(
     Ok(rendered)
 }
 
-/// Applies one live OS window sample onto `guard`, updating normal bounds only in normal mode.
+/// Applies one live OS window sample onto `guard`, updating normal bounds only in normal mode
+/// and leaving persisted normal/maximized geometry untouched while native fullscreen is active.
 #[cfg(any(test, not(target_os = "android")))]
 fn apply_live_sample(guard: &mut WindowStateTrackerInner, sample: LiveWindowSample) -> Option<u64> {
+    if sample.is_fullscreen {
+        return None;
+    }
     let next_mode = if sample.is_minimized {
         WindowStartupState::Minimized
     } else if sample.is_maximized {
@@ -953,6 +993,7 @@ mod tests {
         let generation_one = tracker
             .record_passive_sample(LiveWindowSample {
                 inner_size: Some((1480, 920)),
+                is_fullscreen: false,
                 is_maximized: false,
                 is_minimized: false,
                 outer_position: Some((220, 110)),
@@ -974,10 +1015,24 @@ mod tests {
             DebouncedFlushAction::Done
         );
 
+        // Fullscreen -> transient presentation mode must NOT overwrite normal bounds or startup mode.
+        assert_eq!(
+            tracker.record_passive_sample(LiveWindowSample {
+                inner_size: Some((2560, 1440)),
+                is_fullscreen: true,
+                is_maximized: false,
+                is_minimized: false,
+                outer_position: Some((0, 0)),
+            }),
+            None,
+            "native fullscreen resize must not mutate persisted normal window bounds"
+        );
+
         // Maximize -> keeps normal bounds (220, 110, 1480, 920) while saving state = maximized.
         let generation_two = tracker
             .record_explicit_sample(LiveWindowSample {
                 inner_size: Some((1920, 1080)),
+                is_fullscreen: false,
                 is_maximized: true,
                 is_minimized: false,
                 outer_position: Some((0, 0)),
@@ -989,6 +1044,7 @@ mod tests {
         let _ = tracker
             .record_explicit_sample(LiveWindowSample {
                 inner_size: Some((0, 0)),
+                is_fullscreen: false,
                 is_maximized: false,
                 is_minimized: true,
                 outer_position: Some((-32000, -32000)),
@@ -1018,6 +1074,7 @@ mod tests {
         assert_eq!(
             reloaded_tracker.record_passive_sample(LiveWindowSample {
                 inner_size: Some((800, 600)),
+                is_fullscreen: false,
                 is_maximized: false,
                 is_minimized: false,
                 outer_position: Some((10, 10)),
@@ -1025,11 +1082,15 @@ mod tests {
             None
         );
 
-        // Maximized change deduplication fires only on transitions.
+        // Maximized and fullscreen change deduplication fires only on transitions.
         assert!(!reloaded_tracker.take_maximized_change(false));
         assert!(reloaded_tracker.take_maximized_change(true));
         assert!(!reloaded_tracker.take_maximized_change(true));
         assert!(reloaded_tracker.take_maximized_change(false));
+        assert!(!reloaded_tracker.take_fullscreen_change(false));
+        assert!(reloaded_tracker.take_fullscreen_change(true));
+        assert!(!reloaded_tracker.take_window_state_change(false, true));
+        assert!(reloaded_tracker.take_window_state_change(false, false));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -1071,6 +1132,7 @@ mod tests {
         for step in 0..20_i32 {
             let sample = LiveWindowSample {
                 inner_size: Some((1200 + u32::try_from(step).unwrap_or(0) * 10, 800)),
+                is_fullscreen: false,
                 is_maximized: false,
                 is_minimized: false,
                 outer_position: Some((100 + step * 5, 80 + step * 3)),
@@ -1108,6 +1170,7 @@ mod tests {
         // New event arriving while debouncer is still armed stays coalesced without double-spawning.
         let follow_up = LiveWindowSample {
             inner_size: Some((1600, 900)),
+            is_fullscreen: false,
             is_maximized: false,
             is_minimized: false,
             outer_position: Some((300, 200)),
@@ -1138,6 +1201,7 @@ mod tests {
         assert!(tracker
             .record_passive_sample(LiveWindowSample {
                 inner_size: Some((1400, 850)),
+                is_fullscreen: false,
                 is_maximized: false,
                 is_minimized: false,
                 outer_position: Some((120, 90)),
@@ -1157,6 +1221,7 @@ mod tests {
 
         let initial_sample = LiveWindowSample {
             inner_size: Some((1200, 800)),
+            is_fullscreen: false,
             is_maximized: false,
             is_minimized: false,
             outer_position: Some((100, 80)),
@@ -1203,6 +1268,7 @@ mod tests {
         assert_eq!(tracker.attach_and_load(file_path.clone()), None);
         let sample = LiveWindowSample {
             inner_size: Some((1344, 860)),
+            is_fullscreen: false,
             is_maximized: false,
             is_minimized: false,
             outer_position: Some((120, 80)),
@@ -1250,6 +1316,7 @@ mod tests {
 
             let _ = tracker.record_explicit_sample(LiveWindowSample {
                 inner_size: Some((1280, 800)),
+                is_fullscreen: false,
                 is_maximized: false,
                 is_minimized: false,
                 outer_position: Some((100, 100)),

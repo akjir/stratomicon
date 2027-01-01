@@ -12,8 +12,8 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `220` |
-| Tauri IPC commands (`tauri.enabled`) | `220` |
+| Total public RPC commands | `221` |
+| Tauri IPC commands (`tauri.enabled`) | `221` |
 | HTTP RPC commands (`http.enabled`) | `152` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
@@ -250,6 +250,7 @@
 | `window_close` | `window` | `write` | `none` | `window_close` | off | off | `closeWindow` | `null` | `native_platform_ui` |
 | `window_get_state` | `window` | `read` | `none` | `window_get_state` | off | off | `getWindowState` | `WindowStateDto` | `native_platform_ui` |
 | `window_minimize` | `window` | `write` | `none` | `window_minimize` | off | off | `minimizeWindow` | `null` | `native_platform_ui` |
+| `window_set_fullscreen` | `window` | `write` | `none` | `window_set_fullscreen` | off | off | `setWindowFullscreen` | `WindowStateDto` | `native_platform_ui` |
 | `window_start_dragging` | `window` | `write` | `none` | `window_start_dragging` | off | off | `startWindowDragging` | `null` | `native_platform_ui` |
 | `window_toggle_maximize` | `window` | `write` | `none` | `window_toggle_maximize` | off | off | `toggleMaximizeWindow` | `WindowStateDto` | `native_platform_ui` |
 | `write_clipboard_files` | `platform` | `write` | `none` | `write_clipboard_files` | off | off | `writeClipboardFiles` | `boolean` | `native_platform_ui` |

@@ -470,11 +470,14 @@
   "windowShell": [
     "activateDrawerView",
     "close",
+    "exitPresentationMode",
     "focus",
     "getMetrics",
+    "getPresentationMode",
     "onBeforeClose",
     "onCaptureCloseState",
     "onExternalFileDrop",
+    "onPresentationModeChange",
     "registerClipboardTarget",
     "registerDrawerView",
     "registerDropTarget",
@@ -484,6 +487,7 @@
     "setHeaderActions",
     "setHeaderBadge",
     "setIcon",
+    "setPresentationMode",
     "setSubtitle",
     "setTitle",
     "startDrag"
@@ -739,8 +743,10 @@
     "transport.updateBlock",
     "transport.validateRawNom",
     "windowShell.close",
+    "windowShell.exitPresentationMode",
     "windowShell.focus",
     "windowShell.getMetrics",
+    "windowShell.getPresentationMode",
     "windowShell.setBeforeCloseGuardActive",
     "windowShell.setCaptureCloseStateActive",
     "windowShell.setCapturedCloseState",
@@ -750,6 +756,7 @@
     "windowShell.setHeaderActions",
     "windowShell.setHeaderBadge",
     "windowShell.setIcon",
+    "windowShell.setPresentationMode",
     "windowShell.setSubtitle",
     "windowShell.setTitle",
     "windowShell.startTransferDrag",
@@ -779,6 +786,7 @@
     "shell:theme-changed",
     "system-fs:job-progress",
     "vault:changed",
+    "window:presentation-mode",
     "window:tile-visibility"
   ]
 }

@@ -423,6 +423,37 @@ pub(crate) fn window_minimize(window: WebviewWindow, state: State<'_, AppState>)
     }
 }
 
+/// Sets or clears native OS fullscreen mode on the main desktop window without altering saved
+/// normal window geometry (no-op on Android).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn window_set_fullscreen(
+    fullscreen: bool,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> WindowStateDto {
+    #[cfg(not(target_os = "android"))]
+    {
+        let tracker = state.window_state();
+        let was_fullscreen = window.is_fullscreen().unwrap_or(false);
+        if fullscreen && !was_fullscreen {
+            let pre_sample = sample_webview_window(&window);
+            if !pre_sample.is_fullscreen && !pre_sample.is_maximized && !pre_sample.is_minimized {
+                let _ = tracker.record_explicit_sample(pre_sample);
+            }
+        }
+        let _ = window.set_fullscreen(fullscreen);
+        let dto = build_window_state(&window, state.inner());
+        let _ = tracker.take_fullscreen_change(dto.fullscreen);
+        dto
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = fullscreen;
+        build_window_state(&window, state.inner())
+    }
+}
+
 /// Begins an OS-native drag operation on the main desktop window (no-op on Android).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
@@ -589,6 +620,7 @@ pub(crate) fn build_window_state_for_window(
     let decorated = window
         .is_decorated()
         .unwrap_or_else(|_| frame_mode == "native");
+    let fullscreen = window.is_fullscreen().unwrap_or(false);
     let maximized = window.is_maximized().unwrap_or(false);
     let platform = if cfg!(target_os = "windows") {
         "windows"
@@ -599,13 +631,14 @@ pub(crate) fn build_window_state_for_window(
         available: true,
         decorated,
         frame_mode,
+        fullscreen,
         maximized,
         platform,
     }
 }
 
-/// Builds a [`WindowStateDto`] reflecting live desktop window decorations and maximize state
-/// without acquiring the `CoreApi` mutex on the OS UI thread.
+/// Builds a [`WindowStateDto`] reflecting live desktop window decorations, fullscreen, and maximize
+/// state without acquiring the `CoreApi` mutex on the OS UI thread.
 fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDto {
     #[cfg(not(target_os = "android"))]
     {
@@ -613,6 +646,7 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
         let decorated = window
             .is_decorated()
             .unwrap_or_else(|_| frame_mode == "native");
+        let fullscreen = window.is_fullscreen().unwrap_or(false);
         let maximized = window.is_maximized().unwrap_or(false);
         let platform = if cfg!(target_os = "windows") {
             "windows"
@@ -623,6 +657,7 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
             available: true,
             decorated,
             frame_mode,
+            fullscreen,
             maximized,
             platform,
         }
@@ -635,6 +670,7 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
             available: false,
             decorated: true,
             frame_mode: "native".to_owned(),
+            fullscreen: false,
             maximized: false,
             platform: "android",
         }
@@ -856,7 +892,7 @@ fn record_external_open_log(core: &CoreBridge, event: &str, outcome: &Result<(),
     });
 }
 
-/// Samples live outer position, inner size, minimized, and maximized state from a desktop `WebviewWindow`.
+/// Samples live outer position, inner size, fullscreen, minimized, and maximized state from a desktop `WebviewWindow`.
 #[cfg(not(target_os = "android"))]
 fn sample_webview_window(window: &WebviewWindow) -> LiveWindowSample {
     LiveWindowSample {
@@ -864,6 +900,7 @@ fn sample_webview_window(window: &WebviewWindow) -> LiveWindowSample {
             .inner_size()
             .ok()
             .map(|size| (size.width, size.height)),
+        is_fullscreen: window.is_fullscreen().unwrap_or(false),
         is_maximized: window.is_maximized().unwrap_or(false),
         is_minimized: window.is_minimized().unwrap_or(false),
         outer_position: window

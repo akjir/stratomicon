@@ -61,6 +61,7 @@ import {
 } from "./host_observers.js";
 import { createAndroidBackHandler, createShellOverlayController } from "./overlays.js";
 import { createShellPluginManager } from "./plugins.js";
+import { createShellPresentationController } from "./presentation_modes.js";
 import { createShellSessionStateController } from "./session_state.js";
 import { createShellVaultLifecycle, resolveStartupVaultTarget } from "./vault_lifecycle.js";
 
@@ -240,6 +241,7 @@ export function createShellHost(options) {
     let dragController = /** @type {any} */ (null);
     let dataTransferController = /** @type {any} */ (null);
     let externalFileDrop = /** @type {any} */ (null);
+    let presentationController = /** @type {any} */ (null);
     let viewportObservers = /** @type {{ ensureColorSchemeObserver: () => MediaQueryList | null } | null} */ (
         null
     );
@@ -278,6 +280,7 @@ export function createShellHost(options) {
         getFastSwitcher: () => fastSwitcher,
         getLatestPolicy: viewport.getLatestPolicy,
         getPluginManager: () => pluginManager,
+        getPresentationController: () => presentationController,
         getSettingsController: () => settingsController,
         getStageRect: viewport.getStageRect,
         getTilingStage: () => tilingStage,
@@ -343,6 +346,8 @@ export function createShellHost(options) {
     tilingStage = createTilingStage({
         container: elements.stage,
         documentObject,
+        getActiveFullscreenSession: () =>
+            presentationController?.getActiveFullscreenSession?.() ?? null,
         globalObject,
         isHoverFocusBlocked: () =>
             Boolean(
@@ -364,6 +369,8 @@ export function createShellHost(options) {
             );
         },
         onError: (topic, error) => logShellListenerError(state, topic, error),
+        onExitPresentationMode: (windowId) =>
+            presentationController?.exitPresentationMode?.(windowId) ?? Promise.resolve("normal"),
         onFocusWindow: (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: false }),
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
         onRegisterClipboardTarget: (windowId, pluginId, spec) =>
@@ -381,6 +388,9 @@ export function createShellHost(options) {
             }),
         onResetSplitRatio: (splitId) =>
             workspaceStore.setSplitRatio(workspaceStore.getActiveWorkspaceId(), splitId, 0.5),
+        onSetPresentationMode: (windowId, mode) =>
+            presentationController?.setPresentationMode?.(windowId, mode) ??
+            Promise.resolve("normal"),
         onSpawnType: actions.launchWindowFromRibbon,
         onStartDrawerResize: (event, windowId, side) => {
             if (!dataTransferController.isDragging()) {
@@ -465,6 +475,23 @@ export function createShellHost(options) {
         },
         state,
     });
+
+    presentationController = createShellPresentationController({
+        addListener,
+        documentObject,
+        elements,
+        emit,
+        getTilingStage: () => tilingStage,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
+        reconcileShellView: () => {
+            viewport.invalidateStageRect();
+            viewport.reconcileShellView();
+        },
+        state,
+        syncWindowChrome: windowChrome.syncWindowChrome,
+        workspaceStore,
+    });
+    disposers.push(() => presentationController.dispose());
 
     const vaultLifecycle = createShellVaultLifecycle({
         captureConfigWriteState: actions.captureConfigWriteState,
@@ -577,6 +604,7 @@ export function createShellHost(options) {
         getDataTransfer: () => dataTransferController,
         getDragController: () => dragController,
         getExternalFileDrop: () => externalFileDrop,
+        getPresentationController: () => presentationController,
         getSessionStateController: () => sessionStateController,
         getTilingStage: () => tilingStage,
         isModalOpen,
@@ -592,10 +620,12 @@ export function createShellHost(options) {
         unsubscribeStore,
         on("settings:changed", () => viewport.renderRibbon()),
         on("vault:opened", () => {
+            presentationController.clearAllModes();
             dataTransferController.cancel();
             clipboardController.onVaultEpochChanged(state.activeVaultEpoch);
         }),
         on("core:vault:closed", () => {
+            presentationController.clearAllModes();
             dataTransferController.cancel();
             clipboardController.clearVaultScoped();
         })
@@ -754,6 +784,7 @@ export function createShellHost(options) {
         elements,
         fastSwitcher,
         overlayController,
+        presentationController,
         settingsController,
         shortcutsModal,
         state,
@@ -788,6 +819,7 @@ export function createShellHost(options) {
         notify,
         overlayController,
         pluginManager,
+        presentationController,
         reconcileShellView: viewport.reconcileShellView,
         ribbonBar,
         sessionStateController,

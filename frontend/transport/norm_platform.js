@@ -620,7 +620,8 @@ export function normalizeWindowScreenshot(payload, transportKind) {
 }
 
 /**
- * Validates desktop/mobile window frame state returned by `window_get_state` or `window_toggle_maximize`.
+ * Validates desktop/mobile window frame state returned by `window_get_state`,
+ * `window_set_fullscreen`, or `window_toggle_maximize`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
  * @returns {WindowState}
@@ -632,6 +633,7 @@ export function normalizeWindowState(payload, transportKind) {
         typeof record.available === "boolean" &&
         typeof record.decorated === "boolean" &&
         typeof record.frameMode === "string" &&
+        (record.fullscreen === undefined || typeof record.fullscreen === "boolean") &&
         typeof record.maximized === "boolean" &&
         typeof record.platform === "string";
     if (!valid) {
@@ -641,6 +643,7 @@ export function normalizeWindowState(payload, transportKind) {
         available: /** @type {boolean} */ (record.available),
         decorated: /** @type {boolean} */ (record.decorated),
         frameMode: /** @type {string} */ (record.frameMode),
+        fullscreen: record.fullscreen === true,
         maximized: /** @type {boolean} */ (record.maximized),
         platform: /** @type {string} */ (record.platform),
     };

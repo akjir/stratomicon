@@ -468,6 +468,13 @@ body.tile-is-resizing-column {
     color: var(--danger);
 }
 
+.tile-app-shell[data-presentation-fullscreen="app-fullscreen"] .tile-topbar,
+.tile-app-shell[data-presentation-fullscreen="app-fullscreen"] .tile-ribbon,
+.tile-app-shell[data-presentation-fullscreen="os-fullscreen"] .tile-topbar,
+.tile-app-shell[data-presentation-fullscreen="os-fullscreen"] .tile-ribbon {
+    display: none;
+}
+
 /* Main Frame (Region A Ribbon + Region C Tiling Stage) */
 .tile-main-frame {
     flex: 1;

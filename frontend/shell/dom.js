@@ -67,6 +67,7 @@ export function createDefaultWindowState() {
         available: false,
         decorated: true,
         frameMode: "native",
+        fullscreen: false,
         maximized: false,
         platform: "browser",
     };
@@ -1065,6 +1066,7 @@ export function syncWindowChromeAttributes(documentObject, windowState) {
     if (rootElement?.dataset) {
         rootElement.dataset.windowFrame = showCustomControls ? "custom" : "native";
         rootElement.dataset.platform = windowState?.platform ?? "browser";
+        rootElement.dataset.windowFullscreen = windowState?.fullscreen ? "true" : "false";
         rootElement.dataset.windowMaximized = windowState?.maximized ? "true" : "false";
     }
 }

@@ -193,6 +193,7 @@ interface WindowState {
     available: boolean;
     decorated: boolean;
     frameMode: string;
+    fullscreen?: boolean;
     maximized: boolean;
     platform: string;
 }
@@ -777,6 +778,7 @@ interface StratomiconTransport {
         changeGroupId?: string | null
     ) => Promise<EntityDetail>;
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
+    setWindowFullscreen?: (fullscreen: boolean) => Promise<WindowState>;
     saveRawNom: (
         entityId: string,
         rawSource: string,

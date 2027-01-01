@@ -60,6 +60,7 @@ const BROWSER_WINDOW_STATE = Object.freeze({
     available: false,
     decorated: true,
     frameMode: "native",
+    fullscreen: false,
     maximized: false,
     platform: "browser",
 });
@@ -200,6 +201,9 @@ export function createHttpTransport(configuration) {
         },
         async saveFile() {
             return null;
+        },
+        async setWindowFullscreen() {
+            return { ...BROWSER_WINDOW_STATE };
         },
         async startWindowDragging() {
             return null;

@@ -16,15 +16,21 @@ import {
     normalizeTransferTypes,
 } from "../shared/data_transfer.js";
 import { hasHiddenOrInertAncestor } from "../shared/dom.js";
+import { createShellIcon } from "../shared/icons.js";
 import { WINDOW_COMPACT_THRESHOLD_PX, WINDOW_WIDE_THRESHOLD_PX, sanitizeLabel } from "./types.js";
 import { createWindowDrawers } from "./window_shell_drawers.js";
 import { createWindowHeader } from "./window_shell_header.js";
 
 const MAX_MOUNT_ERROR_LENGTH = 280;
+const PRESENTATION_EXIT_LABELS = Object.freeze({
+    "app-fullscreen": "Exit fullscreen (Esc)",
+    "os-fullscreen": "Exit fullscreen (Esc)",
+    "pane-full": "Exit full mode (Esc)",
+});
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: ((windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onSetPresentationMode?: ((windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
  * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
@@ -53,6 +59,8 @@ export function createWindowShell(options) {
     const dropTargets = new Set();
     /** @type {Set<(event: ExternalFileDropEvent) => void>} */
     const externalFileDropHandlers = new Set();
+    /** @type {Set<{ listener: (detail: { mode: WindowPresentationMode, previousMode: WindowPresentationMode }) => void, suppressShellExitControl: boolean }>} */
+    const presentationModeListeners = new Set();
     /** @type {Set<() => void>} */
     const stateProviderDisposers = new Set();
 
@@ -70,6 +78,8 @@ export function createWindowShell(options) {
     let lastSizeClass = "wide";
     let lastFocused = false;
     let lastHidden = false;
+    /** @type {WindowPresentationMode} */
+    let presentationMode = "normal";
     /** @type {"valid" | "rejected" | null} */
     let transferDropState = null;
     /** @type {HTMLElement | null} */
@@ -85,6 +95,7 @@ export function createWindowShell(options) {
     root.dataset.typeId = record.typeId;
     root.dataset.focused = "false";
     root.dataset.headerMode = headerMode;
+    root.dataset.presentationMode = presentationMode;
     root.dataset.sizeClass = "wide";
     root.setAttribute("role", "region");
     root.setAttribute("aria-label", record.title);
@@ -92,6 +103,49 @@ export function createWindowShell(options) {
     const hoverSensor = documentObject.createElement("div");
     hoverSensor.className = "tile-window-hover-sensor";
     hoverSensor.setAttribute("aria-hidden", "true");
+
+    const presentationExitZone = documentObject.createElement("div");
+    presentationExitZone.className = "tile-window-presentation-exit-zone";
+    presentationExitZone.hidden = true;
+
+    const presentationExitBtn = documentObject.createElement("button");
+    presentationExitBtn.type = "button";
+    presentationExitBtn.className = "tile-window-presentation-exit-btn";
+    presentationExitBtn.title = "Exit full mode (Esc)";
+    presentationExitBtn.setAttribute("aria-label", "Exit full mode (Esc)");
+    const presentationExitLabel = documentObject.createElement("span");
+    presentationExitLabel.className = "tile-window-presentation-exit-label";
+    presentationExitLabel.textContent = "Exit full mode";
+    presentationExitBtn.append(
+        createShellIcon(documentObject, "restore", "ui-icon-xs"),
+        presentationExitLabel
+    );
+    presentationExitBtn.addEventListener(
+        "click",
+        (event) => {
+            event.stopPropagation();
+            if (!isDisposed) {
+                void callbacks.onExitPresentationMode?.(windowId);
+            }
+        },
+        { signal: abortController.signal }
+    );
+    presentationExitZone.appendChild(presentationExitBtn);
+
+    const syncPresentationExitControl = () => {
+        const isSuppressedByPlugin = [...presentationModeListeners].some(
+            (entry) => entry.suppressShellExitControl
+        );
+        const visible = presentationMode !== "normal" && !isSuppressedByPlugin;
+        presentationExitZone.hidden = !visible;
+        if (visible) {
+            const label = PRESENTATION_EXIT_LABELS[presentationMode] ?? "Exit full mode (Esc)";
+            presentationExitBtn.title = label;
+            presentationExitBtn.setAttribute("aria-label", label);
+            presentationExitLabel.textContent =
+                presentationMode === "pane-full" ? "Exit full mode" : "Exit fullscreen";
+        }
+    };
 
     const body = documentObject.createElement("div");
     body.className = "tile-window-body";
@@ -177,6 +231,7 @@ export function createWindowShell(options) {
         isDisposed: () => isDisposed,
         isHidden: () => lastHidden,
         isMountingPlugin: () => isMountingPlugin,
+        isSuppressed: () => presentationMode !== "normal",
         normalizeCleanup,
         onFocusTile: focusTile,
         onSyncDrawerToggles: headerController.syncDrawerToggles,
@@ -187,7 +242,7 @@ export function createWindowShell(options) {
         surface,
     });
 
-    root.append(hoverSensor, headerController.header, body);
+    root.append(hoverSensor, headerController.header, presentationExitZone, body);
 
     root.addEventListener(
         "pointerdown",
@@ -270,6 +325,12 @@ export function createWindowShell(options) {
                 callbacks.onClose(windowId);
             }
         },
+        exitPresentationMode() {
+            if (isDisposed || typeof callbacks?.onExitPresentationMode !== "function") {
+                return Promise.resolve(presentationMode);
+            }
+            return Promise.resolve(callbacks.onExitPresentationMode(windowId));
+        },
         focus() {
             if (!isDisposed) {
                 callbacks.onFocus(windowId);
@@ -281,6 +342,7 @@ export function createWindowShell(options) {
                     root.dataset.drawerMode === "overlay" ? "overlay" : "docked"
                 ),
             height: currentHeightPx,
+            presentationMode,
             sizeClass:
                 /** @type {"compact" | "medium" | "wide"} */ (
                     root.dataset.sizeClass === "compact" || root.dataset.sizeClass === "medium"
@@ -289,6 +351,7 @@ export function createWindowShell(options) {
                 ),
             width: currentWidthPx,
         }),
+        getPresentationMode: () => presentationMode,
         onBeforeClose(guard) {
             if (isDisposed || typeof guard !== "function") {
                 return () => {};
@@ -313,6 +376,22 @@ export function createWindowShell(options) {
             }
             externalFileDropHandlers.add(handler);
             return () => externalFileDropHandlers.delete(handler);
+        },
+        onPresentationModeChange(listener, listenerOptions = {}) {
+            if (isDisposed || typeof listener !== "function") {
+                return () => {};
+            }
+            const entry = {
+                listener,
+                suppressShellExitControl: Boolean(listenerOptions?.suppressShellExitControl),
+            };
+            presentationModeListeners.add(entry);
+            syncPresentationExitControl();
+            return () => {
+                if (presentationModeListeners.delete(entry) && !isDisposed) {
+                    syncPresentationExitControl();
+                }
+            };
         },
         registerClipboardTarget(spec) {
             if (isDisposed || typeof callbacks?.onRegisterClipboardTarget !== "function") {
@@ -426,6 +505,12 @@ export function createWindowShell(options) {
         },
         setIcon(iconName) {
             headerController.setIcon(iconName);
+        },
+        setPresentationMode(mode) {
+            if (isDisposed || typeof callbacks?.onSetPresentationMode !== "function") {
+                return Promise.resolve(presentationMode);
+            }
+            return Promise.resolve(callbacks.onSetPresentationMode(windowId, mode));
         },
         setSubtitle(nextSubtitle) {
             headerController.setSubtitle(nextSubtitle);
@@ -631,6 +716,7 @@ export function createWindowShell(options) {
             callbacks?.onUnregisterClipboardWindow?.(windowId);
             dropTargets.clear();
             externalFileDropHandlers.clear();
+            presentationModeListeners.clear();
             dragSourceKeepAlive = false;
             transferDropState = null;
             root.classList.remove(
@@ -685,6 +771,7 @@ export function createWindowShell(options) {
         getDrawerAvailability: () => drawersController.getDrawerAvailability(),
         getDrawerState: () => drawersController.getDrawerState(),
         getDropTargets: () => [...dropTargets],
+        getPresentationMode: () => presentationMode,
         mountPlugin: mountPluginContent,
         root,
         setDragSourceKeepAlive(active) {
@@ -724,6 +811,38 @@ export function createWindowShell(options) {
                 lastHidden = nextHidden;
                 syncHiddenPresentation();
                 dispatchTileVisibility(!nextHidden);
+            }
+        },
+        setPresentationModeState(nextMode, previousMode = presentationMode) {
+            if (isDisposed) {
+                return;
+            }
+            const normalized =
+                nextMode === "pane-full" ||
+                nextMode === "app-fullscreen" ||
+                nextMode === "os-fullscreen"
+                    ? nextMode
+                    : "normal";
+            const prev =
+                previousMode === "pane-full" ||
+                previousMode === "app-fullscreen" ||
+                previousMode === "os-fullscreen"
+                    ? previousMode
+                    : "normal";
+            if (normalized === presentationMode && root.dataset.presentationMode === normalized) {
+                return;
+            }
+            presentationMode = normalized;
+            root.dataset.presentationMode = normalized;
+            syncPresentationExitControl();
+            drawersController.syncDrawerLayoutMode();
+            const detail = Object.freeze({ mode: normalized, previousMode: prev });
+            for (const entry of [...presentationModeListeners]) {
+                try {
+                    entry.listener(detail);
+                } catch (error) {
+                    reportError(`window.presentation_mode:${record.pluginId}:${windowId}`, error);
+                }
             }
         },
         setTransferDropState(nextState) {

@@ -16,7 +16,7 @@ export { MAX_COMMANDS_PER_EXTERNAL_PLUGIN };
 
 /**
  * Builds the keyboard shortcut handler map bound to the Tile App Shell via `bindTileShortcuts`.
- * @param {{ balanceSplits: (workspaceId?: number) => void, closeShortcutsModal: () => void, closeWindowById: (windowId: string) => Promise<boolean>, duplicateFocused: () => TileWindowRecord | null, getFastSwitcher: () => any, getStageRect: () => TileRect, getTilingStage: () => any, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openCommandPalette: () => void, openShortcutsModal: () => void, redoLayout: () => void, resizeFocused: (direction: "down" | "left" | "right" | "up") => boolean, splitFocusedWindow: (placement: "bottom" | "right") => boolean, state: ShellHostState, toggleHeaderVisibility: () => void, translateMovedWindow: (workspaceId: number) => string, undoLayout: () => void, workspaceStore: TileWorkspaceStore }} deps Shortcut handler dependencies.
+ * @param {{ balanceSplits: (workspaceId?: number) => void, closeShortcutsModal: () => void, closeWindowById: (windowId: string) => Promise<boolean>, duplicateFocused: () => TileWindowRecord | null, getFastSwitcher: () => any, getStageRect: () => TileRect, getTilingStage: () => any, handlePresentationEscape?: () => boolean, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openCommandPalette: () => void, openShortcutsModal: () => void, redoLayout: () => void, resizeFocused: (direction: "down" | "left" | "right" | "up") => boolean, splitFocusedWindow: (placement: "bottom" | "right") => boolean, state: ShellHostState, toggleAppFullscreenMode?: () => void, toggleHeaderVisibility: () => void, toggleOsFullscreenMode?: () => void, togglePaneFullMode?: () => void, translateMovedWindow: (workspaceId: number) => string, undoLayout: () => void, workspaceStore: TileWorkspaceStore }} deps Shortcut handler dependencies.
  * @returns {Record<string, (...args: any[]) => any>}
  */
 export function buildShellShortcutActions(deps) {
@@ -28,6 +28,7 @@ export function buildShellShortcutActions(deps) {
         getFastSwitcher,
         getStageRect,
         getTilingStage,
+        handlePresentationEscape = null,
         isModalOpen,
         isShortcutsModalOpen,
         notify,
@@ -36,7 +37,10 @@ export function buildShellShortcutActions(deps) {
         redoLayout,
         resizeFocused,
         splitFocusedWindow,
+        toggleAppFullscreenMode = null,
         toggleHeaderVisibility,
+        toggleOsFullscreenMode = null,
+        togglePaneFullMode = null,
         translateMovedWindow,
         undoLayout,
         workspaceStore,
@@ -73,6 +77,9 @@ export function buildShellShortcutActions(deps) {
                 if (focusedId && tilingStage?.getWindowShell(focusedId)?.closeOverlayDrawers()) {
                     return true;
                 }
+                if (handlePresentationEscape?.()) {
+                    return true;
+                }
             }
             return false;
         },
@@ -99,6 +106,7 @@ export function buildShellShortcutActions(deps) {
         swapNeighbor: (direction) =>
             workspaceStore.swapSpatialNeighbor(direction, getStageRect()),
         switchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
+        toggleAppFullscreenMode: () => toggleAppFullscreenMode?.(),
         toggleFocusedDrawer: (side) => {
             const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
             if (focusedId) {
@@ -107,6 +115,8 @@ export function buildShellShortcutActions(deps) {
         },
         toggleHeaderVisibility,
         toggleMaximizeMode: () => workspaceStore.toggleMaximizeMode(),
+        toggleOsFullscreenMode: () => toggleOsFullscreenMode?.(),
+        togglePaneFullMode: () => togglePaneFullMode?.(),
         toggleSplitAxis: () => {
             const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
             if (focusedId && !workspaceStore.toggleSplitAxis(focusedId)) {
@@ -276,7 +286,7 @@ export function createShellCommandRegistry(options = {}) {
  * Registers the built-in App Shell commands and workspace-pill contextual actions, returning a
  * synchronized layout-preset command updater plus a single combined disposer.
  * @param {ShellActionRegistry} commandRegistry Active shell command/action registry.
- * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: (workspaceId?: number) => void, clipboardClear?: () => boolean | void, clipboardCopy?: () => Promise<boolean> | boolean, clipboardCut?: () => Promise<boolean> | boolean, clipboardPaste?: () => Promise<unknown> | unknown, clipboardPasteAs?: () => Promise<unknown> | unknown, closeAllWindowsInWorkspace?: (workspaceId: number) => Promise<void>, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, getWorkspace?: (workspaceId: number) => { label?: string | null } | null, getWorkspaceWindowCount?: (workspaceId: number) => number, getVisibleWorkspaceCount?: () => number, handleRenameWorkspace?: (workspaceId: number, currentLabel: string | null) => void, hasActiveVault?: () => boolean, hasClipboardContent?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, promptSaveLayoutPreset?: (workspaceId?: number) => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, shrinkWorkspaces?: () => boolean, toggleHeaders: () => void, toggleMaximize: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
+ * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: (workspaceId?: number) => void, clipboardClear?: () => boolean | void, clipboardCopy?: () => Promise<boolean> | boolean, clipboardCut?: () => Promise<boolean> | boolean, clipboardPaste?: () => Promise<unknown> | unknown, clipboardPasteAs?: () => Promise<unknown> | unknown, closeAllWindowsInWorkspace?: (workspaceId: number) => Promise<void>, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, getWorkspace?: (workspaceId: number) => { label?: string | null } | null, getWorkspaceWindowCount?: (workspaceId: number) => number, getVisibleWorkspaceCount?: () => number, handleRenameWorkspace?: (workspaceId: number, currentLabel: string | null) => void, hasActiveVault?: () => boolean, hasClipboardContent?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, promptSaveLayoutPreset?: (workspaceId?: number) => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, shrinkWorkspaces?: () => boolean, toggleAppFullscreenMode?: () => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleOsFullscreenMode?: () => void, togglePaneFullMode?: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
  * @returns {{ dispose: () => void, syncPresetCommands: () => void }}
  */
 export function registerBuiltInShellCommands(commandRegistry, handlers) {
@@ -335,6 +345,39 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             shortLabel: "Maximize",
             shortcut: "Alt+M",
             title: "Toggle maximum mode",
+        },
+        {
+            category: "Layout",
+            description: "Maximize the focused tile center pane and hide its Window Shell chrome.",
+            icon: "maximize",
+            id: "shell:toggle-pane-full",
+            keywords: ["focus", "full", "immersive", "overlay", "pane"],
+            run: () => handlers.togglePaneFullMode?.(),
+            shortLabel: "Window full",
+            shortcut: "Alt+F",
+            title: "Toggle Window Shell full mode",
+        },
+        {
+            category: "Layout",
+            description: "Expand the focused tile across the full Stratomicon window.",
+            icon: "maximize",
+            id: "shell:toggle-app-fullscreen",
+            keywords: ["app", "fullscreen", "presentation", "viewport"],
+            run: () => handlers.toggleAppFullscreenMode?.(),
+            shortLabel: "App fullscreen",
+            shortcut: "Alt+Shift+F",
+            title: "Toggle app-window fullscreen",
+        },
+        {
+            category: "Layout",
+            description: "Expand the focused tile across the entire physical screen.",
+            icon: "monitor",
+            id: "shell:toggle-os-fullscreen",
+            keywords: ["display", "fullscreen", "monitor", "os", "screen"],
+            run: () => handlers.toggleOsFullscreenMode?.(),
+            shortLabel: "Screen fullscreen",
+            shortcut: "F11",
+            title: "Toggle true screen fullscreen",
         },
         {
             category: "Layout",

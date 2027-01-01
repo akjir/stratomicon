@@ -67,11 +67,12 @@ const SIDE_DRAWERS = Object.freeze(/** @type {const} */ (["left", "right"]));
 /**
  * Creates the per-window drawer subsystem, attaching left/right/bottom drawer containers, resize
  * handles, and the overlay scrim into `body` and `centerColumn`.
- * @param {{ body: HTMLElement, callbacks: { onDrawerStateChange: (patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onError?: ((topic: string, error: unknown) => void) | null, onStartDrawerResize: (event: PointerEvent, side: WindowDrawerSide) => void }, centerColumn: HTMLElement, documentObject: Document, getGeometry: () => { height: number, width: number }, isDisposed: () => boolean, isHidden: () => boolean, isMountingPlugin: () => boolean, normalizeCleanup: (handle: unknown) => (() => unknown) | null, onError?: ((topic: string, error: unknown) => void) | null, onFocusTile: () => void, onSyncDrawerToggles: (availability: { bottom: boolean, left: boolean, right: boolean }, openState: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean }) => void, record: TileWindowRecord, renderMountErrorFallback: (documentObject: Document, container: HTMLElement, headingText: string, error: unknown) => void, root: HTMLElement, signal: AbortSignal, surface: HTMLElement }} options Drawer controller dependencies.
+ * @param {{ body: HTMLElement, callbacks: { onDrawerStateChange: (patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onError?: ((topic: string, error: unknown) => void) | null, onStartDrawerResize: (event: PointerEvent, side: WindowDrawerSide) => void }, centerColumn: HTMLElement, documentObject: Document, getGeometry: () => { height: number, width: number }, isDisposed: () => boolean, isHidden: () => boolean, isMountingPlugin: () => boolean, isSuppressed?: () => boolean, normalizeCleanup: (handle: unknown) => (() => unknown) | null, onError?: ((topic: string, error: unknown) => void) | null, onFocusTile: () => void, onSyncDrawerToggles: (availability: { bottom: boolean, left: boolean, right: boolean }, openState: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean }) => void, record: TileWindowRecord, renderMountErrorFallback: (documentObject: Document, container: HTMLElement, headingText: string, error: unknown) => void, root: HTMLElement, signal: AbortSignal, surface: HTMLElement }} options Drawer controller dependencies.
  */
 export function createWindowDrawers(options) {
     const { callbacks, centerColumn, documentObject, getGeometry, root, signal } = options;
-    const { isDisposed, isHidden, isMountingPlugin, normalizeCleanup } = options;
+    const { isDisposed, isHidden, isMountingPlugin, isSuppressed = () => false, normalizeCleanup } =
+        options;
     const { onFocusTile, onSyncDrawerToggles, renderMountErrorFallback } = options;
     const onError =
         typeof callbacks?.onError === "function"
@@ -527,6 +528,26 @@ export function createWindowDrawers(options) {
 
     const syncDrawerLayoutMode = () => {
         if (isDisposed()) {
+            return;
+        }
+        if (isSuppressed()) {
+            const availability =
+                externalDrawerMirror !== null
+                    ? externalDrawerMirror.availability
+                    : {
+                          bottom: drawerViews.bottom.length > 0,
+                          left: drawerViews.left.length > 0,
+                          right: drawerViews.right.length > 0,
+                      };
+            onSyncDrawerToggles(availability, {
+                bottomOpen: false,
+                leftOpen: false,
+                rightOpen: false,
+            });
+            for (const side of DRAWER_SIDES) {
+                syncVisibilityForSide(side, true, true);
+            }
+            applyOverlayScrimState(false);
             return;
         }
         if (externalDrawerMirror !== null) {

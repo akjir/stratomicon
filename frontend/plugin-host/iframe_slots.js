@@ -1246,8 +1246,11 @@ function registerManifestSlotsInSandbox(args) {
                         windowId,
                         windowShellCallbacks: {
                             close: () => windowShell.close(),
+                            exitPresentationMode: () => windowShell.exitPresentationMode?.(),
                             focus: () => windowShell.focus(),
                             getMetrics: () => windowShell.getMetrics(),
+                            getPresentationMode: () =>
+                                windowShell.getPresentationMode?.() ?? "normal",
                             setCapturedCloseState: (capturedState) => {
                                 latestCapturedCloseState = capturedState;
                             },
@@ -1345,6 +1348,9 @@ function registerManifestSlotsInSandbox(args) {
                             setHeaderBadge: (text, tone) =>
                                 windowShell.setHeaderBadge(text, /** @type {any} */ (tone)),
                             setIcon: (iconName) => windowShell.setIcon(iconName),
+                            setPresentationMode: (mode) =>
+                                windowShell.setPresentationMode?.(mode) ??
+                                Promise.resolve("normal"),
                             setSubtitle: (subtitle) => windowShell.setSubtitle(subtitle),
                             setTitle: (nextTitle) => windowShell.setTitle(nextTitle),
                             startTransferDrag: (payload) =>
@@ -1425,6 +1431,14 @@ function registerManifestSlotsInSandbox(args) {
                                   mounted.handle.sendEvent("window:external-file-drop", dropEvent)
                               )
                             : () => {};
+                    const unsubscribePresentationMode =
+                        typeof windowShell?.onPresentationModeChange === "function"
+                            ? windowShell.onPresentationModeChange(
+                                  (detail) =>
+                                      mounted.handle.sendEvent("window:presentation-mode", detail),
+                                  { suppressShellExitControl: false }
+                              )
+                            : () => {};
                     const unregisterExternalTransferBridge =
                         typeof context.dataTransferBridge?.registerExternalWindow === "function"
                             ? context.dataTransferBridge.registerExternalWindow(windowId, {
@@ -1461,6 +1475,7 @@ function registerManifestSlotsInSandbox(args) {
                         unsubscribeBeforeClose();
                         unsubscribeCaptureCloseState();
                         unsubscribeExternalDrop();
+                        unsubscribePresentationMode();
                         windowShell?.setHeaderActions?.([]);
                         return mounted.disposeAsync();
                     };

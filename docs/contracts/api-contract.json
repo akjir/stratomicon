@@ -9408,6 +9408,40 @@
       },
       "errorCodes": [],
       "frontend": {
+        "method": "setWindowFullscreen",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "window_set_fullscreen",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ fullscreen: boolean }",
+      "responseType": "WindowStateDto",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "window_set_fullscreen",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "window",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
         "method": "startWindowDragging",
         "sharedRpc": false,
         "transportCall": false

@@ -214,7 +214,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeTokens: Object.freeze({}),
         activeVaultEpoch: 0,
         activeWidthPx: 640,
-        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, clearStateSaveTimer?: () => void, deliverExternalFileDrop: (payload: unknown) => void, flushStateProviders?: (options?: { captureAll?: boolean }) => void, handleClipboardTargetInvoke?: (message: unknown) => void, handleDrawerCommand: (command: unknown) => void, handleTransferComplete?: (payload: unknown) => void, handleTransferDrop?: (message: unknown) => void, handleTransferLeave?: () => void, handleTransferOver?: (message: unknown) => void, hasDirtyState?: () => boolean, markStateDirty?: () => void, onResize: () => void, resetStateProviders?: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
+        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, clearStateSaveTimer?: () => void, deliverExternalFileDrop: (payload: unknown) => void, flushStateProviders?: (options?: { captureAll?: boolean }) => void, handleClipboardTargetInvoke?: (message: unknown) => void, handleDrawerCommand: (command: unknown) => void, handlePresentationModeChange?: (payload: unknown) => void, handleTransferComplete?: (payload: unknown) => void, handleTransferDrop?: (message: unknown) => void, handleTransferLeave?: () => void, handleTransferOver?: (message: unknown) => void, hasDirtyState?: () => boolean, markStateDirty?: () => void, onResize: () => void, resetStateProviders?: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
         activeWindowController: null,
         /** @type {string | null} */
         activeWindowId: null,
@@ -876,6 +876,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             if (typeof payload?.id === "string") {
                 runtime.activeWindowController?.triggerHeaderAction(payload.id);
             }
+        },
+        "window:presentation-mode": (payload) => {
+            runtime.activeWindowController?.handlePresentationModeChange?.(payload);
+            emitLocalEvent("window:presentation-mode", payload);
         },
         "window:tile-visibility": (payload) => {
             const hidden = Boolean(payload?.hidden);

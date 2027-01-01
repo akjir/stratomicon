@@ -1375,10 +1375,14 @@ test("Part B: Core WindowShellApi exposes 19 methods including registerStateProv
 
     assert.equal(
         Object.keys(shell.windowShellApi).length,
-        19,
-        "WindowShellApi must expose 19 contract methods"
+        23,
+        "WindowShellApi must expose 23 contract methods"
     );
     assert.equal(typeof shell.windowShellApi.registerStateProvider, "function");
+    assert.equal(typeof shell.windowShellApi.getPresentationMode, "function");
+    assert.equal(typeof shell.windowShellApi.setPresentationMode, "function");
+    assert.equal(typeof shell.windowShellApi.exitPresentationMode, "function");
+    assert.equal(typeof shell.windowShellApi.onPresentationModeChange, "function");
 
     const handle = shell.windowShellApi.registerStateProvider({
         capture: () => ({ tab: "files" }),
