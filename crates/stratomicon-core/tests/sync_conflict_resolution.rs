@@ -34,9 +34,10 @@ mod tests {
     };
     use stratomicon_plugin::ConflictResolutionPolicy;
 
-    const NON_DOC_CORE_PLUGINS: [&str; 8] = [
+    const NON_DOC_CORE_PLUGINS: [&str; 9] = [
         "app-gallery",
         "app-graph",
+        "app-infobox",
         "app-log",
         "app-media",
         "app-pdf",

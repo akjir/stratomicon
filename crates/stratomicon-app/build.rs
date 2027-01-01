@@ -28,6 +28,7 @@ const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &[
     "app-docs",
     "app-gallery",
     "app-graph",
+    "app-infobox",
     "app-log",
     "app-media",
     "app-pdf",

@@ -98,8 +98,8 @@ Full & Inner-Loop Modes:
                         server, app, pdf-wasm, or full stratomicon-* name). Repeatable.
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
                         tiling, plugin-host, views, shell, root, styles, all). Repeatable.
-  --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-graph, app-log,
-                        app-media, app-pdf, app-screenshot, app-sync, app-table). Repeatable.
+  --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-graph, app-infobox,
+                        app-log, app-media, app-pdf, app-screenshot, app-sync, app-table). Repeatable.
 
 Modifiers:
   --verbose             Show full passing test output instead of quiet failure-only summaries.

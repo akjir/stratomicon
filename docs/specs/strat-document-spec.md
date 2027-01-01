@@ -1,6 +1,6 @@
 # Stratomicon Document and Template Entity Specification
 
-**Version:** 0.18.0
+**Version:** 0.19.0
 **Status:** Active (delivered by mandatory Core plugin `app-docs` on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), [STRAT-RULESET](strat-ruleset-spec.md), and [STRAT-PLUGIN](strat-plugin-spec.md); wire headers `doc_spec 0.1.0` and `template_spec 0.1.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directives:** `document`, `template`
@@ -13,10 +13,10 @@ Defines **Stratomicon Document (`STRAT-DOC`)**: `document` and `template` entiti
 | :--- | :--- |
 | Wire versions | `doc_spec 0.1.0`, `template_spec 0.1.0`, `ruleset_spec 0.5.0`, `plugin_spec 0.5.0` |
 | Rule ID range | `STRAT-DOC-001`..`STRAT-DOC-013`, `STRAT-DOC-TRACE-001` |
-| Primary plugins | `plugins/core/app-docs/` (mandatory Core); `app-media/`, `app-table/` (optional Core parity) |
+| Primary plugins | `plugins/core/app-docs/` (mandatory Core); `app-infobox/`, `app-media/`, `app-table/` (optional Core parity) |
 | Core blocks (`namespace core`) | `text`, `heading`, `properties`, `list`, `callout`, `code`, `divider` |
-| Optional Core blocks | `app-media::image`, `app-media::video`, `app-media::audio`, `app-table::table`, `app-table::query` |
-| Live rulesets | [`document.nom`](../../plugins/core/app-docs/rulesets/document.nom), [`media.nom`](../../plugins/core/app-media/rulesets/media.nom), [`table.nom`](../../plugins/core/app-table/rulesets/table.nom) |
+| Optional Core blocks | `app-infobox::infobox`, `app-media::image`, `app-media::video`, `app-media::audio`, `app-table::table`, `app-table::query` |
+| Live rulesets | [`document.nom`](../../plugins/core/app-docs/rulesets/document.nom), [`infobox.nom`](../../plugins/core/app-infobox/rulesets/infobox.nom), [`media.nom`](../../plugins/core/app-media/rulesets/media.nom), [`table.nom`](../../plugins/core/app-table/rulesets/table.nom) |
 | Companion docs | [NOM Base](nom-base-spec.md), [NOM Sync](nom-sync-spec.md), [STRAT-RULESET](strat-ruleset-spec.md), [STRAT-PLUGIN](strat-plugin-spec.md), [ADR-0001](../decisions/0001-plugin-tiers-and-vendored-assets.md), [ADR-0003](../decisions/0003-forward-link-workflow.md) |
 
 ## 1. Scope, Conformance, and Decoupled Ownership
@@ -27,7 +27,7 @@ Defines **Stratomicon Document (`STRAT-DOC`)**: `document` and `template` entiti
 
 ### 1.1 Design Principles
 
-1. **Zero Core Hardcoding:** `document`, `template`, and the 7 mandatory blocks live purely in `app-docs` (`namespace core`). Optional domain blocks (`app-media::*`, `app-table::*`) live in Optional Core plugins under identical external-plugin parity.
+1. **Zero Core Hardcoding:** `document`, `template`, and the 7 mandatory blocks live purely in `app-docs` (`namespace core`). Optional domain blocks (`app-infobox::*`, `app-media::*`, `app-table::*`) live in Optional Core plugins under identical external-plugin parity.
 2. **Filename-Stem Titles:** Display titles derive strictly from the `.nom` filename stem (without `.nom`); neither `document` nor `template` defines a `title` field. Moving/renaming updates titles without breaking Base62 IDs or interlinks. Optional `document.aliases` add secondary lookup names.
 3. **Open Extensible Containers:** Both `document` and `template` declare `blocks open`, `unknown_blocks preserve`, and `unknown_fields preserve`, allowing any active Optional Core or External plugin to contribute `<plugin_id>::<noun>` blocks and sub-blocks.
 4. **Minimal Inline Formatting:** Fixed set (`**bold**`, `*italic*`, `~~strikethrough~~`, `==highlight==`, `` `code` ``, canonical `[[<node_address>[|<label>]]]`, validated `url`/`local_path`), keeping stored `.nom` text separate from rendered display labels. Verbatim `code` blocks skip inline display formatting.
@@ -187,19 +187,20 @@ Horizontal visual divider (`sub_blocks closed`, `unknown_fields preserve`, `max_
 - Declares zero fields; canonical serialization emits an empty block (`divider <block_id> <modified_utc> {\n}`).
 - Renders `<hr>` with identical Display/Edit borderless metrics, preserves unknown fields (`NOM-EXT-001`), persists immediately on creation without opening a text editor, and allows Edit-mode selection for block actions (`Up`, `Down`, `Remove`, `:blockId` copy link).
 
-### 3.8 Optional Core Block Plugin Parity (`app-media`, `app-table`, `STRAT-DOC-012`)
+### 3.8 Optional Core Block Plugin Parity (`app-infobox`, `app-media`, `app-table`, `STRAT-DOC-012`)
 
 Optional Core plugins (`origin core`, `required false`) defining `.nom` blocks MUST compile as `(RulesetOrigin::External, plugin_id)`, declare `namespace <plugin_id>`, and prefix directives `<plugin_id>::<noun>` ([STRAT-PLUGIN](strat-plugin-spec.md), [ADR-0001](../decisions/0001-plugin-tiers-and-vendored-assets.md)).
 
 | Plugin & Block | Ruleset & Handler | Schema & Behavior Summary |
 | :--- | :--- | :--- |
+| `app-infobox::infobox` | [`infobox.nom`](../../plugins/core/app-infobox/rulesets/infobox.nom) (`namespace app-infobox`, `applies_to *`, zero WASM/slots); `bh-infobox` -> `<stratomicon-infobox-block>` | Structured wiki infobox card: direct top-level queryable `any_field` rows (`0..=128` unique keys, `1..=32` `string` values per row, `VaultQuery` and `app-table::query` projectable) plus plugin-private sub-blocks `header` (`title`, `subtitle`, `badge`, `badge_tone`, `layout`, `accent`), `slot` (`placement`, `caption`, `sub_blocks open`, `embed_blocks true`, hosting active Core or sandboxed External plugin blocks via `nom.mountChildBlock`), `section` (`title`, `collapsed`), and `labels` (UTF-8 display overrides). Preserves `fixed=top` attributes and unknown members (`NOM-EXT-001`). |
 | `app-media::image` | [`media.nom`](../../plugins/core/app-media/rulesets/media.nom) (`namespace app-media`, `applies_to *`, `max_stmts 16`); `bh-image` -> `<stratomicon-image-block>` | Fields: `src` (`1..=1`), `alt`, `caption`, `align` (`center\|left\|right`), `width` (`auto\|full\|medium\|small`), `backdrop` (`auto\|checkerboard\|dark\|light`). Strict `<img>` rendering (no inline SVG DOM), Framed Block Card, vault picker (no inline import), resting `Open` (`shell.openVaultFile`), `NOM-EXT-001` preservation. |
 | `app-media::video` | [`media.nom`](../../plugins/core/app-media/rulesets/media.nom); `bh-video` -> `<stratomicon-video-block>` | Fields: `src`, `caption`, `align`, `width`, `backdrop`, `loop`, `muted`, `poster`, `start`, `end` (`0..=86400`s). Click-to-load poster facade (optional `poster` or `context.thumbnails`, zero eager `<video>`), mounts `<video controls playsinline preload="metadata">` on click, single-active playback per document, `.mp4`/`.webm`/`.mov`/`.m4v`/`.ogv`/`.mkv`. |
 | `app-media::audio` | [`media.nom`](../../plugins/core/app-media/rulesets/media.nom); `bh-audio` -> `<stratomicon-audio-block>` | Fields: `src`, `caption`, `align`, `width`, `loop`, `muted`, `start`, `end` (`0..=86400`s). Click-to-load audio facade (zero eager `<audio>`), mounts `<audio controls preload="metadata">` on click, shares single-active playback coordination per document with video blocks, `.mp3`/`.wav`/`.ogg`/`.opus`/`.flac`/`.m4a`/`.aac`. |
 | `app-table::table` | [`table.nom`](../../plugins/core/app-table/rulesets/table.nom) (`namespace app-table`, `applies_to *`, zero WASM/slots, `file:read`); `bh-table` -> `<stratomicon-table-block>` | Optional `caption`, optional `header` (`0..=1`, `1..=64` cells; omitted for header-less tables), optional `align` (`left\|center\|right`), `0..=512` `row`s (`1..=64` cells). Full `STRAT-DOC-007` inline syntax per cell; fresh empty block opens as `2` cols x (`1` header + `1` row); Framed Block Card with Markdown copy. |
 | `app-table::query` | [`table.nom`](../../plugins/core/app-table/rulesets/table.nom); `bh-query` -> `<stratomicon-query-table-block>` | Live vault query table: `caption`, optional `view_ref` (`<plugin_id>:<view_id>`), `target` (`entities\|blocks`), `entity_type`, `block_type`, `path_prefix`, `links_to`/`linked_from` (`self`/`$self`/Base62 ID), `0..=16` `where`, `0..=32` `column` (`<block>.<field>` projection), `0..=4` `sort`, `limit 1..=200`. Executes `VaultQuery` (`select_block_fields`), supports sort/filter/pagination/Markdown copy, refreshes via `onEvent`. |
 
-- **Display Labels:** `app-docs` strips `<plugin_id>::` in UI labels (`"Image"`, `"Video"`, `"Audio"`, `"Table"`, `"Query"`) when unambiguous across active rules, appending `(<plugin_id>)` only on local-noun collisions.
+- **Display Labels:** `app-docs` strips `<plugin_id>::` in UI labels (`"Infobox"`, `"Image"`, `"Video"`, `"Audio"`, `"Table"`, `"Query"`) when unambiguous across active rules, appending `(<plugin_id>)` only on local-noun collisions.
 
 ## 4. Lossless Preservation, Inline Syntax, Instantiation, and Fixed Blocks
 
@@ -374,7 +375,7 @@ Every save passes through `stratomicon-core`'s rule-blind `NOM Sync 1.0.0` Sync-
 | `STRAT-DOC-009` | Sync-Aware Authoring | [Section 5.1](#51-sync-aware-authoring-strat-doc-009) |
 | `STRAT-DOC-010` | Universal Disposable `SQLite` Index Parity | [Section 5.2](#52-universal-disposable-sqlite-index-parity-strat-doc-010) |
 | `STRAT-DOC-011` | Layered Validation Policy and Schema Introspection | [Section 5.3](#53-layered-validation-policy-and-schema-introspection-strat-doc-011) |
-| `STRAT-DOC-012` | Optional Core Block Plugin Parity | [Section 3.8](#38-optional-core-block-plugin-parity-app-media-app-table-strat-doc-012) |
+| `STRAT-DOC-012` | Optional Core Block Plugin Parity | [Section 3.8](#38-optional-core-block-plugin-parity-app-infobox-app-media-app-table-strat-doc-012) |
 | `STRAT-DOC-013` | Fixed Blocks and Locked Document Structure | [Section 4.4](#44-fixed-blocks-and-locked-document-structure-strat-doc-013) |
 | `STRAT-DOC-TRACE-001` | Normative Rule ID Index | [Appendix A](#appendix-a-normative-rule-id-index-strat-doc-trace-001) |
 
@@ -385,7 +386,7 @@ All examples conform to `NOM Base 1.0.0` Canonical Serialization (`NOM-SER-002`)
 ### B.1 Canonical Core Ruleset Skeleton
 
 - **Core ruleset:** [`plugins/core/app-docs/rulesets/document.nom`](../../plugins/core/app-docs/rulesets/document.nom) (`ent-document`, `ent-template`, and 7 mandatory `blk-*` blocks).
-- **Optional Core rulesets:** [`media.nom`](../../plugins/core/app-media/rulesets/media.nom) and [`table.nom`](../../plugins/core/app-table/rulesets/table.nom).
+- **Optional Core rulesets:** [`infobox.nom`](../../plugins/core/app-infobox/rulesets/infobox.nom), [`media.nom`](../../plugins/core/app-media/rulesets/media.nom), and [`table.nom`](../../plugins/core/app-table/rulesets/table.nom).
 
 Canonical `NOM 1.0.0` structure excerpt from `document.nom`:
 
@@ -566,4 +567,4 @@ document 4sEkAlK001 2026-12-27T12:00:00Z {
 - **Stable wire headers:** `doc_spec 0.1.0` and `template_spec 0.1.0` are unchanged; `divider`, `document.aliases`, `template.default_folder`, `template.title_pattern`, nested formatting links, forward-link stubs, and `STRAT-DOC-013` `fixed` attributes are strictly additive with zero `.nom` format migration.
 - **Unified `list` block (pre-1.0 clean cut):** `checklist` (`blk-checklist`) is replaced by `list` without a compatibility shim; legacy `checklist` blocks remain Layer-1-valid (`NOM-EXT-001`) and render read-only until updated in Raw `.nom` mode.
 - **Namespaced media blocks:** Legacy unprefixed `image` or pre-rename `app-images::*` blocks remain Layer-1-valid and read-only (`NOM-EXT-001`); new media blocks emit `app-media::image`, `app-media::video`, and `app-media::audio`.
-- **Parity contract:** All optional Core (`app-media`, `app-table`) and External block plugins compile identically under `namespace <plugin_id>` and degrade to read-only cards when disabled.
+- **Parity contract:** All optional Core (`app-infobox`, `app-media`, `app-table`) and External block plugins compile identically under `namespace <plugin_id>` and degrade to read-only cards when disabled.

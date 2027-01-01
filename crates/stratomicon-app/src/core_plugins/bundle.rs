@@ -4,7 +4,7 @@
 //! Compile-time embedded Core plugin assets and atomic runtime materialization.
 //!
 //! Ensures packaged mobile (Android) and standalone desktop builds can always materialize and
-//! SHA-256-verify the first-party Core plugins (`app-docs`, `app-gallery`, `app-graph`, `app-log`, `app-media`, `app-pdf`, `app-screenshot`, `app-sync`, `app-table`) inside platform
+//! SHA-256-verify the first-party Core plugins (`app-docs`, `app-gallery`, `app-graph`, `app-infobox`, `app-log`, `app-media`, `app-pdf`, `app-screenshot`, `app-sync`, `app-table`) inside platform
 //! app-local storage without depending on workspace paths or Android virtual `AssetManager` URIs.
 
 use std::fs::{self, File, FileType, Metadata};
@@ -66,7 +66,7 @@ static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct EmbeddedCorePluginFile {
     /// Exact uncompressed byte length stored in `EMBEDDED_CORE_PLUGINS_DEFLATE`.
     pub byte_len: usize,
-    /// Canonical lowercase Core plugin identifier (`app-docs`, `app-gallery`, `app-graph`, `app-log`, `app-media`, `app-pdf`, `app-screenshot`, `app-sync`, `app-table`).
+    /// Canonical lowercase Core plugin identifier (`app-docs`, `app-gallery`, `app-graph`, `app-infobox`, `app-log`, `app-media`, `app-pdf`, `app-screenshot`, `app-sync`, `app-table`).
     pub plugin_id: &'static str,
     /// Normalized forward-slash relative path inside the plugin package root.
     pub relative_path: &'static str,

@@ -1202,6 +1202,40 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         handler.directive == "app-table::query"
             && handler.tag_name == "stratomicon-query-table-block"
     }));
+
+    let app_infobox = plugins
+        .iter()
+        .find(|entry| entry.id == "app-infobox")
+        .expect("bundled optional core app-infobox plugin must be discovered");
+    assert_eq!(app_infobox.name, "Infobox");
+    assert_eq!(app_infobox.version, "0.1.0");
+    assert_eq!(app_infobox.origin, PluginOrigin::Core);
+    assert!(!app_infobox.required, "app-infobox must be optional Core");
+    assert!(app_infobox.active);
+    assert!(
+        !app_infobox.wasm_declared,
+        "app-infobox must have zero WASM"
+    );
+    assert!(
+        app_infobox.permissions.is_empty(),
+        "app-infobox must declare zero unnecessary host permissions"
+    );
+    assert_eq!(
+        app_infobox.ui.as_ref().map(|ui| ui.entry.as_str()),
+        Some("ui/app-infobox.js")
+    );
+    assert_eq!(
+        app_infobox.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
+        Some("ui/app-infobox.css")
+    );
+    assert!(
+        app_infobox.ui_slots.is_empty(),
+        "app-infobox must not declare Tile Window or Settings UI slots"
+    );
+    assert!(app_infobox.block_handlers.iter().any(|handler| {
+        handler.directive == "app-infobox::infobox"
+            && handler.tag_name == "stratomicon-infobox-block"
+    }));
 }
 
 #[test]
@@ -1311,8 +1345,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must still load optional core plugins");
     assert!(
-        loaded >= 6,
-        "expected optional core plugins (app-gallery, app-graph, app-media, app-pdf, app-screenshot, app-table) to load"
+        loaded >= 7,
+        "expected optional core plugins (app-gallery, app-graph, app-infobox, app-media, app-pdf, app-screenshot, app-table) to load"
     );
 
     let plugins = registry.list_plugins();
@@ -1323,6 +1357,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     assert!(registry.is_known_core_plugin("app-docs"));
     assert!(registry.is_known_core_plugin("app-gallery"));
     assert!(registry.is_known_core_plugin("app-graph"));
+    assert!(registry.is_known_core_plugin("app-infobox"));
     assert!(registry.is_known_core_plugin("app-log"));
     assert!(registry.is_known_core_plugin("app-media"));
     assert!(registry.is_known_core_plugin("app-pdf"));
@@ -1336,6 +1371,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     for optional_id in [
         "app-gallery",
         "app-graph",
+        "app-infobox",
         "app-media",
         "app-pdf",
         "app-screenshot",
@@ -1396,6 +1432,7 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
         "app-docs",
         "app-gallery",
         "app-graph",
+        "app-infobox",
         "app-log",
         "app-media",
         "app-pdf",
@@ -1422,15 +1459,16 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     ));
 
     // In contrast, @required excludes only required Core plugins while keeping optional Core
-    // app-* plugins (app-gallery, app-graph, app-media, app-pdf, app-screenshot, app-table) active.
+    // app-* plugins (app-gallery, app-graph, app-infobox, app-media, app-pdf, app-screenshot, app-table) active.
     let mut optional_only_registry = PluginRegistry::new(PluginTrustPolicy::new());
     let optional_loaded = optional_only_registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must keep optional core app-* plugins active");
-    assert_eq!(optional_loaded, 6);
+    assert_eq!(optional_loaded, 7);
     for optional_id in [
         "app-gallery",
         "app-graph",
+        "app-infobox",
         "app-media",
         "app-pdf",
         "app-screenshot",

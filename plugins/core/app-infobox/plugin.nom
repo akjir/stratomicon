@@ -1,0 +1,26 @@
+NOM 1.0.0
+
+plugin 7iNfObX001 2027-01-01T00:00:00Z {
+    plugin_spec 0.5.0
+    id app-infobox
+    name "Infobox"
+    version 0.1.0
+    description "Optional core structured infobox card block with queryable fields and embeddable plugin block slots."
+    origin core
+
+    ui ui-main 2027-01-01T00:00:00Z {
+        entry "ui/app-infobox.js"
+        styles "ui/app-infobox.css"
+    }
+
+    ruleset_file rs-infobox 2027-01-01T00:00:00Z {
+        path "rulesets/infobox.nom"
+    }
+
+    block_handler bh-infobox 2027-01-01T00:00:00Z {
+        directive app-infobox::infobox
+        applies_to *
+        tag_name stratomicon-infobox-block
+        priority 100
+    }
+}

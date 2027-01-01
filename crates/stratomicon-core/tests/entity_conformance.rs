@@ -213,6 +213,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     assert_eq!(
         doc_blocks,
         vec![
+            "app-infobox::infobox",
             "app-media::audio",
             "app-media::image",
             "app-media::video",
@@ -227,6 +228,13 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "text"
         ]
     );
+    let infobox_rule = registry
+        .block_rules_for_entity("document")
+        .into_iter()
+        .find(|rule| rule.directive() == "app-infobox::infobox")
+        .expect("app-infobox::infobox block rule must exist when app-infobox is active");
+    assert_eq!(infobox_rule.namespace(), "app-infobox");
+    assert_eq!(infobox_rule.origin(), RulesetOrigin::External);
     let audio_rule = registry
         .block_rules_for_entity("document")
         .into_iter()
@@ -272,6 +280,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             &[
                 "app-gallery",
                 "app-graph",
+                "app-infobox",
                 "app-media",
                 "app-pdf",
                 "app-screenshot",
@@ -1729,6 +1738,186 @@ fn optional_core_app_table_validates_indexes_links_and_degrades_when_disabled() 
         .get_entity("4sEkAlK001")
         .expect("disabled app-table blocks must remain losslessly readable");
     assert_eq!(still_readable.file.entity.blocks.len(), 3);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn optional_core_app_infobox_validates_embeds_queries_and_degrades_when_disabled() {
+    use stratomicon_core::{
+        BlockFieldProjection, FieldFilterOp, QueryFilter, QueryResultItem, QueryValue, VaultQuery,
+    };
+    use stratomicon_ruleset::DiagnosticCode;
+
+    let vault_dir = unique_temp_dir("app-infobox-e2e");
+    fs::create_dir_all(&vault_dir).expect("create temp vault");
+    fs::write(
+        vault_dir.join("Alkara Capital.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "document 5cApAlK001 2027-01-01T00:00:00Z {\n",
+            "    doc_spec 0.1.0\n",
+            "    text t1 2027-01-01T00:00:00Z {\n",
+            "        body \"Capital city of Alkara.\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write target document");
+    fs::write(
+        vault_dir.join("Alkara Realm.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "document 5rLmAlK001 2027-01-01T00:00:00Z {\n",
+            "    doc_spec 0.1.0\n",
+            "    app-infobox::infobox ib0001 2027-01-01T00:00:00Z fixed=top {\n",
+            "        header hdr {\n",
+            "            title \"Kingdom of Alkara\"\n",
+            "            subtitle \"Western Marches\"\n",
+            "            badge \"Active\"\n",
+            "            badge_tone success\n",
+            "            layout split-right\n",
+            "            accent accent\n",
+            "        }\n",
+            "        slot sl1 {\n",
+            "            caption \"Coat of arms\"\n",
+            "            app-media::image img1 {\n",
+            "                src \"assets/alkara-crest.png\"\n",
+            "            }\n",
+            "        }\n",
+            "        slot sl2 {\n",
+            "            placement body\n",
+            "            mermaid::diagram m1 {\n",
+            "                code \"graph TD; Crown-->Council;\"\n",
+            "            }\n",
+            "        }\n",
+            "        section sec1 {\n",
+            "            title \"Politics\"\n",
+            "        }\n",
+            "        region \"Alkara\"\n",
+            "        capital \"[[5cApAlK001|Alkara Capital]]\"\n",
+            "        languages \"Common\" \"High Alkaran\"\n",
+            "        labels lbl {\n",
+            "            region \"Region / Territory\"\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write infobox document");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("load core plugins including app-infobox");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let realm = core.get_entity("5rLmAlK001").expect("load realm entity");
+    assert!(
+        realm.validation.is_conformant() && realm.validation.diagnostics.is_empty(),
+        "app-infobox with embedded app-media::image and inactive external mermaid::diagram must validate cleanly: {:?}",
+        realm.validation.diagnostics
+    );
+    assert_eq!(
+        realm.file.entity.blocks[0]
+            .attributes
+            .get("fixed")
+            .map(String::as_str),
+        Some("top"),
+        "fixed=top header attribute must survive lossless parse"
+    );
+    assert!(
+        realm
+            .outgoing_links
+            .iter()
+            .any(|link| link.target_entity_id == "5cApAlK001" && link.source_field == "capital"),
+        "inline [[entityId|label]] inside app-infobox row must index into links table"
+    );
+
+    // Direct top-level rows on app-infobox::infobox must be natively queryable and projectable via VaultQuery.
+    let query_result = core
+        .query_vault(&VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: Some("app-infobox::infobox".to_owned()),
+                case_sensitive: None,
+                field: "region".to_owned(),
+                op: FieldFilterOp::Eq,
+                value: Some(QueryValue::String("Alkara".to_owned())),
+                values: None,
+            }),
+            select_block_fields: Some(vec![BlockFieldProjection {
+                block_directive: "app-infobox::infobox".to_owned(),
+                fields: Some(vec!["region".to_owned(), "languages".to_owned()]),
+            }]),
+            ..VaultQuery::default()
+        })
+        .expect("VaultQuery over app-infobox::infobox fields must succeed");
+    assert_eq!(query_result.items.len(), 1);
+    let entity_hit = match &query_result.items[0] {
+        QueryResultItem::Entity(hit) => Some(hit),
+        QueryResultItem::Block(_) => None,
+    }
+    .expect("expected entity query hit");
+    assert_eq!(entity_hit.id, "5rLmAlK001");
+    let projected = entity_hit
+        .block_fields
+        .first()
+        .expect("projected app-infobox::infobox block fields");
+    assert_eq!(projected.block_directive, "app-infobox::infobox");
+    assert!(
+        projected.fields.iter().any(|field| field.name == "region"),
+        "projected block fields must contain region"
+    );
+    assert!(
+        projected
+            .fields
+            .iter()
+            .any(|field| field.name == "languages" && field.arguments.len() == 2),
+        "projected block fields must preserve multi-value arg rest rows"
+    );
+
+    // Invalid embedded app-media::image missing required `src` must emit a diagnostic anchored at the nested child path.
+    let bad_embed_nom = concat!(
+        "NOM 1.0.0\n\n",
+        "document 5bAdIbX001 2027-01-01T00:00:00Z {\n",
+        "    doc_spec 0.1.0\n",
+        "    app-infobox::infobox ib1 2027-01-01T00:00:00Z {\n",
+        "        slot sl1 {\n",
+        "            app-media::image img_bad {\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let bad_report = CoreApi::validate_nom_with_registry(bad_embed_nom, core.ruleset_registry())
+        .expect("valid L1");
+    assert!(
+        bad_report.diagnostics.iter().any(|diag| {
+            diag.code == DiagnosticCode::MissingRequiredField
+                && diag.address == "5bAdIbX001:ib1:sl1:img_bad"
+        }),
+        "embedded app-media::image missing src must emit MissingRequiredField at nested address; got {:?}",
+        bad_report.diagnostics
+    );
+
+    // Disabling optional Core app-infobox removes its ruleset while keeping existing files readable.
+    let disabled = core
+        .set_plugin_enabled("app-infobox", false)
+        .expect("optional app-infobox must disable cleanly");
+    assert!(!disabled.active);
+    assert!(
+        core.ruleset_registry()
+            .block_rules_for_entity("document")
+            .into_iter()
+            .all(|rule| rule.namespace() != "app-infobox"),
+        "disabling app-infobox must remove its block rules from CompiledRegistry"
+    );
+    let still_readable = core
+        .get_entity("5rLmAlK001")
+        .expect("disabled app-infobox blocks must remain losslessly readable");
+    assert_eq!(still_readable.file.entity.blocks.len(), 1);
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

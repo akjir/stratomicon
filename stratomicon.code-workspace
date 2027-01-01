@@ -749,6 +749,7 @@
                     "plugins/core/app-docs",
                     "plugins/core/app-gallery",
                     "plugins/core/app-graph",
+                    "plugins/core/app-infobox",
                     "plugins/core/app-log",
                     "plugins/core/app-media",
                     "plugins/core/app-pdf",

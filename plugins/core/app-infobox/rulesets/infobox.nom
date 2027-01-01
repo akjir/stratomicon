@@ -1,0 +1,174 @@
+NOM 1.0.0
+
+ruleset 7iNfOrS001 2027-01-01T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace app-infobox
+    description "Structured infobox card block with queryable fields and embeddable block slots."
+
+    block_rule blk-infobox 2027-01-01T00:00:00Z {
+        directive app-infobox::infobox
+        applies_to *
+        description "Wiki-style infobox card."
+        sub_blocks closed
+        sub_block header 0 1
+        sub_block slot 0 8
+        sub_block section 0 32
+        sub_block labels 0 1
+        unknown_fields preserve
+        max_stmts 176
+
+        any_field entry {
+            cardinality 0 128
+            unique_keys true
+            description "Queryable infobox field row."
+            arg rest {
+                type string
+                min_args 1
+                max_args 32
+                length 0 1024
+            }
+        }
+    }
+
+    sub_block_rule sub-header 2027-01-01T00:00:00Z {
+        directive header
+        parent app-infobox::infobox
+        description "Card title, badge, layout, and tone."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+
+        field title {
+            name title
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 0 256
+            }
+        }
+
+        field subtitle {
+            name subtitle
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 0 256
+            }
+        }
+
+        field badge {
+            name badge
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 0 64
+            }
+        }
+
+        field badge-tone {
+            name badge_tone
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values neutral accent success warn danger
+                default neutral
+            }
+        }
+
+        field layout {
+            name layout
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values full split-right split-left
+                default full
+            }
+        }
+
+        field accent {
+            name accent
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values none accent success warn danger
+                default none
+            }
+        }
+    }
+
+    sub_block_rule sub-slot 2027-01-01T00:00:00Z {
+        directive slot
+        parent app-infobox::infobox
+        description "Embeddable plugin block slot."
+        sub_blocks open
+        embed_blocks true
+        unknown_sub_blocks preserve
+        unknown_fields preserve
+        max_stmts 16
+
+        field placement {
+            name placement
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values hero banner body
+                default hero
+            }
+        }
+
+        field caption {
+            name caption
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 0 512
+            }
+        }
+    }
+
+    sub_block_rule sub-section 2027-01-01T00:00:00Z {
+        directive section
+        parent app-infobox::infobox
+        description "Visual section separator."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 8
+
+        field title {
+            name title
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 1 128
+            }
+        }
+
+        field collapsed {
+            name collapsed
+            cardinality 0 1
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+    }
+
+    sub_block_rule sub-labels 2027-01-01T00:00:00Z {
+        directive labels
+        parent app-infobox::infobox
+        description "Display label overrides."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 128
+
+        any_field entry {
+            cardinality 0 128
+            unique_keys true
+            arg 1 {
+                type string
+                length 1 128
+            }
+        }
+    }
+}

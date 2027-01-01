@@ -417,23 +417,23 @@ mod tests {
 
         // T1-T5: Byte-budget regression guards against MCP token bloat.
         // Compact tools/list covers all 47 MCP tools (including get/list/set_vault_file_tags).
-        // Compact schema resource covers all 12 bundled Core block rules (7 app-docs + app-media::image + app-media::video + app-media::audio + app-table::table + app-table::query) and ent-template default_folder/title_pattern fields.
-        // Compact plugins resource covers all 9 bundled Core plugins (app-docs, app-gallery, app-graph, app-log, app-media, app-pdf, app-screenshot, app-sync, app-table) including declared/approved clipboard host permissions.
+        // Compact schema resource covers all 13 bundled Core block rules (7 app-docs + app-media::image/video/audio + app-table::table/query + app-infobox::infobox with 4 sub-block rules) and ent-template default_folder/title_pattern fields.
+        // Compact plugins resource covers all 10 bundled Core plugins (app-docs, app-gallery, app-graph, app-infobox, app-log, app-media, app-pdf, app-screenshot, app-sync, app-table) including declared/approved clipboard host permissions.
         assert!(
             tools_list_bytes < 24_000,
             "expected compact tools/list (< 24000 bytes), got {tools_list_bytes}"
         );
         assert!(
-            schema_resource_bytes < 22_000,
-            "expected compact stratomicon://schema (< 22000 bytes), got {schema_resource_bytes}"
+            schema_resource_bytes < 28_000,
+            "expected compact stratomicon://schema (< 28000 bytes), got {schema_resource_bytes}"
         );
         assert!(
-            plugins_resource_bytes < 17_500,
-            "expected compact stratomicon://plugins (< 17500 bytes), got {plugins_resource_bytes}"
+            plugins_resource_bytes < 19_000,
+            "expected compact stratomicon://plugins (< 19000 bytes), got {plugins_resource_bytes}"
         );
         assert!(
-            get_schema_bytes < 22_000,
-            "expected compact get_active_schema (< 22000 bytes), got {get_schema_bytes}"
+            get_schema_bytes < 28_000,
+            "expected compact get_active_schema (< 28000 bytes), got {get_schema_bytes}"
         );
         assert!(
             get_entity_bytes < 8_500,

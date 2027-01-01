@@ -366,13 +366,17 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         )
         .expect("excluding only mandatory core plugins must keep optional core plugins");
     assert_eq!(
-        optional_only_count, 6,
-        "optional core plugins (app-gallery, app-graph, app-media, app-pdf, app-screenshot, app-table) must remain available"
+        optional_only_count, 7,
+        "optional core plugins (app-gallery, app-graph, app-infobox, app-media, app-pdf, app-screenshot, app-table) must remain available"
     );
     assert!(core
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-graph"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-infobox"));
     assert!(core
         .list_plugins()
         .iter()
@@ -393,7 +397,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     let restored_count = core
         .configure_core_plugins_dir(&core_plugins_dir)
         .expect("reloading core plugins without exclusions must restore app-* plugins");
-    assert_eq!(restored_count, core_count + 9);
+    assert_eq!(restored_count, core_count + 10);
     assert!(core
         .list_plugins()
         .iter()
@@ -406,6 +410,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-graph"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-infobox"));
     assert!(core
         .list_plugins()
         .iter()
@@ -744,6 +752,7 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root.join("plugins/core/app-docs/plugin.nom"),
         repo_root.join("plugins/core/app-gallery/plugin.nom"),
         repo_root.join("plugins/core/app-graph/plugin.nom"),
+        repo_root.join("plugins/core/app-infobox/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
         repo_root.join("plugins/core/app-media/plugin.nom"),
         repo_root.join("plugins/core/app-pdf/plugin.nom"),
