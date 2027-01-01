@@ -22,14 +22,15 @@ use stratomicon_protocol::{CoreBridge, FilePreviewDto, ThumbnailResolutionDto};
 #[cfg(not(target_os = "android"))]
 use crate::dev_plugin_watcher::DevPluginWatcher;
 use crate::dto::{
-    PluginDescriptorDto, ResolvedSystemFileOpenDto, RuntimeStatusDto, ServerStatusDto,
-    SystemFileBinaryDto, SystemFsCapabilitiesDto, SystemFsJobOperation,
+    OsMediaSessionUpdateDto, PluginDescriptorDto, ResolvedSystemFileOpenDto, RuntimeStatusDto,
+    ServerStatusDto, SystemFileBinaryDto, SystemFsCapabilitiesDto, SystemFsJobOperation,
 };
 use crate::http_conditional::RawIfRangeHeader;
 #[cfg(target_os = "linux")]
 use crate::linux_media_stream::{
     is_allowed_stream_media_mime, LinuxMediaStreamServer, MediaStreamResolver, OpenedStreamMedia,
 };
+use crate::media_session::OsMediaSessionService;
 use crate::server_manager::EmbeddedServerManager;
 use crate::system_fs::grants::ConditionalGrantResponse;
 use crate::system_fs::{self, JobLease, JobProgressEmitter, SystemFsRuntime};
@@ -60,6 +61,7 @@ pub struct AppState {
     event_bridge: Arc<Mutex<Option<CoreEventBridgeHandle>>>,
     #[cfg(target_os = "linux")]
     linux_media_stream: Arc<Mutex<Option<LinuxMediaStreamServer>>>,
+    media_session: Arc<OsMediaSessionService>,
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
     system_fs_subscription_id: Arc<Mutex<Option<EventSubscriptionId>>>,
@@ -90,6 +92,7 @@ impl AppState {
             event_bridge: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
             linux_media_stream: Arc::new(Mutex::new(None)),
+            media_session: Arc::new(OsMediaSessionService::new()),
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
             system_fs_subscription_id: Arc::new(Mutex::new(system_fs_subscription_id)),
@@ -113,6 +116,11 @@ impl AppState {
         }
     }
 
+    /// Clears any active native OS media session state (for example Linux MPRIS2).
+    pub fn clear_media_session(&self) {
+        self.media_session.clear();
+    }
+
     /// Cleanly unloads the active vault, all vault-scoped subsystems, and desktop OS watchers.
     ///
     /// Watcher teardown runs synchronously via the subscribed `CoreEvent::VaultClosed` handler.
@@ -121,6 +129,7 @@ impl AppState {
     ///
     /// Returns [`IpcError::StateUnavailable`] when the internal state lock is poisoned.
     pub fn close_vault(&self) -> Result<RuntimeStatusDto, IpcError> {
+        self.media_session.clear();
         Ok(self.bridge.close_vault()?)
     }
 
@@ -1187,6 +1196,15 @@ impl AppState {
         self.vault_watcher.notify_window_focused();
     }
 
+    /// Pushes sanitized active playback metadata to the native OS media session provider.
+    pub fn update_media_session(
+        &self,
+        app_handle: tauri::AppHandle,
+        dto: &OsMediaSessionUpdateDto,
+    ) {
+        self.media_session.update(app_handle, dto);
+    }
+
     /// Tears down the embedded server, ephemeral temp cache session directory, active `system_fs`
     /// jobs and directory watches, capability grants, live vault watcher, dev plugin watcher, core
     /// event subscriptions, event bridge thread, and thumbnail workers cleanly on process exit.
@@ -1207,6 +1225,7 @@ impl AppState {
         if let Ok(mut server) = self.server.lock() {
             let _ = server.stop();
         }
+        self.media_session.shutdown();
         self.bridge.cleanup_temp_cache_session();
         #[cfg(target_os = "linux")]
         if let Some(mut media_server) = self

@@ -43,7 +43,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `stratomicon-core` | `0.65.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.41.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.35.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.89.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.90.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.14.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
@@ -72,7 +72,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `strat-ruleset-spec` | `category-2` | `0.13.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
 | `strat-server-mcp-spec` | `category-2` | `0.20.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.16.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
-| `strat-ui-framework-spec` | `category-3` | `0.22.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
+| `strat-ui-framework-spec` | `category-3` | `0.23.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.20.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
 
 ### 1.3 Vertical-Slice Change Checklists
@@ -144,13 +144,13 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 
 | Subsystem | Key Modules and Responsibility |
 | :--- | :--- |
-| Core entry & protocol | `build.rs` + `core_plugins/{bundle,whitelist}` (SHA-256 whitelist), `lib.rs` (`shutdown_for_exit`), `bootstrap.rs`, `cli.rs` (`--dev-plugin`), `dev_plugin_watcher.rs`, `ipc.rs`, `linux_media_stream.rs` (Linux-only lazy loopback media Range streamer), `protocol.rs` (`stratomicon-plugin://` `/sandbox`, `/system-file/<token>`, `/thumb/*`, Range/304), `http_conditional.rs`, `fs_open_flags.rs`, `platform_os.rs`, `screenshot.rs`, `screenshot_android.rs`, `server_manager.rs`, `window_state.rs`, `thumbnails_{android,system}.rs`. |
+| Core entry & protocol | `build.rs` + `core_plugins/{bundle,whitelist}` (SHA-256 whitelist), `lib.rs` (`shutdown_for_exit`), `bootstrap.rs`, `cli.rs` (`--dev-plugin`), `dev_plugin_watcher.rs`, `ipc.rs`, `linux_media_stream.rs` (Linux-only lazy loopback media Range streamer), `media_session/{mod,state,linux}.rs` (cross-platform OS media session + Linux MPRIS2 D-Bus server), `protocol.rs` (`stratomicon-plugin://` `/sandbox`, `/system-file/<token>`, `/thumb/*`, Range/304), `http_conditional.rs`, `fs_open_flags.rs`, `platform_os.rs`, `screenshot.rs`, `screenshot_android.rs`, `server_manager.rs`, `window_state.rs`, `thumbnails_{android,system}.rs`. |
 | IPC & credentials | `commands/{mod,cache,change_groups,vault,entities,entity_patches,files,history,settings_logs,plugins,platform_window,sync,system_fs,thumbnails,workspace_state}.rs` (`run_blocking_ipc`); `credentials/{mod,desktop,android}.rs` (`HostSecretStore` over OS keyrings + RAM fallback). |
 | Desktop `system_fs/` & `vault_watcher/` | `system_fs/{dto,grants,shared,desktop,android_stub,runtime,jobs,watcher,device_watcher,devices*,read_ops,places_recents,write_ops,transfer_ops,archive_*,trash_ops,launch_ops,linux_desktop_apps}.rs`; `vault_watcher/{desktop,platform,state}.rs` (live `notify` watcher + `.stratomicon/settings.nom` & `settings/plugins/*.nom` live reload, compiled out on Android). |
 
 ## 3. Frontend App Shell (`frontend/`)
 
-146 vanilla ES-module JS files across 9 layers (enforced 5-rank DAG), 8 ordered CSS sheets (`styles/*.css` + `stratomicon-ui/stratomicon-ui.css`), 5 ambient `.d.ts` files (`types/frontend/*.d.ts`, `jsconfig.json`, `jsconfig.strict.json`), zero build step:
+149 vanilla ES-module JS files across 9 layers (enforced 5-rank DAG), 8 ordered CSS sheets (`styles/*.css` + `stratomicon-ui/stratomicon-ui.css`), 5 ambient `.d.ts` files (`types/frontend/*.d.ts`, `jsconfig.json`, `jsconfig.strict.json`), zero build step:
 
 | Layer (Rank) | Files | Core Responsibility and Key Modules |
 | :--- | :--- | :--- |
@@ -161,7 +161,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 | `tiling/` (2) | 17 JS | BSP layout & chrome: `types`, `bsp_tree`, `layout_solver`, `responsive_policy`, `workspace_store*` (presets, undo/redo), `window_shell*` (header/drawers), `stage`, `top_bar`, `ribbon_bar`, `ribbon_drag`, `drag_controller`, `shortcuts`, `fast_switcher`, `toasts`. |
 | `views/` (2) | 17 JS | Host-owned modal/pane views: `vault*`, `settings`, `settings_{nav,server_pane,plugins_actions}`, `radial_menu_editor`, `plugins*`, `file_handling`, `cache_settings`, `image_tag_storage_settings`, `thumbnail_settings`, `vault_exclusions`, `vault_watcher_settings`. |
 | `plugin-host/` (2) | 26 JS | Sandbox & iframe host: `bridge_diagnostics`, `helpers`, `sandbox*` (dispatch, cache, secrets, systemFs, bootstrap, context, crypto, kit_entry, modules, transfer, ui_adapter, window_shell), `iframe_{assets,slots,rpc,rpc_methods,rpc_system_fs,host}`, `lazy_runtime`, `style_registry`, `nom_views`, `file_views`, `thumbnails`. |
-| `shell/` (3) | 25 JS | App Shell orchestrator: `host*`, `action_registry`, `command_registry`, `auto_settings`, `clipboard`, `context_menu_{host,resolver}`, `data_transfer`, `declarative_views`, `diagnostics`, `dom`, `chrome_bindings`, `events`, `file_routing`, `link_routing`, `overlays`, `plugin_api`, `plugin_registrars`, `plugins`, `session_{persistence,restore,state}`, `vault_lifecycle`. |
+| `shell/` (3) | 28 JS | App Shell orchestrator: `host*`, `action_registry`, `command_registry`, `auto_settings`, `clipboard`, `context_menu_{host,resolver}`, `data_transfer`, `declarative_views`, `diagnostics`, `dom`, `chrome_bindings`, `events`, `file_routing`, `link_routing`, `media_link`, `os_media_session`, `overlays`, `plugin_api`, `plugin_registrars`, `plugins`, `presentation_modes`, `session_{persistence,restore,state}`, `vault_lifecycle`. |
 | Root + `styles/` (4) | `app.js`, `index.html`, 7 CSS | `mountApp()` bootstrap, `#startup-error-screen`, ordered stylesheets `styles/{tokens,tile_shell,window_shell,primitives,overlays,modals,views}.css` + `favicon.svg`. |
 
 ## 4. Bundled Core Plugins (`plugins/core/`)
@@ -171,7 +171,7 @@ Authoritative versions live in Section 1.2; `plugins/examples/` ships unwhitelis
 | Plugin (`plugins/core/`) | Mode / Slot / Assets | Key Architecture and Subsystems |
 | :--- | :--- | :--- |
 | `app-docs/` (`required true`) | `multi`, `nom_entity_host` + `vault_file_host`, `rulesets/document.nom`, `assets/starter/*.nom` | Entry/runtime (`app-docs`, `app_docs_runtime`, `app_docs_registrations`, `editor_settings_view`); models (`workspace_*`, `file_tree_model`, `fixed_blocks_model`, `bookmarks_model`, `tags_model`, `catalog_store`, `conflict_model`, `document_*`, `entity_patch_diff`, `editor_model`, `nom_*`, `template_*`, `inline`, `wiki_aids_model`, `hover_preview_model`); controllers (`save_*`, `undo_history`, `navigation`, `pane_*`, `window`, `inline_*`, `block_mutation_actions`, `clipboard_actions`, `explorer_*`, `bookmarks_tags`, `search_inspector`, `unlinked_mentions`, `file_actions`, `reactive_sync`, `external_conflict_sync`, `conflict`, `core_event_handlers`); views & 7 core block components (`display_*`, `raw_editor*`, `autocomplete`, `hover_preview*`, `block_drag`, `block_insert_picker`, `file_tree_drag`, `context_menu_*`, `*_block_component*`, `schema_*`). |
-| `app-media/` (`required false`) | `multi` (`placement none`), `rulesets/media.nom` (`app-media::{image,video,audio}`) | Entry/models (`app-media`, `media_model`, `media_icons`, `media_block_shared`, `media_stream_loader`, `image_export_diagnostics`, `image_source_loader`, `video_source_loader`, `audio_source_loader`); views/components (`media_viewer_workspace`, `media_inspector_drawer`, `image_viewport`, `image_annotator_{model,renderer,toolbar,controller}`, `video_hud`, `video_viewport`, `audio_hud`, `audio_viewport`, `media_viewer_element`, `image_block_element`, lazy click-to-load `video_block_element` & `audio_block_element`, `media_settings_view`). |
+| `app-media/` (`required false`) | `multi` (`placement none`), `rulesets/media.nom` (`app-media::{image,video,audio}`) | Entry/models (`app-media`, `media_model`, `media_icons`, `media_block_shared`, `media_stream_loader`, `media_viewport_shared`, `media_transport_shared`, `media_visual_stage`, `image_export_diagnostics`, `image_source_loader`, `video_source_loader`, `audio_source_loader`); views/components (`media_viewer_workspace`, `media_inspector_drawer`, `image_viewport`, `image_annotator_{model,renderer,toolbar,controller}`, `video_hud`, `video_viewport`, `audio_hud`, `audio_viewport`, `media_viewer_element`, `image_block_element`, lazy click-to-load `video_block_element` & `audio_block_element`, `media_settings_view`). |
 | `app-gallery/` (`required false`) | `single` (`placement top`), `requires app-media` | Unified Images + Videos gallery: `app-gallery`, `gallery_model`, `gallery_tags_model`, `gallery_source_loader` (`context.thumbnails`), `gallery_grid_surface` (`createVirtualGrid`), `gallery_context_menu`, `gallery_view`, `gallery_actions`, `gallery_tag_editor`, `gallery_drawers`, `gallery_settings_view`. |
 | `app-graph/` (`required false`) | `multi` (`placement top`), zero WASM | Global/local link graph: `app-graph`, `graph_theme` (Tier 2 tokens), `graph_query`, `graph_path` (BFS), `graph_history`, `graph_state`, `graph_presets` (`vault_shared`), `graph_model`, `graph_spatial` (Barnes-Hut + spatial hash), `graph_layout_modes`, `graph_physics`, `graph_layout`, `graph_export` (SVG/PNG), `graph_data_loader`, `graph_canvas*`, `graph_drawer_{groups,filters,physics,inspector}`, `graph_toolbar`, `graph_shell_interactions`, `graph_view`, `graph_settings_view`. |
 | `app-sync/` (`required true`) | Top Bar pill + `Settings -> Sync`, `sync:manage` | `app-sync`, `sync_settings_view`, `sync_conflict_{controller,model,view}` (WebDAV configuration, Conflict Center, Phase 0 `tombstone_retention_days`). |
@@ -191,7 +191,7 @@ Authoritative versions live in Section 1.2; `plugins/examples/` ships unwhitelis
 ### Test Suites (`tests/` and Crate Integration Binaries)
 
 - **Rust integration & benchmarks:** Single-binary `crates/stratomicon-{plugin,protocol,core,server}/tests/integration.rs` (`autotests = false`), `stratomicon-plugin-cli/tests/cli_integration.rs`, plus standalone `scale_benchmarks.rs` (`core`) and `lock_contention_benchmarks.rs` (`protocol`).
-- **Frontend suites (`tests/frontend/`):** 103 `*.test.mjs` suites + `helpers/{mock_dom,shell_harness,app_base_harness,sandbox_bridge,shell_styles}.mjs` run via `node --test --test-force-exit --test-timeout=60000` with `scripts/node-test-reporter.mjs` and leak-safe `createSafeTestTimers` / `createSandboxTestHarness({ testContext })`.
+- **Frontend suites (`tests/frontend/`):** 106 `*.test.mjs` suites + `helpers/{mock_dom,shell_harness,app_base_harness,sandbox_bridge,shell_styles}.mjs` run via `node --test --test-force-exit --test-timeout=60000` with `scripts/node-test-reporter.mjs` and leak-safe `createSafeTestTimers` / `createSandboxTestHarness({ testContext })`.
 - **Script regression suites (`tests/scripts/`):** `shell_helpers.py` (`resolve_bash_executable`) + 8 parallel Python `unittest` suites: `test_{agent_orient,bump_versions,cargo_gc,check_rules,impact_scope,plugin_sdk,verify,wt}.py`.
 
 ### Tooling Scripts (`scripts/`)

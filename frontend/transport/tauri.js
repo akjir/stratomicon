@@ -41,6 +41,7 @@ import {
 import {
     subscribeTauriCoreEvents,
     subscribeTauriExternalFileDrop,
+    subscribeTauriOsMediaSessionCommand,
     subscribeTauriSystemFsJobProgress,
     subscribeTauriWindowCloseRequested,
     subscribeTauriWindowStateChanged,
@@ -259,6 +260,10 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         resolveVaultThumbnailUrl(bucket, relativePath) {
             return resolveVaultThumbnailUrl(`${protocolOrigin}/thumb/vault`, bucket, relativePath);
         },
+        async clearOsMediaSession() {
+            await invoke("media_session_clear");
+            return null;
+        },
         async saveFile(options = {}) {
             const payload = await invoke("save_file", {
                 options: sanitizeFilePickerOptions(options),
@@ -287,6 +292,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         subscribeExternalFileDrop(handler, subscribeOptions = {}) {
             return subscribeTauriExternalFileDrop(tauriGlobal, handler, subscribeOptions);
         },
+        subscribeOsMediaSessionCommand(handler, subscribeOptions = {}) {
+            return subscribeTauriOsMediaSessionCommand(tauriGlobal, handler, subscribeOptions);
+        },
         subscribeSystemFsJobProgress(handler, subscribeOptions = {}) {
             return subscribeTauriSystemFsJobProgress(tauriGlobal, handler, subscribeOptions);
         },
@@ -299,6 +307,10 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async toggleMaximizeWindow() {
             const payload = await invoke("window_toggle_maximize");
             return normalizeWindowState(payload, "tauri");
+        },
+        async updateOsMediaSession(stateUpdate) {
+            await invoke("media_session_update", { stateUpdate });
+            return null;
         },
         async writeClipboardFiles(paths) {
             assertValidClipboardFilePaths(paths, "tauri");

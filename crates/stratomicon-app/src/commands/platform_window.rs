@@ -16,7 +16,7 @@ use tauri::Manager;
 use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::commands;
-use crate::dto::{WindowScreenshotDto, WindowStateDto};
+use crate::dto::{OsMediaSessionUpdateDto, WindowScreenshotDto, WindowStateDto};
 use crate::ipc::{AppState, IpcError};
 use crate::platform_os::{self, FilePickerOptionsDto, PlatformCapabilitiesDto};
 use crate::screenshot;
@@ -125,6 +125,41 @@ pub(crate) fn get_platform_capabilities() -> PlatformCapabilitiesDto {
         "Handled get_platform_capabilities IPC request.",
     );
     capabilities
+}
+
+/// Handles the `media_session_clear` IPC command clearing active native OS media session metadata.
+#[tauri::command]
+pub(crate) async fn media_session_clear(state: State<'_, AppState>) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled media_session_clear IPC request.",
+        |app_state| {
+            app_state.clear_media_session();
+            Ok::<(), IpcError>(())
+        },
+    )
+    .await
+}
+
+/// Handles the `media_session_update` IPC command updating native OS media session controls
+/// (Linux MPRIS2; no-op on targets backed directly by `navigator.mediaSession`).
+#[tauri::command]
+pub(crate) async fn media_session_update(
+    state_update: OsMediaSessionUpdateDto,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled media_session_update IPC request.",
+        move |app_state| {
+            app_state.update_media_session(app_handle, &state_update);
+            Ok::<(), IpcError>(())
+        },
+    )
+    .await
 }
 
 /// Handles the `open_external_url` IPC command opening a validated `http://`/`https://` URL in the OS browser.

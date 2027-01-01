@@ -2646,6 +2646,74 @@
       }
     },
     {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "clearOsMediaSession",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "media_session_clear",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{}",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "media_session_clear",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [],
+      "frontend": {
+        "method": "updateOsMediaSession",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "media_session_update",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ stateUpdate: OsMediaSessionUpdateDto }",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "media_session_update",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "entities",
       "coreBridge": {
         "exposed": true,

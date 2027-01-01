@@ -125,6 +125,8 @@ macro_rules! build_tauri_invoke_handler {
             platform_window::get_media_stream_origin,
             platform_window::capture_window_screenshot,
             platform_window::get_platform_capabilities,
+            platform_window::media_session_clear,
+            platform_window::media_session_update,
             platform_window::open_external_url,
             platform_window::open_file_externally,
             platform_window::open_local_path_in_file_manager,

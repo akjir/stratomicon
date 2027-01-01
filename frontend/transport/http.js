@@ -199,6 +199,9 @@ export function createHttpTransport(configuration) {
                 relativePath
             );
         },
+        async clearOsMediaSession() {
+            return null;
+        },
         async saveFile() {
             return null;
         },
@@ -229,6 +232,9 @@ export function createHttpTransport(configuration) {
         subscribeExternalFileDrop() {
             return () => {};
         },
+        subscribeOsMediaSessionCommand() {
+            return () => {};
+        },
         subscribeSystemFsJobProgress() {
             return () => {};
         },
@@ -240,6 +246,9 @@ export function createHttpTransport(configuration) {
         },
         async toggleMaximizeWindow() {
             return { ...BROWSER_WINDOW_STATE };
+        },
+        async updateOsMediaSession() {
+            return null;
         },
         async writeClipboardFiles(paths) {
             assertValidClipboardFilePaths(paths, "http");

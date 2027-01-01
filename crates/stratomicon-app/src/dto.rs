@@ -111,6 +111,54 @@ pub struct OsClipboardSnapshotDto {
     pub text: Option<String>,
 }
 
+/// External OS media control action emitted to the frontend over `stratomicon://media-session-command`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OsMediaSessionCommandDto {
+    /// Canonical media command (`"play"`, `"pause"`, `"play_pause"`, `"stop"`, `"next"`, `"previous"`, `"seek_by"`, `"seek_to"`, or `"raise"`).
+    pub action: &'static str,
+    /// Optional seek offset or target timestamp in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+}
+
+/// Sanitized playback metadata and status pushed from the Shell Media Link to native OS controls.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OsMediaSessionUpdateDto {
+    /// Whether the active player supports skipping to a next item.
+    #[serde(default)]
+    pub can_next: bool,
+    /// Whether the active player supports skipping to a previous item.
+    #[serde(default)]
+    pub can_previous: bool,
+    /// Whether the active player supports timeline seeking.
+    #[serde(default)]
+    pub can_seek: bool,
+    /// Current playback position in seconds.
+    #[serde(default)]
+    pub current_time_seconds: f64,
+    /// Total media duration in seconds (`0` when unknown/streaming).
+    #[serde(default)]
+    pub duration_seconds: f64,
+    /// Media category (`"audio"` or `"video"`).
+    #[serde(default)]
+    pub kind: String,
+    /// Current playback speed multiplier (`1.0` normal speed).
+    #[serde(default)]
+    pub playback_rate: f64,
+    /// True when playback is actively running; false when paused.
+    #[serde(default)]
+    pub playing: bool,
+    /// Optional secondary descriptor (artist/folder/path context).
+    #[serde(default)]
+    pub subtitle: String,
+    /// Primary display title for the active media item.
+    #[serde(default)]
+    pub title: String,
+}
+
 /// Serializable summary of native OS dialog and opener capabilities on the active target.
 ///
 /// Stores capability flags in a compact bitmask (`P-MASK-SAFE`) and serializes flat camelCase JSON

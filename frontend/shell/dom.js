@@ -97,6 +97,7 @@ export function createInitialShellState(documentObject) {
         loadingPlugins: new Set(),
         openingVaultPath: null,
         openingVaultToken: null,
+        osMediaSessionCommandUnsubscribe: null,
         platformCapabilities: null,
         pluginDescriptors: new Map(),
         pluginRuntimeErrors: new Map(),

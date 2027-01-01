@@ -51,7 +51,7 @@
 
   <!-- Title & Legend -->
   <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
-  <text x="28" y="57" class="label-muted">143 vanilla ES-module JS files (9 layers), 8 ordered CSS sheets, 5 .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs).</text>
+  <text x="28" y="57" class="label-muted">149 vanilla ES-module JS files (9 layers), 8 ordered CSS sheets, 5 .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs).</text>
 
   <g transform="translate(28, 70)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
@@ -102,7 +102,7 @@
 
   <rect x="28" y="340" width="202" height="218" rx="8" class="card-rank0" />
   <text x="40" y="362" class="title-sm">transport/</text>
-  <text x="40" y="378" class="mono-green">19 JS (0 cross-deps)</text>
+  <text x="40" y="378" class="mono-green">20 JS (0 cross-deps)</text>
   <line x1="40" y1="387" x2="218" y2="387" stroke="#2c5345" />
   <text x="40" y="405" class="label-muted">• index.js + SHARED_RPC</text>
   <text x="40" y="421" class="label-muted">• tauri / tauri_events / fs</text>
@@ -151,7 +151,7 @@
 
   <!-- 2C: views/ -->
   <rect x="442" y="348" width="276" height="84" rx="8" class="card-domain" />
-  <text x="454" y="369" class="title-sm">views/ (16 JS)</text>
+  <text x="454" y="369" class="title-sm">views/ (17 JS)</text>
   <text x="706" y="369" text-anchor="end" class="mono">deps: shared, stratomicon-ui</text>
   <line x1="454" y1="378" x2="706" y2="378" stroke="#2c4461" />
   <text x="454" y="396" class="label-muted">• vault.js, vault_lists, vault_subviews</text>
@@ -160,7 +160,7 @@
 
   <!-- 2D: plugin-host/ -->
   <rect x="442" y="442" width="276" height="116" rx="8" class="card-plug" />
-  <text x="454" y="463" class="title-sm">plugin-host/ (25 JS)</text>
+  <text x="454" y="463" class="title-sm">plugin-host/ (26 JS)</text>
   <text x="706" y="463" text-anchor="end" class="mono-amber">shared, ui, transport</text>
   <line x1="454" y1="472" x2="706" y2="472" stroke="#5a4926" />
   <text x="454" y="490" class="label-muted">• sandbox, dispatch, secrets, system_fs</text>
@@ -170,7 +170,7 @@
 
   <!-- ================= RANK 3: shell/ ================= -->
   <rect x="740" y="132" width="226" height="426" rx="8" class="card-shell" />
-  <text x="752" y="154" class="title-sm">shell/ (25 JS)</text>
+  <text x="752" y="154" class="title-sm">shell/ (28 JS)</text>
   <text x="752" y="170" class="mono-purple">Tile App Shell Orchestrator</text>
   <line x1="752" y1="179" x2="954" y2="179" stroke="#4a3a66" />
   <text x="752" y="197" class="label-md">Allowed deps: all Rank 0-2</text>
@@ -186,8 +186,8 @@
   <text x="752" y="388" class="label-muted">• overlays.js (Tier 4 + Back)</text>
   <text x="752" y="407" class="label-muted">• chrome_bindings, diagnostics</text>
   <text x="752" y="426" class="label-muted">• startup recovery + live i18n</text>
-  <text x="752" y="445" class="label-muted">• system theme/motion</text>
-  <text x="752" y="464" class="label-muted">• file/link, clipboard, transfer</text>
+  <text x="752" y="445" class="label-muted">• presentation_modes (4-tier)</text>
+  <text x="752" y="464" class="label-muted">• media_link, os_media_session</text>
 
   <rect x="752" y="490" width="202" height="56" rx="5" class="sub-card" />
   <text x="762" y="508" class="mono-purple">Zero Core Plugin Hardcodes</text>

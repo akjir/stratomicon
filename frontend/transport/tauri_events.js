@@ -10,6 +10,7 @@ import { normalizeCoreEventEnvelope, normalizeWindowState } from "./norm_platfor
 import { normalizeSystemFsJobProgress } from "./system_fs.js";
 
 const CORE_EVENT_CHANNEL = "stratomicon://core-event";
+const MEDIA_SESSION_COMMAND_CHANNEL = "stratomicon://media-session-command";
 const SYSTEM_FS_JOB_PROGRESS_CHANNEL = "stratomicon://system-fs-job-progress";
 const TAURI_DRAG_CHANNELS = Object.freeze([
     ["tauri://drag-enter", "enter"],
@@ -137,6 +138,35 @@ export function subscribeTauriWindowCloseRequested(tauriGlobal, handler, options
 }
 
 /**
+ * Subscribes to native external OS media session commands (for example Linux MPRIS2 D-Bus controls).
+ * @param {unknown} tauriGlobal Global Tauri bridge object.
+ * @param {(command: OsMediaSessionCommandEvent) => void} handler Command callback.
+ * @param {TauriEventSubscriptionOptions} [options] Optional diagnostic callback options.
+ * @returns {() => void}
+ */
+export function subscribeTauriOsMediaSessionCommand(tauriGlobal, handler, options = {}) {
+    if (typeof handler !== "function") {
+        return () => {};
+    }
+    return subscribeTauriChannel(
+        tauriGlobal,
+        [
+            {
+                channel: MEDIA_SESSION_COMMAND_CHANNEL,
+                normalize: (tauriEvent) =>
+                    normalizeOsMediaSessionCommand(extractTauriEventPayload(tauriEvent)),
+                onEvent: (command) => {
+                    if (command !== null) {
+                        handler(/** @type {OsMediaSessionCommandEvent} */ (command));
+                    }
+                },
+            },
+        ],
+        options
+    );
+}
+
+/**
  * Subscribes to live desktop window state updates (`stratomicon://window-state-changed`) so
  * OS-driven maximize and restore transitions keep custom window chrome synchronized.
  * @param {unknown} tauriGlobal Global Tauri bridge object.
@@ -250,6 +280,32 @@ function invokeIsolatedTauriCallback(state, registration, tauriEvent, reportDiag
             message: "Tauri event subscriber threw an error.",
         });
     }
+}
+
+function normalizeOsMediaSessionCommand(rawPayload) {
+    if (!rawPayload || typeof rawPayload !== "object") {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (rawPayload);
+    const action = typeof record.action === "string" ? record.action : "";
+    if (
+        action !== "play" &&
+        action !== "pause" &&
+        action !== "play_pause" &&
+        action !== "stop" &&
+        action !== "next" &&
+        action !== "previous" &&
+        action !== "seek_by" &&
+        action !== "seek_to" &&
+        action !== "raise"
+    ) {
+        return null;
+    }
+    const seconds =
+        typeof record.seconds === "number" && Number.isFinite(record.seconds)
+            ? record.seconds
+            : undefined;
+    return seconds === undefined ? { action } : { action, seconds };
 }
 
 /**

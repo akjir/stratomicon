@@ -3043,6 +3043,7 @@ interface ShellHostState {
     loadingPlugins: Set<string>;
     openingVaultPath: string | null;
     openingVaultToken: symbol | null;
+    osMediaSessionCommandUnsubscribe: (() => void) | null;
     platformCapabilities: PlatformCapabilities | null;
     pluginDescriptors: Map<string, PluginDescriptor>;
     pluginRuntimeErrors: Map<string, string>;

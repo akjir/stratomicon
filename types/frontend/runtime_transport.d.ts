@@ -777,6 +777,8 @@ interface StratomiconTransport {
         expectedRevision: string,
         changeGroupId?: string | null
     ) => Promise<EntityDetail>;
+    /** Clear active native OS media session state (no-op in HTTP browser mode). */
+    clearOsMediaSession?: () => Promise<null>;
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
     setWindowFullscreen?: (fullscreen: boolean) => Promise<WindowState>;
     saveRawNom: (
@@ -832,6 +834,9 @@ interface StratomiconTransport {
     subscribeExternalFileDrop?: (
         handler: (event: ExternalFileDropTransportEvent) => void
     ) => () => void;
+    subscribeOsMediaSessionCommand?: (
+        handler: (command: OsMediaSessionCommandEvent) => void
+    ) => () => void;
     subscribeSystemFsJobProgress?: (
         handler: (event: SystemFsJobProgressTransportEvent) => void
     ) => () => void;
@@ -844,6 +849,8 @@ interface StratomiconTransport {
     triggerSync?: () => Promise<SyncCycleSummary>;
     trimMemory?: () => Promise<MemoryTrimReport>;
     updateBlock?: (request: UpdateBlockRequest) => Promise<EntityMutationResult>;
+    /** Push active Media Link playback metadata and state to native OS media controls. */
+    updateOsMediaSession?: (stateUpdate: OsMediaSessionUpdatePayload) => Promise<null>;
     validateRawNom: (
         rawSource: string,
         relativePath?: string | null
@@ -851,6 +858,35 @@ interface StratomiconTransport {
     writeClipboardFiles?: (paths: string[]) => Promise<boolean>;
     writeClipboardImage?: (pngBase64: string) => Promise<boolean>;
     writeClipboardText?: (text: string) => Promise<boolean>;
+}
+
+/** External OS media session command emitted over `stratomicon://media-session-command`. */
+interface OsMediaSessionCommandEvent {
+    action:
+        | "next"
+        | "pause"
+        | "play"
+        | "play_pause"
+        | "previous"
+        | "raise"
+        | "seek_by"
+        | "seek_to"
+        | "stop";
+    seconds?: number;
+}
+
+/** Sanitized playback metadata pushed from Media Link to native OS media session providers. */
+interface OsMediaSessionUpdatePayload {
+    canNext: boolean;
+    canPrevious: boolean;
+    canSeek: boolean;
+    currentTimeSeconds: number;
+    durationSeconds: number;
+    kind: "audio" | "video";
+    playbackRate: number;
+    playing: boolean;
+    subtitle: string;
+    title: string;
 }
 
 /** Capability-scoped transport proxy exposed to UI plugins and file-handler Web Components. */

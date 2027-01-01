@@ -56,7 +56,7 @@
   <text x="222" y="160" text-anchor="middle" class="mono">Badge</text>
   <text x="614" y="160" text-anchor="end" class="mono">[L] [R] [B]  [□] [⋮] [×]</text>
 
-  <text x="44" y="188" class="label-muted">Header compacts at &lt;= 459px (hides grip/subtitle/max/B) and &lt;= 319px (hides L/R toggles; all in ⋮).</text>
+  <text x="44" y="188" class="label-muted">Header compacts &lt;=459px/&lt;=319px. Modes: normal | pane-full | app-fullscreen | os-fullscreen (Esc -&gt; prev).</text>
 
   <!-- Window Body Container -->
   <rect x="44" y="200" width="582" height="384" rx="6" class="panel" />

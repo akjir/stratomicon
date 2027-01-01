@@ -60,6 +60,7 @@ import {
     subscribeWorkspaceStore,
 } from "./host_observers.js";
 import { createShellMediaLinkController } from "./media_link.js";
+import { createOsMediaSessionBridge } from "./os_media_session.js";
 import { createAndroidBackHandler, createShellOverlayController } from "./overlays.js";
 import { createShellPluginManager } from "./plugins.js";
 import { createShellPresentationController } from "./presentation_modes.js";
@@ -69,6 +70,7 @@ import { createShellVaultLifecycle, resolveStartupVaultTarget } from "./vault_li
 const TRANSPORT_UNSUBSCRIBE_KEYS = Object.freeze([
     "coreEventUnsubscribe",
     "externalFileDropUnsubscribe",
+    "osMediaSessionCommandUnsubscribe",
     "systemFsJobProgressUnsubscribe",
     "windowCloseRequestedUnsubscribe",
     "windowStateChangedUnsubscribe",
@@ -340,12 +342,20 @@ export function createShellHost(options) {
         onError: (topic, error) => logShellListenerError(state, topic, error),
         workspaceStore,
     });
+    const osMediaSessionBridge = createOsMediaSessionBridge({
+        getTransport: () => state.transport,
+        globalObject,
+        isDisposed: () => state.disposed,
+        mediaLinkController,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
+    });
     disposers.push(
         mediaLinkController.subscribe((snapshot) => {
             if (!state.disposed) {
                 topBar?.setMediaLinkState?.(snapshot);
             }
         }),
+        () => osMediaSessionBridge.dispose(),
         () => mediaLinkController?.dispose()
     );
 
@@ -855,6 +865,7 @@ export function createShellHost(options) {
         hideStartupErrorScreen: startupError.hide,
         mediaLinkController,
         notify,
+        osMediaSessionBridge,
         overlayController,
         pluginManager,
         presentationController,

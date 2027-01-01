@@ -89,12 +89,12 @@
     <text x="280" y="104" text-anchor="middle" class="mono-muted">..9</text>
 
     <!-- Passive Active Window Title (Icon + Title, No Window Counter) -->
-    <rect x="310" y="85" width="238" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
-    <text x="429" y="104" text-anchor="middle" class="label-muted">Doc · Welcome (passive title)</text>
+    <rect x="310" y="85" width="184" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
+    <text x="402" y="104" text-anchor="middle" class="label-muted">Doc · Welcome</text>
 
-    <!-- OS Drag spacer -->
-    <rect x="556" y="85" width="136" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
-    <text x="624" y="104" text-anchor="middle" class="mono-muted">OS drag</text>
+    <!-- Global Media Link Pill -->
+    <rect x="502" y="85" width="190" height="30" rx="6" class="slot-win" />
+    <text x="597" y="104" text-anchor="middle" class="mono">Media Link · ⏮ ⏯ ⏭ ⏹</text>
 
     <!-- Top Bar Plugin Status Pills & SSE Pill (8A) -->
     <rect x="700" y="85" width="144" height="30" rx="6" class="slot-global" />

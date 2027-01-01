@@ -12,8 +12,8 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `221` |
-| Tauri IPC commands (`tauri.enabled`) | `221` |
+| Total public RPC commands | `223` |
+| Tauri IPC commands (`tauri.enabled`) | `223` |
 | HTTP RPC commands (`http.enabled`) | `152` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
@@ -97,6 +97,8 @@
 | `list_vault_files_page` | `files` | `read` | `none` | `list_vault_files_page` | `POST /api/files/page` | off | `listVaultFilesPage` | `VaultFilePageDto` | `core_read` |
 | `list_vaults` | `vault` | `read` | `none` | `list_vaults` | `GET /api/vaults` | off | `listVaults` | `VaultRegistrySnapshotDto` | `vault_lifecycle` |
 | `log_event` | `logging` | `write` | `none` | `log_event` | `POST /api/logs/event` | off | `logEvent` | `LogRecordResponseDto` | `diagnostics_only` |
+| `media_session_clear` | `platform` | `read` | `none` | `media_session_clear` | off | off | `clearOsMediaSession` | `null` | `native_platform_ui` |
+| `media_session_update` | `platform` | `read` | `none` | `media_session_update` | off | off | `updateOsMediaSession` | `null` | `native_platform_ui` |
 | `move_block` | `entities` | `write` | `required` | `move_block` | `POST /api/entities/blocks/move` | `move_block` | `moveBlock` | `EntityMutationResultDto` | `core_write` |
 | `move_entity` | `entities` | `write` | `optional` | `move_entity` | `POST /api/entities/move` | `move_entity` | `moveEntity` | `EntityDetailDto` | `core_write` |
 | `move_folder` | `folders` | `write` | `none` | `move_folder` | `POST /api/folders/move` | off | `moveFolder` | `RenamedFolderDto` | `core_write` |

@@ -19,6 +19,7 @@ mod http_conditional;
 mod ipc;
 #[cfg(target_os = "linux")]
 mod linux_media_stream;
+mod media_session;
 mod platform_os;
 mod protocol;
 mod screenshot;
@@ -60,6 +61,9 @@ pub use crate::error::IpcError;
 
 /// Canonical Tauri IPC event channel carrying normalized [`crate::dto::CoreEventEnvelopeDto`] payloads.
 pub const CORE_EVENT_IPC_CHANNEL: &str = "stratomicon://core-event";
+
+/// Canonical Tauri IPC event channel carrying external OS media control commands (for example Linux MPRIS2).
+pub const MEDIA_SESSION_COMMAND_IPC_CHANNEL: &str = "stratomicon://media-session-command";
 
 /// Canonical Tauri IPC event channel carrying desktop `SystemFsJobProgressDto` updates.
 pub const SYSTEM_FS_JOB_PROGRESS_IPC_CHANNEL: &str = "stratomicon://system-fs-job-progress";

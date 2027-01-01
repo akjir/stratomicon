@@ -664,6 +664,20 @@ export function subscribeTransportStreams(hostDeps, transport) {
             { onDiagnostic: handleTransportDiagnostic }
         );
     }
+    if (typeof transport.subscribeOsMediaSessionCommand === "function") {
+        if (typeof state.osMediaSessionCommandUnsubscribe === "function") {
+            state.osMediaSessionCommandUnsubscribe();
+        }
+        state.osMediaSessionCommandUnsubscribe =
+            transportWithOptionalOptions.subscribeOsMediaSessionCommand(
+                (command) => {
+                    if (!state.disposed) {
+                        hostDeps.osMediaSessionBridge?.handleNativeCommand?.(command);
+                    }
+                },
+                { onDiagnostic: handleTransportDiagnostic }
+            );
+    }
     if (typeof transport.subscribeSystemFsJobProgress === "function") {
         if (typeof state.systemFsJobProgressUnsubscribe === "function") {
             state.systemFsJobProgressUnsubscribe();

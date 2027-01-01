@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.22.0
+**Version:** 0.23.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -48,6 +48,7 @@ Single compact strip (`38px` desktop, `44px` mobile):
   - **Mobile Cycle Controls:** Compact prev/next buttons (`.tile-mobile-cycle-btn`) below `720px` when multiple windows exist in the active workspace.
   - **Frameless OS Drag Spacer:** Initiates native drag (`startWindowDragging`) and double-click maximize (`toggleWindowMaximize`) on desktop Tauri custom frames.
 - **Right Cluster:**
+  - **Global Media Link Pill (`#tile-media-link-pill`, `shell/media_link.js`, `shell/os_media_session.js`):** Hidden when idle; displays the single active audio/video session across all workspaces, `WindowShell` tiles, and embedded `.nom` blocks. Clicking the icon/title jumps to the owning workspace, tile, and document/block (exiting any competing fullscreen tile); transport controls provide Previous, Play/Pause, Next, and Stop/Dismiss. Starting any new media session automatically pauses any previously playing session, and active playback synchronizes with OS media controls (`navigator.mediaSession` on Windows/HTTP/Android plus native Linux MPRIS2 D-Bus `org.mpris.MediaPlayer2.stratomicon`).
   - **Plugin Status Pills (`region top_bar`, `8A`):** Compact indicators (e.g. `app-sync` sync/conflict pill) sorted by `(order, id)`.
   - **SSE Connection Pill:** In HTTP mode (`transport/http_sse.js`), shows clickable `Reconnecting...` / `Disconnected` pill triggering `reconnectNow()`; hidden when connected or on Tauri IPC.
   - **Workspace Layout Icon Group (`28x28`):** Single Tiled (`grid`) / Maximized (`--accent` `maximize`) / `Auto-max` (`--warn`) toggle (`Alt+M`), Balance splits (`Alt+B`, desktop/tablet), and Header visibility toggle (`6B`, `Alt+H`, neutral `eye` `pinned` vs `--accent` `eye-off` `auto`, persisted in `device` `global:app.window_header_mode`).
@@ -90,6 +91,13 @@ Each window wraps plugin content in `WindowShell` with `isolation: isolate` and 
    - Opt-in via `device` `global:app.window_hover_focus` (default `false`, `"Focus window on hover"` in `Settings -> Appearance`). Active only in Desktop Tiled Mode on fine-pointer mouse movement (`pointerType === "mouse"`, zero pressed buttons, changed coords, focused OS window), focusing tiles with `preventScroll: true`.
    - Disabled in Maximum Mode, Android, mobile/coarse-pointer viewports, during any open overlay/drag/transfer, and on stationary coordinates after layout shifts or overlay dismissal.
    - Host `window` `"blur"` + `WeakMap<HTMLIFrameElement, string>`, `pointerover` on tiled iframes, and `plugin-bridge/1` `"sandbox:focus"` keep tile focus and MRU order synced for external plugins without weakening isolation.
+4. **4-Tier Presentation Modes (`shell/presentation_modes.js`):**
+   - Orthogonal to workspace-wide Maximum Mode (`Alt+M`), every `WindowShell` supports four zero-reparent presentation tiers without reloading plugin DOM or iframes:
+     - `normal`: Standard tiled or workspace-maximized window with header and drawers.
+     - `pane-full` (`Alt+F`): Central pane fills 100% of its tile bounds, suppressing the WindowShell header and drawers while sibling tiles, Top Bar, and Ribbon remain visible.
+     - `app-fullscreen` (`Alt+Shift+F`): Single tile covers 100% of the Stratomicon viewport, hiding Top Bar, Ribbon, sibling tiles, gutters, and WindowShell chrome while keeping the OS window normal.
+     - `os-fullscreen` (`Alt+Ctrl+F` / `F11`): Same full-bleed single-tile presentation plus native OS display fullscreen via Tauri `window_set_fullscreen` (or browser Fullscreen API fallback), without overwriting saved normal window bounds.
+   - Each window maintains a mode history stack so `Escape` (or `exitPresentationMode()`) steps back to the **previous mode** (e.g. `normal -> pane-full -> os-fullscreen -> Escape -> pane-full -> Escape -> normal`). Plugins decide independently how to render in each mode via `windowShell.onPresentationModeChange(...)`; verified Core plugins may pass `{ suppressShellExitControl: true }` when providing their own hover-reveal overlay UI, whereas external sandboxed plugins always keep the Shell's hover-reveal exit pill active.
 
 ## 4. Plugin Registration & Capability Abstractions (`context.shell` & `windowShell`)
 
@@ -106,7 +114,7 @@ Full reference: [Tile App Shell API (`context.shell`)](../guides/shell-and-plugi
 | **Window lifecycle** | `spawnWindow`, `focusWindow`, `closeWindow`, `getOpenWindows`, `getFocusedWindowId` | External plugins see and control only own window types/instances; Core may address any registered type/window. Honors `window_mode single`, `onBeforeClose`, and `onCaptureCloseState`. |
 | **Entity-blind routing** | `openEntity`, `openVaultFile`, `openSystemFile`, `openExternalLink` | Routes `.nom` entities to `nom_entity_host`, vault files via `CoreApi::open_vault_file` (`file_handler.window_slot` / `external_open` / `vault_file_host`), desktop files via revocable `/system-file/<token>` grants, and `url`/reveal-only `local_path` links via `link_routing.js`. |
 | **Overlays & UX** | `openContextMenu`, `showContextMenu`, `showConfirm`, `showPrompt`, `showDialog`, `showPopover`, `notify`, `isModalOpen`, `openSettings`, `closeSettings` | Tier 4 Shell overlays (`z-index: 1300..1350`). `openContextMenu` merges contextual plugin actions and dispatches classic or radial menus (`context_menu_host.js`), translating iframe coordinates over `plugin-bridge/1`. |
-| **Clipboard, icons & events** | `copyText`, `clipboard`, `createIcon`, `on`, `emit`, `nomViews`, `fileViews` | `copyText` requires user activation for non-Core; `createIcon` emits `24x24` `1.8`-stroke SVGs; `core:*`/`vault:*`/`window:*`/`theme:changed`/`plugins:changed` are read-only for plugins. |
+| **Clipboard, media & events** | `copyText`, `clipboard`, `media`, `createIcon`, `on`, `emit`, `nomViews`, `fileViews` | `copyText` requires user activation for non-Core; `media.{registerSession,getActiveSession}` coordinates global single-active playback, Top Bar Media Link, and OS media controls (external plugins restricted to own `windowId` and `<= 8` sessions); `createIcon` emits `24x24` `1.8`-stroke SVGs; `core:*`/`vault:*`/`window:*`/`theme:changed`/`plugins:changed` are read-only for plugins. |
 
 ### 4.2 Per-Window Mini-Shell API Summary (`windowContext.windowShell`)
 
@@ -117,6 +125,7 @@ Full reference: [Per-Window Mini-Shell API (`windowContext` and `windowShell`)](
 | **Header & metrics** | `setTitle`, `setSubtitle`, `setIcon`, `setDirty`, `setHeaderBadge`, `setHeaderActions`, `getMetrics`, `focus`, `close` | Updates host window header chrome and reads `{ width, height, sizeClass, drawerMode }`. |
 | **Opt-in drawers** | `registerDrawerView`, `setDrawerOpen`, `activateDrawerView` | Mounts persistent views into `left`/`right`/`bottom` drawers; returns disposer. |
 | **Lifecycle & state** | `onBeforeClose`, `onCaptureCloseState`, `onExternalFileDrop`, `registerStateProvider` | Intercepts close, saves undo-close snapshot, accepts OS file drops, and persists per-`windowId` disposable session state (pruned on close, preserved across vault switch/shutdown). |
+| **Presentation modes** | `getPresentationMode`, `setPresentationMode`, `exitPresentationMode`, `onPresentationModeChange` | Cycles zero-reparent `normal`, `pane-full`, `app-fullscreen`, and `os-fullscreen` modes with per-window previous-mode `Escape` history; external plugins keep the Shell exit pill active. |
 | **Transfers & clipboard** | `startDrag`, `registerDropTarget`, `registerClipboardTarget` | Host-brokered typed drag-and-drop (`MAX_DROP_TARGETS_PER_WINDOW = 8`, opt-in `Ctrl` copy mode) and unified Shell clipboard target registration. |
 
 External sandboxed plugins (`STRAT-PLUGIN-022`, `STRAT-PLUGIN-024`) receive the identical `windowShell` API via `plugin-host/sandbox_bootstrap.js` and `sandbox_transfer.js`, rendering drawers locally inside the iframe while syncing header metadata, drawer toggles, close/drop hooks, and cross-window transfers over `plugin-bridge/1`.
@@ -130,7 +139,7 @@ Authoritative crate/plugin versions live in [`docs/codebase-map.md`](../codebase
 | **`app-docs`** | Mandatory Core (`multi`) | `top` (`default true`), `settings` (`editor`) | Primary `.nom` workspace (`nom_entity_host`, `vault_file_host`). Shared `DocumentStore`/`CatalogStore`; per-window Back/Forward history, L/R drawers (`Files`, `Bookmarks`, `Tags`, `Search` / `Backlinks`, `Outgoing`, `Outline`, `History`), `.is-clipboard-cut` dimming, cross-window `stratomicon/vault-files` drag-and-drop, and `vault_shared` bookmarks. |
 | **`app-sync`** | Mandatory Core (no window) | `top_bar` (`sync-status`), `settings` (`sync`) | WebDAV settings (`vault_shared` retention + `vault_local` credentials/URL), Top Bar sync/conflict pill, manual sync, and Conflict Center (`shell.showDialog`) synced via `app-sync:*` events. |
 | **`app-log`** | Mandatory Core (`single`) | `bottom` (Core-only), `settings` (`diagnostics-settings`) | Virtualized diagnostic log console with `Filter` (Left), `Event detail` (Bottom), and `Diagnostics` (Right) drawers plus `device` config. |
-| **`app-media`** | Optional Core (`multi`) | `none` (`file_handler.window_slot viewer`), `settings` (`Media`) | Interactive image (with non-destructive vector markup, privacy pixelation, crop, and sibling PNG copy export), byte-range HTML5 video, and audio viewer (upright auto-hiding video HUD, persistent audio transport HUD, Right XMP `Inspector`, read-only `onOpenSystemFile`) plus `namespace app-media` `.nom` blocks (`app-media::image`, lazy click-to-load `app-media::video` and `app-media::audio`). |
+| **`app-media`** | Optional Core (`multi`) | `none` (`file_handler.window_slot viewer`), `settings` (`Media`) | Unified image, byte-range HTML5 video, and audio viewports (`media_{viewport_shared,transport_shared,visual_stage}.js`) with full-space Image `Fit` (scaling both down and up across all 4 orientations and resizes with desktop wheel zoom), hover-reveal overlay UI in `pane-full`/`app-fullscreen`/`os-fullscreen`, non-destructive vector markup/crop export, Media Link single-playback coordination with background workspace playback (default keep playing; optional `video_pause_on_background`), Right XMP `Inspector`, read-only `onOpenSystemFile`, and `namespace app-media` `.nom` blocks (`app-media::image`, lazy click-to-load `app-media::video` and `app-media::audio`). |
 | **`app-gallery`** | Optional Core (`single`) | `top`, `settings` (`Gallery`), `requires app-media` | Unified vault Images + Videos `createVirtualGrid` overview, L/R drawers (`Folders & filters`, `Details` with batch XMP tags & `Copy .nom block`), and vault media import routing opens through `shell.openVaultFile`. |
 | **`app-graph`** | Optional Core (`multi`) | `top` | Interactive global & local N-hop link graph synced to `shell:active-entity-changed` with L/R drawers (`Filters and groups`, `Physics and layout`, `Inspector`) and `vault_shared` `Record` presets. |
 | **`app-pdf`** | Optional Core (`multi`) | `none` (`file_handler.window_slot viewer`) | Vault & read-only `onOpenSystemFile` PDF viewer (plus embedded fallback) with Right `Inspector`/`Tools` drawers backed by optional `wasmi` ABI v2 inspection and transforms. |
@@ -149,6 +158,8 @@ Shell shortcuts use dedicated `Alt+` bindings (keeping `Ctrl+` free for editors;
 | Open Fast Switcher (MRU; type `>` for commands) | `Alt+P` |
 | Open Unified Command Palette | `Alt+Shift+P` |
 | Toggle Maximum Mode | `Alt+M` |
+| Toggle Window Full (`pane-full`) / App Fullscreen / OS Fullscreen | `Alt+F` / `Alt+Shift+F` / `Alt+Ctrl+F` (`F11`) |
+| Step back one presentation mode (mode history) | `Escape` |
 | Split focused window (right / below) | `Alt+\` / `Alt+Shift+\` |
 | Duplicate focused window | `Alt+D` |
 | Flip split direction (`row` / `column`) | `Alt+R` |
