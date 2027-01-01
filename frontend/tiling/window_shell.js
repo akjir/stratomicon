@@ -30,7 +30,7 @@ const PRESENTATION_EXIT_LABELS = Object.freeze({
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: ((windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onSetPresentationMode?: ((windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @param {{ callbacks: { onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: ((windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onFocus: (windowId: string, focusMeta?: { target?: EventTarget | null, trigger: string }) => void, onFocusTrace?: ((detail: { action: "blur_active" | "focus_tile", prevActiveElement?: HTMLElement | null, source?: "last-descendant" | "overlay-drawer" | "root", targetElement?: HTMLElement | null, windowId: string }) => void) | null, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onSetPresentationMode?: ((windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode) | null, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
  * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
@@ -162,6 +162,11 @@ export function createWindowShell(options) {
         );
         if (activeElement && root.contains(activeElement)) {
             if (typeof activeElement.blur === "function") {
+                callbacks?.onFocusTrace?.({
+                    action: "blur_active",
+                    targetElement: activeElement,
+                    windowId,
+                });
                 activeElement.blur();
             }
         }
@@ -178,6 +183,15 @@ export function createWindowShell(options) {
             return;
         }
         if (drawersController.focusActiveOverlayDrawer()) {
+            callbacks?.onFocusTrace?.({
+                action: "focus_tile",
+                prevActiveElement: activeElement,
+                source: "overlay-drawer",
+                targetElement: /** @type {HTMLElement | null} */ (
+                    documentObject.activeElement ?? null
+                ),
+                windowId,
+            });
             return;
         }
         const candidate = lastFocusedDescendant;
@@ -189,10 +203,24 @@ export function createWindowShell(options) {
             !hasHiddenOrInertAncestor(candidate, root) &&
             typeof candidate.focus === "function"
         ) {
+            callbacks?.onFocusTrace?.({
+                action: "focus_tile",
+                prevActiveElement: activeElement,
+                source: "last-descendant",
+                targetElement: candidate,
+                windowId,
+            });
             candidate.focus({ preventScroll: true });
             return;
         }
         if (typeof root.focus === "function") {
+            callbacks?.onFocusTrace?.({
+                action: "focus_tile",
+                prevActiveElement: activeElement,
+                source: "root",
+                targetElement: root,
+                windowId,
+            });
             root.focus({ preventScroll: true });
         }
     };
@@ -200,7 +228,7 @@ export function createWindowShell(options) {
     const headerController = createWindowHeader({
         callbacks: {
             onClose: () => callbacks.onClose(windowId),
-            onFocus: () => callbacks.onFocus(windowId),
+            onFocus: () => callbacks.onFocus(windowId, { trigger: "window-header" }),
             onOpenActionMenu: (anchorElement) =>
                 callbacks.onOpenActionMenu(windowId, anchorElement),
             onStartWindowDrag: (event) => callbacks.onStartWindowDrag(event, windowId),
@@ -247,7 +275,7 @@ export function createWindowShell(options) {
     root.addEventListener(
         "pointerdown",
         (event) => {
-            callbacks.onFocus(windowId);
+            callbacks.onFocus(windowId, { target: event?.target ?? null, trigger: "pointerdown" });
             if (event.altKey && event.button === 0) {
                 event.preventDefault();
                 callbacks.onStartWindowDrag(event, windowId);
@@ -265,7 +293,7 @@ export function createWindowShell(options) {
             if (target && target !== root && root.contains(target)) {
                 lastFocusedDescendant = target;
             }
-            callbacks.onFocus(windowId);
+            callbacks.onFocus(windowId, { target, trigger: "focusin" });
         },
         { signal: abortController.signal }
     );
@@ -333,7 +361,7 @@ export function createWindowShell(options) {
         },
         focus() {
             if (!isDisposed) {
-                callbacks.onFocus(windowId);
+                callbacks.onFocus(windowId, { trigger: "window-shell-api" });
             }
         },
         getMetrics: () => ({

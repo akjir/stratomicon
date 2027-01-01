@@ -39,7 +39,7 @@ const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
- * @param {{ container: HTMLElement, documentObject: Document, getActiveFullscreenSession?: () => { mode: "app-fullscreen" | "os-fullscreen", windowId: string } | null, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: (windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSetPresentationMode?: (windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, getActiveFullscreenSession?: () => { mode: "app-fullscreen" | "os-fullscreen", windowId: string } | null, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: (windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode, onFocusTrace?: ((detail: { action: "blur_active" | "focus_tile", prevActiveElement?: HTMLElement | null, source?: "last-descendant" | "overlay-drawer" | "root", targetElement?: HTMLElement | null, windowId: string }) => void) | null, onFocusWindow: (windowId: string, focusMeta?: { target?: EventTarget | null, trigger: string }) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSetPresentationMode?: (windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
  */
 export function createTilingStage(options) {
     const {
@@ -52,6 +52,7 @@ export function createTilingStage(options) {
         onDropTargetsChanged,
         onError,
         onExitPresentationMode = null,
+        onFocusTrace = null,
         onFocusWindow,
         onKeyboardResizeSplit,
         onRegisterClipboardTarget,
@@ -139,7 +140,7 @@ export function createTilingStage(options) {
         Boolean(documentObject.body?.classList?.contains?.("tile-is-dragging")) ||
         Boolean(documentObject.body?.classList?.contains?.("tile-is-transfer-dragging"));
 
-    const maybeFocusHoveredTile = (event) => {
+    const maybeFocusHoveredTile = (event, trigger) => {
         if (disposed || !latestHoverFocusEnabled || activeActionMenu !== null) {
             return;
         }
@@ -187,7 +188,7 @@ export function createTilingStage(options) {
         if (isHoverFocusSuppressed()) {
             return;
         }
-        onFocusWindow(windowId);
+        onFocusWindow(windowId, { target: event?.target ?? null, trigger });
     };
 
     const handleGlobalDismissMenu = (event) => {
@@ -211,7 +212,7 @@ export function createTilingStage(options) {
         lastPointerX = event.clientX;
         lastPointerY = event.clientY;
         if (moved) {
-            maybeFocusHoveredTile(event);
+            maybeFocusHoveredTile(event, "hover-pointermove");
         }
     };
 
@@ -224,7 +225,7 @@ export function createTilingStage(options) {
         }
         lastPointerX = event.clientX;
         lastPointerY = event.clientY;
-        maybeFocusHoveredTile(event);
+        maybeFocusHoveredTile(event, "hover-pointerover");
     };
 
     const handleActionMenuKeyDown = (event) => {
@@ -290,7 +291,7 @@ export function createTilingStage(options) {
                     ?.windowId ??
                 null;
             if (ownerWindowId && mountedShells.has(ownerWindowId)) {
-                onFocusWindow(ownerWindowId);
+                onFocusWindow(ownerWindowId, { target: activeEl, trigger: "window-blur-iframe" });
             }
         }
     };
@@ -501,7 +502,8 @@ export function createTilingStage(options) {
                 onDropTargetsChanged,
                 onError,
                 onExitPresentationMode,
-                onFocus: (id) => onFocusWindow(id),
+                onFocus: (id, focusMeta) => onFocusWindow(id, focusMeta),
+                onFocusTrace,
                 onOpenActionMenu: openActionMenuForWindow,
                 onRegisterClipboardTarget,
                 onRegisterStateProvider,
@@ -1045,7 +1047,10 @@ export function createTilingStage(options) {
         focusFromSandbox(windowId) {
             if (mountedShells.has(windowId)) {
                 closeActionMenu(false);
-                onFocusWindow(windowId);
+                onFocusWindow(windowId, {
+                    target: windowIdToIframe.get(windowId) ?? null,
+                    trigger: "sandbox",
+                });
             }
         },
         getLatestLayout: () => latestLayout,

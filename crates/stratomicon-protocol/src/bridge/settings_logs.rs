@@ -594,6 +594,7 @@ fn build_write_options(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::panic;
     use std::path::PathBuf;
@@ -1042,5 +1043,124 @@ mod tests {
 
         let _ = bridge.close_vault();
         let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn log_event_lazy_and_disable_handle_trace_level_and_reset_cleanly() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let scope = logging_global_scope();
+        set_device_setting(&bridge, scope.clone(), "enabled", JsonValue::Bool(true));
+
+        assert!(!bridge.should_log_core(LogLevel::Trace));
+        assert!(!bridge.should_log_core(LogLevel::Debug));
+        assert!(bridge.should_log_core(LogLevel::Info));
+
+        let mut closure_calls = 0usize;
+        let skipped_at_info = bridge
+            .log_event_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Ui,
+                "shell.window.focus_changed",
+                None,
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("window_id".to_owned(), "win-1".to_owned());
+                },
+            )
+            .expect("trace skipped at info");
+        assert!(!skipped_at_info);
+        assert_eq!(closure_calls, 0);
+
+        set_device_setting(
+            &bridge,
+            scope.clone(),
+            "level",
+            JsonValue::String("debug".to_owned()),
+        );
+        assert!(!bridge.should_log_core(LogLevel::Trace));
+        assert!(bridge.should_log_core(LogLevel::Debug));
+
+        let skipped_at_debug = bridge
+            .log_event_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Ui,
+                "shell.window.focus_changed",
+                None,
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("window_id".to_owned(), "win-2".to_owned());
+                },
+            )
+            .expect("trace skipped at debug");
+        assert!(!skipped_at_debug);
+        assert_eq!(closure_calls, 0);
+
+        set_device_setting(
+            &bridge,
+            scope.clone(),
+            "level",
+            JsonValue::String("trace".to_owned()),
+        );
+        assert!(bridge.should_log_core(LogLevel::Trace));
+
+        let recorded_at_trace = bridge
+            .log_event_lazy(
+                LogLevel::Trace,
+                LogSubsystem::Ui,
+                "shell.window.focus_changed",
+                None,
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("window_id".to_owned(), "win-2".to_owned());
+                },
+            )
+            .expect("trace recorded at trace level");
+        assert!(recorded_at_trace);
+        assert_eq!(closure_calls, 1);
+
+        let direct_trace = bridge
+            .log_event(
+                "trace",
+                "ui",
+                "shell.window.dom_focus",
+                &BTreeMap::from([("action".to_owned(), "focus_tile".to_owned())]),
+                None,
+            )
+            .expect("direct string trace event");
+        assert!(direct_trace.recorded);
+
+        let snapshot = bridge.get_logs().expect("read logs");
+        assert_eq!(snapshot.minimum_level, "trace");
+        assert!(snapshot.lines.iter().any(|line| {
+            line.level == Some("trace")
+                && line.event.as_deref() == Some("shell.window.focus_changed")
+        }));
+        assert!(snapshot.lines.iter().any(|line| {
+            line.level == Some("trace") && line.event.as_deref() == Some("shell.window.dom_focus")
+        }));
+
+        // Disabling logging clears buffers and resets level cleanly back to info.
+        set_device_setting(&bridge, scope.clone(), "enabled", JsonValue::Bool(false));
+        assert!(!bridge.should_log_core(LogLevel::Trace));
+        assert!(!bridge.should_log_core(LogLevel::Info));
+        let level_after_disable = bridge
+            .settings_get(SettingsGetRequestDto {
+                key: Some("level".to_owned()),
+                scope: scope.clone(),
+                view: Some("effective".to_owned()),
+            })
+            .expect("read logging level after disable");
+        assert_eq!(level_after_disable.value, Some(json!("info")));
+
+        set_device_setting(&bridge, scope, "enabled", JsonValue::Bool(true));
+        assert!(
+            !bridge.should_log_core(LogLevel::Trace),
+            "re-enabling logging must not silently resume trace capture"
+        );
+        assert!(
+            !bridge.should_log_core(LogLevel::Debug),
+            "re-enabling logging must not silently resume debug capture"
+        );
+        assert!(bridge.should_log_core(LogLevel::Info));
     }
 }

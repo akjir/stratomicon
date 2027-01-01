@@ -11,6 +11,7 @@ import {
     MAX_COMMANDS_PER_EXTERNAL_PLUGIN,
     createShellActionRegistry,
 } from "./action_registry.js";
+import { recordPendingFocusTrace } from "./diagnostics.js";
 
 export { MAX_COMMANDS_PER_EXTERNAL_PLUGIN };
 
@@ -37,6 +38,7 @@ export function buildShellShortcutActions(deps) {
         redoLayout,
         resizeFocused,
         splitFocusedWindow,
+        state,
         toggleAppFullscreenMode = null,
         toggleHeaderVisibility,
         toggleOsFullscreenMode = null,
@@ -55,8 +57,10 @@ export function buildShellShortcutActions(deps) {
             }
         },
         duplicateFocused,
-        focusNeighbor: (direction) =>
-            workspaceStore.focusSpatialNeighbor(direction, getStageRect()),
+        focusNeighbor: (direction) => {
+            recordPendingFocusTrace(state, "keyboard-spatial");
+            return workspaceStore.focusSpatialNeighbor(direction, getStageRect());
+        },
         handleEscape: () => {
             const fastSwitcher = getFastSwitcher();
             if (fastSwitcher?.isOpen()) {

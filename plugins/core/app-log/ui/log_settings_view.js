@@ -6,14 +6,13 @@
  * covering core `logging` module options and device-local `app-log` viewer preferences.
  */
 
-const ALLOWED_LOG_LEVELS = new Set(["debug", "info", "warn", "error"]);
+const ALLOWED_LOG_LEVELS = new Set(["trace", "debug", "info"]);
 
 /** @type {ReadonlyArray<UiSelectOption>} */
 const SETTINGS_LEVEL_OPTIONS = Object.freeze([
+    Object.freeze({ label: "Trace", value: "trace" }),
     Object.freeze({ label: "Debug", value: "debug" }),
     Object.freeze({ label: "Info", value: "info" }),
-    Object.freeze({ label: "Warn", value: "warn" }),
-    Object.freeze({ label: "Error", value: "error" }),
 ]);
 
 /** @type {ReadonlyArray<UiSelectOption>} */
@@ -80,7 +79,8 @@ export function buildDiagnosticsSettingsDom(documentObject, ui = null, callbacks
 
     const levelField = buildSettingsSelectField(documentObject, ui, signal, {
         ariaLabel: "Minimum log level",
-        description: "Choose the lowest severity written to memory and local log files on this device.",
+        description:
+            "Info and above are always saved while logging is enabled. Debug and Trace are saved only when selected.",
         id: "settings-logging-level",
         onChange: (value) => callbacks.onUpdateLevel?.(value),
         options: SETTINGS_LEVEL_OPTIONS,
@@ -196,9 +196,14 @@ export function createDiagnosticsSettingsController(options) {
         const snapshot = options.getSnapshot();
         const retainedCount = options.getRetainedFileCount?.() ?? 0;
 
-        settingsElements.enabledToggle.setChecked(loggingConfiguration.enabled);
-        settingsElements.levelSelect.value = loggingConfiguration.level;
+        const loggingEnabled = Boolean(loggingConfiguration.enabled);
+        settingsElements.enabledToggle.setChecked(loggingEnabled);
+        settingsElements.levelSelect.value = loggingEnabled ? loggingConfiguration.level : "info";
+        settingsElements.levelSelect.disabled = !loggingEnabled;
         settingsElements.includePluginsToggle.setChecked(loggingConfiguration.includePlugins);
+        /** @type {HTMLButtonElement | HTMLInputElement} */ (
+            settingsElements.includePluginsToggle.button
+        ).disabled = !loggingEnabled;
         settingsElements.timestampModeSelect.value = viewerPreferences.timestampMode;
         settingsElements.wrapLinesToggle.setChecked(viewerPreferences.wrapLines);
         settingsElements.confirmClearToggle.setChecked(viewerPreferences.confirmClear);
@@ -293,13 +298,14 @@ export function createDiagnosticsSettingsController(options) {
  * @returns {{ enabled: boolean, includePlugins: boolean, level: string }}
  */
 export function normalizeLoggingConfig(loggingSection) {
+    const enabled = Boolean(loggingSection?.enabled);
     return {
-        enabled: Boolean(loggingSection?.enabled),
+        enabled,
         includePlugins:
             typeof loggingSection?.include_plugins === "boolean"
                 ? loggingSection.include_plugins
                 : true,
-        level: normalizeLoggingLevel(loggingSection?.level),
+        level: enabled ? normalizeLoggingLevel(loggingSection?.level) : "info",
     };
 }
 

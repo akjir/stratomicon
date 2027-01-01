@@ -22,17 +22,18 @@ const ALLOWED_SUBSYSTEM_SET = new Set(CORE_SUBSYSTEMS);
 const ALLOWED_TIME_WINDOWS = new Set(["15m", "1m", "5m", "all", "since_marker"]);
 const ALLOWED_TIMESTAMP_MODES = new Set(["local", "relative", "utc"]);
 const CANONICAL_LINE_PATTERN =
-    /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(DEBUG|INFO|WARN|ERROR|CRASH)\s*\]\s+\[([^\]]+)\]\s*(.*)$/;
+    /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(TRACE|DEBUG|INFO|WARN|ERROR|CRASH)\s*\]\s+\[([^\]]+)\]\s*(.*)$/;
 const DIAGNOSTIC_MARKER_EVENT = "diagnostic.marker";
 const DURATION_FIELD_KEYS = Object.freeze(["duration_ms", "hold_ms", "wait_ms"]);
 const FIELD_KEY_PATTERN = /^[a-zA-Z0-9_.-]+$/;
 const FORBIDDEN_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const LEVEL_RANK = new Map([
-    ["debug", 0],
-    ["info", 1],
-    ["warn", 2],
-    ["error", 3],
-    ["crash", 4],
+    ["trace", 0],
+    ["debug", 1],
+    ["info", 2],
+    ["warn", 3],
+    ["error", 4],
+    ["crash", 5],
 ]);
 const LOG_VIEWER_STATE_VERSION = 1;
 const MAX_BREAKDOWN_ITEMS = 8;
@@ -298,15 +299,27 @@ export function captureLogFilterState(filterState) {
 }
 
 /**
- * Filters snapshot log lines against active severity, source, time-window, and structured search criteria.
+ * Filters snapshot log lines against active severity, capture floor, source, time-window, and
+ * structured search criteria.
  * @param {Pick<LogFilterState, "caseSensitive" | "hasCustomPluginSelection" | "knownPluginIds" | "minimumLevel" | "searchText" | "selectedPlugins" | "selectedSubsystems" | "timeWindow">} filterState Active viewer filter state.
  * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest diagnostic log snapshot.
  * @param {number} [nowMs] Optional reference epoch milliseconds for relative time windows.
+ * @param {{ captureFloorLevel?: string | null }} [filterOptions] Optional live/archive capture floor constraint.
  * @returns {Array<LogLineEntry>}
  */
-export function collectFilteredLines(filterState, snapshot, nowMs = Date.now()) {
+export function collectFilteredLines(filterState, snapshot, nowMs = Date.now(), filterOptions = {}) {
     const allLines = snapshot?.lines ?? [];
-    const minimumRank = LEVEL_RANK.get(filterState.minimumLevel) ?? 0;
+    const selectedMinimumRank = LEVEL_RANK.get(filterState.minimumLevel) ?? 2;
+    const captureFloorLevel =
+        typeof filterOptions?.captureFloorLevel === "string" &&
+        LEVEL_RANK.has(filterOptions.captureFloorLevel)
+            ? filterOptions.captureFloorLevel
+            : null;
+    const captureFloorRank =
+        captureFloorLevel !== null ? (LEVEL_RANK.get(captureFloorLevel) ?? 2) : null;
+    const minimumRank =
+        captureFloorRank !== null ? Math.max(selectedMinimumRank, captureFloorRank) : selectedMinimumRank;
+    const headerVisibleRank = captureFloorRank !== null ? captureFloorRank : 2;
     const parsedQuery = parseSearchQuery(filterState.searchText, Boolean(filterState.caseSensitive));
     const allSubsystemsSelected = filterState.selectedSubsystems.size === CORE_SUBSYSTEMS.length;
     const allPluginsSelected = areAllKnownPluginsSelected(filterState);
@@ -330,6 +343,7 @@ export function collectFilteredLines(filterState, snapshot, nowMs = Date.now()) 
             matchesLogLine(entry, {
                 allPluginsSelected,
                 allSubsystemsSelected,
+                headerVisibleRank,
                 minRank: minimumRank,
                 minTimestampMs,
                 normalizedQuery: filterState.searchText.trim().toLowerCase(),
@@ -357,7 +371,7 @@ export function createInitialFilterState() {
         knownPluginIds: new Set(),
         lastPillsSignature: "",
         lastVirtualRange: null,
-        minimumLevel: "debug",
+        minimumLevel: "info",
         searchText: "",
         selectedPlugins: new Set(),
         selectedSubsystems: new Set(CORE_SUBSYSTEMS),
@@ -605,7 +619,7 @@ export function formatLogTimestamp(timestampUtc, mode = "utc", nowMs = Date.now(
 /**
  * Evaluates whether a single log line matches active severity, source, time-window, and text/structured filters.
  * @param {{ event?: string | null, fields?: Record<string, string>, isHeader?: boolean, level?: string | null, message?: string | null, seq?: number, sourceLabel?: string | null, text: string, timestampUtc?: string | null }} entry Log line.
- * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, minRank: number, minTimestampMs?: number | null, normalizedQuery?: string, parsedQuery?: ParsedSearchQuery, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
+ * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, headerVisibleRank?: number, minRank: number, minTimestampMs?: number | null, normalizedQuery?: string, parsedQuery?: ParsedSearchQuery, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
  * @returns {boolean}
  */
 export function matchesLogLine(entry, criteria) {
@@ -614,6 +628,7 @@ export function matchesLogLine(entry, criteria) {
         criteria.parsedQuery ?? parseSearchQuery(criteria.normalizedQuery ?? "", false);
     const hasQuery = parsedQuery.tokens.length > 0;
     const minimumRank = criteria.minRank ?? 0;
+    const headerVisibleRank = criteria.headerVisibleRank ?? 2;
     const minTimestampMs =
         typeof criteria.minTimestampMs === "number" && Number.isFinite(criteria.minTimestampMs)
             ? criteria.minTimestampMs
@@ -626,14 +641,14 @@ export function matchesLogLine(entry, criteria) {
         if (hasQuery) {
             return matchesParsedQuery(parsed, parsedQuery);
         }
-        return minimumRank === 0 && criteria.allSubsystemsSelected && criteria.allPluginsSelected;
+        return minimumRank <= headerVisibleRank && criteria.allSubsystemsSelected && criteria.allPluginsSelected;
     }
 
     if (minTimestampMs !== null && parsed.timestampMs !== null && parsed.timestampMs < minTimestampMs) {
         return false;
     }
 
-    const lineRank = LEVEL_RANK.get(parsed.level ?? "info") ?? 1;
+    const lineRank = LEVEL_RANK.get(parsed.level ?? "info") ?? 2;
     if (parsed.level !== "crash" && lineRank < minimumRank) {
         return false;
     }
@@ -797,6 +812,55 @@ export function registerKnownPluginIds(filterState, pluginIds) {
             }
         }
     }
+}
+
+/**
+ * Resolves the lowest selectable viewer level (`trace`, `debug`, or `info`) for either the live
+ * capture stream or a loaded historical archive file.
+ * @param {string | null | undefined} configuredLevel Active `global:logging.level` value.
+ * @param {{ lines?: readonly LogLineEntry[], minimumLevel?: string | null } | null | undefined} snapshot Active snapshot.
+ * @param {boolean} isHistoricalArchive True when inspecting a retained `.log` archive file.
+ * @returns {"debug" | "info" | "trace"}
+ */
+export function resolveEffectiveCaptureFloorLevel(configuredLevel, snapshot, isHistoricalArchive) {
+    if (isHistoricalArchive) {
+        let hasDebug = false;
+        for (const entry of snapshot?.lines ?? []) {
+            if (entry?.isHeader) {
+                continue;
+            }
+            const level = parseLogEntry(entry).level;
+            if (level === "trace") {
+                return "trace";
+            }
+            if (level === "debug") {
+                hasDebug = true;
+            }
+        }
+        return hasDebug ? "debug" : "info";
+    }
+    const raw =
+        typeof configuredLevel === "string" && configuredLevel.trim().length > 0
+            ? configuredLevel.trim().toLowerCase()
+            : typeof snapshot?.minimumLevel === "string"
+              ? snapshot.minimumLevel.trim().toLowerCase()
+              : "info";
+    if (raw === "trace" || raw === "debug") {
+        return raw;
+    }
+    return "info";
+}
+
+/**
+ * Returns the ascending severity rank (`0..=5`) for a log level token, defaulting to `info` (`2`).
+ * @param {string | null | undefined} level Log level token.
+ * @returns {number}
+ */
+export function resolveLevelRank(level) {
+    if (typeof level !== "string") {
+        return 2;
+    }
+    return LEVEL_RANK.get(level.trim().toLowerCase()) ?? 2;
 }
 
 /**

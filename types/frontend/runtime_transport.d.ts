@@ -277,7 +277,7 @@ type CoreEventConnectionState = "connected" | "disconnected" | "reconnecting";
 interface TransportEventDiagnostic {
     eventName: string;
     fields: Record<string, boolean | number | string>;
-    level: "debug" | "error" | "info" | "warn";
+    level: "debug" | "error" | "info" | "trace" | "warn";
     message: string | null;
 }
 

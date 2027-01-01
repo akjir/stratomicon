@@ -38,7 +38,13 @@ import { createShellClipboardController } from "./clipboard.js";
 import { createShellCommandRegistry } from "./command_registry.js";
 import { createShellContextMenuHost } from "./context_menu_host.js";
 import { createShellDataTransferController } from "./data_transfer.js";
-import { logShellDiagnostic } from "./diagnostics.js";
+import {
+    describeDiagnosticElement,
+    logShellDiagnostic,
+    recordPendingFocusTrace,
+    shouldEmitShellDiagnostic,
+    syncShellLoggingPolicy,
+} from "./diagnostics.js";
 import {
     advanceVaultTransitionGeneration,
     createInitialShellState,
@@ -337,7 +343,7 @@ export function createShellHost(options) {
 
     mediaLinkController = createShellMediaLinkController({
         emit,
-        focusWindowById: actions.focusWindowById,
+        focusWindowById: (windowId) => actions.focusWindowById(windowId, "media-link"),
         getPresentationController: () => presentationController,
         onError: (topic, error) => logShellListenerError(state, topic, error),
         workspaceStore,
@@ -414,7 +420,45 @@ export function createShellHost(options) {
         onError: (topic, error) => logShellListenerError(state, topic, error),
         onExitPresentationMode: (windowId) =>
             presentationController?.exitPresentationMode?.(windowId) ?? Promise.resolve("normal"),
-        onFocusWindow: (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: false }),
+        onFocusTrace: (detail) => {
+            if (!shouldEmitShellDiagnostic(state, "trace")) {
+                return;
+            }
+            const targetInfo = describeDiagnosticElement(detail?.targetElement ?? null);
+            const prevActiveInfo = describeDiagnosticElement(detail?.prevActiveElement ?? null);
+            const record = workspaceStore.getWindow(detail.windowId);
+            /** @type {Record<string, boolean | number | string>} */
+            const fields = {
+                action: detail.action,
+                plugin_id: record?.pluginId ?? "none",
+                type_id: record?.typeId ?? "none",
+                window_id: detail.windowId,
+            };
+            if (detail.source) {
+                fields.source = detail.source;
+            }
+            if (targetInfo.tag) {
+                fields.target_tag = targetInfo.tag;
+            }
+            if (targetInfo.className) {
+                fields.target_class = targetInfo.className;
+            }
+            if (prevActiveInfo.tag) {
+                fields.prev_active_tag = prevActiveInfo.tag;
+            }
+            if (prevActiveInfo.windowId) {
+                fields.prev_active_window_id = prevActiveInfo.windowId;
+            }
+            logShellDiagnostic(state, "trace", "ui", "shell.window.dom_focus", fields, null);
+        },
+        onFocusWindow: (windowId, focusMeta) => {
+            recordPendingFocusTrace(
+                state,
+                focusMeta?.trigger ?? "stage",
+                focusMeta?.target ?? null
+            );
+            workspaceStore.focusWindow(windowId, { switchWorkspace: false });
+        },
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
         onRegisterClipboardTarget: (windowId, pluginId, spec) =>
             clipboardController.registerClipboardTarget(windowId, pluginId, spec),
@@ -489,7 +533,7 @@ export function createShellHost(options) {
             actions.syncPresetCommands();
             commandRegistry.executeCommand(commandId);
         },
-        onFocusWindow: actions.focusWindowById,
+        onFocusWindow: (windowId) => actions.focusWindowById(windowId, "fast-switcher"),
         onMoveWindowToNextWorkspace: actions.moveWindowToNextWorkspace,
         onOpenStateChange: (open) => {
             ribbonBar?.setSwitcherOpen?.(open);
@@ -643,6 +687,7 @@ export function createShellHost(options) {
     });
 
     const unsubscribeStore = subscribeWorkspaceStore({
+        documentObject,
         emit,
         getDataTransfer: () => dataTransferController,
         getDragController: () => dragController,
@@ -656,12 +701,16 @@ export function createShellHost(options) {
         pruneClosedWindowActiveEntities: actions.pruneClosedWindowActiveEntities,
         pruneClosingWindowIds: actions.pruneClosingWindowIds,
         reconcileShellView: viewport.reconcileShellView,
+        state,
         syncActiveEntityForFocusedWindow: actions.syncActiveEntityForFocusedWindow,
         syncPresetCommands: actions.syncPresetCommands,
         workspaceStore,
     });
     disposers.push(
         unsubscribeStore,
+        on("logging:changed", (payload) => {
+            syncShellLoggingPolicy(state, payload);
+        }),
         on("settings:changed", () => viewport.renderRibbon()),
         on("vault:opened", () => {
             mediaLinkController?.clearAll();

@@ -579,7 +579,10 @@ pub(crate) fn validate_global_option(
         }
         ("logging", "level") => match value {
             SettingsValue::String(level)
-                if matches!(level.as_str(), "debug" | "info" | "warn" | "error") =>
+                if matches!(
+                    level.as_str(),
+                    "trace" | "debug" | "info" | "warn" | "error"
+                ) =>
             {
                 Ok(())
             }

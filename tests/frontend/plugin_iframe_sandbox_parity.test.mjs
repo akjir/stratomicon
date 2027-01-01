@@ -1768,8 +1768,9 @@ test("sandbox iframe context.log supports batch, withContext, scalar normalizati
         assert.equal(denied.error.code, "origin_mismatch");
     }
 
-    // Verify sandbox bootstrap exposes batch + withContext inside the isolated iframe script.
+    // Verify sandbox bootstrap exposes trace + batch + withContext inside the isolated iframe script.
     const bootstrapDoc = buildSandboxFrameDocument();
+    assert.ok(bootstrapDoc.scriptSource.includes("trace:"));
     assert.ok(bootstrapDoc.scriptSource.includes("withContext:"));
     assert.ok(bootstrapDoc.scriptSource.includes('"log.batch"'));
     assert.equal(eventCalls.length, 0);

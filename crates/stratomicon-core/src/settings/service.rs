@@ -560,10 +560,14 @@ impl SettingsService {
             options.bucket,
             context.allow_privileged_host,
         )?;
-        let removed = self
+        let changed_keys = if matches!(scope, SettingsScope::Global(domain) if domain == "logging")
+            && key == "enabled"
+        {
+            self.remove_logging_enabled_key(context, scope, options.bucket)?
+        } else if self
             .store
-            .remove_key(scope, key, options.bucket, context.now)?;
-        let changed_keys = if removed {
+            .remove_key(scope, key, options.bucket, context.now)?
+        {
             vec![key.to_owned()]
         } else {
             Vec::new()
@@ -658,9 +662,10 @@ impl SettingsService {
             }
         }
         let is_external_plugin = matches!(context.caller, SettingsCaller::ExternalPlugin { .. });
+        let normalized_entries = normalize_logging_disable_batch(scope, entries);
         let changed_keys = self.store.set_batch(
             scope,
-            entries,
+            normalized_entries.as_deref().unwrap_or(entries),
             options.bucket,
             is_external_plugin,
             context.now,
@@ -683,6 +688,50 @@ impl SettingsService {
     #[must_use]
     pub(crate) fn vault_local_id(&self) -> Option<&str> {
         self.store.vault_local_id()
+    }
+
+    /// Atomically removes `global:logging.enabled` and any persisted `global:logging.level`
+    /// override in one write, returning only keys actually removed from `bucket`.
+    fn remove_logging_enabled_key(
+        &mut self,
+        context: SettingsWriteContext<'_>,
+        scope: &SettingsScope,
+        bucket: SettingsBucket,
+    ) -> Result<Vec<String>, CoreError> {
+        let existing = self
+            .store
+            .read_scope(scope, SettingsReadView::Bucket(bucket));
+        let has_enabled = existing.contains_key("enabled");
+        let has_level = existing.contains_key("level");
+        if has_enabled && has_level {
+            let is_external_plugin =
+                matches!(context.caller, SettingsCaller::ExternalPlugin { .. });
+            let remove_entries = [("enabled".to_owned(), None), ("level".to_owned(), None)];
+            return self.store.set_batch(
+                scope,
+                &remove_entries,
+                bucket,
+                is_external_plugin,
+                context.now,
+            );
+        }
+        if has_level {
+            return Ok(
+                if self.store.remove_key(scope, "level", bucket, context.now)? {
+                    vec!["level".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            );
+        }
+        if has_enabled
+            && self
+                .store
+                .remove_key(scope, "enabled", bucket, context.now)?
+        {
+            return Ok(vec!["enabled".to_owned()]);
+        }
+        Ok(Vec::new())
     }
 
     /// Builds a [`SettingsScopeSnapshot`] combining exact `bucket` entries and merged `Effective` entries.
@@ -714,4 +763,31 @@ fn check_vault_epoch_guard(
         }
     }
     Ok(())
+}
+
+/// Resets `global:logging.level` back to its default (`info`) whenever `global:logging.enabled` is
+/// explicitly disabled or removed without an explicit `level` override in the same batch.
+fn normalize_logging_disable_batch(
+    scope: &SettingsScope,
+    entries: &[(String, Option<SettingsValue>)],
+) -> Option<Vec<(String, Option<SettingsValue>)>> {
+    if !matches!(scope, SettingsScope::Global(domain) if domain == "logging") {
+        return None;
+    }
+    let mut disables_logging = false;
+    let mut has_explicit_level = false;
+    for (key, value_opt) in entries {
+        if key == "enabled" {
+            disables_logging = matches!(value_opt, None | Some(SettingsValue::Bool(false)));
+        } else if key == "level" {
+            has_explicit_level = true;
+        }
+    }
+    if !disables_logging || has_explicit_level {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(entries.len().saturating_add(1));
+    expanded.extend_from_slice(entries);
+    expanded.push(("level".to_owned(), None));
+    Some(expanded)
 }

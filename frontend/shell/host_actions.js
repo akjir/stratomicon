@@ -19,6 +19,7 @@ import {
     normalizeContextMenuTrigger,
     resolveContextMenuItemsWithRegistry,
 } from "./context_menu_resolver.js";
+import { recordPendingFocusTrace } from "./diagnostics.js";
 import {
     createShellAppearanceController,
     formatShellError,
@@ -261,7 +262,8 @@ export function createShellHostActions(context) {
         }
     };
 
-    const focusWindowById = (windowId) => {
+    const focusWindowById = (windowId, trigger = "api") => {
+        recordPendingFocusTrace(state, trigger);
         const focused = workspaceStore.focusWindow(windowId, { switchWorkspace: true });
         if (focused && !isModalOpen()) {
             getTilingStage()?.getWindowShell(windowId)?.focusTile?.();
@@ -282,7 +284,7 @@ export function createShellHostActions(context) {
         const step = delta < 0 ? -1 : 1;
         const nextIndex =
             currentIndex < 0 ? 0 : (currentIndex + step + windows.length) % windows.length;
-        return focusWindowById(windows[nextIndex].windowId);
+        return focusWindowById(windows[nextIndex].windowId, "keyboard-cycle");
     };
 
     /**
@@ -296,7 +298,12 @@ export function createShellHostActions(context) {
         if (!hostType) {
             return false;
         }
-        const targetRecord = resolveOrSpawnHostWindow(workspaceStore, hostType, openOptions, spawnWindowByType);
+        const targetRecord = resolveOrSpawnHostWindow(
+            workspaceStore,
+            hostType,
+            { ...openOptions, state },
+            spawnWindowByType
+        );
         if (!targetRecord) {
             return false;
         }
@@ -375,6 +382,7 @@ export function createShellHostActions(context) {
             return;
         }
         if (action === "toggle-maximize") {
+            recordPendingFocusTrace(state, "window-action");
             workspaceStore.focusWindow(windowId);
             workspaceStore.toggleMaximizeMode();
             return;

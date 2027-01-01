@@ -132,6 +132,7 @@ export function createPluginLogApi(transport, pluginId, baseFields = null) {
         error: (event, fields = {}, message = null) => emitPluginLog("error", event, fields, message),
         event: emitPluginLog,
         info: (event, fields = {}, message = null) => emitPluginLog("info", event, fields, message),
+        trace: (event, fields = {}, message = null) => emitPluginLog("trace", event, fields, message),
         warn: (event, fields = {}, message = null) => emitPluginLog("warn", event, fields, message),
         withContext: (extraFields) =>
             createPluginLogApi(transport, pluginId, mergeFields(extraFields)),

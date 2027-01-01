@@ -10,7 +10,11 @@
 
 import { TransportError, isPluginActive } from "../plugin-host/helpers.js";
 import { logShellListenerError } from "./chrome_bindings.js";
-import { extractSafeFileExtension, logShellDiagnostic } from "./diagnostics.js";
+import {
+    extractSafeFileExtension,
+    logShellDiagnostic,
+    recordPendingFocusTrace,
+} from "./diagnostics.js";
 import { formatShellError } from "./dom.js";
 
 /**
@@ -85,6 +89,7 @@ export function createShellFileRouter(context) {
                 },
                 newWindow: openInNewWindow,
                 placement: openOptions?.placement ?? "auto",
+                state,
                 targetWindowId: openOptions?.targetWindowId,
             },
             spawnWindowByType
@@ -128,7 +133,7 @@ export function createShellFileRouter(context) {
         const targetRecord = resolveOrSpawnHostWindow(
             workspaceStore,
             hostType,
-            openOptions,
+            { ...openOptions, state },
             spawnWindowByType
         );
         if (!targetRecord) {
@@ -500,7 +505,7 @@ export function createShellFileRouter(context) {
  * Resolves an existing window matching `hostType` (focusing it when found) or spawns a new one.
  * @param {TileWorkspaceStore} workspaceStore Active workspace store.
  * @param {{ typeId: string }} hostType Target host window type specification.
- * @param {{ launchParams?: Record<string, unknown>, newWindow?: boolean, placement?: string, targetWindowId?: string } | null | undefined} openOptions Routing options.
+ * @param {{ launchParams?: Record<string, unknown>, newWindow?: boolean, placement?: string, state?: ShellHostState | null, targetWindowId?: string } | null | undefined} openOptions Routing options.
  * @param {(typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null} spawnWindowByType Window spawner callback.
  * @returns {TileWindowRecord | null}
  */
@@ -508,6 +513,7 @@ export function resolveOrSpawnHostWindow(workspaceStore, hostType, openOptions, 
     if (!openOptions?.newWindow) {
         const targetRecord = resolveExistingWindowForType(workspaceStore, hostType.typeId);
         if (targetRecord) {
+            recordPendingFocusTrace(openOptions?.state ?? null, "file-route");
             workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
             return targetRecord;
         }
@@ -735,7 +741,7 @@ function normalizeSiblingPaths(rawSiblings) {
  * @param {TileWorkspaceStore} workspaceStore Active workspace store.
  * @param {TileWindowTypeRegistration} targetType Target file-handler window type.
  * @param {string} relativePath Target vault-relative file path.
- * @param {{ launchParams: Record<string, unknown>, newWindow: boolean, placement: string, targetWindowId?: string }} options Spawn options.
+ * @param {{ launchParams: Record<string, unknown>, newWindow: boolean, placement: string, state?: ShellHostState | null, targetWindowId?: string }} options Spawn options.
  * @param {(typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null} spawnWindowByType Window spawner callback.
  * @returns {TileWindowRecord | null}
  */
@@ -751,6 +757,7 @@ function resolveOrSpawnFileHandlerWindow(
         if (typeof matchedId === "string" && matchedId.length > 0) {
             const matchedRecord = workspaceStore.getWindow(matchedId);
             if (matchedRecord && matchedRecord.typeId === targetType.typeId) {
+                recordPendingFocusTrace(options?.state ?? null, "file-route");
                 workspaceStore.focusWindow(matchedRecord.windowId, { switchWorkspace: true });
                 return matchedRecord;
             }

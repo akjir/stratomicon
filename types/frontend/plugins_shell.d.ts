@@ -2558,6 +2558,11 @@ interface PluginLogApi {
         fields?: Record<string, unknown>,
         message?: string | null
     ) => Promise<LogRecordResponse>;
+    trace: (
+        event: string,
+        fields?: Record<string, unknown>,
+        message?: string | null
+    ) => Promise<LogRecordResponse>;
     warn: (
         event: string,
         fields?: Record<string, unknown>,
@@ -3113,9 +3118,13 @@ interface ShellHostState {
     linkHandlers: LinkHandlerPreference[];
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
     loadingPlugins: Set<string>;
+    loggingEnabled: boolean;
+    loggingLevel: "debug" | "error" | "info" | "trace" | "warn";
+    loggingPolicySynced: boolean;
     openingVaultPath: string | null;
     openingVaultToken: symbol | null;
     osMediaSessionCommandUnsubscribe: (() => void) | null;
+    pendingFocusTraceMeta: { targetClass: string; targetTag: string; trigger: string } | null;
     platformCapabilities: PlatformCapabilities | null;
     pluginDescriptors: Map<string, PluginDescriptor>;
     pluginRuntimeErrors: Map<string, string>;

@@ -169,7 +169,9 @@ pub struct LogFileSummary {
 /// Severity level for structured diagnostic log entries.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum LogLevel {
-    /// Fine-grained diagnostic trace for development and deep troubleshooting.
+    /// Ultra-granular interactive trace (e.g. window focus transitions) captured only when active.
+    Trace,
+    /// Fine-grained diagnostic detail for development and troubleshooting.
     Debug,
     /// Standard operational milestone (default threshold).
     #[default]
@@ -187,6 +189,7 @@ impl LogLevel {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Trace => "trace",
             Self::Debug => "debug",
             Self::Info => "info",
             Self::Warn => "warn",
@@ -199,7 +202,9 @@ impl LogLevel {
     #[must_use]
     pub fn from_str_name(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("debug") {
+        if trimmed.eq_ignore_ascii_case("trace") {
+            Some(Self::Trace)
+        } else if trimmed.eq_ignore_ascii_case("debug") {
             Some(Self::Debug)
         } else if trimmed.eq_ignore_ascii_case("info") {
             Some(Self::Info)
@@ -218,6 +223,7 @@ impl LogLevel {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Trace => "TRACE",
             Self::Debug => "DEBUG",
             Self::Info => "INFO",
             Self::Warn => "WARN",
@@ -230,6 +236,7 @@ impl LogLevel {
     #[must_use]
     pub const fn padded_label(self) -> &'static str {
         match self {
+            Self::Trace => "TRACE",
             Self::Debug => "DEBUG",
             Self::Info => "INFO ",
             Self::Warn => "WARN ",
@@ -238,15 +245,16 @@ impl LogLevel {
         }
     }
 
-    /// Returns the ascending numeric severity rank (`0..=4`).
+    /// Returns the ascending numeric severity rank (`0..=5`).
     #[must_use]
     pub const fn rank(self) -> u8 {
         match self {
-            Self::Debug => 0,
-            Self::Info => 1,
-            Self::Warn => 2,
-            Self::Error => 3,
-            Self::Crash => 4,
+            Self::Trace => 0,
+            Self::Debug => 1,
+            Self::Info => 2,
+            Self::Warn => 3,
+            Self::Error => 4,
+            Self::Crash => 5,
         }
     }
 }
@@ -626,7 +634,7 @@ pub(super) const fn classify_entry_counts(entry: &LogLineEntry) -> LineCountDelt
         Some(LogLevel::Warn) => (1, 0, 0),
         Some(LogLevel::Error) => (0, 1, 0),
         Some(LogLevel::Crash) => (0, 1, 1),
-        Some(LogLevel::Debug | LogLevel::Info) | None => (0, 0, 0),
+        Some(LogLevel::Trace | LogLevel::Debug | LogLevel::Info) | None => (0, 0, 0),
     };
 
     LineCountDelta {
@@ -721,6 +729,8 @@ mod tests {
     #[test]
     fn log_level_and_subsystem_round_trip_all_variants() {
         let levels = [
+            ("trace", LogLevel::Trace),
+            ("TRACE", LogLevel::Trace),
             ("debug", LogLevel::Debug),
             ("INFO", LogLevel::Info),
             ("warn", LogLevel::Warn),
@@ -731,6 +741,12 @@ mod tests {
         for (raw, expected) in levels {
             assert_eq!(LogLevel::from_str_name(raw), Some(expected), "level {raw}");
         }
+        assert!(LogLevel::Trace.rank() < LogLevel::Debug.rank());
+        assert!(LogLevel::Debug.rank() < LogLevel::Info.rank());
+        assert!(LogLevel::Info.rank() < LogLevel::Warn.rank());
+        assert!(LogLevel::Warn.rank() < LogLevel::Error.rank());
+        assert!(LogLevel::Error.rank() < LogLevel::Crash.rank());
+        assert_eq!(LogLevel::Trace.padded_label(), "TRACE");
         assert_eq!(LogLevel::from_str_name("unknown"), None);
 
         let subsystems = [

@@ -2858,3 +2858,162 @@ fn core_domain_logging_covers_mutations_reconcile_settings_plugins_history_and_s
 
     let _ = fs::remove_dir_all(&temp_root);
 }
+
+#[test]
+fn trace_level_capture_gating_and_clean_disable_reset_level_and_files() {
+    let temp_root = common::unique_temp_vault("trace-clean-disable");
+    fs::create_dir_all(&temp_root).expect("create temp root");
+    let settings_path = temp_root.join("settings.json");
+    let log_dir = temp_root.join("logs");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_settings_path(&settings_path)
+        .expect("configure settings path");
+    core.configure_log_directory(&log_dir);
+
+    let logging_scope = SettingsScope::global("logging").expect("logging scope");
+    let device_options = SettingsWriteOptions::new(SettingsBucket::Device);
+
+    let _ = core
+        .settings_set(
+            &logging_scope,
+            "enabled",
+            SettingsValue::Bool(true),
+            device_options,
+        )
+        .expect("enable logging");
+    assert_eq!(core.get_log_snapshot().minimum_level, LogLevel::Info);
+    assert!(!core.log_event(
+        LogLevel::Trace,
+        LogSubsystem::Ui,
+        "shell.window.focus_changed",
+        &BTreeMap::new(),
+        None,
+    ));
+    assert!(!core.log_event(
+        LogLevel::Debug,
+        LogSubsystem::Ui,
+        "shell.debug.entry",
+        &BTreeMap::new(),
+        None,
+    ));
+    assert!(core.log_event(
+        LogLevel::Info,
+        LogSubsystem::Ui,
+        "shell.info.entry",
+        &BTreeMap::new(),
+        None,
+    ));
+
+    let _ = core
+        .settings_set(
+            &logging_scope,
+            "level",
+            SettingsValue::String("debug".to_owned()),
+            device_options,
+        )
+        .expect("set debug level");
+    assert!(!core.log_event(
+        LogLevel::Trace,
+        LogSubsystem::Ui,
+        "shell.window.focus_changed",
+        &BTreeMap::new(),
+        None,
+    ));
+    assert!(core.log_event(
+        LogLevel::Debug,
+        LogSubsystem::Ui,
+        "shell.debug.entry",
+        &BTreeMap::new(),
+        None,
+    ));
+
+    let _ = core
+        .settings_set(
+            &logging_scope,
+            "level",
+            SettingsValue::String("trace".to_owned()),
+            device_options,
+        )
+        .expect("set trace level");
+    assert!(core.log_event(
+        LogLevel::Trace,
+        LogSubsystem::Ui,
+        "shell.window.focus_changed",
+        &BTreeMap::from([("window_id".to_owned(), "win-2".to_owned())]),
+        None,
+    ));
+    let snapshot_at_trace = core.get_log_snapshot();
+    assert_eq!(snapshot_at_trace.minimum_level, LogLevel::Trace);
+    assert!(snapshot_at_trace.lines.iter().any(|entry| {
+        entry.level == Some(LogLevel::Trace)
+            && entry.event.as_deref() == Some("shell.window.focus_changed")
+    }));
+    let log_file_path = PathBuf::from(
+        snapshot_at_trace
+            .active_file_path
+            .as_deref()
+            .expect("active log file path"),
+    );
+    assert!(log_file_path.exists(), "daily log file must exist on disk");
+
+    // Disabling logging must clear buffers, delete local log files, and reset level to info.
+    let disabled_snapshot = core
+        .settings_set(
+            &logging_scope,
+            "enabled",
+            SettingsValue::Bool(false),
+            device_options,
+        )
+        .expect("disable logging");
+    assert_eq!(
+        disabled_snapshot.effective_entries.get("enabled"),
+        Some(&SettingsValue::Bool(false))
+    );
+    assert_eq!(
+        disabled_snapshot.effective_entries.get("level"),
+        Some(&SettingsValue::String("info".to_owned()))
+    );
+    assert!(
+        !disabled_snapshot.bucket_entries.contains_key("level"),
+        "disabling logging must remove persisted trace/debug level override"
+    );
+    assert!(
+        !log_file_path.exists(),
+        "disabling logging must delete daily log files"
+    );
+    assert_eq!(core.get_log_snapshot().total_entries, 0);
+
+    // Reloading settings.json in a fresh CoreApi and re-enabling must start cleanly at info.
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded
+        .configure_settings_path(&settings_path)
+        .expect("reload settings path");
+    reloaded.configure_log_directory(&log_dir);
+    let _ = reloaded
+        .settings_set(
+            &logging_scope,
+            "enabled",
+            SettingsValue::Bool(true),
+            device_options,
+        )
+        .expect("re-enable logging");
+    assert_eq!(reloaded.get_log_snapshot().minimum_level, LogLevel::Info);
+    assert!(!reloaded.log_event(
+        LogLevel::Trace,
+        LogSubsystem::Ui,
+        "shell.window.focus_changed",
+        &BTreeMap::new(),
+        None,
+    ));
+    assert!(!reloaded.log_event(
+        LogLevel::Debug,
+        LogSubsystem::Ui,
+        "shell.debug.entry",
+        &BTreeMap::new(),
+        None,
+    ));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}

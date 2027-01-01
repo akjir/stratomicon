@@ -520,6 +520,10 @@
     font-size: 11px;
 }
 
+.log-detail-chip-trace {
+    opacity: 0.85;
+}
+
 .log-detail-chip-warn {
     border-color: var(--warn);
     background: var(--warn-soft);
@@ -840,6 +844,11 @@
 
 .log-line-debug {
     color: var(--text-muted);
+}
+
+.log-line-trace {
+    color: var(--text-muted);
+    opacity: 0.82;
 }
 
 .log-line-marker {

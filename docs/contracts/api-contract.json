@@ -10227,7 +10227,7 @@
     },
     {
       "code": "invalid_log_level",
-      "description": "Log level must be debug, info, warn, error, or crash.",
+      "description": "Log level must be trace, debug, info, warn, error, or crash.",
       "httpStatus": 400,
       "source": "core"
     },

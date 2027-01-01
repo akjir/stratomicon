@@ -4824,6 +4824,11 @@ interface PluginLogApi {
         fields?: Record<string, unknown>,
         message?: string | null
     ) => Promise<LogRecordResponse>;
+    trace: (
+        event: string,
+        fields?: Record<string, unknown>,
+        message?: string | null
+    ) => Promise<LogRecordResponse>;
     warn: (
         event: string,
         fields?: Record<string, unknown>,

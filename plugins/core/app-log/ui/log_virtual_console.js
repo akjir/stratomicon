@@ -62,6 +62,9 @@ export function classifyRowClassName(entry, options = {}) {
             case "debug":
                 baseClass = "log-line-row log-line-debug";
                 break;
+            case "trace":
+                baseClass = "log-line-row log-line-trace";
+                break;
             default:
                 break;
         }

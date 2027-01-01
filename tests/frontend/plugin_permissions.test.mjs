@@ -1182,6 +1182,11 @@ test("app-log 0.10.0 permissions: Core-only log/telemetry/reveal routes stay blo
     const lastCall = rawCalls[rawCalls.length - 1];
     assert.equal(lastCall.pluginId, "ext-demo");
     assert.deepEqual(lastCall.fields, { component: "editor", ok: "true", retry: "2" });
+    await childLog.trace("ext.child.trace", { focus: "win-1" }, null);
+    const traceCall = rawCalls[rawCalls.length - 1];
+    assert.equal(traceCall.level, "trace");
+    assert.equal(traceCall.event, "ext.child.trace");
+    assert.deepEqual(traceCall.fields, { component: "editor", focus: "win-1", retry: "2" });
 
     const failingLog = createPluginLogApi(
         {

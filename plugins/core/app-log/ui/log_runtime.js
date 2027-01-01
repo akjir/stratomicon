@@ -226,8 +226,14 @@ function applyLoggingConfigSection(runtime, loggingSection, options = {}) {
     if (isRuntimeDisposed(runtime)) {
         return;
     }
-    runtime.state.loggingConfiguration = normalizeLoggingConfig(loggingSection);
-    applyLoggingEnabledState(runtime, runtime.state.loggingConfiguration.enabled, options);
+    const previous = runtime.state.loggingConfiguration;
+    const next = normalizeLoggingConfig(loggingSection);
+    const configChanged =
+        previous.enabled !== next.enabled ||
+        previous.level !== next.level ||
+        previous.includePlugins !== next.includePlugins;
+    runtime.state.loggingConfiguration = next;
+    applyLoggingEnabledState(runtime, next.enabled, { ...options, configChanged });
 }
 
 function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
@@ -237,11 +243,13 @@ function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
     const emitChanged = options.emitChanged !== false;
     const refreshViewer = options.refreshViewer !== false;
     const normalized = Boolean(nextEnabled);
-    const changed = runtime.state.loggingEnabled !== normalized;
+    const enabledChanged = runtime.state.loggingEnabled !== normalized;
+    const configChanged = enabledChanged || Boolean(options.configChanged);
     runtime.state.loggingEnabled = normalized;
     runtime.state.loggingConfiguration.enabled = normalized;
 
     if (!normalized) {
+        runtime.state.loggingConfiguration.level = "info";
         clearHiddenTileTrimTimer(runtime);
         runtime.state.dirtyWhileHidden = false;
         clearLogRefreshTimer(runtime);
@@ -256,11 +264,11 @@ function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
         runtime.viewerController?.clearSelection?.();
         runtime.settingsController?.sync();
         runtime.onAlertsChanged?.();
-        if (changed) {
+        if (enabledChanged) {
             runtime.shell.refreshRibbon?.();
-            if (emitChanged) {
-                emitLoggingChanged(runtime);
-            }
+        }
+        if (configChanged && emitChanged) {
+            emitLoggingChanged(runtime);
         }
         const openWindows = runtime.shell.getOpenWindows?.() ?? [];
         for (const openWindow of openWindows) {
@@ -273,13 +281,16 @@ function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
 
     runtime.settingsController?.sync();
     runtime.onAlertsChanged?.();
-    if (changed) {
+    if (enabledChanged) {
         runtime.shell.refreshRibbon?.();
-        if (emitChanged) {
-            emitLoggingChanged(runtime);
-        }
+    }
+    if (configChanged && emitChanged) {
+        emitLoggingChanged(runtime);
     }
     if (runtime.viewerController?.isMounted()) {
+        if (configChanged && runtime.state.selectedFileName === null) {
+            runtime.viewerController.render();
+        }
         startPolling(runtime);
         if (refreshViewer) {
             scheduleLogRefresh(runtime);
@@ -665,9 +676,11 @@ async function handleUpdateLoggingOption(runtime, key, value, successMessage) {
                               ? Boolean(value)
                               : runtime.state.loggingConfiguration.includePlugins,
                       level:
-                          key === "level"
-                              ? String(value)
-                              : runtime.state.loggingConfiguration.level,
+                          key === "enabled" && !value
+                              ? "info"
+                              : key === "level"
+                                ? String(value)
+                                : runtime.state.loggingConfiguration.level,
                   },
             { emitChanged: false, refreshViewer: false }
         );
@@ -1196,11 +1209,27 @@ function registerShellEventListeners(runtime) {
             if (runtime.emittingLoggingChanged) {
                 return;
             }
-            if (typeof payload?.enabled === "boolean") {
-                applyLoggingEnabledState(runtime, payload.enabled, {
-                    emitChanged: false,
-                    refreshViewer: false,
-                });
+            if (payload && typeof payload === "object" && typeof payload.enabled === "boolean") {
+                applyLoggingConfigSection(
+                    runtime,
+                    {
+                        enabled: payload.enabled,
+                        include_plugins:
+                            typeof payload.includePlugins === "boolean"
+                                ? payload.includePlugins
+                                : typeof payload.include_plugins === "boolean"
+                                  ? payload.include_plugins
+                                  : runtime.state.loggingConfiguration.includePlugins,
+                        level:
+                            typeof payload.level === "string"
+                                ? payload.level
+                                : runtime.state.loggingConfiguration.level,
+                    },
+                    {
+                        emitChanged: false,
+                        refreshViewer: false,
+                    }
+                );
             }
             if (runtime.state.loggingEnabled) {
                 scheduleLogRefresh(runtime);
@@ -1349,6 +1378,20 @@ function trimMemory(runtime) {
 }
 
 function buildHistoricalSnapshot(content) {
+    const lines = Array.isArray(content.lines) ? content.lines : [];
+    let minimumLevel = "info";
+    for (const entry of lines) {
+        if (entry?.isHeader) {
+            continue;
+        }
+        if (entry?.level === "trace") {
+            minimumLevel = "trace";
+            break;
+        }
+        if (entry?.level === "debug") {
+            minimumLevel = "debug";
+        }
+    }
     return {
         activeFileName: content.fileName,
         activeFilePath: content.filePath ?? null,
@@ -1362,20 +1405,20 @@ function buildHistoricalSnapshot(content) {
         includePlugins: true,
         lastWriteError: null,
         latestSeq: 0,
-        lines: Array.isArray(content.lines) ? content.lines : [],
+        lines,
         maxFileBytes: 0,
         maxLines: 0,
         metadata: {
             appVersion: "",
             includePlugins: true,
-            minimumLevel: "debug",
+            minimumLevel,
             platform: "",
             runtimeMode: "",
             sessionId: "",
             sessionStartUtc: "",
             vaultId: "",
         },
-        minimumLevel: "debug",
+        minimumLevel,
         pluginSources: Array.isArray(content.pluginSources) ? content.pluginSources : [],
         prunedCount: 0,
         rateLimitedPlugins: {},

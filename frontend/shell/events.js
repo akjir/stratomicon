@@ -6,7 +6,7 @@
  */
 
 import { extractContextMenusConfigFromEntries } from "../shared/radial_menu_config.js";
-import { logShellDiagnostic } from "./diagnostics.js";
+import { logShellDiagnostic, syncShellLoggingPolicy } from "./diagnostics.js";
 import {
     advanceVaultTransitionGeneration,
     deriveExternalPluginsPath,
@@ -770,6 +770,10 @@ function applyConfigSnapshot(context, config, applyOptions) {
                     ? pluginsConfiguration.wasm_enabled
                     : undefined,
         });
+    }
+    const loggingConfiguration = globalDomains?.logging;
+    if (loggingConfiguration && typeof loggingConfiguration === "object") {
+        syncShellLoggingPolicy(state, loggingConfiguration);
     }
     const thumbnailsConfiguration = globalDomains?.thumbnails;
     if (thumbnailsConfiguration && typeof thumbnailsConfiguration === "object") {

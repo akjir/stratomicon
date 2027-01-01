@@ -9,7 +9,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { logShellDiagnostic } from "../../frontend/shell/diagnostics.js";
+import {
+    describeDiagnosticElement,
+    logShellDiagnostic,
+    logShellDiagnosticLazy,
+    shouldEmitShellDiagnostic,
+    syncShellLoggingPolicy,
+} from "../../frontend/shell/diagnostics.js";
 import { createInitialShellState, createShellEventBus } from "../../frontend/shell/dom.js";
 import { createShellEventController } from "../../frontend/shell/events.js";
 import { createShellFileRouter } from "../../frontend/shell/file_routing.js";
@@ -2641,4 +2647,360 @@ test("logShellDiagnostic redacts secrets, enforces rate limits/re-entrancy/backo
     );
     assert.equal(dispatchedDuringBackoff, false, "logShellDiagnostic must suppress calls during failure backoff");
     assert.equal(failingAttempts, 3);
+});
+
+test("logShellDiagnosticLazy gates debug/trace with zero RPCs, isolates 64/s trace rate limit, and traces WindowShell focus/DOM focus oscillations cleanly", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const state = createInitialShellState(doc);
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string, message: string | null, tag: string }>} */
+    const emitted = [];
+    state.transport = /** @type {any} */ ({
+        async logEvent(level, tag, event, fields, message) {
+            emitted.push({ event, fields, level, message, tag });
+            return { recorded: true };
+        },
+    });
+
+    // 1. Before logging is enabled, debug and trace never invoke buildFields or transport.logEvent.
+    let builderCalls = 0;
+    assert.equal(shouldEmitShellDiagnostic(state, "trace"), false);
+    assert.equal(shouldEmitShellDiagnostic(state, "debug"), false);
+    assert.equal(
+        logShellDiagnosticLazy(state, "trace", "ui", "shell.window.focus_changed", () => {
+            builderCalls += 1;
+            return { window_id: "win-1" };
+        }),
+        false
+    );
+    assert.equal(
+        logShellDiagnosticLazy(state, "debug", "ui", "shell.debug.skip", () => {
+            builderCalls += 1;
+            return { step: 1 };
+        }),
+        false
+    );
+    assert.equal(builderCalls, 0);
+    assert.equal(emitted.length, 0);
+
+    // 2. Syncing disabled policy suppresses even info+ with zero RPCs; Info enables Info+ only.
+    syncShellLoggingPolicy(state, { enabled: false, level: "trace" });
+    assert.equal(state.loggingLevel, "info", "disabling logging policy must reset loggingLevel to info");
+    assert.equal(logShellDiagnostic(state, "info", "ui", "shell.disabled.info", {}), false);
+    assert.equal(emitted.length, 0);
+
+    syncShellLoggingPolicy(state, { enabled: true, level: "info" });
+    assert.equal(logShellDiagnostic(state, "info", "ui", "shell.info.ok", {}), true);
+    assert.equal(logShellDiagnostic(state, "debug", "ui", "shell.debug.blocked", {}), false);
+    assert.equal(logShellDiagnostic(state, "trace", "ui", "shell.trace.blocked", {}), false);
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].event, "shell.info.ok");
+
+    // 3. Debug level allows debug + info+ while still blocking trace with zero builder calls.
+    syncShellLoggingPolicy(state, { enabled: true, level: "debug" });
+    assert.equal(logShellDiagnostic(state, "debug", "ui", "shell.debug.ok", {}), true);
+    assert.equal(
+        logShellDiagnosticLazy(state, "trace", "ui", "shell.trace.blocked", () => {
+            builderCalls += 1;
+            return {};
+        }),
+        false
+    );
+    assert.equal(builderCalls, 0);
+
+    // 4. Trace level uses an isolated 64/s bucket with one coalesced rate-limit warning without starving warn/error.
+    const traceBurstState = createInitialShellState(doc);
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
+    const burstEvents = [];
+    traceBurstState.transport = /** @type {any} */ ({
+        async logEvent(level, _tag, event, fields) {
+            burstEvents.push({ event, fields, level });
+            return { recorded: true };
+        },
+    });
+    syncShellLoggingPolicy(traceBurstState, { enabled: true, level: "trace" });
+    for (let index = 0; index < 80; index += 1) {
+        logShellDiagnostic(traceBurstState, "trace", "ui", "shell.trace.burst", { index }, null);
+    }
+    const traceCount = burstEvents.filter((entry) => entry.event === "shell.trace.burst").length;
+    const rateLimitWarnings = burstEvents.filter(
+        (entry) => entry.event === "shell.trace.rate_limited" && entry.level === "warn"
+    );
+    assert.equal(traceCount, 64, "trace diagnostics must allow up to 64/s");
+    assert.equal(
+        rateLimitWarnings.length,
+        1,
+        "exceeding trace rate limit must emit one coalesced warning per window"
+    );
+    assert.equal(
+        logShellDiagnostic(traceBurstState, "error", "ui", "shell.error.unstarved", {}),
+        true,
+        "trace bursts must not starve normal warn/error diagnostics"
+    );
+
+    // 5. Mounted Tile App Shell logs WindowShell focus transitions + DOM focus/blur + oscillation streak only at trace.
+    const shellDoc = createMockDocumentFromIndexHtml();
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string, tag: string }>} */
+    const shellLogs = [];
+    const settingsState = {
+        app: { window_frame: "custom", window_header_mode: "pinned", window_hover_focus: true },
+        global: { theme: "dark" },
+        logging: { enabled: false, include_plugins: true, level: "info" },
+    };
+    const transport = {
+        kind: "tauri",
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                health: "ready",
+                mode: "local_vault",
+                vaultPath: "/tmp/private-vault-secret",
+                vaultState: "open",
+            };
+        },
+        async getServerStatus() {
+            return {
+                autoStart: false,
+                bindAddress: "127.0.0.1:3847",
+                listenAddress: null,
+                mcpEnabled: true,
+                mcpUrl: null,
+                mode: "unavailable",
+                state: "stopped",
+            };
+        },
+        async getSettings() {
+            return {
+                device: { global: structuredClone(settingsState), plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: structuredClone(settingsState), plugins: {} },
+                vaultLocal: { global: {}, plugins: {} },
+                vaultLocalPath: null,
+                vaultShared: { global: {}, plugins: {} },
+                vaultSharedPath: null,
+                vaultSharedWarning: null,
+            };
+        },
+        async getVaultSnapshot() {
+            return {
+                entities: [],
+                files: [],
+                folders: [],
+                stats: { blockCount: 0, brokenLinkCount: 0, documentCount: 0, linkCount: 0, templateCount: 0 },
+                vaultPath: "/tmp/private-vault-secret",
+            };
+        },
+        async getWindowState() {
+            return { available: false, decorated: true, frameMode: "native", fullscreen: false, maximized: false, platform: "linux" };
+        },
+        async listFileHandlers() {
+            return [];
+        },
+        async listLinkHandlers() {
+            return [];
+        },
+        async listPlugins() {
+            return [
+                {
+                    id: "app-docs",
+                    name: "Documents",
+                    origin: "core",
+                    permissions: [],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "file-text",
+                            id: "docs",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Private Secret Document Title",
+                            windowMode: "multi",
+                        },
+                    ],
+                },
+                {
+                    id: "app-media",
+                    name: "Media",
+                    origin: "core",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-media.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: false,
+                            icon: "video",
+                            id: "viewer",
+                            order: 20,
+                            placement: "top",
+                            region: "window",
+                            title: "Private Video Clip.mp4",
+                            windowMode: "multi",
+                        },
+                    ],
+                },
+            ];
+        },
+        async listVaults() {
+            return { activeVaultId: null, vaults: [] };
+        },
+        async logEvent(level, tag, event, fields) {
+            shellLogs.push({ event, fields, level, tag });
+            return { recorded: Boolean(settingsState.logging.enabled) };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    /** @type {any} */
+    let shellBus = null;
+    const pluginModules = new Map([
+        [
+            "mock-plugin://app-docs/ui/app-docs.js",
+            {
+                activate(context) {
+                    shellBus = context.shell;
+                    const dispose = context.shell.mountWindowSlot("app-docs:docs", ({ container }) => {
+                        const input = container.ownerDocument.createElement("button");
+                        input.className = "doc-editor-btn";
+                        container.replaceChildren(input);
+                    });
+                    return { dispose };
+                },
+            },
+        ],
+        [
+            "mock-plugin://app-media/ui/app-media.js",
+            {
+                activate(context) {
+                    const dispose = context.shell.mountWindowSlot("app-media:viewer", ({ container }) => {
+                        const video = container.ownerDocument.createElement("video");
+                        video.className = "video-viewport-el";
+                        container.replaceChildren(video);
+                    });
+                    return { dispose };
+                },
+            },
+        ],
+    ]);
+
+    const app = mountApp({
+        documentObject: shellDoc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        importPluginModule: async (url) => pluginModules.get(url),
+        transport,
+    });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks();
+
+    const docsWindowId = shellBus.spawnWindow("app-docs:docs");
+    const mediaWindowId = shellBus.spawnWindow("app-media:viewer");
+    assert.equal(typeof docsWindowId, "string");
+    assert.equal(typeof mediaWindowId, "string");
+    assert.equal(
+        shellLogs.filter((entry) => entry.level === "trace").length,
+        0,
+        "window spawning and focus must emit zero trace logs while logging is disabled"
+    );
+
+    // Enable trace capture via logging:changed (matching app-log live settings sync).
+    settingsState.logging.enabled = true;
+    settingsState.logging.level = "trace";
+    shellBus.emit("logging:changed", { enabled: true, includePlugins: true, level: "trace" });
+
+    const docsTile = shellDoc.querySelector(`.tile-window[data-window-id="${docsWindowId}"]`);
+    const mediaTile = shellDoc.querySelector(`.tile-window[data-window-id="${mediaWindowId}"]`);
+    assert.equal(docsTile !== null, true, "docs WindowShell tile must mount");
+    assert.equal(mediaTile !== null, true, "media WindowShell tile must mount");
+    const docsBtn = docsTile.querySelector(".doc-editor-btn");
+    const mediaVideo = mediaTile.querySelector(".video-viewport-el");
+    assert.equal(docsBtn !== null, true, "docs slot button must mount");
+    assert.equal(mediaVideo !== null, true, "media slot video element must mount");
+
+    // Trigger rapid ping-pong between docs window and video viewer window.
+    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsBtn, type: "pointerdown" });
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaVideo, type: "pointerdown" });
+    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsBtn, type: "pointerdown" });
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaVideo, type: "pointerdown" });
+
+    const focusChanges = shellLogs.filter((entry) => entry.event === "shell.window.focus_changed");
+    assert.equal(focusChanges.length >= 4, true, "each WindowShell focus switch must emit trace focus_changed");
+    assert.equal(focusChanges[0].level, "trace");
+    assert.equal(focusChanges[0].fields.window_id, docsWindowId);
+    assert.equal(focusChanges[0].fields.plugin_id, "app-docs");
+    assert.equal(focusChanges[0].fields.trigger, "pointerdown");
+    assert.equal(focusChanges[0].fields.target_tag, "button");
+    assert.equal(focusChanges[0].fields.target_class, "doc-editor-btn");
+    assert.equal(focusChanges[0].fields.focused_marked, true);
+
+    const mediaFocusEvent = focusChanges[1];
+    assert.equal(mediaFocusEvent.fields.window_id, mediaWindowId);
+    assert.equal(mediaFocusEvent.fields.previous_window_id, docsWindowId);
+    assert.equal(mediaFocusEvent.fields.plugin_id, "app-media");
+    assert.equal(mediaFocusEvent.fields.previous_plugin_id, "app-docs");
+    assert.equal(mediaFocusEvent.fields.target_tag, "video");
+    assert.equal(mediaFocusEvent.fields.target_class, "video-viewport-el");
+
+    const pingPongEvent = focusChanges.at(-1);
+    assert.equal(
+        Number(pingPongEvent?.fields.oscillation_streak ?? 0) >= 1,
+        true,
+        "rapid A <-> B focus switching must record oscillation_streak >= 1"
+    );
+    assert.equal(
+        shellLogs.some((entry) => entry.event === "shell.window.dom_focus"),
+        true,
+        "focusTile / blur_active must emit shell.window.dom_focus trace entries"
+    );
+    for (const entry of shellLogs) {
+        const serialized = JSON.stringify(entry);
+        assert.equal(serialized.includes("Private Secret Document Title"), false, "must not leak window title");
+        assert.equal(serialized.includes("Private Video Clip"), false, "must not leak media filename");
+        assert.equal(serialized.includes("private-vault-secret"), false, "must not leak vault path");
+    }
+
+    // Disabling logging immediately stops trace emissions.
+    const countBeforeDisable = shellLogs.length;
+    settingsState.logging.enabled = false;
+    settingsState.logging.level = "info";
+    shellBus.emit("logging:changed", { enabled: false, includePlugins: true, level: "info" });
+    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsBtn, type: "pointerdown" });
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaVideo, type: "pointerdown" });
+    assert.equal(
+        shellLogs.length,
+        countBeforeDisable,
+        "disabling logging must immediately stop all WindowShell focus trace emissions"
+    );
+
+    // SVG elements expose SVGAnimatedString on className and oversized class attributes are bounded.
+    const svgIconInfo = describeDiagnosticElement({
+        className: { animVal: "media-play-icon", baseVal: "media-play-icon icon-sm" },
+        tagName: "SVG",
+    });
+    assert.deepEqual(svgIconInfo, {
+        className: "media-play-icon",
+        tag: "svg",
+        windowId: null,
+    });
+    const oversizedClassInfo = describeDiagnosticElement({
+        className: `${"x".repeat(600)} valid-after-bound`,
+        tagName: "BUTTON",
+    });
+    assert.deepEqual(oversizedClassInfo, {
+        className: "",
+        tag: "button",
+        windowId: null,
+    });
 });

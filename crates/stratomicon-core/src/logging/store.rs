@@ -51,7 +51,7 @@ const LOG_GATE_LEVEL_MASK: u8 = 0b0000_0111;
 /// Maximum buffered deferred log records retained from off-lock workers before dropping oldest.
 const MAX_DEFERRED_LOG_ENTRIES: usize = 256;
 
-/// Maximum buffered `Debug` lines held in `BufWriter` before forcing a write flush.
+/// Maximum buffered `Trace` or `Debug` lines held in `BufWriter` before forcing a write flush.
 const MAX_UNFLUSHED_DEBUG_LINES: usize = 8;
 
 /// Monotonic counter ensuring distinct short session IDs even within the same millisecond and PID.
@@ -753,7 +753,7 @@ impl LogStore {
         self.next_seq
     }
 
-    /// Appends one line to the cached daily log file handle, batching `Debug` flushes cleanly.
+    /// Appends one line to the cached daily log file handle, batching `Trace`/`Debug` flushes cleanly.
     fn append_line_to_file(&mut self, line: &str, level: LogLevel) -> Result<(), CoreError> {
         if self.active_file.is_none() {
             self.open_active_file()?;
@@ -764,7 +764,7 @@ impl LogStore {
         let mut write_result = writer
             .write_all(line.as_bytes())
             .and_then(|()| writer.write_all(b"\n"));
-        let should_flush = if level == LogLevel::Debug {
+        let should_flush = if matches!(level, LogLevel::Trace | LogLevel::Debug) {
             self.unflushed_debug_lines = self.unflushed_debug_lines.saturating_add(1);
             self.unflushed_debug_lines >= MAX_UNFLUSHED_DEBUG_LINES
         } else {
@@ -2456,5 +2456,107 @@ mod tests {
         let after_clear_delta = store.snapshot_since(tail_delta.latest_seq);
         assert!(after_clear_delta.reset);
         assert_eq!(after_clear_delta.plugin_sources.len(), 0);
+    }
+
+    #[test]
+    fn trace_level_gates_below_debug_formats_fixed_width_and_batches_flushes() {
+        let dir = unique_log_dir("trace-level");
+        let mut store = LogStore::new();
+        let gate = store.filter_gate();
+        let core_source = LogSource::CoreSubsystem(LogSubsystem::Ui);
+        let plugin_source = LogSource::Plugin("app-media".to_owned());
+
+        store.configure_directory(&dir);
+        store.configure_from_settings(true, LogLevel::Info, true);
+        assert!(!gate.allows_core(LogLevel::Trace));
+        assert!(!gate.allows_core(LogLevel::Debug));
+        assert!(gate.allows_core(LogLevel::Info));
+        assert!(!gate.allows_plugin(LogLevel::Trace, false));
+        assert!(!store.record(
+            LogLevel::Trace,
+            &core_source,
+            "shell.window.focus_changed",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert!(!store.record(
+            LogLevel::Debug,
+            &core_source,
+            "shell.debug.skip",
+            &BTreeMap::new(),
+            None,
+        ));
+
+        store.configure_from_settings(true, LogLevel::Debug, true);
+        assert!(!gate.allows_core(LogLevel::Trace));
+        assert!(gate.allows_core(LogLevel::Debug));
+        assert!(!store.record(
+            LogLevel::Trace,
+            &core_source,
+            "shell.window.focus_changed",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert!(store.record(
+            LogLevel::Debug,
+            &core_source,
+            "shell.debug.kept",
+            &BTreeMap::new(),
+            None,
+        ));
+
+        store.configure_from_settings(true, LogLevel::Trace, true);
+        assert!(gate.allows_core(LogLevel::Trace));
+        assert!(gate.allows_plugin(LogLevel::Trace, false));
+
+        let mut fields = BTreeMap::new();
+        fields.insert("window_id".to_owned(), "win-2".to_owned());
+        fields.insert("trigger".to_owned(), "pointerdown".to_owned());
+        assert!(store.record(
+            LogLevel::Trace,
+            &core_source,
+            "shell.window.focus_changed",
+            &fields,
+            None,
+        ));
+        assert!(store.record(
+            LogLevel::Trace,
+            &plugin_source,
+            "media.trace.tick",
+            &BTreeMap::new(),
+            None,
+        ));
+
+        store.flush_active_file();
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.minimum_level, LogLevel::Trace);
+        assert_eq!(snapshot.warning_count, 0);
+        assert_eq!(snapshot.error_count, 0);
+        assert_eq!(snapshot.crash_count, 0);
+        let trace_entry = snapshot
+            .lines
+            .iter()
+            .find(|entry| entry.event.as_deref() == Some("shell.window.focus_changed"))
+            .expect("trace entry must be present");
+        assert_eq!(trace_entry.level, Some(LogLevel::Trace));
+        assert!(trace_entry.text.contains(" [TRACE] [UI       ] "));
+        assert_eq!(
+            trace_entry.fields.get("window_id").map(String::as_str),
+            Some("win-2")
+        );
+
+        let file_content = store
+            .read_file(&snapshot.active_file_name)
+            .expect("read persisted trace log file");
+        let persisted_trace = file_content
+            .lines
+            .iter()
+            .find(|entry| entry.event.as_deref() == Some("shell.window.focus_changed"))
+            .expect("persisted trace entry must round-trip from disk");
+        assert_eq!(persisted_trace.level, Some(LogLevel::Trace));
+        assert_eq!(persisted_trace.fields, trace_entry.fields);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

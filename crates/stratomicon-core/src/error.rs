@@ -706,7 +706,7 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         ),
         CoreError::InvalidLogLevel => ErrorPresentation::new(
             "invalid_log_level",
-            "Log level must be one of debug, info, warn, error, or crash.",
+            "Log level must be one of trace, debug, info, warn, error, or crash.",
         ),
         CoreError::InvalidLogSubsystem => ErrorPresentation::new(
             "invalid_log_subsystem",
@@ -1241,7 +1241,7 @@ mod tests {
             CoreError::InvalidLinkHandlerSelection => MSG_INVALID_LINK_HANDLER,
             CoreError::InvalidLogFileName => "Diagnostic log filename is invalid.",
             CoreError::InvalidLogLevel => {
-                "Log level must be one of debug, info, warn, error, or crash."
+                "Log level must be one of trace, debug, info, warn, error, or crash."
             }
             CoreError::InvalidLogSubsystem => {
                 "Log subsystem must be a valid core subsystem identifier."

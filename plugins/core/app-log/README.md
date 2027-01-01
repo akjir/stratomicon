@@ -4,12 +4,12 @@ First-party mandatory Core plugin (`origin core`, `required true`; version track
 
 ## Capabilities
 
-- **Single-window Diagnostic logs console (`app-log:log-viewer`, `window_mode single`, `placement bottom`):** Virtualized console with incremental delta updates (`pluginGetLogsSince`), Live/Paused follow tracking with unseen counter, Prev/Next error navigation, retained daily log file switching, plain `.log` and structured JSON export, and desktop log folder reveal.
-- **Filter drawer (left):** Minimum severity selector, structured search parser (`event:<token>`, `source:<token>`, `level:<token>`, `-<exclude>`, quoted phrases, optional case sensitivity), and toggleable Core subsystem and Plugin source pills.
+- **Single-window Diagnostic logs console (`app-log:log-viewer`, `window_mode single`, `placement bottom`):** Virtualized console with incremental delta updates (`pluginGetLogsSince`), `Capture:` selector (`Trace`, `Debug`, `Info`; `Info` and above always record while enabled, while `Debug` and `Trace` record only when selected), Live/Paused follow tracking with unseen counter, Prev/Next error navigation, retained daily log file switching, plain `.log` and structured JSON export, and desktop log folder reveal.
+- **Filter drawer (left):** Capture-aware minimum severity selector (live stream displays `Trace` and `Debug` only when active under `Capture`; retained log files remain inspectable across all recorded levels), structured search parser (`event:<token>`, `source:<token>`, `level:<token>`, `-<exclude>`, quoted phrases, optional case sensitivity), and toggleable Core subsystem and Plugin source pills.
 - **Event detail drawer (bottom):** Structured metadata summary (UTC and local timestamps, severity, source, event token), copyable key-value field table, raw canonical line view, and one-click filter/copy actions.
 - **Diagnostics drawer (right):** Live runtime buffer telemetry (bytes, lines, pruned count, per-plugin rate-limit drops), SQLite index health summary with Rebuild index trigger, and `CoreBridge` lock latency and contention telemetry (overall, parallel reads, writer-locked reads, writes, top operations, and reset).
 - **Top Bar alert pill (`log-alerts`):** Conditional status button visible only when diagnostic logging is enabled and errors or crashes are recorded; clicking opens `app-log` filtered to errors.
-- **Settings (`Settings -> Diagnostics`):** Controls `logging` module options (`enabled`, `level`, `include_plugins`) and device-local `app-log` viewer preferences (`timestamp_mode`, `wrap_lines`, `confirm_clear`).
+- **Settings (`Settings -> Diagnostics`):** Controls `logging` module options (`enabled`, `level` with `Trace`/`Debug`/`Info`, `include_plugins`; disabling `enabled` clears buffers, deletes log files, and resets `level` to `info`) and device-local `app-log` viewer preferences (`timestamp_mode`, `wrap_lines`, `confirm_clear`).
 
 ## Security Boundaries
 

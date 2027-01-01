@@ -28,6 +28,8 @@ import {
     formatLogStatsCounter,
     parseLogEntry,
     registerKnownPluginIds,
+    resolveEffectiveCaptureFloorLevel,
+    resolveLevelRank,
     toggleSetEntry,
     validateLogViewerFilterState,
 } from "./log_filter_model.js";
@@ -36,6 +38,7 @@ import {
     buildLogFilterDrawerDom,
     buildLogViewerSurfaceDom,
     renderTogglePillRow,
+    syncViewerLevelSelectOptions,
 } from "./log_viewer_dom.js";
 import {
     computeLogLineKey,
@@ -77,6 +80,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   hasCustomPluginSelection: boolean,
  *   isTileHidden: boolean,
  *   knownPluginIds: Set<string>,
+ *   lastCaptureFloorLevel: "debug" | "info" | "trace",
  *   lastDiagnosticsSignature: {
  *     bridgeDiagnostics: Readonly<BridgeDiagnosticsSnapshot> | null,
  *     indexHealth: IndexHealthSnapshot | null,
@@ -166,6 +170,7 @@ export function createLogViewerController(options) {
         dirtyWhileHidden: false,
         filterElements: null,
         isTileHidden: false,
+        lastCaptureFloorLevel: "info",
         lastDiagnosticsSignature: null,
         lastFilesSignature: "",
         lastHeaderBadgeText: null,
@@ -547,11 +552,19 @@ export function createLogViewerController(options) {
         });
     };
 
-    const syncFilterDrawer = () => {
+    const resolveActiveCaptureFloor = (snapshot, selectedFileName) =>
+        resolveEffectiveCaptureFloorLevel(
+            options.getLoggingConfiguration?.()?.level,
+            snapshot,
+            selectedFileName !== null
+        );
+
+    const syncFilterDrawer = (captureFloorLevel = viewerState.lastCaptureFloorLevel) => {
         const filters = viewerState.filterElements;
         if (!filters) {
             return;
         }
+        syncViewerLevelSelectOptions(options.documentObject, filters.levelSelect, captureFloorLevel);
         filters.levelSelect.value = viewerState.minimumLevel;
         filters.timeWindowSelect.value = viewerState.timeWindow;
         if (filters.searchInput.value !== viewerState.searchText) {
@@ -706,7 +719,25 @@ export function createLogViewerController(options) {
             viewerState.lastLiveTotalEntries = totalEntries;
         }
 
-        const filteredLines = collectFilteredLines(viewerState, snapshot);
+        const captureFloorLevel = resolveActiveCaptureFloor(snapshot, selectedFileName);
+        const floorRank = resolveLevelRank(captureFloorLevel);
+        const previousFloorLevel = viewerState.lastCaptureFloorLevel;
+        const previousFloorRank = resolveLevelRank(previousFloorLevel);
+        const currentMinRank = resolveLevelRank(viewerState.minimumLevel);
+        if (captureFloorLevel !== previousFloorLevel) {
+            if (floorRank < previousFloorRank && viewerState.minimumLevel === previousFloorLevel) {
+                viewerState.minimumLevel = captureFloorLevel;
+            } else if (currentMinRank < floorRank) {
+                viewerState.minimumLevel = captureFloorLevel;
+            }
+            viewerState.lastCaptureFloorLevel = captureFloorLevel;
+        } else if (currentMinRank < floorRank) {
+            viewerState.minimumLevel = captureFloorLevel;
+        }
+
+        const filteredLines = collectFilteredLines(viewerState, snapshot, Date.now(), {
+            captureFloorLevel,
+        });
         const errorIndices = findErrorIndices(filteredLines);
 
         const baseSummary = snapshot?.headerSummary ?? "Diagnostic logging is initializing.";
@@ -719,8 +750,11 @@ export function createLogViewerController(options) {
             : "log-metadata-summary";
         surface.metadataSummary.title = snapshot?.activeFilePath ?? snapshot?.activeFileName ?? "";
         surface.statsCounter.textContent = formatLogStatsCounter(snapshot, filteredLines.length);
-        surface.captureLevelSelect.value =
-            loggingConfig?.level ?? snapshot?.minimumLevel ?? "info";
+        surface.captureLevelSelect.value = resolveEffectiveCaptureFloorLevel(
+            loggingConfig?.level,
+            snapshot,
+            false
+        );
         surface.captureLevelSelect.disabled = selectedFileName !== null;
         surface.markerButton.disabled = selectedFileName !== null;
         surface.prevErrorButton.disabled = errorIndices.length === 0;
@@ -728,7 +762,7 @@ export function createLogViewerController(options) {
         syncFollowPill(selectedFileName);
         syncFileSelector(selectedFileName);
         syncWindowHeaderChrome(snapshot, selectedFileName);
-        syncFilterDrawer();
+        syncFilterDrawer(captureFloorLevel);
         renderConsoleLines(
             options.documentObject,
             surface.consoleBody,
@@ -744,10 +778,15 @@ export function createLogViewerController(options) {
 
     const resetFilterState = () => {
         clearSearchDebounce();
+        const captureFloorLevel = resolveActiveCaptureFloor(
+            options.getSnapshot(),
+            options.getSelectedFileName?.() ?? null
+        );
         viewerState.autoFollow = true;
         viewerState.caseSensitive = false;
         viewerState.hasCustomPluginSelection = false;
-        viewerState.minimumLevel = "debug";
+        viewerState.lastCaptureFloorLevel = captureFloorLevel;
+        viewerState.minimumLevel = captureFloorLevel;
         viewerState.searchText = "";
         viewerState.selectedEntry = null;
         viewerState.selectedLineKey = null;
@@ -1368,7 +1407,7 @@ function bindViewerFilterListeners(params) {
     } = params;
 
     registerDomListener(disposers, elements.levelSelect, "change", () => {
-        viewerState.minimumLevel = elements.levelSelect.value || "debug";
+        viewerState.minimumLevel = elements.levelSelect.value || "info";
         render();
         notifyStateChanged();
     });

@@ -207,7 +207,7 @@ pub struct LogLineEntryDto {
     pub fields: BTreeMap<String, String>,
     /// True when this line belongs to the `@meta` diagnostic header block.
     pub is_header: bool,
-    /// Parsed lowercase severity level (`debug`, `info`, `warn`, `error`, `crash`), when present.
+    /// Parsed lowercase severity level (`trace`, `debug`, `info`, `warn`, `error`, `crash`), when present.
     pub level: Option<&'static str>,
     /// Sanitized free-form message payload, when present.
     pub message: Option<String>,
@@ -377,7 +377,7 @@ pub struct PluginLogBatchEntryDto {
     /// Optional structured fields accepting JSON scalars and summarizing nested containers in `O(1)`.
     #[serde(default)]
     pub fields: Option<BTreeMap<String, JsonValue>>,
-    /// Requested severity level (`debug`, `info`, `warn`, `error`, `crash`).
+    /// Requested severity level (`trace`, `debug`, `info`, `warn`, `error`, `crash`).
     pub level: String,
     /// Optional free-form diagnostic message string.
     #[serde(default)]

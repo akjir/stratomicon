@@ -60,7 +60,7 @@ Top-level keys: `bridge`, `cache`, `documentObject`, `files`, `globalObject`, `l
 | `context.bridge` | `on`, `protocol`, `request` |
 | `context.cache` | `clear`, `delete`, `get`, `list`, `put`, `stats` |
 | `context.files` | `batchUpdateVaultFileTags`, `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `getVaultFileTags`, `listVaultFileTags`, `moveFolder`, `moveVaultFile`, `probeVaultMedia`, `renameFolder`, `setVaultFileTags` |
-| `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
+| `context.log` | `batch`, `debug`, `error`, `event`, `info`, `trace`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
 | `context.secrets` | `delete`, `get`, `getStorageStatus`, `has`, `set` |
 | `context.settings` | `get`, `getAll`, `remove`, `set`, `setBatch`, `watch` |

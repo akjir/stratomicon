@@ -10,10 +10,9 @@
 import { buildBridgeInspectorViewDom } from "./log_bridge_inspector_view.js";
 
 const CAPTURE_LEVEL_OPTIONS = Object.freeze([
+    ["trace", "Capture: Trace"],
     ["debug", "Capture: Debug"],
     ["info", "Capture: Info"],
-    ["warn", "Capture: Warn"],
-    ["error", "Capture: Error"],
 ]);
 
 const TIME_WINDOW_OPTIONS = Object.freeze([
@@ -25,11 +24,21 @@ const TIME_WINDOW_OPTIONS = Object.freeze([
 ]);
 
 const VIEWER_LEVEL_OPTIONS = Object.freeze([
+    ["trace", "Trace"],
     ["debug", "Debug"],
     ["info", "Info"],
     ["warn", "Warn"],
     ["error", "Error"],
     ["crash", "Crash"],
+]);
+
+const VIEWER_LEVEL_RANK = new Map([
+    ["trace", 0],
+    ["debug", 1],
+    ["info", 2],
+    ["warn", 3],
+    ["error", 4],
+    ["crash", 5],
 ]);
 
 /**
@@ -167,12 +176,7 @@ export function buildLogFilterDrawerDom(documentObject) {
     levelSelect.className = "select-input";
     levelSelect.id = "log-viewer-level-select";
     levelSelect.setAttribute("aria-label", "Minimum level");
-    for (const [value, text] of VIEWER_LEVEL_OPTIONS) {
-        const option = documentObject.createElement("option");
-        option.value = value;
-        option.textContent = text;
-        levelSelect.appendChild(option);
-    }
+    syncViewerLevelSelectOptions(documentObject, levelSelect, "info");
 
     const timeWindowLabel = documentObject.createElement("label");
     timeWindowLabel.className = "log-filter-label";
@@ -454,6 +458,37 @@ export function renderTogglePillRow(
         fragment.appendChild(button);
     }
     container.replaceChildren(fragment);
+}
+
+/**
+ * Synchronizes the Left Filter `Minimum level` select options so `Trace` and `Debug` appear only
+ * when active capture (or the loaded archive file) reaches that severity floor.
+ * @param {Document} documentObject DOM factory.
+ * @param {HTMLSelectElement} levelSelect Target `<select>` control.
+ * @param {string} minAllowedLevel Lowest selectable viewer level (`trace`, `debug`, or `info`).
+ */
+export function syncViewerLevelSelectOptions(documentObject, levelSelect, minAllowedLevel) {
+    const normalizedMin =
+        minAllowedLevel === "trace" || minAllowedLevel === "debug" ? minAllowedLevel : "info";
+    const optionCount = levelSelect.options?.length ?? levelSelect.children?.length ?? 0;
+    if (levelSelect.dataset?.minAllowedLevel === normalizedMin && optionCount > 0) {
+        return;
+    }
+    const minRank = VIEWER_LEVEL_RANK.get(normalizedMin) ?? 2;
+    const fragment = documentObject.createDocumentFragment();
+    for (const [value, text] of VIEWER_LEVEL_OPTIONS) {
+        if ((VIEWER_LEVEL_RANK.get(value) ?? 2) < minRank) {
+            continue;
+        }
+        const option = documentObject.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        fragment.appendChild(option);
+    }
+    levelSelect.replaceChildren(fragment);
+    if (levelSelect.dataset) {
+        levelSelect.dataset.minAllowedLevel = normalizedMin;
+    }
 }
 
 function buildConsolePanel(documentObject) {

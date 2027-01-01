@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.25.0
+**Version:** 0.26.0
 **Status:** Active (Unified Domain-Scoped Settings Store on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `settings` (`vault_shared` synced tier, `settings_spec 1.0.0`)
@@ -189,7 +189,7 @@ Every write runs domain validation against canonical defaults:
 | `sync` | `tombstone_retention_days` (`Int 1..=3650`, `30`, sync-eligible); local-only `webdav_enabled` (`false`), `webdav_url` (`""`, `https://` or opted-in private/loopback `http://`, zero userinfo), `webdav_base_path` (`""`), `webdav_username` (`""`), `webdav_sync_mode` (`"manual" \| "interval"`, `"manual"`), `webdav_sync_interval_seconds` (`Int 30..=86400`, `300`), `webdav_allow_insecure_local_http` (`false`). |
 | `history` | `enabled` (`true`), `max_entries_per_document` (`1..=1000`, `50`), `max_age_days` (`1..=3650`, `30`), `max_total_bytes` (`1..=10737418240`, `67108864`), `excluded_paths` (`StringList 0..=64`, `[]`). |
 | `app` | Device-only: `context_menu_mode` (`"classic" \| "radial_default" \| "radial_trigger"`, `"classic"`), `radial_marking_mode` (`true`), `radial_menu_trigger` (`String 2..=32`, `"ctrl+right-click"`), `reduced_motion` (`"system" \| "reduce" \| "no-preference"`, `"system"`), `ribbon_order` (`StringList 0..=64` unique `<window\|action>:<plugin_id>:<item_id>` `<= 192` B, `[]`, pruned on disable), `window_frame` (`"custom" \| "native"`, `"custom"`), `window_header_mode` (`"auto" \| "pinned"`, `"pinned"`), `window_hover_focus` (`false`). Per-vault local: `restore_workspace_state` (`true`; `false` deletes `state/workspace.json`), `vault_watch_enabled` (`true`). |
-| `logging` | `enabled` (`false`; `false` clears buffer + deletes local log files), `include_plugins` (`true`), `level` (`"debug" \| "info" \| "warn" \| "error"`, `"info"`). |
+| `logging` | `enabled` (`false`; `false` clears buffer, deletes local log files, and resets `level` to `"info"`), `include_plugins` (`true`), `level` (`"trace" \| "debug" \| "info" \| "warn" \| "error"`, `"info"`). |
 | `thumbnails` | `max_cache_mb` (`Int 8..=2048`, `128`), `max_source_file_mb` (`Int 1..=512`, `50`). |
 | `file-handling` | Normalized lowercase non-`.nom` extension (`[a-z0-9][a-z0-9_-]{0,31}`) -> `"external" \| "none" \| "plugin:<plugin_id>"`; remove restores automatic routing; rejects `nom` / unknown (`UnsupportedFileHandlerExtension`). |
 | `link-handling` | Closed allowlist `url`, `local_path` -> `"external" \| "none" \| "plugin:<plugin_id>"`; remove restores automatic `link_handler` precedence (default `"external"`); rejects others (`UnsupportedLinkHandlerTarget`). |

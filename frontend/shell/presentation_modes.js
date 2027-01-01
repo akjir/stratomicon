@@ -16,6 +16,8 @@ export const WINDOW_PRESENTATION_MODES = Object.freeze(
     /** @type {const} */ (["normal", "pane-full", "app-fullscreen", "os-fullscreen"])
 );
 
+import { recordPendingFocusTrace } from "./diagnostics.js";
+
 const FULLSCREEN_MODES = new Set(["app-fullscreen", "os-fullscreen"]);
 const MAX_MODE_HISTORY_DEPTH = 4;
 
@@ -325,6 +327,7 @@ export function createShellPresentationController(deps) {
         if (isFullscreenPresentationMode(normalized)) {
             isReconcilingWorkspaceChange = true;
             try {
+                recordPendingFocusTrace(state, "presentation");
                 workspaceStore.focusWindow(windowId, { switchWorkspace: true });
             } finally {
                 isReconcilingWorkspaceChange = false;

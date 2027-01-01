@@ -10,7 +10,12 @@ import { isEditableTarget } from "../shared/dom.js";
 import { computeSubtreeMinSize } from "../tiling/layout_solver.js";
 import { resolvePresentationPolicy } from "../tiling/responsive_policy.js";
 import { ULTRAWIDE_BREAKPOINT_PX } from "../tiling/types.js";
-import { logShellDiagnostic } from "./diagnostics.js";
+import {
+    describeDiagnosticElement,
+    logShellDiagnostic,
+    logShellDiagnosticLazy,
+    shouldEmitShellDiagnostic,
+} from "./diagnostics.js";
 import { formatShellError } from "./dom.js";
 
 const CLOSING_PRUNE_REASONS = new Set(["hydrate", "plugin-unloaded", "reset", "window-closed"]);
@@ -28,6 +33,7 @@ const DIRTY_SESSION_REASONS = new Set([
 ]);
 const FALLBACK_STAGE_HEIGHT_PX = 800;
 const FALLBACK_STAGE_WIDTH_PX = 1280;
+const FOCUS_OSCILLATION_WINDOW_MS = 250;
 const MAX_DEFERRED_TRANSPORT_DIAGNOSTICS = 8;
 const MAX_UI_ERRORS_PER_SECOND = 10;
 const POPOVER_CLOSE_REASONS = new Set(["hydrate", "reset", "workspace"]);
@@ -722,21 +728,20 @@ export function subscribeTransportStreams(hostDeps, transport) {
                 { onDiagnostic: handleTransportDiagnostic }
             );
     }
-    if (typeof transport.logEvent === "function") {
-        void transport
-            .logEvent("info", "ui", "shell.bootstrap", { transport: transport.kind }, null)
-            .catch(() => {});
+    if (shouldEmitShellDiagnostic(state, "info")) {
+        logShellDiagnostic(state, "info", "ui", "shell.bootstrap", { transport: transport.kind }, null);
     }
 }
 
 /**
  * Subscribes shell drag cleanup, popover dismissal, session persistence, and `window:focused`
  * emissions to `workspaceStore` mutations.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, getDataTransfer?: () => any, getDragController: () => any, getExternalFileDrop: () => any, getMediaLinkController?: () => any, getPresentationController?: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
+ * @param {{ documentObject?: Document | null, emit: (eventName: string, payload?: unknown) => void, getDataTransfer?: () => any, getDragController: () => any, getExternalFileDrop: () => any, getMediaLinkController?: () => any, getPresentationController?: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, state?: ShellHostState | null, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
  * @returns {() => void}
  */
 export function subscribeWorkspaceStore(context) {
     const {
+        documentObject = null,
         emit,
         getDataTransfer,
         getDragController,
@@ -750,6 +755,7 @@ export function subscribeWorkspaceStore(context) {
         pruneClosedWindowActiveEntities,
         pruneClosingWindowIds,
         reconcileShellView,
+        state = null,
         syncActiveEntityForFocusedWindow,
         syncPresetCommands,
         workspaceStore,
@@ -757,19 +763,27 @@ export function subscribeWorkspaceStore(context) {
 
     let lastEmittedFocusedWorkspaceId = workspaceStore.getActiveWorkspaceId();
     let lastEmittedFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
-    /** @type {Map<string, string>} */
+    /** @type {string | null} */
+    let priorFocusedWindowId = null;
+    let lastFocusChangeAtMs = 0;
+    let oscillationStreak = 0;
+    /** @type {Map<string, { pluginId: string, typeId: string }>} */
     let knownWindowsById = new Map();
     if (typeof workspaceStore.getAllWindows === "function") {
         for (const record of workspaceStore.getAllWindows()) {
             if (record && typeof record.windowId === "string" && typeof record.pluginId === "string") {
-                knownWindowsById.set(record.windowId, record.pluginId);
+                knownWindowsById.set(record.windowId, {
+                    pluginId: record.pluginId,
+                    typeId: typeof record.typeId === "string" ? record.typeId : "",
+                });
             }
         }
     }
 
     return workspaceStore.subscribe(({ reason }) => {
+        const previousWindowsById = knownWindowsById;
         if (typeof workspaceStore.getAllWindows === "function") {
-            /** @type {Map<string, string>} */
+            /** @type {Map<string, { pluginId: string, typeId: string }>} */
             const nextWindowsById = new Map();
             for (const record of workspaceStore.getAllWindows()) {
                 if (
@@ -777,14 +791,17 @@ export function subscribeWorkspaceStore(context) {
                     typeof record.windowId === "string" &&
                     typeof record.pluginId === "string"
                 ) {
-                    nextWindowsById.set(record.windowId, record.pluginId);
+                    nextWindowsById.set(record.windowId, {
+                        pluginId: record.pluginId,
+                        typeId: typeof record.typeId === "string" ? record.typeId : "",
+                    });
                 }
             }
             if (reason === "window-closed") {
                 const sessionController = getSessionStateController?.();
-                for (const [closedWindowId, closedPluginId] of knownWindowsById.entries()) {
+                for (const [closedWindowId, closedMeta] of previousWindowsById.entries()) {
                     if (!nextWindowsById.has(closedWindowId)) {
-                        sessionController?.pruneWindowState?.(closedPluginId, closedWindowId);
+                        sessionController?.pruneWindowState?.(closedMeta.pluginId, closedWindowId);
                     }
                 }
             }
@@ -817,8 +834,88 @@ export function subscribeWorkspaceStore(context) {
             nextWorkspaceId !== lastEmittedFocusedWorkspaceId ||
             nextFocusedWindowId !== lastEmittedFocusedWindowId
         ) {
+            const previousWorkspaceId = lastEmittedFocusedWorkspaceId;
+            const previousFocusedWindowId = lastEmittedFocusedWindowId;
+            const previousPriorFocusedWindowId = priorFocusedWindowId;
+            const pendingTraceMeta = state?.pendingFocusTraceMeta ?? null;
+            if (state) {
+                state.pendingFocusTraceMeta = null;
+            }
             lastEmittedFocusedWorkspaceId = nextWorkspaceId;
             lastEmittedFocusedWindowId = nextFocusedWindowId;
+            priorFocusedWindowId = previousFocusedWindowId;
+
+            if (state && shouldEmitShellDiagnostic(state, "trace")) {
+                const nowMs = Date.now();
+                const deltaMs = lastFocusChangeAtMs > 0 ? Math.max(0, nowMs - lastFocusChangeAtMs) : -1;
+                lastFocusChangeAtMs = nowMs;
+                if (
+                    nextFocusedWindowId !== null &&
+                    previousFocusedWindowId !== null &&
+                    nextFocusedWindowId === previousPriorFocusedWindowId &&
+                    deltaMs >= 0 &&
+                    deltaMs < FOCUS_OSCILLATION_WINDOW_MS
+                ) {
+                    oscillationStreak += 1;
+                } else {
+                    oscillationStreak = 0;
+                }
+                logShellDiagnosticLazy(state, "trace", "ui", "shell.window.focus_changed", () => {
+                    const nextRecord = nextFocusedWindowId
+                        ? workspaceStore.getWindow(nextFocusedWindowId)
+                        : null;
+                    const previousMeta = previousFocusedWindowId
+                        ? (previousWindowsById.get(previousFocusedWindowId) ?? null)
+                        : null;
+                    const nextShell = nextFocusedWindowId
+                        ? getTilingStage()?.getWindowShell(nextFocusedWindowId)
+                        : null;
+                    const activeInfo = describeDiagnosticElement(
+                        documentObject?.activeElement ?? null
+                    );
+                    /** @type {Record<string, boolean | number | string>} */
+                    const fields = {
+                        focused_marked: Boolean(
+                            nextFocusedWindowId !== null && nextShell?.root?.dataset?.focused === "true"
+                        ),
+                        hover_focus: Boolean(state.windowHoverFocus),
+                        plugin_id: nextRecord?.pluginId ?? "none",
+                        previous_plugin_id: previousMeta?.pluginId ?? "none",
+                        previous_window_id: previousFocusedWindowId ?? "none",
+                        reason: typeof reason === "string" && reason.length > 0 ? reason : "unknown",
+                        trigger: pendingTraceMeta?.trigger ?? "store",
+                        type_id: nextRecord?.typeId ?? "none",
+                        window_id: nextFocusedWindowId ?? "none",
+                        workspace_id: nextWorkspaceId,
+                    };
+                    if (nextWorkspaceId !== previousWorkspaceId) {
+                        fields.previous_workspace_id = previousWorkspaceId;
+                    }
+                    if (pendingTraceMeta?.targetTag) {
+                        fields.target_tag = pendingTraceMeta.targetTag;
+                    }
+                    if (pendingTraceMeta?.targetClass) {
+                        fields.target_class = pendingTraceMeta.targetClass;
+                    }
+                    if (activeInfo.tag) {
+                        fields.active_tag = activeInfo.tag;
+                    }
+                    if (activeInfo.windowId) {
+                        fields.active_window_id = activeInfo.windowId;
+                    }
+                    if (deltaMs >= 0) {
+                        fields.delta_ms = deltaMs;
+                    }
+                    if (oscillationStreak > 0) {
+                        fields.oscillation_streak = oscillationStreak;
+                    }
+                    return fields;
+                });
+            } else {
+                lastFocusChangeAtMs = 0;
+                oscillationStreak = 0;
+            }
+
             if (nextFocusedWindowId !== null && !isModalOpen()) {
                 getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
             }
@@ -827,6 +924,8 @@ export function subscribeWorkspaceStore(context) {
                 workspaceId: nextWorkspaceId,
             });
             syncActiveEntityForFocusedWindow?.(nextFocusedWindowId);
+        } else if (state?.pendingFocusTraceMeta) {
+            state.pendingFocusTraceMeta = null;
         }
     });
 }
@@ -844,7 +943,12 @@ function bindGlobalUiErrorHandlers(addListener, globalObject, state) {
     let reentrant = false;
 
     const recordGlobalError = (eventName, fields, message) => {
-        if (state.disposed || reentrant || typeof state.transport?.logEvent !== "function") {
+        if (
+            state.disposed ||
+            reentrant ||
+            !shouldEmitShellDiagnostic(state, "error") ||
+            typeof state.transport?.logEvent !== "function"
+        ) {
             return;
         }
         const nowSecond = Math.floor(Date.now() / 1000);

@@ -463,7 +463,12 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         );
 
         const consoleNode = doc.getElementById("log-viewer-console");
-        assert.ok(consoleNode.textContent.includes("[CORE] core.boot"));
+        assert.equal(
+            consoleNode.textContent.includes("[CORE] core.boot"),
+            false,
+            "debug entries must not display in live view while Capture is Info"
+        );
+        assert.ok(consoleNode.textContent.includes("[NOM] document.open"));
         assert.ok(consoleNode.textContent.includes("[PLUGIN:ext-sync] sync.retry"));
         assert.ok(consoleNode.textContent.includes("[PLUGIN:pdf] pdf.corrupt"));
         assert.ok(
@@ -472,11 +477,13 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         const headerBadge = logWindows[0].querySelector(".tile-window-header-badge");
         assert.equal(headerBadge.textContent, "1 error");
 
-        // Open Left Filter drawer and filter to minimum level warn.
+        // Open Left Filter drawer and verify Debug/Trace are omitted while Capture is Info.
         logWindows[0].querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const levelSelect = doc.getElementById("log-viewer-level-select");
         assert.ok(levelSelect, "Left Filter drawer must mount #log-viewer-level-select");
+        const infoModeLevels = levelSelect.childNodes.map((opt) => opt.value);
+        assert.deepEqual(infoModeLevels, ["info", "warn", "error", "crash"]);
         levelSelect.value = "warn";
         levelSelect.dispatchEvent({ type: "change" });
         assert.equal(consoleNode.textContent.includes("core.boot"), false);
@@ -2934,14 +2941,14 @@ test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile tr
 
     // settings.watch update for global:logging applies capture level cleanly after coalesced refresh.
     harness.activeTimeouts.clear();
-    loggingState = { enabled: true, include_plugins: true, level: "warn" };
-    watchCallbacks.get("global:logging")({ enabled: true, include_plugins: true, level: "warn" });
+    loggingState = { enabled: true, include_plugins: true, level: "trace" };
+    watchCallbacks.get("global:logging")({ enabled: true, include_plugins: true, level: "trace" });
     for (const [id, entry] of [...harness.activeTimeouts.entries()]) {
         harness.activeTimeouts.delete(id);
         entry.callback();
     }
     await flushMicrotasks();
-    assert.equal(container.querySelector("#log-viewer-capture-level-select")?.value, "warn");
+    assert.equal(container.querySelector("#log-viewer-capture-level-select")?.value, "trace");
 
     unmountViewer();
     handle.dispose();
@@ -3121,13 +3128,18 @@ test("app-log removes config.nom copy, adopts stratomicon-ui components, streaml
     assert.equal(enabledSwitch?.getAttribute("role"), "switch");
     assert.equal(includePluginsSwitch?.getAttribute("role"), "switch");
 
-    levelSelect.value = "warn";
+    levelSelect.value = "debug";
     levelSelect.dispatchEvent({ type: "change" });
     includePluginsSwitch.dispatchEvent({ type: "click" });
     includePluginsSwitch.dispatchEvent({ type: "click" });
     enabledSwitch.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(levelSelect.disabled, true, "disabling logging must disable level selector");
+    assert.equal(levelSelect.value, "info", "disabling logging must reset level selector to info");
+    assert.equal(includePluginsSwitch.disabled, true, "disabling logging must disable plugin toggle");
     enabledSwitch.dispatchEvent({ type: "click" });
     await flushMicrotasks();
+    assert.equal(levelSelect.disabled, false, "re-enabling logging must re-enable level selector");
 
     for (const entry of harness.statusHistory) {
         assert.equal(
@@ -3480,4 +3492,233 @@ test("app-log coalesces scroll/ResizeObserver via rAF, caches vertical padding, 
     } finally {
         unmount();
     }
+});
+
+test("app-log gates Trace and Debug live display/filter options by active Capture level while keeping Info+ always visible and archives inspectable", async (t) => {
+    const loggingConfig = { enabled: true, include_plugins: true, level: "info" };
+    const sampleLines = [
+        {
+            isHeader: true,
+            level: null,
+            seq: 1,
+            sourceLabel: null,
+            text: "@meta format=1 min_level=TRACE",
+        },
+        {
+            event: "shell.window.focus_changed",
+            fields: { trigger: "pointerdown", window_id: "win-2" },
+            isHeader: false,
+            level: "trace",
+            seq: 2,
+            sourceLabel: "UI",
+            text: "2026-12-30T10:00:00.001Z [TRACE] [UI       ] shell.window.focus_changed | trigger=pointerdown window_id=win-2",
+            timestampUtc: "2026-12-30T10:00:00.001Z",
+        },
+        {
+            event: "core.debug.detail",
+            fields: { step: "1" },
+            isHeader: false,
+            level: "debug",
+            seq: 3,
+            sourceLabel: "CORE",
+            text: "2026-12-30T10:00:00.002Z [DEBUG] [CORE     ] core.debug.detail | step=1",
+            timestampUtc: "2026-12-30T10:00:00.002Z",
+        },
+        {
+            event: "core.ready",
+            fields: {},
+            isHeader: false,
+            level: "info",
+            seq: 4,
+            sourceLabel: "CORE",
+            text: "2026-12-30T10:00:00.003Z [INFO ] [CORE     ] core.ready",
+            timestampUtc: "2026-12-30T10:00:00.003Z",
+        },
+        {
+            event: "sync.retry",
+            fields: {},
+            isHeader: false,
+            level: "warn",
+            seq: 5,
+            sourceLabel: "SYNC",
+            text: "2026-12-30T10:00:00.004Z [WARN ] [SYNC     ] sync.retry",
+            timestampUtc: "2026-12-30T10:00:00.004Z",
+        },
+    ];
+
+    const harness = createDirectPluginTestHarness({
+        configGet: async (scope) =>
+            scope?.kind === "plugin"
+                ? { confirm_clear: false, timestamp_mode: "utc", wrap_lines: false }
+                : { ...loggingConfig },
+        configSetOption: async (key, value) => {
+            if (key === "enabled") {
+                loggingConfig.enabled = Boolean(value);
+                if (!loggingConfig.enabled) {
+                    loggingConfig.level = "info";
+                }
+            } else if (key === "level") {
+                loggingConfig.level = String(value);
+            } else if (key === "include_plugins") {
+                loggingConfig.include_plugins = Boolean(value);
+            }
+            return { ...loggingConfig };
+        },
+        pluginGetLogs: async () => ({
+            activeFileName: "stratomicon_2026-12-30_linux_demo.log",
+            activeFilePath: "/tmp/stratomicon_2026-12-30_linux_demo.log",
+            bufferBytes: 1024,
+            crashCount: 0,
+            enabled: loggingConfig.enabled,
+            errorCount: 0,
+            headerSummary: `live · ${loggingConfig.level.toUpperCase()}`,
+            includePlugins: loggingConfig.include_plugins,
+            latestSeq: 5,
+            lines: structuredClone(sampleLines),
+            metadata: {
+                appVersion: "0.1.0",
+                includePlugins: loggingConfig.include_plugins,
+                minimumLevel: loggingConfig.level,
+                platform: "linux",
+                runtimeMode: "local_vault",
+                sessionId: "a1b2c3d4",
+                sessionStartUtc: "2026-12-30T10:00:00.000Z",
+                vaultId: "demo",
+            },
+            minimumLevel: loggingConfig.level,
+            pluginSources: [],
+            revision: 1,
+            totalEntries: 4,
+            warningCount: 1,
+        }),
+    });
+    harness.context.transport.pluginListLogFiles = async () => [
+        {
+            dateUtc: "2026-12-29",
+            fileName: "stratomicon_2026-12-29_linux_demo.log",
+            isActive: false,
+            platform: "linux",
+            sizeBytes: 512,
+            vaultSlug: "demo",
+        },
+    ];
+    harness.context.transport.pluginReadLogFile = async (_pluginId, fileName) => ({
+        crashCount: 0,
+        errorCount: 0,
+        fileName,
+        lines: structuredClone(sampleLines),
+        pluginSources: [],
+        sizeBytes: 512,
+        totalEntries: 4,
+        truncated: false,
+        warningCount: 1,
+    });
+
+    const handle = await appLogPlugin.activate(harness.context);
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(harness.doc);
+    const unmountViewer = harness.getWindowTypeSpec().mount({
+        container,
+        signal: harness.abortController.signal,
+        windowId: "win-log-trace",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
+    t.after(() => unmountViewer());
+    mockShell.windowShell.setDrawerOpen("left", true);
+    await flushMicrotasks();
+
+    const captureSelect = container.querySelector("#log-viewer-capture-level-select");
+    const filterSelect = mockShell.drawerContainers.left.querySelector("#log-viewer-level-select");
+    const consoleNode = container.querySelector("#log-viewer-console");
+
+    // 1. Capture selector exposes only Trace/Debug/Info so Info+ always stays captured.
+    assert.deepEqual(
+        captureSelect.childNodes.map((opt) => opt.value),
+        ["trace", "debug", "info"]
+    );
+    assert.equal(captureSelect.value, "info");
+    assert.deepEqual(
+        filterSelect.childNodes.map((opt) => opt.value),
+        ["info", "warn", "error", "crash"]
+    );
+    assert.equal(consoleNode.textContent.includes("shell.window.focus_changed"), false);
+    assert.equal(consoleNode.textContent.includes("core.debug.detail"), false);
+    assert.equal(consoleNode.textContent.includes("core.ready"), true);
+    assert.equal(consoleNode.textContent.includes("sync.retry"), true);
+
+    // 2. Switching Capture to Debug exposes Debug (but not Trace) and shows Debug lines immediately.
+    captureSelect.value = "debug";
+    captureSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        filterSelect.childNodes.map((opt) => opt.value),
+        ["debug", "info", "warn", "error", "crash"]
+    );
+    assert.equal(filterSelect.value, "debug");
+    assert.equal(consoleNode.textContent.includes("shell.window.focus_changed"), false);
+    assert.equal(consoleNode.textContent.includes("core.debug.detail"), true);
+    assert.equal(consoleNode.textContent.includes("core.ready"), true);
+
+    // 3. Switching Capture to Trace exposes Trace and renders .log-line-trace rows immediately.
+    captureSelect.value = "trace";
+    captureSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        filterSelect.childNodes.map((opt) => opt.value),
+        ["trace", "debug", "info", "warn", "error", "crash"]
+    );
+    assert.equal(filterSelect.value, "trace");
+    assert.equal(consoleNode.textContent.includes("shell.window.focus_changed"), true);
+    assert.equal(consoleNode.querySelector(".log-line-trace") !== null, true);
+
+    // 4. Switching Capture back to Info hides Trace and Debug lines and clamps filter to Info.
+    captureSelect.value = "info";
+    captureSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        filterSelect.childNodes.map((opt) => opt.value),
+        ["info", "warn", "error", "crash"]
+    );
+    assert.equal(filterSelect.value, "info");
+    assert.equal(consoleNode.textContent.includes("shell.window.focus_changed"), false);
+    assert.equal(consoleNode.textContent.includes("core.debug.detail"), false);
+    assert.equal(consoleNode.textContent.includes("core.ready"), true);
+
+    // 5. External logging:changed payloads update live capture floor and Left Filter options cleanly.
+    harness.shell.emit("logging:changed", {
+        enabled: true,
+        includePlugins: true,
+        level: "trace",
+    });
+    assert.equal(captureSelect.value, "trace");
+    assert.deepEqual(
+        filterSelect.childNodes.map((opt) => opt.value),
+        ["trace", "debug", "info", "warn", "error", "crash"]
+    );
+    harness.shell.emit("logging:changed", {
+        enabled: true,
+        includePlugins: true,
+        level: "info",
+    });
+    assert.equal(captureSelect.value, "info");
+    assert.deepEqual(
+        filterSelect.childNodes.map((opt) => opt.value),
+        ["info", "warn", "error", "crash"]
+    );
+
+    // 6. Loading a historical archive file containing Trace entries still exposes Trace in filter.
+    const fileSelect = container.querySelector("#log-viewer-file-select");
+    fileSelect.value = "stratomicon_2026-12-29_linux_demo.log";
+    fileSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        filterSelect.childNodes.map((opt) => opt.value),
+        ["trace", "debug", "info", "warn", "error", "crash"]
+    );
+    assert.equal(consoleNode.textContent.includes("shell.window.focus_changed"), true);
 });

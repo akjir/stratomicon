@@ -478,6 +478,11 @@ export function createSandboxPluginContext(runtimeDeps) {
                 /** @type {Record<string, unknown>} */ fields = {},
                 /** @type {string | null} */ message = null
             ) => emitLog("info", event, fields, message),
+            trace: (
+                /** @type {string} */ event,
+                /** @type {Record<string, unknown>} */ fields = {},
+                /** @type {string | null} */ message = null
+            ) => emitLog("trace", event, fields, message),
             warn: (
                 /** @type {string} */ event,
                 /** @type {Record<string, unknown>} */ fields = {},

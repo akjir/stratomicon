@@ -9,20 +9,33 @@
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f-\u009f]+/g;
 const DIAGNOSTIC_BACKOFF_MS = 2_000;
-/** @type {WeakMap<object, { backoffUntilMs: number, consecutiveFailures: number, count: number, reentrant: boolean, windowSecond: number }>} */
+const DIAGNOSTIC_LEVEL_RANK = new Map([
+    ["trace", 0],
+    ["debug", 1],
+    ["info", 2],
+    ["warn", 3],
+    ["error", 4],
+]);
+/** @type {WeakMap<object, { backoffUntilMs: number, consecutiveFailures: number, count: number, reentrant: boolean, traceCount: number, traceWarnedInWindow: boolean, traceWindowSecond: number, windowSecond: number }>} */
 const DIAGNOSTIC_STATE_BY_HOST = new WeakMap();
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_CONSECUTIVE_LOG_FAILURES = 3;
+const MAX_DIAGNOSTIC_CLASS_CHARS = 48;
 const MAX_DIAGNOSTIC_EVENT_NAME_CHARS = 96;
 const MAX_DIAGNOSTIC_FIELDS = 16;
 const MAX_DIAGNOSTIC_FIELD_CHARS = 200;
 const MAX_DIAGNOSTIC_MESSAGE_CHARS = 320;
+const MAX_DIAGNOSTIC_TAG_CHARS = 24;
 const MAX_EXTENSION_CHARS = 16;
+const MAX_RAW_CLASS_SCAN_CHARS = 512;
 const MAX_SHELL_DIAGNOSTICS_PER_SECOND = 12;
+const MAX_SHELL_TRACE_DIAGNOSTICS_PER_SECOND = 64;
 const REDACTED_KEY_PATTERN =
     /(?:pass(?:word|phrase)?|secret|token|auth(?:orization)?|credential|cookie|api[_-]?key|private[_-]?key)/i;
+const SAFE_CLASS_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
+const SAFE_TAG_PATTERN = /[^a-z0-9-]/g;
 const URL_USERINFO_PATTERN = /\b(https?:\/\/)([^/\s@]+)@/gi;
-const VALID_LEVELS = new Set(["debug", "error", "info", "warn"]);
+const VALID_LEVELS = new Set(["debug", "error", "info", "trace", "warn"]);
 const VALID_SUBSYSTEMS = new Set([
     "core",
     "index",
@@ -33,6 +46,66 @@ const VALID_SUBSYSTEMS = new Set([
     "transport",
     "ui",
 ]);
+
+/**
+ * Extracts privacy-safe structural metadata (lowercase HTML tag, first safe CSS class token, and
+ * enclosing `.tile-window` ID) from a DOM node for trace diagnostics without reading text or paths.
+ * @param {unknown} element Candidate DOM element or event target.
+ * @returns {{ className: string, tag: string, windowId: string | null }}
+ */
+export function describeDiagnosticElement(element) {
+    if (!element || typeof element !== "object") {
+        return { className: "", tag: "", windowId: null };
+    }
+    const candidate = /** @type {any} */ (element);
+    const rawTag = typeof candidate.tagName === "string" ? candidate.tagName : "";
+    const tag = rawTag
+        .trim()
+        .toLowerCase()
+        .replace(SAFE_TAG_PATTERN, "")
+        .slice(0, MAX_DIAGNOSTIC_TAG_CHARS);
+    const rawClassName =
+        typeof candidate.className === "string"
+            ? candidate.className
+            : typeof candidate.className?.baseVal === "string"
+              ? candidate.className.baseVal
+              : "";
+    let className = "";
+    if (rawClassName.length > 0) {
+        const boundedClassText = rawClassName.slice(0, MAX_RAW_CLASS_SCAN_CHARS).trim();
+        if (boundedClassText.length > 0) {
+            for (const token of boundedClassText.split(/\s+/)) {
+                if (SAFE_CLASS_TOKEN_PATTERN.test(token)) {
+                    className = token.slice(0, MAX_DIAGNOSTIC_CLASS_CHARS);
+                    break;
+                }
+            }
+        }
+    }
+    let windowId = null;
+    if (typeof candidate.closest === "function") {
+        const ownerTile = candidate.closest(".tile-window");
+        if (typeof ownerTile?.dataset?.windowId === "string" && ownerTile.dataset.windowId.length > 0) {
+            windowId = ownerTile.dataset.windowId;
+        }
+    } else {
+        let current = candidate;
+        let depth = 0;
+        while (current && typeof current === "object" && depth < 32) {
+            if (
+                current.classList?.contains?.("tile-window") &&
+                typeof current.dataset?.windowId === "string" &&
+                current.dataset.windowId.length > 0
+            ) {
+                windowId = current.dataset.windowId;
+                break;
+            }
+            current = current.parentNode ?? null;
+            depth += 1;
+        }
+    }
+    return { className, tag, windowId };
+}
 
 /**
  * Extracts a sanitized lowercase file extension (e.g. `.pdf`) from `rawPath` without exposing
@@ -63,10 +136,10 @@ export function extractSafeFileExtension(rawPath) {
 
 /**
  * Emits one secret-free, rate-limited, loop-safe diagnostic event via `state.transport.logEvent`.
- * Returns `true` when dispatched and `false` when suppressed by disposal, rate limit, re-entrancy,
- * or consecutive transport failure backoff.
- * @param {ShellHostState | { disposed?: boolean, transport?: StratomiconTransport | null } | null | undefined} state Shared shell host state.
- * @param {string} level Diagnostic severity (`debug`, `info`, `warn`, or `error`).
+ * Returns `true` when dispatched and `false` when suppressed by active capture level, disposal,
+ * rate limit, re-entrancy, or consecutive transport failure backoff.
+ * @param {ShellHostState | { disposed?: boolean, loggingEnabled?: boolean, loggingLevel?: string, loggingPolicySynced?: boolean, transport?: StratomiconTransport | null } | null | undefined} state Shared shell host state.
+ * @param {string} level Diagnostic severity (`trace`, `debug`, `info`, `warn`, or `error`).
  * @param {string} tag Diagnostic subsystem tag (`core`, `nom`, `index`, `sync`, `mcp`, `plugin`, `transport`, `ui`).
  * @param {string} eventName Machine-readable dotted event name.
  * @param {Record<string, unknown> | null} [fields] Optional structured primitive fields.
@@ -81,12 +154,8 @@ export function logShellDiagnostic(
     fields = null,
     message = null
 ) {
-    if (
-        !state ||
-        typeof state !== "object" ||
-        state.disposed ||
-        typeof state.transport?.logEvent !== "function"
-    ) {
+    const normalizedLevel = VALID_LEVELS.has(level) ? level : "warn";
+    if (!shouldEmitShellDiagnostic(state, normalizedLevel)) {
         return false;
     }
     const safeEventName = sanitizeDiagnosticText(eventName, MAX_DIAGNOSTIC_EVENT_NAME_CHARS);
@@ -94,7 +163,8 @@ export function logShellDiagnostic(
         return false;
     }
 
-    const bucket = getOrCreateDiagnosticBucket(state);
+    const hostState = /** @type {object} */ (state);
+    const bucket = getOrCreateDiagnosticBucket(hostState);
     if (bucket.reentrant) {
         return false;
     }
@@ -103,15 +173,39 @@ export function logShellDiagnostic(
         return false;
     }
     const nowSecond = Math.floor(nowMs / 1000);
-    if (nowSecond !== bucket.windowSecond) {
-        bucket.windowSecond = nowSecond;
-        bucket.count = 0;
-    }
-    if (bucket.count >= MAX_SHELL_DIAGNOSTICS_PER_SECOND) {
-        return false;
+    if (normalizedLevel === "trace") {
+        if (nowSecond !== bucket.traceWindowSecond) {
+            bucket.traceWindowSecond = nowSecond;
+            bucket.traceCount = 0;
+            bucket.traceWarnedInWindow = false;
+        }
+        if (bucket.traceCount >= MAX_SHELL_TRACE_DIAGNOSTICS_PER_SECOND) {
+            if (!bucket.traceWarnedInWindow) {
+                bucket.traceWarnedInWindow = true;
+                dispatchDiagnosticToTransport(
+                    /** @type {{ transport: StratomiconTransport }} */ (state),
+                    bucket,
+                    "warn",
+                    "ui",
+                    "shell.trace.rate_limited",
+                    { limit_per_second: MAX_SHELL_TRACE_DIAGNOSTICS_PER_SECOND },
+                    "Shell trace diagnostics exceeded per-second rate limit."
+                );
+            }
+            return false;
+        }
+        bucket.traceCount += 1;
+    } else {
+        if (nowSecond !== bucket.windowSecond) {
+            bucket.windowSecond = nowSecond;
+            bucket.count = 0;
+        }
+        if (bucket.count >= MAX_SHELL_DIAGNOSTICS_PER_SECOND) {
+            return false;
+        }
+        bucket.count += 1;
     }
 
-    const normalizedLevel = VALID_LEVELS.has(level) ? level : "warn";
     const normalizedTag = VALID_SUBSYSTEMS.has(tag) ? tag : "ui";
     const safeFields = sanitizeDiagnosticFields(fields);
     const safeMessage =
@@ -119,32 +213,61 @@ export function logShellDiagnostic(
             ? sanitizeDiagnosticText(message, MAX_DIAGNOSTIC_MESSAGE_CHARS) || null
             : null;
 
-    bucket.count += 1;
-    bucket.reentrant = true;
-    try {
-        const result = state.transport.logEvent(
-            normalizedLevel,
-            normalizedTag,
-            safeEventName,
-            safeFields,
-            safeMessage
-        );
-        void Promise.resolve(result).then(
-            () => {
-                bucket.consecutiveFailures = 0;
-                bucket.backoffUntilMs = 0;
-            },
-            () => {
-                recordLogFailure(bucket);
-            }
-        );
-        return true;
-    } catch {
-        recordLogFailure(bucket);
+    return dispatchDiagnosticToTransport(
+        /** @type {{ transport: StratomiconTransport }} */ (state),
+        bucket,
+        normalizedLevel,
+        normalizedTag,
+        safeEventName,
+        safeFields,
+        safeMessage
+    );
+}
+
+/**
+ * Emits one structured shell diagnostic lazily with zero field construction and zero IPC/HTTP
+ * traffic when active logging settings suppress `level`.
+ * @param {ShellHostState | { disposed?: boolean, loggingEnabled?: boolean, loggingLevel?: string, loggingPolicySynced?: boolean, transport?: StratomiconTransport | null } | null | undefined} state Shared shell host state.
+ * @param {string} level Diagnostic severity (`trace`, `debug`, `info`, `warn`, or `error`).
+ * @param {string} tag Diagnostic subsystem tag (`core`, `nom`, `index`, `sync`, `mcp`, `plugin`, `transport`, `ui`).
+ * @param {string} eventName Machine-readable dotted event name.
+ * @param {(() => Record<string, unknown> | null) | null} [buildFields] Lazy field builder executed only when `level` passes.
+ * @param {string | null} [message] Optional concise human-readable diagnostic message.
+ * @returns {boolean}
+ */
+export function logShellDiagnosticLazy(
+    state,
+    level,
+    tag,
+    eventName,
+    buildFields = null,
+    message = null
+) {
+    const normalizedLevel = VALID_LEVELS.has(level) ? level : "warn";
+    if (!shouldEmitShellDiagnostic(state, normalizedLevel)) {
         return false;
-    } finally {
-        bucket.reentrant = false;
     }
+    const fields = typeof buildFields === "function" ? buildFields() : null;
+    return logShellDiagnostic(state, normalizedLevel, tag, eventName, fields, message);
+}
+
+/**
+ * Captures the immediate focus initiator metadata on `state` only when `trace` capture is active,
+ * guaranteeing zero allocations and zero DOM traversal on normal focus paths.
+ * @param {ShellHostState | null | undefined} state Shared shell host state.
+ * @param {string} trigger Focus trigger identifier (e.g. `pointerdown`, `hover-pointermove`, `focusin`).
+ * @param {unknown} [target] Optional DOM event target or focused element.
+ */
+export function recordPendingFocusTrace(state, trigger, target = null) {
+    if (!state || !shouldEmitShellDiagnostic(state, "trace")) {
+        return;
+    }
+    const described = describeDiagnosticElement(target);
+    state.pendingFocusTraceMeta = {
+        targetClass: described.className,
+        targetTag: described.tag,
+        trigger: sanitizeDiagnosticText(trigger, 48) || "store",
+    };
 }
 
 /**
@@ -210,9 +333,98 @@ export function sanitizeDiagnosticText(rawText, maxChars = MAX_DIAGNOSTIC_FIELD_
 }
 
 /**
+ * Evaluates in `O(1)` without allocations whether `state` should dispatch a shell diagnostic at
+ * `level`. `trace` and `debug` require explicit opt-in (`loggingEnabled === true` and matching
+ * `loggingLevel`); once logging policy has synced, `info`+ also short-circuits while disabled.
+ * @param {ShellHostState | { disposed?: boolean, loggingEnabled?: boolean, loggingLevel?: string, loggingPolicySynced?: boolean, transport?: StratomiconTransport | null } | null | undefined} state Shared shell host state.
+ * @param {string} level Diagnostic severity (`trace`, `debug`, `info`, `warn`, or `error`).
+ * @returns {boolean}
+ */
+export function shouldEmitShellDiagnostic(state, level) {
+    if (
+        !state ||
+        typeof state !== "object" ||
+        state.disposed ||
+        typeof state.transport?.logEvent !== "function"
+    ) {
+        return false;
+    }
+    const normalizedLevel = VALID_LEVELS.has(level) ? level : "warn";
+    const levelRank = DIAGNOSTIC_LEVEL_RANK.get(normalizedLevel) ?? 3;
+    const captureLevel = normalizeShellLoggingLevel(state.loggingLevel);
+    const captureRank = DIAGNOSTIC_LEVEL_RANK.get(captureLevel) ?? 2;
+    if (levelRank < 2) {
+        return state.loggingEnabled === true && captureRank <= levelRank;
+    }
+    if (state.loggingPolicySynced === true) {
+        return state.loggingEnabled === true && captureRank <= levelRank;
+    }
+    return true;
+}
+
+/**
+ * Synchronizes mirrored `global:logging` capture policy onto `state`, resetting `loggingLevel` to
+ * `"info"` and clearing pending trace metadata whenever logging is disabled.
+ * @param {ShellHostState | null | undefined} state Shared shell host state.
+ * @param {Record<string, unknown> | null | undefined} loggingSection Raw `global:logging` settings map or `logging:changed` payload.
+ */
+export function syncShellLoggingPolicy(state, loggingSection) {
+    if (!state || !loggingSection || typeof loggingSection !== "object") {
+        return;
+    }
+    const nextEnabled =
+        typeof loggingSection.enabled === "boolean"
+            ? loggingSection.enabled
+            : Boolean(state.loggingEnabled);
+    const nextLevel = nextEnabled
+        ? normalizeShellLoggingLevel(loggingSection.level ?? state.loggingLevel)
+        : "info";
+    state.loggingEnabled = nextEnabled;
+    state.loggingLevel = nextLevel;
+    state.loggingPolicySynced = true;
+    if (!nextEnabled || nextLevel !== "trace") {
+        state.pendingFocusTraceMeta = null;
+    }
+}
+
+/**
+ * Dispatches one sanitized diagnostic payload through `state.transport.logEvent` with re-entrancy
+ * protection and failure-backoff tracking.
+ * @param {{ transport: StratomiconTransport }} state Host state holding transport.
+ * @param {{ backoffUntilMs: number, consecutiveFailures: number, reentrant: boolean }} bucket Host diagnostic bucket.
+ * @param {string} level Validated severity level.
+ * @param {string} tag Validated subsystem tag.
+ * @param {string} eventName Sanitized event token.
+ * @param {Record<string, boolean | number | string>} fields Sanitized primitive fields.
+ * @param {string | null} message Sanitized message string or null.
+ * @returns {boolean}
+ */
+function dispatchDiagnosticToTransport(state, bucket, level, tag, eventName, fields, message) {
+    bucket.reentrant = true;
+    try {
+        const result = state.transport.logEvent(level, tag, eventName, fields, message);
+        void Promise.resolve(result).then(
+            () => {
+                bucket.consecutiveFailures = 0;
+                bucket.backoffUntilMs = 0;
+            },
+            () => {
+                recordLogFailure(bucket);
+            }
+        );
+        return true;
+    } catch {
+        recordLogFailure(bucket);
+        return false;
+    } finally {
+        bucket.reentrant = false;
+    }
+}
+
+/**
  * Returns or initializes the per-host rate-limit and backoff tracking bucket.
  * @param {object} hostState Shell host state object.
- * @returns {{ backoffUntilMs: number, consecutiveFailures: number, count: number, reentrant: boolean, windowSecond: number }}
+ * @returns {{ backoffUntilMs: number, consecutiveFailures: number, count: number, reentrant: boolean, traceCount: number, traceWarnedInWindow: boolean, traceWindowSecond: number, windowSecond: number }}
  */
 function getOrCreateDiagnosticBucket(hostState) {
     let bucket = DIAGNOSTIC_STATE_BY_HOST.get(hostState);
@@ -222,11 +434,29 @@ function getOrCreateDiagnosticBucket(hostState) {
             consecutiveFailures: 0,
             count: 0,
             reentrant: false,
+            traceCount: 0,
+            traceWarnedInWindow: false,
+            traceWindowSecond: 0,
             windowSecond: 0,
         };
         DIAGNOSTIC_STATE_BY_HOST.set(hostState, bucket);
     }
     return bucket;
+}
+
+/**
+ * Normalizes a candidate shell logging capture level string, defaulting to `"info"`.
+ * @param {unknown} rawLevel Candidate level value.
+ * @returns {"debug" | "error" | "info" | "trace" | "warn"}
+ */
+function normalizeShellLoggingLevel(rawLevel) {
+    if (typeof rawLevel !== "string") {
+        return "info";
+    }
+    const normalized = rawLevel.trim().toLowerCase();
+    return VALID_LEVELS.has(normalized)
+        ? /** @type {"debug" | "error" | "info" | "trace" | "warn"} */ (normalized)
+        : "info";
 }
 
 /**
