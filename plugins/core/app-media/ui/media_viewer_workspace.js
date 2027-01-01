@@ -17,11 +17,14 @@ import {
     collectVaultMediaFiles,
     extractFileName,
     extractLowercaseExtension,
+    extractMediaErrorCode,
     extractParentFolder,
     getMediaFormatBadge,
     getMediaKind,
     isMediaRelativePath,
     isSubtitleRelativePath,
+    metadataPreferenceForMediaKind,
+    metadataSettingKeyForMediaKind,
     mimeTypeForMediaPath,
     shouldStoreResumePosition,
     splitStemExtension,
@@ -47,6 +50,8 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   naturalHeight: number,
  *   naturalWidth: number,
  *   pendingEditMode: boolean,
+ *   pendingShowMeta: boolean | null,
+ *   pendingShowMetaKind: "audio" | "image" | "video" | null,
  *   probeState: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState | null,
  *   relativePath: string | null,
  *   scope: {
@@ -54,6 +59,7 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *     dispose: () => void,
  *     signal: AbortSignal | null,
  *   },
+ *   showMeta: boolean | null,
  *   sizeBytes: number,
  *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
  *   systemNavigationGeneration: number,
@@ -76,10 +82,18 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   globalObject: StratomiconGlobalObject,
  *   hiddenTileTrimDelayMs?: number,
  *   onStateChanged: () => void,
+ *   onUpdatePreference?: ((key: string, value: boolean) => Promise<void> | void) | null,
  * }} options Controller dependencies.
  */
 export function createMediaViewerWorkspaceController(options) {
-    const { context, documentObject, getPreferences, globalObject, onStateChanged } = options;
+    const {
+        context,
+        documentObject,
+        getPreferences,
+        globalObject,
+        onStateChanged,
+        onUpdatePreference = null,
+    } = options;
     const eventRefreshDebounceMs =
         typeof options.eventRefreshDebounceMs === "number" &&
         Number.isFinite(options.eventRefreshDebounceMs) &&
@@ -543,6 +557,9 @@ export function createMediaViewerWorkspaceController(options) {
         if (pane.relativePath === null) {
             pane.pendingEditMode = false;
         }
+        pane.pendingShowMeta = null;
+        pane.pendingShowMetaKind = null;
+        pane.showMeta = null;
         pane.windowShell.setDirty?.(false);
         disposeViewport(pane);
         const root = documentObject.createElement("div");
@@ -616,6 +633,39 @@ export function createMediaViewerWorkspaceController(options) {
         }
     };
 
+    const persistMetadataTogglePreference = (mediaKind, nextShowMeta) => {
+        if (typeof onUpdatePreference !== "function") {
+            return;
+        }
+        const settingKey = metadataSettingKeyForMediaKind(mediaKind);
+        void Promise.resolve(onUpdatePreference(settingKey, nextShowMeta)).catch((error) => {
+            if (!disposed) {
+                void context.log?.warn?.(
+                    "media.preference_save_failed",
+                    {
+                        code: extractMediaErrorCode(error),
+                        key: settingKey,
+                    },
+                    "Failed to save media metadata toggle preference."
+                );
+            }
+        });
+    };
+
+    const resolveInitialShowMetaForPane = (pane, mediaKind) => {
+        const pendingShowMeta = pane.pendingShowMeta;
+        const pendingShowMetaKind = pane.pendingShowMetaKind;
+        pane.pendingShowMeta = null;
+        pane.pendingShowMetaKind = null;
+        if (
+            typeof pendingShowMeta === "boolean" &&
+            (pendingShowMetaKind === null || pendingShowMetaKind === mediaKind)
+        ) {
+            return pendingShowMeta;
+        }
+        return metadataPreferenceForMediaKind(getPreferences(), mediaKind);
+    };
+
     const createViewportForPane = (pane, initialFile, initialSiblings, mediaKind) => {
         const activeElement = documentObject.activeElement ?? null;
         const hadViewportFocus = Boolean(
@@ -625,6 +675,8 @@ export function createMediaViewerWorkspaceController(options) {
         const host = documentObject.createElement("div");
         host.className = "app-media-viewer-root";
         pane.container.replaceChildren(host);
+        const initialShowMeta = resolveInitialShowMetaForPane(pane, mediaKind);
+        pane.showMeta = initialShowMeta;
         const resumeEnabledForKind =
             mediaKind === "audio"
                 ? getPreferences().audioResumePosition
@@ -649,6 +701,7 @@ export function createMediaViewerWorkspaceController(options) {
             globalObject,
             initialEditMode: mediaKind === "image" ? pane.pendingEditMode : false,
             initialResumeTimeSeconds,
+            initialShowMeta,
             isInteractionBlocked: () =>
                 Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
             loaderScope: /** @type {"workspace"} */ ("workspace"),
@@ -717,6 +770,15 @@ export function createMediaViewerWorkspaceController(options) {
                     pane.probeState = probeEvent.state;
                     syncInspectorDrawer(pane);
                 }
+            },
+            onShowMetaChange: (nextShowMeta) => {
+                if (disposed || !openWindows.has(pane.windowId) || pane.viewportKind !== mediaKind) {
+                    return;
+                }
+                const normalizedShowMeta = Boolean(nextShowMeta);
+                pane.showMeta = normalizedShowMeta;
+                onStateChanged();
+                persistMetadataTogglePreference(mediaKind, normalizedShowMeta);
             },
             onSnapshotSaved: () => {
                 scheduleVaultRefresh();
@@ -848,6 +910,16 @@ export function createMediaViewerWorkspaceController(options) {
         const targetMediaKind = getMediaKind(activeEntry.relativePath, activeEntry.mimeType);
 
         if (pane.viewportController !== null && pane.viewportKind === targetMediaKind) {
+            if (
+                typeof pane.pendingShowMeta === "boolean" &&
+                (pane.pendingShowMetaKind === null || pane.pendingShowMetaKind === targetMediaKind)
+            ) {
+                const restoredShowMeta = pane.pendingShowMeta;
+                pane.pendingShowMeta = null;
+                pane.pendingShowMetaKind = null;
+                pane.showMeta = restoredShowMeta;
+                pane.viewportController.setShowMeta?.(restoredShowMeta);
+            }
             pane.viewportController.setSiblings(siblings);
             const targetKey = `vault:${activeEntry.relativePath}`;
             if (pane.viewportController.getCurrentSourceKey() !== targetKey) {
@@ -985,6 +1057,13 @@ export function createMediaViewerWorkspaceController(options) {
                   : typeof saved?.relativePath === "string" && saved.relativePath.trim().length > 0
                     ? saved.relativePath.trim()
                     : null;
+        const hasLaunchTarget =
+            seededSystemFile !== null ||
+            (typeof launch?.relativePath === "string" && launch.relativePath.trim().length > 0);
+        const restoredShowMeta =
+            !hasLaunchTarget && typeof saved?.showMeta === "boolean" ? saved.showMeta : null;
+        const restoredShowMetaKind =
+            restoredShowMeta !== null && seededPath !== null ? getMediaKind(seededPath) : null;
         const explicitSiblingPaths =
             seededSystemFile !== null
                 ? null
@@ -1030,9 +1109,12 @@ export function createMediaViewerWorkspaceController(options) {
             naturalHeight: 0,
             naturalWidth: 0,
             pendingEditMode: launch?.mode === "edit",
+            pendingShowMeta: restoredShowMeta,
+            pendingShowMetaKind: restoredShowMetaKind,
             probeState: null,
             relativePath: seededPath,
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
+            showMeta: null,
             sizeBytes: seededSizeBytes,
             systemFile: seededSystemFile,
             systemNavigationGeneration: 0,
@@ -1203,6 +1285,12 @@ export function createMediaViewerWorkspaceController(options) {
                         mountedPane.explicitSiblingPaths = normalizeSiblingPathList(
                             record.siblings
                         );
+                        mountedPane.pendingShowMeta =
+                            typeof record.showMeta === "boolean" ? record.showMeta : null;
+                        mountedPane.pendingShowMetaKind =
+                            mountedPane.pendingShowMeta !== null && mountedPane.relativePath !== null
+                                ? getMediaKind(mountedPane.relativePath)
+                                : null;
                         syncWindowView(mountedPane);
                         if (mountedPane.relativePath !== null) {
                             void loadPaneTags(mountedPane);
@@ -1268,6 +1356,9 @@ export function createMediaViewerWorkspaceController(options) {
                 pane.isLoadingTags = false;
                 pane.isSavingTags = false;
                 pane.explicitSiblingPaths = null;
+                pane.pendingShowMeta = null;
+                pane.pendingShowMetaKind = null;
+                pane.showMeta = null;
                 syncWindowView(pane);
             }
         },
@@ -1466,6 +1557,8 @@ export function createMediaViewerWorkspaceController(options) {
             pane.isLoadingTags = false;
             pane.isSavingTags = false;
             pane.explicitSiblingPaths = null;
+            pane.pendingShowMeta = null;
+            pane.pendingShowMetaKind = null;
             syncWindowView(pane);
         },
         openVaultFile(payload) {
@@ -1514,6 +1607,8 @@ export function createMediaViewerWorkspaceController(options) {
                 pane.tagDetail = null;
             }
             pane.explicitSiblingPaths = nextSiblings;
+            pane.pendingShowMeta = null;
+            pane.pendingShowMetaKind = null;
             syncWindowView(pane);
             if (!unchangedPath) {
                 pendingReloadPaths.delete(normalized);
@@ -1546,6 +1641,9 @@ export function createMediaViewerWorkspaceController(options) {
                 pane.isLoadingTags = false;
                 pane.isSavingTags = false;
                 pane.explicitSiblingPaths = null;
+                pane.pendingShowMeta = null;
+                pane.pendingShowMetaKind = null;
+                pane.showMeta = null;
                 syncWindowView(pane);
             }
         },
@@ -1741,11 +1839,13 @@ function serializePaneState(pane) {
     if (pane.systemFile !== null) {
         return {
             relativePath: null,
+            showMeta: null,
             siblings: null,
         };
     }
     return {
         relativePath: pane.relativePath,
+        showMeta: typeof pane.showMeta === "boolean" ? pane.showMeta : null,
         siblings: pane.explicitSiblingPaths,
     };
 }

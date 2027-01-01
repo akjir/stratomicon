@@ -94,6 +94,7 @@ const BACKDROP_LABELS = Object.freeze({
  *   getExistingVaultPaths?: (() => Iterable<string>) | null,
  *   globalObject?: StratomiconGlobalObject,
  *   initialEditMode?: boolean,
+ *   initialShowMeta?: boolean,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
  *   log?: Readonly<PluginLogApi> | null,
@@ -104,6 +105,7 @@ const BACKDROP_LABELS = Object.freeze({
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onProbeReport?: ((payload: { relativePath: string, sourceKey: string, state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState }) => void) | null,
+ *   onShowMetaChange?: ((showMeta: boolean) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
  *   siblings?: Array<VaultFileEntry>,
@@ -163,7 +165,7 @@ export function createImageViewportController(options) {
         pixelated: prefs.pixelatedRendering,
         presentationMode: "normal",
         rotationDegrees: 0,
-        showMeta: true,
+        showMeta: typeof options.initialShowMeta === "boolean" ? options.initialShowMeta : true,
         zoomPercent: DEFAULT_ZOOM_PERCENT,
     };
 
@@ -913,6 +915,7 @@ export function createImageViewportController(options) {
             state.showMeta = !state.showMeta;
             updateMetadataBar();
             applyImagePresentation();
+            options.onShowMetaChange?.(state.showMeta);
         },
         togglePixelated: () => {
             userOverrides.pixelated = true;
@@ -987,6 +990,7 @@ export function createImageViewportController(options) {
             const normalized = normalizeMediaPreferences(nextPreferences);
             prefs.defaultBackdrop = normalized.defaultBackdrop;
             prefs.defaultFitMode = normalized.defaultFitMode;
+            prefs.imageShowMetadata = normalized.imageShowMetadata;
             prefs.pixelatedRendering = normalized.pixelatedRendering;
             if (!userOverrides.backdrop) {
                 state.backdrop = prefs.defaultBackdrop;
@@ -1044,6 +1048,17 @@ export function createImageViewportController(options) {
             loader.restoreIfTrimmed();
         },
         setPresentationMode: (mode) => presentationOverlay.setMode(mode),
+        setShowMeta(visible) {
+            const nextShowMeta = Boolean(visible);
+            if (state.showMeta === nextShowMeta) {
+                return;
+            }
+            state.showMeta = nextShowMeta;
+            if (!disposed) {
+                updateMetadataBar();
+                applyImagePresentation();
+            }
+        },
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
             siblingNav.updateControls();

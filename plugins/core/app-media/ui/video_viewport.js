@@ -107,6 +107,7 @@ const DEFAULT_HUD_AUTOHIDE_MS = 2_600;
  *   globalObject?: StratomiconGlobalObject,
  *   hudAutoHideMs?: number,
  *   initialResumeTimeSeconds?: number,
+ *   initialShowMeta?: boolean,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
  *   log?: Readonly<PluginLogApi> | null,
@@ -117,6 +118,7 @@ const DEFAULT_HUD_AUTOHIDE_MS = 2_600;
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
  *   onPlaybackStateChange?: ((snapshot: { canNext: boolean, canPrevious: boolean, currentTimeSeconds: number, durationSeconds: number, playbackRate: number, playing: boolean, subtitle: string, title: string }) => void) | null,
  *   onProbeReport?: ((payload: { relativePath: string, sourceKey: string, state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState }) => void) | null,
+ *   onShowMetaChange?: ((showMeta: boolean) => void) | null,
  *   onSnapshotSaved?: ((createdRelativePath: string) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
@@ -201,7 +203,7 @@ export function createVideoViewportController(options) {
         playing: false,
         presentationMode: "normal",
         rotationDegrees: 0,
-        showMeta: true,
+        showMeta: typeof options.initialShowMeta === "boolean" ? options.initialShowMeta : true,
         volume: 1,
         zoomPercent: DEFAULT_ZOOM_PERCENT,
     };
@@ -1196,6 +1198,7 @@ export function createVideoViewportController(options) {
             state.showMeta = !state.showMeta;
             updateMetadataBar();
             syncHud();
+            options.onShowMetaChange?.(state.showMeta);
         },
         toggleLoop: () => {
             userOverrides.loop = true;
@@ -1327,6 +1330,7 @@ export function createVideoViewportController(options) {
             prefs.videoLoop = normalized.videoLoop;
             prefs.videoMuted = normalized.videoMuted;
             prefs.videoResumePosition = normalized.videoResumePosition;
+            prefs.videoShowMetadata = normalized.videoShowMetadata;
             if (!userOverrides.backdrop) {
                 state.backdrop = normalizeVideoBackdrop(prefs.defaultBackdrop);
             }
@@ -1403,6 +1407,17 @@ export function createVideoViewportController(options) {
         seekBySeconds,
         seekToSeconds,
         setPresentationMode: (mode) => presentationOverlay.setMode(mode),
+        setShowMeta(visible) {
+            const nextShowMeta = Boolean(visible);
+            if (state.showMeta === nextShowMeta) {
+                return;
+            }
+            state.showMeta = nextShowMeta;
+            if (!disposed) {
+                updateMetadataBar();
+                syncHud();
+            }
+        },
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
             siblingNav.updateControls();

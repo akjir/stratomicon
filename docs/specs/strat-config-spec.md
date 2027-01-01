@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.24.0
+**Version:** 0.25.0
 **Status:** Active (Unified Domain-Scoped Settings Store on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `settings` (`vault_shared` synced tier, `settings_spec 1.0.0`)
@@ -207,7 +207,7 @@ Every write runs domain validation against canonical defaults:
   - `plugin:app-docs`: `bookmarks` (`Record` by entry ID) in `vault_shared`.
   - `plugin:app-gallery`: `import_folder` in `vault_shared`; `gallery_grid_size` in `device`.
   - `plugin:app-graph`: `presets` (`Record` by preset ID) & `default_preset_id` in `vault_shared`; display/physics prefs in `device`.
-  - `plugin:app-media`: `default_fit_mode`, `default_backdrop`, `pixelated_rendering`, `video_autoplay`, `video_loop`, `video_muted`, `video_resume_position`, `video_auto_advance`, `audio_autoplay`, `audio_loop`, `audio_muted`, `audio_resume_position`, `audio_auto_advance` in `device`.
+  - `plugin:app-media`: `image_show_metadata`, `video_show_metadata`, `audio_show_metadata` in `vault_shared`; `default_fit_mode`, `default_backdrop`, `pixelated_rendering`, `video_autoplay`, `video_loop`, `video_muted`, `video_resume_position`, `video_auto_advance`, `video_pause_on_background`, `audio_autoplay`, `audio_loop`, `audio_muted`, `audio_resume_position`, `audio_auto_advance` in `device`.
   - `plugin:app-screenshot`: `save_folder`, `filename_pattern` in `vault_shared`; `preview_duration_seconds`, `auto_copy` in `device`.
   - `plugin:app-log`: `timestamp_mode`, `wrap_lines`, `confirm_clear` in `device`.
 - **Manifest `config_section` UI Metadata:** Optional `config_section` blocks in `plugin.nom` ([STRAT-PLUGIN](strat-plugin-spec.md)) declare `storage_bucket` (`device` \| `vault_local` \| `vault_shared`, default `device`), `auto_form`, `settings_title`, `settings_order`, and `description`.

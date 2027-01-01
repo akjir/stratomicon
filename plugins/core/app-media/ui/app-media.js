@@ -39,10 +39,12 @@ import {
     MIN_ZOOM_PERCENT,
     SUBTITLE_EXTENSIONS,
     VIDEO_EXTENSIONS,
+    extractMediaErrorCode,
     formatByteSize,
     isSafeVaultAudioPath,
     isSafeVaultImagePath,
     isSafeVaultVideoPath,
+    isVaultSharedMediaPreferenceKey,
     normalizeMediaPreferences,
     normalizeZoomPercent,
     readPluginPreferences,
@@ -52,6 +54,7 @@ import {
     StratomiconMediaViewer,
     registerMediaViewerElement,
     setViewerActiveShellHandle,
+    setViewerPreferencesBridge,
 } from "./media_viewer_element.js";
 import { createMediaViewerWorkspaceController } from "./media_viewer_workspace.js";
 import {
@@ -83,6 +86,7 @@ export {
     MIN_ZOOM_PERCENT,
     StratomiconMediaViewer,
     VIDEO_EXTENSIONS,
+    extractMediaErrorCode,
     formatByteSize,
     normalizeZoomPercent,
 };
@@ -103,12 +107,145 @@ export async function activate(context) {
     registerNomComponents(globalObject);
 
     const scope = createPluginScope(context.ui, context.signal ?? null);
-    let preferencesGeneration = 0;
+    /** @type {Map<string, { generation: number, value: boolean | string }>} */
+    const inFlightPreferencesByKey = new Map();
+    let refreshGeneration = 0;
+    let saveGeneration = 0;
     /** @type {import("./media_model.js").MediaPreferences} */
     let preferences = { ...DEFAULT_MEDIA_PREFERENCES };
 
+    const mergeWithInFlightPreferences = (rawSection) => {
+        const base = normalizeMediaPreferences(rawSection);
+        if (inFlightPreferencesByKey.size === 0) {
+            return base;
+        }
+        /** @type {Record<string, unknown>} */
+        const overrides = { ...base };
+        for (const [key, entry] of inFlightPreferencesByKey.entries()) {
+            overrides[key] = entry.value;
+        }
+        return normalizeMediaPreferences(overrides);
+    };
+
+    const clearInFlightVaultSharedPreferences = () => {
+        for (const key of [...inFlightPreferencesByKey.keys()]) {
+            if (isVaultSharedMediaPreferenceKey(key)) {
+                inFlightPreferencesByKey.delete(key);
+            }
+        }
+    };
+
+    /**
+     * Persists one `app-media` preference (`vault_shared` for metadata bar visibility keys;
+     * `device` for display/playback preferences) with per-key generation and vault-epoch guards.
+     * @param {string} key Canonical snake_case setting key.
+     * @param {boolean | string} value Validated scalar value.
+     * @param {string | null} [successMessage] Optional toast message (omitted for silent HUD toggles).
+     */
+    const updatePreference = async (key, value, successMessage = null) => {
+        if (!scope.isAlive()) {
+            return;
+        }
+        const isVaultSharedKey = isVaultSharedMediaPreferenceKey(key);
+        const isSilentToggle = typeof successMessage !== "string" || successMessage.length === 0;
+        const isVaultClosed =
+            typeof shell.getVaultSnapshot === "function" && shell.getVaultSnapshot() === null;
+        if (isVaultSharedKey && isSilentToggle && isVaultClosed) {
+            preferences = normalizeMediaPreferences({
+                ...preferences,
+                [key]: value,
+            });
+            settingsController.sync();
+            return;
+        }
+        if (typeof context.settings?.set !== "function") {
+            if (isSilentToggle) {
+                preferences = normalizeMediaPreferences({
+                    ...preferences,
+                    [key]: value,
+                });
+                settingsController.sync();
+            }
+            return;
+        }
+        const bucket = isVaultSharedKey ? "vault_shared" : "device";
+        const capturedVaultEpoch = isVaultSharedKey ? (shell.getVaultEpoch?.() ?? null) : null;
+        const previousPreferences = { ...preferences };
+        saveGeneration += 1;
+        const requestGeneration = saveGeneration;
+        inFlightPreferencesByKey.set(key, { generation: requestGeneration, value });
+        if (isSilentToggle) {
+            preferences = mergeWithInFlightPreferences(preferences);
+            settingsController.sync();
+        }
+        try {
+            const snapshot = await context.settings.set(key, value, {
+                bucket,
+            });
+            const activeEntry = inFlightPreferencesByKey.get(key);
+            if (!scope.isAlive() || activeEntry?.generation !== requestGeneration) {
+                return;
+            }
+            if (
+                capturedVaultEpoch !== null &&
+                (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch
+            ) {
+                inFlightPreferencesByKey.delete(key);
+                return;
+            }
+            inFlightPreferencesByKey.delete(key);
+            const updatedEntries =
+                snapshot && typeof snapshot === "object"
+                    ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
+                    : null;
+            const baseSection =
+                updatedEntries && typeof updatedEntries === "object"
+                    ? /** @type {Record<string, unknown>} */ (updatedEntries)
+                    : { ...preferences, [key]: value };
+            preferences = mergeWithInFlightPreferences(baseSection);
+            workspaceController.applyPreferences(preferences);
+            settingsController.sync();
+            if (!isSilentToggle) {
+                shell.notify(successMessage, "success");
+            }
+        } catch (error) {
+            const wasLatestForKey = inFlightPreferencesByKey.get(key)?.generation === requestGeneration;
+            if (wasLatestForKey) {
+                inFlightPreferencesByKey.delete(key);
+            }
+            if (scope.isAlive()) {
+                const sameEpoch =
+                    capturedVaultEpoch === null ||
+                    (shell.getVaultEpoch?.() ?? null) === capturedVaultEpoch;
+                if (isSilentToggle && wasLatestForKey && sameEpoch) {
+                    preferences = mergeWithInFlightPreferences(previousPreferences);
+                }
+                const reason =
+                    typeof error?.message === "string" && error.message.length > 0
+                        ? error.message
+                        : "Could not save media preference.";
+                void context.log?.warn?.(
+                    "media.preference_save_failed",
+                    {
+                        code: extractMediaErrorCode(error),
+                        key,
+                    },
+                    "Failed to save media preference."
+                );
+                settingsController.sync();
+                if (!isSilentToggle) {
+                    shell.notify(reason, "error");
+                }
+            }
+        }
+    };
+
     activeActivationCount += 1;
     setViewerActiveShellHandle(shell);
+    setViewerPreferencesBridge({
+        getPreferences: () => preferences,
+        onUpdatePreference: (key, value) => updatePreference(key, value, null),
+    });
     setBlockActiveShellHandle(shell);
     setVideoBlockActiveShellHandle(shell);
     setVideoBlockPreferencesGetter(() => preferences);
@@ -117,6 +254,7 @@ export async function activate(context) {
         activeActivationCount = Math.max(0, activeActivationCount - 1);
         if (activeActivationCount === 0) {
             setViewerActiveShellHandle(null);
+            setViewerPreferencesBridge(null);
             setBlockActiveShellHandle(null);
             setVideoBlockActiveShellHandle(null);
             setVideoBlockPreferencesGetter(null);
@@ -134,71 +272,42 @@ export async function activate(context) {
                 context.state?.markDirty();
             }
         },
+        onUpdatePreference: (key, value) => updatePreference(key, value, null),
     });
     scope.add(() => workspaceController.dispose());
 
     const settingsController = createMediaSettingsController({
         documentObject,
         getPreferences: () => preferences,
-        onUpdatePreference: async (key, value, successMessage) => {
-            if (!scope.isAlive() || typeof context.settings?.set !== "function") {
-                return;
-            }
-            preferencesGeneration += 1;
-            const requestGeneration = preferencesGeneration;
-            try {
-                const snapshot = await context.settings.set(key, value, {
-                    bucket: "device",
-                });
-                if (!scope.isAlive() || requestGeneration !== preferencesGeneration) {
-                    return;
-                }
-                const updatedEntries =
-                    snapshot && typeof snapshot === "object"
-                        ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
-                        : null;
-                if (updatedEntries && typeof updatedEntries === "object") {
-                    preferences = normalizeMediaPreferences(
-                        /** @type {Record<string, unknown>} */ (updatedEntries)
-                    );
-                } else {
-                    preferences = normalizeMediaPreferences({
-                        ...preferences,
-                        [key]: value,
-                    });
-                }
-                workspaceController.applyPreferences(preferences);
-                settingsController.sync();
-                shell.notify(successMessage, "success");
-            } catch (error) {
-                if (scope.isAlive()) {
-                    const reason =
-                        typeof error?.message === "string" && error.message.length > 0
-                            ? error.message
-                            : "Could not save media preference.";
-                    void context.log?.warn?.("media.preference_save_failed", {
-                        key,
-                        reason,
-                    });
-                    settingsController.sync();
-                    shell.notify(reason, "error");
-                }
-            }
-        },
+        onUpdatePreference: (key, value, successMessage) =>
+            updatePreference(key, value, successMessage),
         ui: context.ui ?? null,
     });
+
+    const applyPreferencesSection = (rawSection) => {
+        refreshGeneration += 1;
+        preferences = mergeWithInFlightPreferences(rawSection);
+        workspaceController.applyPreferences(preferences);
+        settingsController.sync();
+    };
 
     const refreshPreferences = async () => {
         if (!scope.isAlive() || typeof context.settings?.get !== "function") {
             return;
         }
-        preferencesGeneration += 1;
-        const requestGeneration = preferencesGeneration;
+        refreshGeneration += 1;
+        const requestGeneration = refreshGeneration;
+        const capturedVaultEpoch = shell.getVaultEpoch?.() ?? null;
         const loaded = await readPluginPreferences(context.settings);
-        if (!scope.isAlive() || requestGeneration !== preferencesGeneration || loaded === null) {
+        if (
+            !scope.isAlive() ||
+            requestGeneration !== refreshGeneration ||
+            loaded === null ||
+            (capturedVaultEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedVaultEpoch)
+        ) {
             return;
         }
-        preferences = loaded;
+        preferences = mergeWithInFlightPreferences(loaded);
         workspaceController.applyPreferences(preferences);
         settingsController.sync();
     };
@@ -285,6 +394,11 @@ export async function activate(context) {
         );
     }
 
+    const refreshPreferencesOnVaultBoundary = () => {
+        clearInFlightVaultSharedPreferences();
+        void refreshPreferences();
+    };
+
     if (typeof shell.watchVault === "function") {
         scope.add(
             shell.watchVault(
@@ -295,7 +409,11 @@ export async function activate(context) {
                 },
                 (batch) => {
                     if (scope.isAlive()) {
-                        handleVaultWatchBatch(workspaceController, batch);
+                        handleVaultWatchBatch(
+                            workspaceController,
+                            batch,
+                            refreshPreferencesOnVaultBoundary
+                        );
                     }
                 }
             )
@@ -335,9 +453,17 @@ export async function activate(context) {
             )
         );
         scope.add(
-            shell.on("core:vault:opened", () => void workspaceController.refreshVaultMedia())
+            shell.on("core:vault:opened", () => {
+                refreshPreferencesOnVaultBoundary();
+                void workspaceController.refreshVaultMedia();
+            })
         );
-        scope.add(shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()));
+        scope.add(
+            shell.on("core:vault:closed", () => {
+                workspaceController.handleVaultClosed();
+                refreshPreferencesOnVaultBoundary();
+            })
+        );
     }
 
     if (typeof shell.on === "function") {
@@ -352,8 +478,13 @@ export async function activate(context) {
 
     if (typeof context.settings?.watch === "function") {
         scope.add(
-            context.settings.watch(() => {
-                if (scope.isAlive()) {
+            context.settings.watch((entries) => {
+                if (!scope.isAlive()) {
+                    return;
+                }
+                if (entries && typeof entries === "object") {
+                    applyPreferencesSection(entries);
+                } else {
                     void refreshPreferences();
                 }
             })
@@ -384,6 +515,7 @@ export function disposePluginRuntime() {
         return;
     }
     setViewerActiveShellHandle(null);
+    setViewerPreferencesBridge(null);
     setBlockActiveShellHandle(null);
     setVideoBlockActiveShellHandle(null);
     setAudioBlockActiveShellHandle(null);
@@ -588,14 +720,17 @@ function createPluginScope(ui, parentSignal) {
  * Routes one coalesced `shell.watchVault` lifecycle batch into the media viewer workspace controller.
  * @param {ReturnType<typeof createMediaViewerWorkspaceController>} workspaceController Active workspace controller.
  * @param {Readonly<PluginVaultWatchBatch>} batch Coalesced vault lifecycle batch.
+ * @param {() => void} [onVaultBoundary] Optional callback invoked when a vault opens or closes.
  */
-function handleVaultWatchBatch(workspaceController, batch) {
+function handleVaultWatchBatch(workspaceController, batch, onVaultBoundary = undefined) {
     if (batch.kind === "vault_opened") {
+        onVaultBoundary?.();
         void workspaceController.refreshVaultMedia();
         return;
     }
     if (batch.kind === "vault_closed") {
         workspaceController.handleVaultClosed();
+        onVaultBoundary?.();
         return;
     }
     if (batch.kind === "full") {

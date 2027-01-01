@@ -113,8 +113,10 @@ export const DEFAULT_MEDIA_PREFERENCES = Object.freeze({
     audioLoop: false,
     audioMuted: false,
     audioResumePosition: true,
+    audioShowMetadata: true,
     defaultBackdrop: "theme",
     defaultFitMode: "fit",
+    imageShowMetadata: true,
     pixelatedRendering: false,
     videoAutoAdvance: false,
     videoAutoplay: false,
@@ -122,7 +124,12 @@ export const DEFAULT_MEDIA_PREFERENCES = Object.freeze({
     videoMuted: false,
     videoPauseOnBackground: false,
     videoResumePosition: true,
+    videoShowMetadata: true,
 });
+
+export const VAULT_SHARED_MEDIA_PREFERENCE_KEYS = Object.freeze(
+    new Set(["audio_show_metadata", "image_show_metadata", "video_show_metadata"])
+);
 
 const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -149,8 +156,10 @@ let fallbackBlockIdCounter = 0;
  *   audioLoop: boolean,
  *   audioMuted: boolean,
  *   audioResumePosition: boolean,
+ *   audioShowMetadata: boolean,
  *   defaultBackdrop: "theme" | "checkerboard" | "dark" | "light",
  *   defaultFitMode: "fit" | "width" | "actual",
+ *   imageShowMetadata: boolean,
  *   pixelatedRendering: boolean,
  *   videoAutoAdvance: boolean,
  *   videoAutoplay: boolean,
@@ -158,6 +167,7 @@ let fallbackBlockIdCounter = 0;
  *   videoMuted: boolean,
  *   videoPauseOnBackground: boolean,
  *   videoResumePosition: boolean,
+ *   videoShowMetadata: boolean,
  * }} MediaPreferences
  */
 
@@ -490,6 +500,23 @@ export function encodeUint8ArrayToBase64(bytes, globalObject = globalThis) {
         return chunks.join("");
     }
     return encodeBase64Pure(bytes);
+}
+
+/**
+ * Extracts a safe, privacy-redacted diagnostic code from an error object, preferring string
+ * `.code` values over `.name` so legacy numeric `DOMException.code` values never shadow `.name`.
+ * @param {unknown} error Caught error value.
+ * @returns {string}
+ */
+export function extractMediaErrorCode(error) {
+    const candidate = /** @type {{ code?: unknown, name?: unknown } | null | undefined} */ (error);
+    if (typeof candidate?.code === "string" && candidate.code.trim().length > 0) {
+        return candidate.code.trim().slice(0, 64);
+    }
+    if (typeof candidate?.name === "string" && candidate.name.trim().length > 0) {
+        return candidate.name.trim().slice(0, 64);
+    }
+    return "save_failed";
 }
 
 /**
@@ -906,12 +933,54 @@ export function isValidPathSegment(segment) {
 }
 
 /**
+ * Returns true when `key` is a `vault_shared` `app-media` preference key stored in
+ * `<vault>/.stratomicon/settings/plugins/app-media.nom`.
+ * @param {string} key Canonical snake_case setting key.
+ * @returns {boolean}
+ */
+export function isVaultSharedMediaPreferenceKey(key) {
+    return VAULT_SHARED_MEDIA_PREFERENCE_KEYS.has(key);
+}
+
+/**
  * Returns true when `relativePath` ends with one of the supported video extensions.
  * @param {string | null | undefined} relativePath Candidate relative path.
  * @returns {boolean}
  */
 export function isVideoRelativePath(relativePath) {
     return VIDEO_EXTENSIONS.has(extractLowercaseExtension(relativePath));
+}
+
+/**
+ * Returns the saved metadata bar visibility preference for `mediaKind`.
+ * @param {Partial<MediaPreferences> | null | undefined} preferences Normalized or partial preferences.
+ * @param {"audio" | "image" | "video"} mediaKind Active media viewport kind.
+ * @returns {boolean}
+ */
+export function metadataPreferenceForMediaKind(preferences, mediaKind) {
+    const normalized = normalizeMediaPreferences(preferences);
+    if (mediaKind === "audio") {
+        return normalized.audioShowMetadata;
+    }
+    if (mediaKind === "video") {
+        return normalized.videoShowMetadata;
+    }
+    return normalized.imageShowMetadata;
+}
+
+/**
+ * Returns the canonical `vault_shared` snake_case setting key for `mediaKind`'s metadata bar.
+ * @param {"audio" | "image" | "video"} mediaKind Active media viewport kind.
+ * @returns {"audio_show_metadata" | "image_show_metadata" | "video_show_metadata"}
+ */
+export function metadataSettingKeyForMediaKind(mediaKind) {
+    if (mediaKind === "audio") {
+        return "audio_show_metadata";
+    }
+    if (mediaKind === "video") {
+        return "video_show_metadata";
+    }
+    return "image_show_metadata";
 }
 
 /**
@@ -956,21 +1025,32 @@ export function normalizeMediaPreferences(rawSection) {
     const source = /** @type {Record<string, unknown>} */ (
         rawSection && typeof rawSection === "object" ? rawSection : {}
     );
-    const rawAudioAutoAdvance = source.audio_auto_advance ?? source.audioAutoAdvance;
-    const rawAudioAutoplay = source.audio_autoplay ?? source.audioAutoplay;
-    const rawAudioLoop = source.audio_loop ?? source.audioLoop;
-    const rawAudioMuted = source.audio_muted ?? source.audioMuted;
-    const rawAudioResumePosition = source.audio_resume_position ?? source.audioResumePosition;
-    const rawBackdrop = source.default_backdrop ?? source.defaultBackdrop;
-    const rawFitMode = source.default_fit_mode ?? source.defaultFitMode;
-    const rawPixelated = source.pixelated_rendering ?? source.pixelatedRendering;
-    const rawVideoAutoAdvance = source.video_auto_advance ?? source.videoAutoAdvance;
-    const rawVideoAutoplay = source.video_autoplay ?? source.videoAutoplay;
-    const rawVideoLoop = source.video_loop ?? source.videoLoop;
-    const rawVideoMuted = source.video_muted ?? source.videoMuted;
-    const rawVideoPauseOnBackground =
-        source.video_pause_on_background ?? source.videoPauseOnBackground;
-    const rawVideoResumePosition = source.video_resume_position ?? source.videoResumePosition;
+    const readOwn = (snakeKey, camelKey) =>
+        Object.hasOwn(source, snakeKey)
+            ? source[snakeKey]
+            : Object.hasOwn(source, camelKey)
+              ? source[camelKey]
+              : undefined;
+    const rawAudioAutoAdvance = readOwn("audio_auto_advance", "audioAutoAdvance");
+    const rawAudioAutoplay = readOwn("audio_autoplay", "audioAutoplay");
+    const rawAudioLoop = readOwn("audio_loop", "audioLoop");
+    const rawAudioMuted = readOwn("audio_muted", "audioMuted");
+    const rawAudioResumePosition = readOwn("audio_resume_position", "audioResumePosition");
+    const rawAudioShowMetadata = readOwn("audio_show_metadata", "audioShowMetadata");
+    const rawBackdrop = readOwn("default_backdrop", "defaultBackdrop");
+    const rawFitMode = readOwn("default_fit_mode", "defaultFitMode");
+    const rawImageShowMetadata = readOwn("image_show_metadata", "imageShowMetadata");
+    const rawPixelated = readOwn("pixelated_rendering", "pixelatedRendering");
+    const rawVideoAutoAdvance = readOwn("video_auto_advance", "videoAutoAdvance");
+    const rawVideoAutoplay = readOwn("video_autoplay", "videoAutoplay");
+    const rawVideoLoop = readOwn("video_loop", "videoLoop");
+    const rawVideoMuted = readOwn("video_muted", "videoMuted");
+    const rawVideoPauseOnBackground = readOwn(
+        "video_pause_on_background",
+        "videoPauseOnBackground"
+    );
+    const rawVideoResumePosition = readOwn("video_resume_position", "videoResumePosition");
+    const rawVideoShowMetadata = readOwn("video_show_metadata", "videoShowMetadata");
 
     const audioAutoAdvance =
         typeof rawAudioAutoAdvance === "boolean"
@@ -988,12 +1068,20 @@ export function normalizeMediaPreferences(rawSection) {
         typeof rawAudioResumePosition === "boolean"
             ? rawAudioResumePosition
             : DEFAULT_MEDIA_PREFERENCES.audioResumePosition;
+    const audioShowMetadata =
+        typeof rawAudioShowMetadata === "boolean"
+            ? rawAudioShowMetadata
+            : DEFAULT_MEDIA_PREFERENCES.audioShowMetadata;
     const defaultBackdrop = BACKDROP_MODES.includes(/** @type {any} */ (rawBackdrop))
         ? /** @type {MediaPreferences["defaultBackdrop"]} */ (rawBackdrop)
         : DEFAULT_MEDIA_PREFERENCES.defaultBackdrop;
     const defaultFitMode = FIT_MODES.includes(/** @type {any} */ (rawFitMode))
         ? /** @type {MediaPreferences["defaultFitMode"]} */ (rawFitMode)
         : DEFAULT_MEDIA_PREFERENCES.defaultFitMode;
+    const imageShowMetadata =
+        typeof rawImageShowMetadata === "boolean"
+            ? rawImageShowMetadata
+            : DEFAULT_MEDIA_PREFERENCES.imageShowMetadata;
     const pixelatedRendering =
         typeof rawPixelated === "boolean"
             ? rawPixelated
@@ -1018,6 +1106,10 @@ export function normalizeMediaPreferences(rawSection) {
         typeof rawVideoResumePosition === "boolean"
             ? rawVideoResumePosition
             : DEFAULT_MEDIA_PREFERENCES.videoResumePosition;
+    const videoShowMetadata =
+        typeof rawVideoShowMetadata === "boolean"
+            ? rawVideoShowMetadata
+            : DEFAULT_MEDIA_PREFERENCES.videoShowMetadata;
 
     return {
         audioAutoAdvance,
@@ -1025,8 +1117,10 @@ export function normalizeMediaPreferences(rawSection) {
         audioLoop,
         audioMuted,
         audioResumePosition,
+        audioShowMetadata,
         defaultBackdrop,
         defaultFitMode,
+        imageShowMetadata,
         pixelatedRendering,
         videoAutoAdvance,
         videoAutoplay,
@@ -1034,6 +1128,7 @@ export function normalizeMediaPreferences(rawSection) {
         videoMuted,
         videoPauseOnBackground,
         videoResumePosition,
+        videoShowMetadata,
     };
 }
 

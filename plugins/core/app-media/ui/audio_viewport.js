@@ -73,6 +73,7 @@ import {
  *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
  *   initialResumeTimeSeconds?: number,
+ *   initialShowMeta?: boolean,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
  *   log?: Readonly<PluginLogApi> | null,
@@ -83,6 +84,7 @@ import {
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
  *   onPlaybackStateChange?: ((snapshot: { canNext: boolean, canPrevious: boolean, currentTimeSeconds: number, durationSeconds: number, playbackRate: number, playing: boolean, subtitle: string, title: string }) => void) | null,
  *   onProbeReport?: ((payload: { relativePath: string, sourceKey: string, state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState }) => void) | null,
+ *   onShowMetaChange?: ((showMeta: boolean) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
  *   siblings?: Array<VaultFileEntry>,
@@ -143,7 +145,7 @@ export function createAudioViewportController(options) {
         playbackRate: 1,
         playing: false,
         presentationMode: "normal",
-        showMeta: true,
+        showMeta: typeof options.initialShowMeta === "boolean" ? options.initialShowMeta : true,
         volume: 1,
     };
 
@@ -685,6 +687,7 @@ export function createAudioViewportController(options) {
             state.showMeta = !state.showMeta;
             updateMetadataBar();
             syncHud();
+            options.onShowMetaChange?.(state.showMeta);
         },
         toggleLoop: () => {
             userOverrides.loop = true;
@@ -780,6 +783,7 @@ export function createAudioViewportController(options) {
             prefs.audioLoop = normalized.audioLoop;
             prefs.audioMuted = normalized.audioMuted;
             prefs.audioResumePosition = normalized.audioResumePosition;
+            prefs.audioShowMetadata = normalized.audioShowMetadata;
             if (!userOverrides.loop) {
                 state.loop = prefs.audioLoop;
             }
@@ -828,6 +832,17 @@ export function createAudioViewportController(options) {
         seekBySeconds,
         seekToSeconds,
         setPresentationMode: (mode) => presentationOverlay.setMode(mode),
+        setShowMeta(visible) {
+            const nextShowMeta = Boolean(visible);
+            if (state.showMeta === nextShowMeta) {
+                return;
+            }
+            state.showMeta = nextShowMeta;
+            if (!disposed) {
+                updateMetadataBar();
+                syncHud();
+            }
+        },
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
             siblingNav.updateControls();

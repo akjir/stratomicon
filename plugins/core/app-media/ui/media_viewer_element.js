@@ -12,8 +12,11 @@ import {
     APP_MEDIA_VIEWER_WINDOW_TYPE_ID,
     buildCompanionSubtitleTracks,
     collectVaultMediaFiles,
+    extractMediaErrorCode,
     extractParentFolder,
     getMediaKind,
+    metadataPreferenceForMediaKind,
+    metadataSettingKeyForMediaKind,
     readPluginPreferences,
 } from "./media_model.js";
 import { createVideoViewportController } from "./video_viewport.js";
@@ -28,6 +31,13 @@ const VIEWER_STATES = new WeakMap();
 
 /** @type {Readonly<ShellPluginApi> | null} */
 let activeShellHandle = null;
+/**
+ * @type {{
+ *   getPreferences: () => import("./media_model.js").MediaPreferences,
+ *   onUpdatePreference: (key: string, value: boolean) => Promise<void> | void,
+ * } | null}
+ */
+let activePreferencesBridge = null;
 
 /**
  * Registers the active Tile App Shell handle so the embedded viewer can hand off to a dedicated
@@ -36,6 +46,18 @@ let activeShellHandle = null;
  */
 export function setViewerActiveShellHandle(shellApi) {
     activeShellHandle = shellApi ?? null;
+}
+
+/**
+ * Registers the active `app-media` preference bridge so embedded `<stratomicon-media-viewer>`
+ * instances inherit and persist `vault_shared` metadata bar toggles seamlessly.
+ * @param {{
+ *   getPreferences: () => import("./media_model.js").MediaPreferences,
+ *   onUpdatePreference: (key: string, value: boolean) => Promise<void> | void,
+ * } | null} bridge Active preference bridge or `null` on teardown.
+ */
+export function setViewerPreferencesBridge(bridge) {
+    activePreferencesBridge = bridge ?? null;
 }
 
 /**
@@ -192,6 +214,51 @@ function mountViewerIntoHost(host, pluginContext) {
     let currentVaultFiles = [];
     /** @type {import("./media_model.js").MediaPreferences | null} */
     let loadedPreferences = null;
+    let userToggledShowMeta = false;
+
+    const persistEmbeddedMetadataToggle = (mediaKind, nextShowMeta) => {
+        const settingKey = metadataSettingKeyForMediaKind(mediaKind);
+        if (activePreferencesBridge !== null) {
+            void Promise.resolve(
+                activePreferencesBridge.onUpdatePreference(settingKey, nextShowMeta)
+            ).catch((error) => {
+                if (state.generation === mountGeneration && !signal?.aborted) {
+                    void pluginContext?.log?.warn?.(
+                        "media.preference_save_failed",
+                        {
+                            code: extractMediaErrorCode(error),
+                            key: settingKey,
+                        },
+                        "Failed to save media metadata toggle preference."
+                    );
+                }
+            });
+            return;
+        }
+        if (typeof pluginContext?.settings?.set !== "function") {
+            return;
+        }
+        if (
+            typeof activeShellHandle?.getVaultSnapshot === "function" &&
+            activeShellHandle.getVaultSnapshot() === null
+        ) {
+            return;
+        }
+        void Promise.resolve(
+            pluginContext.settings.set(settingKey, nextShowMeta, { bucket: "vault_shared" })
+        ).catch((error) => {
+            if (state.generation === mountGeneration && !signal?.aborted) {
+                void pluginContext?.log?.warn?.(
+                    "media.preference_save_failed",
+                    {
+                        code: extractMediaErrorCode(error),
+                        key: settingKey,
+                    },
+                    "Failed to save media metadata toggle preference."
+                );
+            }
+        });
+    };
 
     const openInWindowHandler =
         activeShellHandle &&
@@ -221,12 +288,19 @@ function mountViewerIntoHost(host, pluginContext) {
             state.controller.dispose();
             state.controller = null;
         }
+        const effectivePreferences =
+            activePreferencesBridge !== null
+                ? activePreferencesBridge.getPreferences()
+                : loadedPreferences;
+        const initialShowMeta = metadataPreferenceForMediaKind(effectivePreferences, targetKind);
+        userToggledShowMeta = false;
         const sharedOptions = {
             container: host,
             documentObject: host.ownerDocument,
             file: fileDescriptor,
             files: pluginContext?.files ?? null,
             globalObject,
+            initialShowMeta,
             isInteractionBlocked: () =>
                 Boolean(
                     activeShellHandle?.isModalOpen?.() || activeShellHandle?.isContextMenuOpen?.()
@@ -246,7 +320,14 @@ function mountViewerIntoHost(host, pluginContext) {
                 );
             },
             onOpenInWindow: openInWindowHandler,
-            preferences: loadedPreferences,
+            onShowMetaChange: (nextShowMeta) => {
+                if (state.generation !== mountGeneration || signal?.aborted) {
+                    return;
+                }
+                userToggledShowMeta = true;
+                persistEmbeddedMetadataToggle(targetKind, Boolean(nextShowMeta));
+            },
+            preferences: effectivePreferences,
             shell: activeShellHandle,
             siblings: currentSiblings,
             signal,
@@ -268,12 +349,28 @@ function mountViewerIntoHost(host, pluginContext) {
 
     mountControllerForFile(activeFile);
 
+    const capturedPreferencesEpoch = activeShellHandle?.getVaultEpoch?.() ?? null;
     void readPluginPreferences(pluginContext?.settings).then((preferences) => {
-        if (preferences === null || state.generation !== mountGeneration || signal?.aborted) {
+        if (
+            preferences === null ||
+            state.generation !== mountGeneration ||
+            signal?.aborted ||
+            (capturedPreferencesEpoch !== null &&
+                (activeShellHandle?.getVaultEpoch?.() ?? null) !== capturedPreferencesEpoch)
+        ) {
             return;
         }
         loadedPreferences = preferences;
         state.controller?.applyPreferences(preferences);
+        if (
+            !userToggledShowMeta &&
+            activePreferencesBridge === null &&
+            state.viewportKind !== null
+        ) {
+            state.controller?.setShowMeta?.(
+                metadataPreferenceForMediaKind(preferences, state.viewportKind)
+            );
+        }
     });
 
     void loadSameFolderMediaAndSubtitles(pluginContext, activeFile.relativePath).then(

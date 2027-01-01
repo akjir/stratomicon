@@ -148,13 +148,16 @@ function createFakeMediaShellHarness(initialFiles) {
     const eventHandlers = new Map();
     const notifications = [];
     const openedVaultFiles = [];
+    const settingsWrites = [];
     const spawnedWindows = [];
     const externalOpens = [];
+    const settingsWatchers = new Set();
     let registeredWindowType = null;
     let registeredSettingsSection = null;
     let registeredStateProvider = null;
     let stateDirtyCount = 0;
     let vaultEpoch = 1;
+    let vaultOpen = true;
 
     const shell = {
         closeSettings() {},
@@ -162,7 +165,9 @@ function createFakeMediaShellHarness(initialFiles) {
             return vaultEpoch;
         },
         getVaultSnapshot() {
-            return { fileCount: vaultFiles.length, vaultName: "Demo", vaultPath: "/vault" };
+            return vaultOpen
+                ? { fileCount: vaultFiles.length, vaultName: "Demo", vaultPath: "/vault" }
+                : null;
         },
         notify(message, tone = "info") {
             notifications.push({ message, tone });
@@ -243,9 +248,11 @@ function createFakeMediaShellHarness(initialFiles) {
             };
         },
         async set(key, value, options = {}) {
+            const bucket = options?.bucket ?? "device";
+            settingsWrites.push({ bucket, key, value });
             configStore[key] = value;
             return {
-                bucket: options?.bucket ?? "device",
+                bucket,
                 bucketEntries: { ...configStore },
                 effectiveEntries: { ...configStore },
                 scope: { kind: "plugin", name: "app-media" },
@@ -265,6 +272,10 @@ function createFakeMediaShellHarness(initialFiles) {
                 effectiveEntries: { ...configStore },
                 scope: { kind: "plugin", name: "app-media" },
             };
+        },
+        watch(callback) {
+            settingsWatchers.add(callback);
+            return () => settingsWatchers.delete(callback);
         },
     };
 
@@ -331,6 +342,11 @@ function createFakeMediaShellHarness(initialFiles) {
         context,
         createWindowShell,
         doc,
+        emitSettingsWatch(entries = { ...configStore }) {
+            for (const watcher of settingsWatchers) {
+                watcher({ ...entries });
+            }
+        },
         emitShellEvent,
         externalOpens,
         getRegisteredSettings: () => registeredSettingsSection,
@@ -339,6 +355,13 @@ function createFakeMediaShellHarness(initialFiles) {
         getStateDirtyCount: () => stateDirtyCount,
         notifications,
         openedVaultFiles,
+        setVaultEpoch(nextEpoch) {
+            vaultEpoch = nextEpoch;
+        },
+        setVaultOpen(nextOpen) {
+            vaultOpen = Boolean(nextOpen);
+        },
+        settingsWrites,
         spawnedWindows,
         vaultFiles,
     };
@@ -380,8 +403,10 @@ test("media_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             audioLoop: false,
             audioMuted: false,
             audioResumePosition: true,
+            audioShowMetadata: true,
             defaultBackdrop: "checkerboard",
             defaultFitMode: "width",
+            imageShowMetadata: true,
             pixelatedRendering: true,
             videoAutoAdvance: false,
             videoAutoplay: false,
@@ -389,6 +414,7 @@ test("media_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             videoMuted: false,
             videoPauseOnBackground: false,
             videoResumePosition: true,
+            videoShowMetadata: true,
         }
     );
 
@@ -6395,4 +6421,662 @@ test("app-media resting image and video .nom blocks remain strictly lazy with ze
     videoBlock.querySelector('[data-action="play-video-block"]').click();
     await flushMicrotasks();
     assert.equal(probeCalls, 1, "Playing a video block must probe media headers once");
+});
+
+test("media_model normalizes vault_shared image/video/audio metadata bar visibility preferences safely", () => {
+    const defaults = normalizeMediaPreferences({});
+    assert.equal(defaults.imageShowMetadata, true);
+    assert.equal(defaults.videoShowMetadata, true);
+    assert.equal(defaults.audioShowMetadata, true);
+
+    const snakeParsed = normalizeMediaPreferences({
+        audio_show_metadata: false,
+        image_show_metadata: false,
+        video_show_metadata: false,
+    });
+    assert.equal(snakeParsed.imageShowMetadata, false);
+    assert.equal(snakeParsed.videoShowMetadata, false);
+    assert.equal(snakeParsed.audioShowMetadata, false);
+
+    const camelParsed = normalizeMediaPreferences({
+        audioShowMetadata: false,
+        imageShowMetadata: true,
+        videoShowMetadata: false,
+    });
+    assert.equal(camelParsed.imageShowMetadata, true);
+    assert.equal(camelParsed.videoShowMetadata, false);
+    assert.equal(camelParsed.audioShowMetadata, false);
+
+    // Invalid types and inherited prototype keys fall back strictly to boolean true.
+    const invalidParsed = normalizeMediaPreferences({
+        audio_show_metadata: 0,
+        image_show_metadata: "false",
+        video_show_metadata: null,
+    });
+    assert.equal(invalidParsed.imageShowMetadata, true);
+    assert.equal(invalidParsed.videoShowMetadata, true);
+    assert.equal(invalidParsed.audioShowMetadata, true);
+
+    const protoHolder = Object.create({
+        audio_show_metadata: false,
+        image_show_metadata: false,
+        video_show_metadata: false,
+    });
+    const protoGuarded = normalizeMediaPreferences(protoHolder);
+    assert.equal(protoGuarded.imageShowMetadata, true);
+    assert.equal(protoGuarded.videoShowMetadata, true);
+    assert.equal(protoGuarded.audioShowMetadata, true);
+});
+
+test("image, video, and audio viewports honor initialShowMeta, fire onShowMetaChange only on user toggles, and isolate programmatic setShowMeta and applyPreferences", (t) => {
+    const doc = createMockDocument();
+    const transport = {
+        kind: "tauri",
+        resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+    };
+
+    const cases = [
+        {
+            create: createImageViewportController,
+            file: makeImageEntry("assets/alpha.png", 1024),
+            kind: "image",
+        },
+        {
+            create: createVideoViewportController,
+            file: {
+                fileName: "clip.mp4",
+                mimeType: "video/mp4",
+                relativePath: "videos/clip.mp4",
+                sizeBytes: 4096,
+            },
+            kind: "video",
+        },
+        {
+            create: createAudioViewportController,
+            file: {
+                fileName: "track.mp3",
+                mimeType: "audio/mpeg",
+                relativePath: "audio/track.mp3",
+                sizeBytes: 4096,
+            },
+            kind: "audio",
+        },
+    ];
+
+    for (const entry of cases) {
+        const host = doc.createElement("div");
+        doc.body.appendChild(host);
+        /** @type {Array<boolean>} */
+        const userChanges = [];
+        const controller = entry.create({
+            container: host,
+            documentObject: doc,
+            file: entry.file,
+            globalObject: { document: doc },
+            hudAutoHideMs: 0,
+            initialShowMeta: false,
+            loaderScope: "workspace",
+            onShowMetaChange: (next) => userChanges.push(next),
+            preferences: normalizeMediaPreferences({}),
+            transport,
+            ui: STRATOMICON_UI,
+        });
+        t.after(() => controller.dispose());
+
+        const metaBar = host.querySelector(".media-viewer-meta-bar");
+        const infoButton = host.querySelector('[data-action="info"]');
+        assert.equal(metaBar.hidden, true, `${entry.kind}: initialShowMeta=false must hide metadata bar`);
+        assert.equal(infoButton.getAttribute("aria-pressed"), "false");
+        assert.equal(controller.getState().showMeta, false);
+        assert.equal(userChanges.length, 0);
+
+        // Programmatic setShowMeta updates DOM without notifying onShowMetaChange.
+        controller.setShowMeta(true);
+        assert.equal(metaBar.hidden, false, `${entry.kind}: setShowMeta(true) must reveal metadata bar`);
+        assert.equal(infoButton.getAttribute("aria-pressed"), "true");
+        assert.equal(userChanges.length, 0, `${entry.kind}: programmatic setShowMeta must not fire onShowMetaChange`);
+
+        // applyPreferences must not clobber live open window showMeta.
+        controller.applyPreferences({
+            audioShowMetadata: false,
+            imageShowMetadata: false,
+            videoShowMetadata: false,
+        });
+        assert.equal(controller.getState().showMeta, true, `${entry.kind}: applyPreferences must preserve live showMeta`);
+        assert.equal(metaBar.hidden, false);
+
+        // Explicit button click flips showMeta and notifies onShowMetaChange.
+        infoButton.click();
+        assert.equal(controller.getState().showMeta, false);
+        assert.equal(metaBar.hidden, true);
+        assert.deepEqual(userChanges, [false]);
+
+        // Explicit keyboard shortcut "i" flips back to true and notifies onShowMetaChange.
+        const shellEl = host.querySelector(".media-viewer-shell");
+        shellEl.dispatchEvent({ key: "i", preventDefault() {}, target: shellEl, type: "keydown" });
+        assert.equal(controller.getState().showMeta, true);
+        assert.equal(metaBar.hidden, false);
+        assert.deepEqual(userChanges, [false, true]);
+    }
+});
+
+test("app-media persists metadata bar toggles separately for image, video, and audio in vault_shared with panel-toggle semantics", async (t) => {
+    const videoEntry = {
+        createdAtMs: 2000,
+        entityDirective: null,
+        entityId: null,
+        fileName: "clip.mp4",
+        isHidden: false,
+        isNom: false,
+        mimeType: "video/mp4",
+        modifiedAtMs: 2000,
+        relativePath: "media/clip.mp4",
+        sizeBytes: 8192,
+    };
+    const audioEntry = {
+        createdAtMs: 3000,
+        entityDirective: null,
+        entityId: null,
+        fileName: "song.mp3",
+        isHidden: false,
+        isNom: false,
+        mimeType: "audio/mpeg",
+        modifiedAtMs: 3000,
+        relativePath: "media/song.mp3",
+        sizeBytes: 4096,
+    };
+    const harness = createFakeMediaShellHarness([
+        makeImageEntry("media/alpha.png", 2048, 1000),
+        makeImageEntry("media/beta.png", 2048, 1500),
+        videoEntry,
+        audioEntry,
+    ]);
+    const handle = await activateAppMedia(harness.context);
+    t.after(() => handle.dispose());
+
+    const windowSpec = harness.getRegisteredWindowType();
+    const mountPane = (windowId, relativePath, extra = {}) => {
+        const container = harness.doc.createElement("div");
+        const winShell = harness.createWindowShell();
+        const unmount = windowSpec.mount({
+            container,
+            launchParams:
+                relativePath !== null
+                    ? {
+                          opened: { fileName: relativePath.split("/").pop(), sizeBytes: 2048 },
+                          relativePath,
+                          siblings: extra.siblings ?? null,
+                      }
+                    : null,
+            restoredState: extra.restoredState ?? null,
+            windowId,
+            windowShell: winShell.api,
+        });
+        return { container, unmount, winShell };
+    };
+
+    // 1. Open two concurrent image windows (default metadata bar visible in both).
+    const imgWin1 = mountPane("win-img-1", "media/alpha.png");
+    const imgWin2 = mountPane("win-img-2", "media/beta.png");
+    await flushMicrotasks();
+    assert.equal(imgWin1.container.querySelector(".media-viewer-meta-bar").hidden, false);
+    assert.equal(imgWin2.container.querySelector(".media-viewer-meta-bar").hidden, false);
+
+    // 2. Toggle metadata OFF in imgWin1 -> persists image_show_metadata=false in vault_shared,
+    //    leaves already-open imgWin2 untouched, and emits zero toast spam.
+    const notifyCountBefore = harness.notifications.length;
+    imgWin1.container.querySelector('[data-action="info"]').click();
+    await flushMicrotasks();
+    assert.equal(imgWin1.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    assert.equal(
+        imgWin2.container.querySelector(".media-viewer-meta-bar").hidden,
+        false,
+        "toggling one image window must not flip already-open sibling image windows"
+    );
+    assert.equal(harness.notifications.length, notifyCountBefore, "HUD metadata toggle must stay silent");
+    assert.deepEqual(harness.settingsWrites.at(-1), {
+        bucket: "vault_shared",
+        key: "image_show_metadata",
+        value: false,
+    });
+
+    // Settings watch echo must not clobber already-open imgWin2 either.
+    harness.emitSettingsWatch();
+    await flushMicrotasks();
+    assert.equal(imgWin2.container.querySelector(".media-viewer-meta-bar").hidden, false);
+
+    // 3. New image window inherits image_show_metadata=false; new video and audio stay independent (true).
+    const imgWin3 = mountPane("win-img-3", "media/alpha.png");
+    const vidWin1 = mountPane("win-vid-1", "media/clip.mp4");
+    const audWin1 = mountPane("win-aud-1", "media/song.mp3");
+    await flushMicrotasks();
+    assert.equal(imgWin3.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    assert.equal(vidWin1.container.querySelector(".media-viewer-meta-bar").hidden, false);
+    assert.equal(audWin1.container.querySelector(".media-viewer-meta-bar").hidden, false);
+
+    // 4. Toggle audio OFF via keyboard "i" -> persists audio_show_metadata=false in vault_shared; video stays true.
+    const audShell = audWin1.container.querySelector(".media-viewer-shell");
+    audShell.dispatchEvent({ key: "i", preventDefault() {}, target: audShell, type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(audWin1.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    assert.deepEqual(harness.settingsWrites.at(-1), {
+        bucket: "vault_shared",
+        key: "audio_show_metadata",
+        value: false,
+    });
+
+    // 5. Same-kind navigation in imgWin2 keeps its local visible state; cross-kind navigation inherits target kind.
+    windowSpec.onOpenVaultFile({
+        newWindow: false,
+        relativePath: "media/alpha.png",
+        windowId: "win-img-2",
+    });
+    assert.equal(
+        imgWin2.container.querySelector(".media-viewer-meta-bar").hidden,
+        false,
+        "same-kind navigation must preserve that window's current metadata bar state"
+    );
+    windowSpec.onOpenVaultFile({
+        newWindow: false,
+        relativePath: "media/song.mp3",
+        windowId: "win-img-2",
+    });
+    assert.equal(
+        imgWin2.container.querySelector(".media-viewer-meta-bar").hidden,
+        true,
+        "cross-kind switch into audio must inherit audio_show_metadata=false"
+    );
+    windowSpec.onOpenVaultFile({
+        newWindow: false,
+        relativePath: "media/clip.mp4",
+        windowId: "win-img-2",
+    });
+    assert.equal(
+        imgWin2.container.querySelector(".media-viewer-meta-bar").hidden,
+        false,
+        "cross-kind switch into video must inherit video_show_metadata=true"
+    );
+
+    // 6. Toggle video OFF -> persists video_show_metadata=false in vault_shared, leaves vidWin1 open.
+    imgWin2.container.querySelector('[data-action="info"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(harness.settingsWrites.at(-1), {
+        bucket: "vault_shared",
+        key: "video_show_metadata",
+        value: false,
+    });
+    assert.equal(vidWin1.container.querySelector(".media-viewer-meta-bar").hidden, false);
+
+    // 7. Undo-close (onCaptureCloseState -> restoredState) restores per-window showMeta without writing vault_shared.
+    const capturedClose = vidWin1.winShell.captureClose();
+    assert.equal(capturedClose.showMeta, true);
+    vidWin1.unmount();
+    const writeCountBeforeUndo = harness.settingsWrites.length;
+    const vidUndo = mountPane("win-vid-1", null, { restoredState: capturedClose });
+    await flushMicrotasks();
+    assert.equal(
+        vidUndo.container.querySelector(".media-viewer-meta-bar").hidden,
+        false,
+        "undo-close must restore the closed window's own showMeta=true"
+    );
+    assert.equal(
+        harness.settingsWrites.length,
+        writeCountBeforeUndo,
+        "undo-close restore must not overwrite vault_shared"
+    );
+
+    // 8. Per-window session restore (capture -> applySavedState) restores differing showMeta without mutating vault_shared.
+    const savedSlice = harness.getRegisteredStateProvider().capture();
+    assert.equal(savedSlice.windows["win-vid-1"].showMeta, true);
+    assert.equal(savedSlice.windows["win-img-1"].showMeta, false);
+
+    imgWin1.unmount();
+    imgWin2.unmount();
+    imgWin3.unmount();
+    audWin1.unmount();
+    vidUndo.unmount();
+
+    // Closing ALL media windows still preserves vault_shared toggle defaults for subsequent opens.
+    const freshImg = mountPane("win-fresh-img", "media/alpha.png");
+    const freshVid = mountPane("win-fresh-vid", "media/clip.mp4");
+    const freshAud = mountPane("win-fresh-aud", "media/song.mp3");
+    await flushMicrotasks();
+    assert.equal(freshImg.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    assert.equal(freshVid.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    assert.equal(freshAud.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    freshImg.unmount();
+    freshVid.unmount();
+    freshAud.unmount();
+
+    // Simulate startup restore where windows mount empty first and applySavedState hydrates per-window showMeta.
+    const restoredEmptyVid = mountPane("win-vid-1", null);
+    const restoredEmptyImg = mountPane("win-img-1", null);
+    const writeCountBeforeSessionRestore = harness.settingsWrites.length;
+    harness.getRegisteredStateProvider().restore({ data: savedSlice, version: 1 });
+    await flushMicrotasks();
+    assert.equal(restoredEmptyVid.container.querySelector(".media-viewer-meta-bar").hidden, false);
+    assert.equal(restoredEmptyImg.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    assert.equal(harness.settingsWrites.length, writeCountBeforeSessionRestore);
+    restoredEmptyVid.unmount();
+    restoredEmptyImg.unmount();
+
+    // 9. Settings -> Media exposes the three vault_shared toggles with "Synced with vault" badges and stays synced.
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    const imgToggleBtn = settingsContainer.querySelector("#settings-media-image-show-metadata");
+    const vidToggleBtn = settingsContainer.querySelector("#settings-media-video-show-metadata");
+    const audToggleBtn = settingsContainer.querySelector("#settings-media-audio-show-metadata");
+    assert.equal(imgToggleBtn !== null, true);
+    assert.equal(vidToggleBtn !== null, true);
+    assert.equal(audToggleBtn !== null, true);
+    assert.equal(imgToggleBtn.getAttribute("aria-checked"), "false");
+    assert.equal(vidToggleBtn.getAttribute("aria-checked"), "false");
+    assert.equal(audToggleBtn.getAttribute("aria-checked"), "false");
+    assert.equal(
+        settingsContainer.querySelectorAll('[data-settings-scope-badge="vault_shared"]').length,
+        3
+    );
+
+    // Clicking Settings toggle writes vault_shared and updates future opens.
+    imgToggleBtn.click();
+    await flushMicrotasks();
+    assert.equal(imgToggleBtn.getAttribute("aria-checked"), "true");
+    assert.deepEqual(harness.settingsWrites.at(-1), {
+        bucket: "vault_shared",
+        key: "image_show_metadata",
+        value: true,
+    });
+    const postSettingsImg = mountPane("win-post-settings", "media/alpha.png");
+    await flushMicrotasks();
+    assert.equal(postSettingsImg.container.querySelector(".media-viewer-meta-bar").hidden, false);
+    postSettingsImg.unmount();
+    unmountSettings();
+
+    // 10. Embedded <stratomicon-media-viewer> inherits active vault_shared setting and persists toggles to vault_shared.
+    const { hostEl: embeddedHost, viewer: embeddedViewer } = mountMockViewer(harness.doc);
+    embeddedViewer.setPluginContext({
+        file: { fileName: "clip.mp4", mimeType: "video/mp4", relativePath: "media/clip.mp4", sizeBytes: 8192 },
+        handler: { extensions: [".mp4"], mode: "view" },
+        hasWasm: false,
+        pluginId: "app-media",
+        settings: harness.context.settings,
+        syncRules: null,
+        transport: harness.context.transport,
+        wasmEnabled: false,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        embeddedHost.querySelector(".media-viewer-meta-bar").hidden,
+        true,
+        "embedded media viewer must inherit video_show_metadata=false"
+    );
+    embeddedHost.querySelector('[data-action="info"]').click();
+    await flushMicrotasks();
+    assert.equal(embeddedHost.querySelector(".media-viewer-meta-bar").hidden, false);
+    assert.deepEqual(harness.settingsWrites.at(-1), {
+        bucket: "vault_shared",
+        key: "video_show_metadata",
+        value: true,
+    });
+    embeddedViewer.disconnectedCallback();
+
+    // 11. Vault switch reloads vault_shared defaults; closed vault keeps HUD toggles in-memory without writing device.
+    harness.setVaultOpen(false);
+    harness.setVaultEpoch(2);
+    delete harness.configStore.image_show_metadata;
+    delete harness.configStore.video_show_metadata;
+    delete harness.configStore.audio_show_metadata;
+    harness.emitShellEvent("core:vault:closed", { event: { type: "vault_closed" }, seq: 10, vaultEpoch: 2 });
+    await flushMicrotasks();
+    const sysPane = mountPane("win-sys-closed", null);
+    windowSpec.onOpenSystemFile({
+        systemFile: {
+            displayPath: "/tmp/local.png",
+            fileName: "local.png",
+            fileUrl: "stratomicon-plugin://localhost/system-file/tok-1",
+            grantToken: "tok-1",
+            mimeType: "image/png",
+            revoke() {},
+            sizeBytes: 512,
+        },
+        windowId: "win-sys-closed",
+    });
+    await flushMicrotasks();
+    assert.equal(sysPane.container.querySelector(".media-viewer-meta-bar").hidden, false);
+    const writesBeforeClosedToggle = harness.settingsWrites.length;
+    sysPane.container.querySelector('[data-action="info"]').click();
+    await flushMicrotasks();
+    assert.equal(sysPane.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    assert.equal(
+        harness.settingsWrites.length,
+        writesBeforeClosedToggle,
+        "closed-vault HUD metadata toggle must stay in-memory without polluting device settings"
+    );
+    const capturedSys = harness.getRegisteredStateProvider().capture().windows["win-sys-closed"];
+    assert.equal(capturedSys.relativePath, null);
+    assert.equal(capturedSys.showMeta, null);
+    sysPane.unmount();
+
+    // Reopening a second vault loads its own vault_shared metadata toggles.
+    harness.setVaultOpen(true);
+    harness.setVaultEpoch(3);
+    harness.configStore.audio_show_metadata = false;
+    harness.configStore.image_show_metadata = true;
+    harness.emitShellEvent("core:vault:opened", { event: { type: "vault_opened" }, seq: 11, vaultEpoch: 3 });
+    await flushMicrotasks();
+    const vault2Img = mountPane("win-v2-img", "media/alpha.png");
+    const vault2Aud = mountPane("win-v2-aud", "media/song.mp3");
+    await flushMicrotasks();
+    assert.equal(vault2Img.container.querySelector(".media-viewer-meta-bar").hidden, false);
+    assert.equal(vault2Aud.container.querySelector(".media-viewer-meta-bar").hidden, true);
+    vault2Img.unmount();
+    vault2Aud.unmount();
+});
+
+test("app-media preserves concurrent metadata toggle writes against stale settings.watch echoes and vault-epoch changes", async (t) => {
+    const harness = createFakeMediaShellHarness([
+        makeImageEntry("media/alpha.png", 2048, 1000),
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "clip.mp4",
+            isHidden: false,
+            isNom: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "media/clip.mp4",
+            sizeBytes: 8192,
+        },
+        {
+            createdAtMs: 3000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "song.mp3",
+            isHidden: false,
+            isNom: false,
+            mimeType: "audio/mpeg",
+            modifiedAtMs: 3000,
+            relativePath: "media/song.mp3",
+            sizeBytes: 4096,
+        },
+    ]);
+
+    /** @type {Array<{ key: string, resolve: (snapshot: any) => void, value: boolean }>} */
+    const deferredSaves = [];
+    harness.context.settings.set = (key, value, options = {}) => {
+        harness.settingsWrites.push({ bucket: options?.bucket ?? "device", key, value });
+        return new Promise((resolve) => {
+            deferredSaves.push({ key, resolve, value });
+        });
+    };
+
+    const handle = await activateAppMedia(harness.context);
+    t.after(() => handle.dispose());
+    const windowSpec = harness.getRegisteredWindowType();
+    const imgContainer = harness.doc.createElement("div");
+    const vidContainer = harness.doc.createElement("div");
+    const unmountImg = windowSpec.mount({
+        container: imgContainer,
+        launchParams: { relativePath: "media/alpha.png" },
+        restoredState: null,
+        windowId: "win-race-img",
+        windowShell: harness.createWindowShell().api,
+    });
+    const unmountVid = windowSpec.mount({
+        container: vidContainer,
+        launchParams: { relativePath: "media/clip.mp4" },
+        restoredState: null,
+        windowId: "win-race-vid",
+        windowShell: harness.createWindowShell().api,
+    });
+    await flushMicrotasks();
+
+    // Toggle both image and video before either async save resolves.
+    imgContainer.querySelector('[data-action="info"]').click();
+    vidContainer.querySelector('[data-action="info"]').click();
+    assert.equal(deferredSaves.length, 2);
+
+    // Immediate new windows already see the optimistic toggle state synchronously.
+    const immediateImg = harness.doc.createElement("div");
+    const unmountImmediate = windowSpec.mount({
+        container: immediateImg,
+        launchParams: { relativePath: "media/alpha.png" },
+        restoredState: null,
+        windowId: "win-race-img-2",
+        windowShell: harness.createWindowShell().api,
+    });
+    assert.equal(
+        immediateImg.querySelector(".media-viewer-meta-bar").hidden,
+        true,
+        "optimistic toggle state must apply synchronously to windows opened before IPC resolves"
+    );
+    unmountImmediate();
+
+    // Stale settings.watch echo carrying old true values must not clobber in-flight false writes.
+    harness.emitSettingsWatch({
+        image_show_metadata: true,
+        video_show_metadata: true,
+    });
+    await flushMicrotasks();
+
+    // Resolve first save (image) with stale video=true snapshot -> in-flight video=false must survive!
+    harness.configStore.image_show_metadata = false;
+    deferredSaves[0].resolve({
+        bucket: "vault_shared",
+        bucketEntries: { image_show_metadata: false },
+        effectiveEntries: { ...harness.configStore, image_show_metadata: false, video_show_metadata: true },
+        scope: { kind: "plugin", name: "app-media" },
+    });
+    await flushMicrotasks();
+
+    const midVidContainer = harness.doc.createElement("div");
+    const unmountMidVid = windowSpec.mount({
+        container: midVidContainer,
+        launchParams: { relativePath: "media/clip.mp4" },
+        restoredState: null,
+        windowId: "win-race-vid-2",
+        windowShell: harness.createWindowShell().api,
+    });
+    assert.equal(
+        midVidContainer.querySelector(".media-viewer-meta-bar").hidden,
+        true,
+        "in-flight video_show_metadata=false must not be clobbered by earlier image save snapshot"
+    );
+    unmountMidVid();
+
+    // Resolve second save (video).
+    harness.configStore.video_show_metadata = false;
+    deferredSaves[1].resolve({
+        bucket: "vault_shared",
+        bucketEntries: { image_show_metadata: false, video_show_metadata: false },
+        effectiveEntries: { ...harness.configStore },
+        scope: { kind: "plugin", name: "app-media" },
+    });
+    await flushMicrotasks();
+
+    // Failed silent HUD write rolls back optimistic preferences, logs redacted semantic code (not numeric DOMException.code), and stays toast-free.
+    /** @type {Array<{ fields: Record<string, unknown>, message: string, topic: string }>} */
+    const warnLogs = [];
+    harness.context.log.warn = (topic, fields, message) => {
+        warnLogs.push({ fields, message, topic });
+    };
+    harness.context.settings.set = async () => {
+        const domLikeError = Object.assign(new Error("Read-only vault_shared settings"), {
+            code: 18,
+            name: "SecurityError",
+        });
+        throw domLikeError;
+    };
+    const notificationsBeforeFailure = harness.notifications.length;
+    imgContainer.querySelector('[data-action="info"]').click();
+    await flushMicrotasks();
+    assert.equal(harness.notifications.length, notificationsBeforeFailure);
+    assert.equal(warnLogs.length, 1);
+    assert.equal(warnLogs[0].topic, "media.preference_save_failed");
+    assert.equal(warnLogs[0].fields.key, "image_show_metadata");
+    assert.equal(
+        warnLogs[0].fields.code,
+        "SecurityError",
+        "numeric DOMException.code must not shadow error.name in diagnostics"
+    );
+    assert.equal(warnLogs[0].message, "Failed to save media preference.");
+
+    // Subsequent new image window sees rolled-back persisted false rather than failed optimistic true.
+    const postFailImg = harness.doc.createElement("div");
+    const unmountPostFail = windowSpec.mount({
+        container: postFailImg,
+        launchParams: { relativePath: "media/alpha.png" },
+        restoredState: null,
+        windowId: "win-post-fail-img",
+        windowShell: harness.createWindowShell().api,
+    });
+    assert.equal(postFailImg.querySelector(".media-viewer-meta-bar").hidden, true);
+    unmountPostFail();
+
+    // Background refresh overlapping an in-flight toggle must NOT be dropped by saveGeneration.
+    let resolveVaultRefresh = null;
+    let resolvePendingOverlapSave = null;
+    harness.context.settings.get = () =>
+        new Promise((resolve) => {
+            resolveVaultRefresh = resolve;
+        });
+    harness.context.settings.set = () =>
+        new Promise((resolve) => {
+            resolvePendingOverlapSave = resolve;
+        });
+    harness.setVaultEpoch(2);
+    harness.emitShellEvent("core:vault:opened", { event: { type: "vault_opened" }, seq: 30, vaultEpoch: 2 });
+    imgContainer.querySelector('[data-action="info"]').click(); // flips local image toggle while refresh is in flight
+    assert.equal(typeof resolveVaultRefresh, "function");
+    resolveVaultRefresh({
+        audio_show_metadata: false,
+        image_show_metadata: true,
+        video_show_metadata: false,
+    });
+    await flushMicrotasks();
+    const postOverlapAud = harness.doc.createElement("div");
+    const unmountPostOverlapAud = windowSpec.mount({
+        container: postOverlapAud,
+        launchParams: { relativePath: "media/song.mp3" },
+        restoredState: null,
+        windowId: "win-post-overlap-aud",
+        windowShell: harness.createWindowShell().api,
+    });
+    assert.equal(
+        postOverlapAud.querySelector(".media-viewer-meta-bar").hidden,
+        true,
+        "in-flight toggle save must not drop overlapping background vault refresh"
+    );
+    unmountPostOverlapAud();
+    resolvePendingOverlapSave?.({
+        bucket: "vault_shared",
+        bucketEntries: { image_show_metadata: false },
+        effectiveEntries: { audio_show_metadata: false, image_show_metadata: false, video_show_metadata: false },
+        scope: { kind: "plugin", name: "app-media" },
+    });
+    await flushMicrotasks();
+
+    unmountImg();
+    unmountVid();
 });

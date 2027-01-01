@@ -3,8 +3,9 @@
 
 /**
  * Safe-DOM `Settings -> Media` view controller built on `context.ui.components` (`createSection`,
- * `createSelect`, `createToggle`, `createField`, `createBadge`), persisting device-local image
- * and video viewer preferences in `settings.json`.
+ * `createSelect`, `createToggle`, `createField`, `createBadge`), persisting device-local image,
+ * video, and audio viewer preferences in `settings.json` alongside vault-synced metadata bar
+ * visibility defaults in `vault_shared`.
  */
 
 import { normalizeMediaPreferences } from "./media_model.js";
@@ -24,6 +25,12 @@ const FIT_MODE_OPTIONS = Object.freeze([
     { label: "Actual size (100%)", value: "actual" },
 ]);
 
+/** @type {Readonly<Record<"device" | "vault_shared", string>>} */
+const SCOPE_BADGE_LABELS = Object.freeze({
+    device: "This device",
+    vault_shared: "Synced with vault",
+});
+
 /**
  * Creates the mount and sync controller for the viewer-only `Settings -> Media` section.
  * @param {{
@@ -42,8 +49,10 @@ export function createMediaSettingsController(options) {
      *   audioLoopToggle: UiToggleHandle,
      *   audioMutedToggle: UiToggleHandle,
      *   audioResumeToggle: UiToggleHandle,
+     *   audioShowMetadataToggle: UiToggleHandle,
      *   backdropSelect: HTMLSelectElement,
      *   fitSelect: HTMLSelectElement,
+     *   imageShowMetadataToggle: UiToggleHandle,
      *   pixelatedToggle: UiToggleHandle,
      *   videoAutoAdvanceToggle: UiToggleHandle,
      *   videoAutoplayToggle: UiToggleHandle,
@@ -51,6 +60,7 @@ export function createMediaSettingsController(options) {
      *   videoMutedToggle: UiToggleHandle,
      *   videoPauseOnBackgroundToggle: UiToggleHandle,
      *   videoResumeToggle: UiToggleHandle,
+     *   videoShowMetadataToggle: UiToggleHandle,
      * } | null}
      */
     let activeElements = null;
@@ -63,6 +73,7 @@ export function createMediaSettingsController(options) {
         targetElements.fitSelect.value = preferences.defaultFitMode;
         targetElements.backdropSelect.value = preferences.defaultBackdrop;
         targetElements.pixelatedToggle.setChecked(preferences.pixelatedRendering);
+        targetElements.imageShowMetadataToggle.setChecked(preferences.imageShowMetadata);
         targetElements.videoAutoplayToggle.setChecked(preferences.videoAutoplay);
         targetElements.videoLoopToggle.setChecked(preferences.videoLoop);
         targetElements.videoMutedToggle.setChecked(preferences.videoMuted);
@@ -71,11 +82,13 @@ export function createMediaSettingsController(options) {
         );
         targetElements.videoResumeToggle.setChecked(preferences.videoResumePosition);
         targetElements.videoAutoAdvanceToggle.setChecked(preferences.videoAutoAdvance);
+        targetElements.videoShowMetadataToggle.setChecked(preferences.videoShowMetadata);
         targetElements.audioAutoplayToggle.setChecked(preferences.audioAutoplay);
         targetElements.audioLoopToggle.setChecked(preferences.audioLoop);
         targetElements.audioMutedToggle.setChecked(preferences.audioMuted);
         targetElements.audioResumeToggle.setChecked(preferences.audioResumePosition);
         targetElements.audioAutoAdvanceToggle.setChecked(preferences.audioAutoAdvance);
+        targetElements.audioShowMetadataToggle.setChecked(preferences.audioShowMetadata);
     };
 
     const sync = () => {
@@ -138,6 +151,20 @@ export function createMediaSettingsController(options) {
                     "pixelated_rendering",
                     checked,
                     "Updated pixelated zoom preference."
+                );
+            },
+            signal: scope.signal,
+        });
+        const imageShowMetadataToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Show the bottom metadata bar by default when opening images in Media viewer.",
+            id: "settings-media-image-show-metadata",
+            label: "Show metadata bar",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "image_show_metadata",
+                    checked,
+                    "Updated image metadata bar preference."
                 );
             },
             signal: scope.signal,
@@ -224,6 +251,20 @@ export function createMediaSettingsController(options) {
             },
             signal: scope.signal,
         });
+        const videoShowMetadataToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Show the bottom metadata bar by default when opening videos in Media viewer.",
+            id: "settings-media-video-show-metadata",
+            label: "Show metadata bar",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "video_show_metadata",
+                    checked,
+                    "Updated video metadata bar preference."
+                );
+            },
+            signal: scope.signal,
+        });
 
         const audioAutoplayToggle = buildToggleControl(documentObject, ui, {
             description:
@@ -293,33 +334,54 @@ export function createMediaSettingsController(options) {
             },
             signal: scope.signal,
         });
+        const audioShowMetadataToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Show the bottom metadata bar by default when opening audio files in Media viewer.",
+            id: "settings-media-audio-show-metadata",
+            label: "Show metadata bar",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "audio_show_metadata",
+                    checked,
+                    "Updated audio metadata bar preference."
+                );
+            },
+            signal: scope.signal,
+        });
 
         const imageSection = buildSettingsSection(documentObject, ui, {
-            children: [fitRow, backdropRow, wrapToggleWithScopeBadge(documentObject, ui, pixelatedToggle)],
-            description: "Device-local defaults for viewing images in Media viewer.",
+            children: [
+                fitRow,
+                backdropRow,
+                wrapToggleWithScopeBadge(documentObject, ui, pixelatedToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, imageShowMetadataToggle, "vault_shared"),
+            ],
+            description: "Zoom, backdrop, and metadata bar defaults for images in Media viewer.",
             title: "Image viewer",
         });
         const videoSection = buildSettingsSection(documentObject, ui, {
             children: [
-                wrapToggleWithScopeBadge(documentObject, ui, videoAutoplayToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, videoLoopToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, videoMutedToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, videoResumeToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, videoAutoAdvanceToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, videoPauseOnBackgroundToggle),
+                wrapToggleWithScopeBadge(documentObject, ui, videoAutoplayToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, videoLoopToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, videoMutedToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, videoResumeToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, videoAutoAdvanceToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, videoPauseOnBackgroundToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, videoShowMetadataToggle, "vault_shared"),
             ],
-            description: "Device-local playback, resume, and navigation defaults for videos.",
+            description: "Playback, resume, navigation, and metadata bar defaults for videos.",
             title: "Video player",
         });
         const audioSection = buildSettingsSection(documentObject, ui, {
             children: [
-                wrapToggleWithScopeBadge(documentObject, ui, audioAutoplayToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, audioLoopToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, audioMutedToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, audioResumeToggle),
-                wrapToggleWithScopeBadge(documentObject, ui, audioAutoAdvanceToggle),
+                wrapToggleWithScopeBadge(documentObject, ui, audioAutoplayToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, audioLoopToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, audioMutedToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, audioResumeToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, audioAutoAdvanceToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, audioShowMetadataToggle, "vault_shared"),
             ],
-            description: "Device-local playback, resume, and navigation defaults for audio files.",
+            description: "Playback, resume, navigation, and metadata bar defaults for audio files.",
             title: "Audio player",
         });
 
@@ -332,8 +394,10 @@ export function createMediaSettingsController(options) {
             audioLoopToggle,
             audioMutedToggle,
             audioResumeToggle,
+            audioShowMetadataToggle,
             backdropSelect,
             fitSelect,
+            imageShowMetadataToggle,
             pixelatedToggle,
             videoAutoAdvanceToggle,
             videoAutoplayToggle,
@@ -341,6 +405,7 @@ export function createMediaSettingsController(options) {
             videoMutedToggle,
             videoPauseOnBackgroundToggle,
             videoResumeToggle,
+            videoShowMetadataToggle,
         };
         activeElements = mountedElements;
         scope.add(() => {
@@ -354,28 +419,6 @@ export function createMediaSettingsController(options) {
     };
 
     return { mount, sync };
-}
-
-/**
- * Creates a `"This device"` scope badge using `createBadge` or safe fallback.
- * @param {Document} documentObject DOM factory.
- * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
- * @returns {HTMLElement}
- */
-function buildDeviceScopeBadge(documentObject, ui) {
-    if (typeof ui?.components?.createBadge === "function") {
-        return ui.components.createBadge(documentObject, {
-            attrs: { "data-settings-scope-badge": "device" },
-            className: "settings-scope-badge",
-            label: "This device",
-            tone: "neutral",
-        });
-    }
-    const badge = documentObject.createElement("span");
-    badge.className = "settings-scope-badge";
-    badge.setAttribute("data-settings-scope-badge", "device");
-    badge.textContent = "This device";
-    return badge;
 }
 
 /**
@@ -397,7 +440,7 @@ function buildPreferenceRow(documentObject, ui, descriptor) {
     heading.className = "settings-label";
     heading.setAttribute("for", descriptor.id);
     heading.textContent = descriptor.title;
-    labelRow.append(heading, buildDeviceScopeBadge(documentObject, ui));
+    labelRow.append(heading, buildScopeBadge(documentObject, ui, "device"));
 
     const note = documentObject.createElement("p");
     note.className = "muted-note";
@@ -417,6 +460,31 @@ function buildPreferenceRow(documentObject, ui, descriptor) {
         row.append(info, descriptor.control);
     }
     return row;
+}
+
+/**
+ * Creates a settings scope badge (`"This device"` or `"Synced with vault"`) via `createBadge` or
+ * safe fallback.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
+ * @param {"device" | "vault_shared"} [scopeBucket] Storage scope bucket.
+ * @returns {HTMLElement}
+ */
+function buildScopeBadge(documentObject, ui, scopeBucket = "device") {
+    const label = SCOPE_BADGE_LABELS[scopeBucket] ?? SCOPE_BADGE_LABELS.device;
+    if (typeof ui?.components?.createBadge === "function") {
+        return ui.components.createBadge(documentObject, {
+            attrs: { "data-settings-scope-badge": scopeBucket },
+            className: "settings-scope-badge",
+            label,
+            tone: scopeBucket === "vault_shared" ? "accent" : "neutral",
+        });
+    }
+    const badge = documentObject.createElement("span");
+    badge.className = "settings-scope-badge";
+    badge.setAttribute("data-settings-scope-badge", scopeBucket);
+    badge.textContent = label;
+    return badge;
 }
 
 /**
@@ -585,13 +653,14 @@ function createSettingsScope(ui) {
 }
 
 /**
- * Attaches the `"This device"` scope badge beside a `createToggle` row inside `.settings-row`.
+ * Attaches a settings scope badge beside a `createToggle` row inside `.settings-row`.
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
  * @param {UiToggleHandle} toggleHandle Mounted toggle handle.
+ * @param {"device" | "vault_shared"} [scopeBucket] Storage scope bucket.
  * @returns {HTMLDivElement}
  */
-function wrapToggleWithScopeBadge(documentObject, ui, toggleHandle) {
+function wrapToggleWithScopeBadge(documentObject, ui, toggleHandle, scopeBucket = "device") {
     const row = documentObject.createElement("div");
     row.className = "settings-row app-media-settings-toggle-row";
     const infoNode = toggleHandle.root.querySelector?.(".skit-toggle-info");
@@ -599,8 +668,16 @@ function wrapToggleWithScopeBadge(documentObject, ui, toggleHandle) {
     if (infoNode && labelNode) {
         const header = documentObject.createElement("div");
         header.className = "settings-label-row";
-        infoNode.insertBefore?.(header, labelNode);
-        header.append(labelNode, buildDeviceScopeBadge(documentObject, ui));
+        if (typeof infoNode.insertBefore === "function") {
+            infoNode.insertBefore(header, labelNode);
+            header.append(labelNode, buildScopeBadge(documentObject, ui, scopeBucket));
+        } else {
+            const descriptionNode = infoNode.querySelector?.(".skit-toggle-description") ?? null;
+            header.append(labelNode, buildScopeBadge(documentObject, ui, scopeBucket));
+            infoNode.replaceChildren(
+                ...(descriptionNode !== null ? [header, descriptionNode] : [header])
+            );
+        }
     }
     row.appendChild(toggleHandle.root);
     return row;
