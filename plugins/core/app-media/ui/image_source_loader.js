@@ -11,6 +11,11 @@
  */
 
 import {
+    formatContainerIssueLogMessage,
+    formatImageErrorLogMessage,
+    formatImageLoadErrorMessage,
+} from "./media_error_messages.js";
+import {
     decodeBase64ToBytes,
     extractLowercaseExtension,
     mimeTypeForMediaPath,
@@ -107,6 +112,8 @@ export function createManagedImageLoader(options) {
     let lastCacheBustToken = null;
     let trimmed = false;
     let loadFailedForGeneration = false;
+    /** @type {{ emittedMessage: string, reason: string } | null} */
+    let lastErrorForGeneration = null;
     let imageLoadedForGeneration = false;
     let imageInfoLoggedForGeneration = false;
     let usedDirectUrl = false;
@@ -178,10 +185,22 @@ export function createManagedImageLoader(options) {
         return currentAttr === expectedSrc || imageElement.src === expectedSrc;
     };
 
-    const loadErrorMessage = (source) =>
-        source?.kind === "system"
-            ? "Could not load this system image."
-            : "Could not load this image from the vault.";
+    const formatCurrentImageErrorMessage = (source, reason) => {
+        const pathCandidate =
+            source?.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source?.relativePath || "";
+        const extension = extractLowercaseExtension(pathCandidate) || ".image";
+        const mimeType =
+            source !== null ? resolveBinaryMimeType(null, source) : "application/octet-stream";
+        return formatImageLoadErrorMessage({
+            extension,
+            mimeType,
+            probeState,
+            reason,
+            sourceKind: source?.kind ?? "unknown",
+        });
+    };
 
     const emitLoadError = (source, reason = "decode_or_network_error") => {
         loadFailedForGeneration = true;
@@ -195,6 +214,7 @@ export function createManagedImageLoader(options) {
         const extension = extractLowercaseExtension(pathCandidate) || ".image";
         const mimeType =
             source !== null ? resolveBinaryMimeType(null, source) : "application/octet-stream";
+        const urlScheme = extractSafeImageUrlScheme(expectedSrc);
         /** @type {Record<string, boolean | number | string>} */
         const fields = {
             extension,
@@ -202,7 +222,7 @@ export function createManagedImageLoader(options) {
             mimeType,
             reason,
             sourceKind: source?.kind ?? "unknown",
-            urlScheme: extractSafeImageUrlScheme(expectedSrc),
+            urlScheme,
             usedDirectUrl,
         };
         attachProbeFieldsToError(fields, probeState.report, null);
@@ -211,9 +231,17 @@ export function createManagedImageLoader(options) {
             "error",
             "media.image_load_error",
             fields,
-            `Image load failed (${extension}, ${mimeType}, ${reason}).`
+            formatImageErrorLogMessage({
+                extension,
+                mimeType,
+                reason,
+                report: probeState.report,
+                urlScheme,
+            })
         );
-        options.onError?.(loadErrorMessage(source));
+        const uiMessage = formatCurrentImageErrorMessage(source, reason);
+        lastErrorForGeneration = { emittedMessage: uiMessage, reason };
+        options.onError?.(uiMessage);
     };
 
     const maybeLogImageInfo = (source) => {
@@ -287,22 +315,40 @@ export function createManagedImageLoader(options) {
             }
             probeState.report = report;
             if (report.issues.length > 0 || report.extensionMismatch) {
+                /** @type {Record<string, boolean | number | string>} */
+                const issueFields = {
+                    container: report.container,
+                    extension: report.extension || extension,
+                    extensionMismatch: report.extensionMismatch,
+                    issues: report.issues.join(","),
+                    sourceKind: source.kind,
+                };
+                if (report.containerBrand) {
+                    issueFields.containerBrand = report.containerBrand;
+                }
+                if (report.detectedMime) {
+                    issueFields.detectedMime = report.detectedMime;
+                }
                 emitMediaLog(
                     log,
                     "warn",
                     "media.image_container_issue",
-                    {
-                        container: report.container,
-                        extension: report.extension || extension,
-                        extensionMismatch: report.extensionMismatch,
-                        issues: report.issues.join(","),
-                        sourceKind: source.kind,
-                    },
-                    `Image container header reported issues (${report.issues.join(", ") || "extension mismatch"}).`
+                    issueFields,
+                    formatContainerIssueLogMessage("Image", report, extension)
                 );
             }
             emitProbeState();
             maybeLogImageInfo(source);
+            if (loadFailedForGeneration && lastErrorForGeneration !== null) {
+                const refinedMessage = formatCurrentImageErrorMessage(
+                    source,
+                    lastErrorForGeneration.reason
+                );
+                if (refinedMessage !== lastErrorForGeneration.emittedMessage) {
+                    lastErrorForGeneration.emittedMessage = refinedMessage;
+                    options.onError?.(refinedMessage);
+                }
+            }
         });
     };
 
@@ -322,7 +368,7 @@ export function createManagedImageLoader(options) {
             return;
         }
         if (handle === null || typeof handle.url !== "string" || handle.url.length === 0) {
-            emitLoadError(source);
+            emitLoadError(source, "pool_empty_handle");
             return;
         }
         if (handle.isBlob) {
@@ -401,7 +447,7 @@ export function createManagedImageLoader(options) {
                     : loadFromBase64Fallback(source, loadGeneration);
             void fallbackPromise.catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
-                    emitLoadError(source);
+                    emitLoadError(source, "fallback_load_failed");
                 }
             });
             return;
@@ -422,6 +468,7 @@ export function createManagedImageLoader(options) {
         trimmed = false;
         fallbackAttempted = false;
         loadFailedForGeneration = false;
+        lastErrorForGeneration = null;
         imageLoadedForGeneration = false;
         imageInfoLoggedForGeneration = false;
         usedDirectUrl = false;

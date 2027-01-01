@@ -803,4 +803,182 @@ mod tests {
             }
         );
     }
+
+    fn esds_descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 5);
+        out.push(tag);
+        let length = payload.len();
+        if length < 0x80 {
+            out.push(u8::try_from(length).expect("short esds length"));
+        } else {
+            out.push(u8::try_from(((length >> 7) & 0x7F) | 0x80).expect("high esds length"));
+            out.push(u8::try_from(length & 0x7F).expect("low esds length"));
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_esds_box(
+        object_type_indication: u8,
+        avg_bitrate_bps: u32,
+        specific_info: &[u8],
+    ) -> Vec<u8> {
+        let mut decoder_config = Vec::with_capacity(13 + specific_info.len() + 5);
+        decoder_config.push(object_type_indication);
+        decoder_config.push(0x15); // audio stream
+        decoder_config.extend_from_slice(&[0, 0, 0]); // bufferSizeDB
+        decoder_config.extend_from_slice(&avg_bitrate_bps.to_be_bytes()); // maxBitrate
+        decoder_config.extend_from_slice(&avg_bitrate_bps.to_be_bytes()); // avgBitrate
+        if !specific_info.is_empty() {
+            decoder_config.extend_from_slice(&esds_descriptor(0x05, specific_info));
+        }
+        let mut elementary_stream = vec![0x00, 0x02, 0x00]; // ES_ID=2, flags=0
+        elementary_stream.extend_from_slice(&esds_descriptor(0x04, &decoder_config));
+
+        let mut full_box_payload = vec![0, 0, 0, 0];
+        full_box_payload.extend_from_slice(&esds_descriptor(0x03, &elementary_stream));
+        isobmff_box(*b"esds", &full_box_payload)
+    }
+
+    fn build_vorbis_ident_packet(
+        channels: u8,
+        sample_rate_hz: u32,
+        nominal_bitrate_bps: i32,
+    ) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(30);
+        packet.extend_from_slice(b"\x01vorbis");
+        packet.extend_from_slice(&0_u32.to_le_bytes()); // vorbis_version
+        packet.push(channels);
+        packet.extend_from_slice(&sample_rate_hz.to_le_bytes());
+        packet.extend_from_slice(&(-1_i32).to_le_bytes()); // bitrate_maximum
+        packet.extend_from_slice(&nominal_bitrate_bps.to_le_bytes());
+        packet.extend_from_slice(&(-1_i32).to_le_bytes()); // bitrate_minimum
+        packet.push(0xB8); // blocksize_0 / blocksize_1
+        packet.push(0x01); // framing_flag
+        packet
+    }
+
+    #[test]
+    fn probes_mp4_esds_vorbis_and_non_aac_descriptors_without_corrupting_channels() {
+        // 1. FFmpeg/Lavf MP4 Vorbis (OTI 0xDD) with Xiph-laced DecoderSpecificInfo:
+        // leading bytes `0x02, 0x1E` would misdecode as AAC channelConfig=3 if parsed as AAC.
+        let mut xiph_vorbis_specific = vec![0x02, 0x1E, 0x22];
+        xiph_vorbis_specific.extend_from_slice(&build_vorbis_ident_packet(2, 44_100, 128_000));
+        let xiph_vorbis_mp4 = build_mp4_video_audio_fixture(
+            *b"mp4a",
+            Some(build_esds_box(0xDD, 121_567, &xiph_vorbis_specific)),
+            true,
+        );
+        let xiph_report = probe_media_bytes(
+            &xiph_vorbis_mp4,
+            xiph_vorbis_mp4.len() as u64,
+            ".mp4",
+            "video/mp4",
+        );
+        assert_eq!(xiph_report.audio_tracks.len(), 1);
+        assert_eq!(xiph_report.audio_tracks[0].codec_id, "mp4a.DD");
+        assert_eq!(xiph_report.audio_tracks[0].codec_name, "Vorbis");
+        assert_eq!(
+            xiph_report.audio_tracks[0].codec_rfc6381.as_deref(),
+            Some("vorbis")
+        );
+        assert_eq!(xiph_report.audio_tracks[0].channels, Some(2));
+        assert_eq!(xiph_report.audio_tracks[0].sample_rate_hz, Some(44_100));
+        assert_eq!(xiph_report.audio_tracks[0].bitrate_kbps, Some(122));
+
+        // 2. GPAC 2-byte big-endian length-prefixed Vorbis (6ch, 48 kHz, fallback nominal bitrate).
+        let mut gpac_vorbis_specific = vec![0x00, 0x1E];
+        gpac_vorbis_specific.extend_from_slice(&build_vorbis_ident_packet(6, 48_000, 256_000));
+        let gpac_vorbis_mp4 = build_mp4_video_audio_fixture(
+            *b"mp4a",
+            Some(build_esds_box(0xDD, 0, &gpac_vorbis_specific)),
+            false,
+        );
+        let gpac_report = probe_media_bytes(
+            &gpac_vorbis_mp4,
+            gpac_vorbis_mp4.len() as u64,
+            ".mp4",
+            "video/mp4",
+        );
+        assert_eq!(gpac_report.audio_tracks[0].codec_name, "Vorbis");
+        assert_eq!(gpac_report.audio_tracks[0].channels, Some(6));
+        assert_eq!(gpac_report.audio_tracks[0].sample_rate_hz, Some(48_000));
+        assert_eq!(gpac_report.audio_tracks[0].bitrate_kbps, Some(256));
+
+        // 3. Non-AAC OTI (0x6B MP3 and unknown private OTI 0xF0) carrying arbitrary tag 0x05 bytes
+        // must preserve AudioSampleEntry channels/sample_rate instead of AAC bit-slicing.
+        let mp3_with_dsi = build_mp4_video_audio_fixture(
+            *b"mp4a",
+            Some(build_esds_box(0x6B, 192_000, &[0x02, 0x1E])),
+            false,
+        );
+        let mp3_report = probe_media_bytes(
+            &mp3_with_dsi,
+            mp3_with_dsi.len() as u64,
+            ".mp4",
+            "video/mp4",
+        );
+        assert_eq!(mp3_report.audio_tracks[0].codec_name, "MP3");
+        assert_eq!(mp3_report.audio_tracks[0].channels, Some(2));
+        assert_eq!(mp3_report.audio_tracks[0].sample_rate_hz, Some(48_000));
+
+        let unknown_oti_mp4 = build_mp4_video_audio_fixture(
+            *b"mp4a",
+            Some(build_esds_box(0xF0, u32::MAX, &[0x02, 0x1E])),
+            false,
+        );
+        let unknown_report = probe_media_bytes(
+            &unknown_oti_mp4,
+            unknown_oti_mp4.len() as u64,
+            ".mp4",
+            "video/mp4",
+        );
+        assert_eq!(unknown_report.audio_tracks[0].codec_id, "mp4a.F0");
+        assert_eq!(unknown_report.audio_tracks[0].codec_name, "MPEG-4 Audio");
+        assert_eq!(unknown_report.audio_tracks[0].channels, Some(2));
+        assert_eq!(unknown_report.audio_tracks[0].sample_rate_hz, Some(48_000));
+
+        // 4. Extended AAC AOT (31 -> 32+10 = 42 USAC) with explicit 24-bit frequency (freqIndex=15):
+        // bits: 11111 (31) | 001010 (10) | 1111 (15) | 0x00AC44 (44100, 24 bits) | 0010 (2ch) | 00000
+        // = 0xF9, 0x5E, 0x01, 0x58, 0x88, 0x40
+        let usac_specific = [0xF9, 0x5E, 0x01, 0x58, 0x88, 0x40];
+        let usac_mp4 = build_mp4_video_audio_fixture(
+            *b"mp4a",
+            Some(build_esds_box(0x40, 96_000, &usac_specific)),
+            false,
+        );
+        let usac_report = probe_media_bytes(&usac_mp4, usac_mp4.len() as u64, ".mp4", "video/mp4");
+        assert_eq!(usac_report.audio_tracks[0].codec_name, "USAC");
+        assert_eq!(
+            usac_report.audio_tracks[0].codec_rfc6381.as_deref(),
+            Some("mp4a.40.42")
+        );
+        assert_eq!(usac_report.audio_tracks[0].sample_rate_hz, Some(44_100));
+        assert_eq!(usac_report.audio_tracks[0].channels, Some(2));
+
+        // 5. Additional MP4RA OTIs (DTS 0xA9, AC-4 0xAE).
+        let dts_mp4 = build_mp4_video_audio_fixture(
+            *b"mp4a",
+            Some(build_esds_box(0xA9, 1_536_000, &[])),
+            false,
+        );
+        let dts_report = probe_media_bytes(&dts_mp4, dts_mp4.len() as u64, ".mp4", "video/mp4");
+        assert_eq!(dts_report.audio_tracks[0].codec_name, "DTS");
+        assert_eq!(
+            dts_report.audio_tracks[0].codec_rfc6381.as_deref(),
+            Some("dtsc")
+        );
+
+        let ac4_mp4 = build_mp4_video_audio_fixture(
+            *b"mp4a",
+            Some(build_esds_box(0xAE, 256_000, &[])),
+            false,
+        );
+        let ac4_report = probe_media_bytes(&ac4_mp4, ac4_mp4.len() as u64, ".mp4", "video/mp4");
+        assert_eq!(ac4_report.audio_tracks[0].codec_name, "AC-4");
+        assert_eq!(
+            ac4_report.audio_tracks[0].codec_rfc6381.as_deref(),
+            Some("ac-4")
+        );
+    }
 }

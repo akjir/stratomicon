@@ -5,6 +5,7 @@
 //! `esds`, `dOps`, `dfLa`, `alac`) and bounded slice box-header framing.
 
 use crate::media_probe::flac::parse_flac_streaminfo;
+use crate::media_probe::ogg::parse_vorbis_ident_header;
 use crate::media_probe::types::{
     sanitize_ascii_token, MediaProbeAudioTrack, MediaProbeVideoTrack, MAX_MEDIA_PROBE_BOXES,
 };
@@ -23,6 +24,9 @@ const MAX_AUDIO_CHILD_NESTING_DEPTH: u8 = 4;
 
 /// Maximum descriptor iterations scanned inside a single `esds` box.
 const MAX_ESDS_DESCRIPTORS: usize = 64;
+
+/// Maximum Xiph lacing header bytes scanned inside an MP4 `esds` Vorbis `DecoderSpecificInfo`.
+const MAX_VORBIS_XIPH_LACING_BYTES: usize = 64;
 
 /// Mutable accumulator filled while scanning `AudioSampleEntry` child boxes.
 #[derive(Default)]
@@ -246,6 +250,40 @@ pub(crate) fn parse_isobmff_slice_box_header(
     Some((box_type, payload_start, box_end))
 }
 
+/// Extracts the raw `\x01vorbis` identification header slice from direct, 2-byte big-endian
+/// length-prefixed (GPAC), or Xiph-laced (`Lavf`) `esds` `DecoderSpecificInfo` bytes.
+fn extract_esds_vorbis_ident_slice(specific_config: &[u8]) -> Option<&[u8]> {
+    if specific_config.starts_with(b"\x01vorbis") {
+        return Some(specific_config);
+    }
+    if specific_config.len() >= 30 && specific_config[2..].starts_with(b"\x01vorbis") {
+        return Some(&specific_config[2..]);
+    }
+    if specific_config.first() != Some(&2) {
+        return None;
+    }
+    let mut cursor: usize = 1;
+    let mut lacing_bytes: usize = 0;
+    for _ in 0..2 {
+        let mut terminated = false;
+        while cursor < specific_config.len() && lacing_bytes < MAX_VORBIS_XIPH_LACING_BYTES {
+            let lace = specific_config[cursor];
+            cursor += 1;
+            lacing_bytes += 1;
+            if lace < 0xFF {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return None;
+        }
+    }
+    specific_config
+        .get(cursor..)
+        .filter(|slice| slice.starts_with(b"\x01vorbis"))
+}
+
 /// Finds the first codec configuration child box (`avcC`, `hvcC`, `vpcC`, `av1C`) inside a
 /// `VisualSampleEntry` and formats its RFC 6381 codec string at most once outside the scan loop.
 fn find_video_sample_rfc6381(
@@ -333,6 +371,61 @@ fn find_video_sample_rfc6381(
     }
 }
 
+/// Parses ISO 14496-3 `AudioSpecificConfig` (object type, sampling frequency, channel count).
+fn parse_aac_audio_specific_config(
+    specific_config: &[u8],
+    include_object_type: bool,
+    info: &mut EsdsAudioInfo,
+) {
+    let Some(raw_object_type) = read_be_bits(specific_config, 0, 5) else {
+        return;
+    };
+    let (audio_object_type, mut bit_offset) = if raw_object_type == 31 {
+        let Some(extension) = read_be_bits(specific_config, 5, 6) else {
+            return;
+        };
+        (32_u32.saturating_add(extension), 11_usize)
+    } else {
+        (raw_object_type, 5_usize)
+    };
+    if include_object_type && audio_object_type > 0 {
+        if let Ok(narrowed) = u8::try_from(audio_object_type) {
+            info.audio_object_type = Some(narrowed);
+        }
+    }
+
+    let Some(frequency_index) = read_be_bits(specific_config, bit_offset, 4) else {
+        return;
+    };
+    bit_offset += 4;
+    if frequency_index == 15 {
+        let Some(explicit_rate) = read_be_bits(specific_config, bit_offset, 24) else {
+            return;
+        };
+        if explicit_rate > 0 {
+            info.sample_rate_hz = Some(explicit_rate);
+        }
+        bit_offset += 24;
+    } else if let Some(&rate) = usize::try_from(frequency_index)
+        .ok()
+        .and_then(|index| AAC_SAMPLE_RATES.get(index))
+    {
+        info.sample_rate_hz = Some(rate);
+    }
+
+    let Some(channel_config) = read_be_bits(specific_config, bit_offset, 4) else {
+        return;
+    };
+    if let Some(&channel_count) = usize::try_from(channel_config)
+        .ok()
+        .and_then(|index| AAC_CHANNEL_COUNTS.get(index))
+    {
+        if channel_count > 0 {
+            info.channels = Some(channel_count);
+        }
+    }
+}
+
 /// Parses ISO 14496-1 `ES_Descriptor` (`0x03`) -> `DecoderConfigDescriptor` (`0x04`) -> `DecoderSpecificInfo` (`0x05`).
 fn parse_esds_audio_info(bytes: &[u8]) -> Option<EsdsAudioInfo> {
     let mut info = EsdsAudioInfo::default();
@@ -365,6 +458,9 @@ fn parse_esds_audio_info(bytes: &[u8]) -> Option<EsdsAudioInfo> {
                 if (flags & 0x20) != 0 {
                     cursor = cursor.checked_add(2)?;
                 }
+                if cursor > desc_end {
+                    return None;
+                }
             }
             0x04 => {
                 // objectTypeIndication (1), streamType (1), bufferSizeDB (3), maxBitrate (4), avgBitrate (4).
@@ -379,30 +475,23 @@ fn parse_esds_audio_info(bytes: &[u8]) -> Option<EsdsAudioInfo> {
                     bytes[cursor + 12],
                 ]);
                 if avg_bps >= 1_000 {
-                    info.avg_bitrate_kbps = Some((avg_bps + 500) / 1_000);
+                    info.avg_bitrate_kbps = Some(avg_bps.saturating_add(500) / 1_000);
                 }
                 cursor += 13;
             }
             0x05 => {
-                // AudioSpecificConfig: 5 bits AOT, 4 bits freqIndex, 4 bits channelConfig.
-                if cursor + 2 <= desc_end {
-                    let first_cfg_byte = bytes[cursor];
-                    let second_cfg_byte = bytes[cursor + 1];
-                    let aot = (first_cfg_byte >> 3) & 0x1F;
-                    if aot > 0 && aot < 31 {
-                        info.audio_object_type = Some(aot);
+                let specific_config = &bytes[cursor..desc_end];
+                match info.object_type_indication {
+                    Some(0x40) => {
+                        parse_aac_audio_specific_config(specific_config, true, &mut info);
                     }
-                    let freq_idx =
-                        usize::from(((first_cfg_byte & 0x07) << 1) | (second_cfg_byte >> 7));
-                    if let Some(&rate) = AAC_SAMPLE_RATES.get(freq_idx) {
-                        info.sample_rate_hz = Some(rate);
+                    Some(0x66..=0x68) => {
+                        parse_aac_audio_specific_config(specific_config, false, &mut info);
                     }
-                    let ch_cfg = usize::from((second_cfg_byte >> 3) & 0x0F);
-                    if let Some(&count) = AAC_CHANNEL_COUNTS.get(ch_cfg) {
-                        if count > 0 {
-                            info.channels = Some(count);
-                        }
+                    Some(0xDD) => {
+                        parse_esds_vorbis_specific_info(specific_config, &mut info);
                     }
+                    _ => {}
                 }
                 break;
             }
@@ -413,6 +502,24 @@ fn parse_esds_audio_info(bytes: &[u8]) -> Option<EsdsAudioInfo> {
     }
 
     (info.object_type_indication.is_some() || info.audio_object_type.is_some()).then_some(info)
+}
+
+/// Parses Vorbis channels, sample rate, and fallback nominal bitrate from an `esds` `0xDD` payload.
+fn parse_esds_vorbis_specific_info(specific_config: &[u8], info: &mut EsdsAudioInfo) {
+    let Some(header) =
+        extract_esds_vorbis_ident_slice(specific_config).and_then(parse_vorbis_ident_header)
+    else {
+        return;
+    };
+    if header.channels.is_some() {
+        info.channels = header.channels;
+    }
+    if header.sample_rate_hz.is_some() {
+        info.sample_rate_hz = header.sample_rate_hz;
+    }
+    if info.avg_bitrate_kbps.is_none() && header.bitrate_kbps.is_some() {
+        info.avg_bitrate_kbps = header.bitrate_kbps;
+    }
 }
 
 /// Converts a positive finite `f64` (such as `QuickTime` `AudioSampleEntry` v2 sample rate) into `u32`
@@ -440,6 +547,27 @@ fn positive_f64_to_u32(value: f64) -> Option<u32> {
     u32::try_from(integer).ok().filter(|&rate| rate > 0)
 }
 
+/// Reads `bit_count` (`1..=24`) big-endian bits starting at `bit_offset` inside `bytes`.
+fn read_be_bits(bytes: &[u8], bit_offset: usize, bit_count: u8) -> Option<u32> {
+    if bit_count == 0 || bit_count > 24 {
+        return None;
+    }
+    let count = usize::from(bit_count);
+    let end_bit = bit_offset.checked_add(count)?;
+    if end_bit > bytes.len().checked_mul(8)? {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for index in 0..count {
+        let absolute_bit = bit_offset + index;
+        let byte_index = absolute_bit / 8;
+        let shift = 7 - (absolute_bit % 8);
+        let bit = u32::from((bytes[byte_index] >> shift) & 1);
+        value = (value << 1) | bit;
+    }
+    Some(value)
+}
+
 /// Reads an ISO 14496-1 variable-length descriptor size (`1..=4` bytes with `0x80` continuation bit).
 fn read_esds_length(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     let mut length: usize = 0;
@@ -464,63 +592,47 @@ fn resolve_isobmff_audio_codec(
         if let Some(info) = esds {
             match info.object_type_indication {
                 Some(0x40) => {
-                    let aot = info.audio_object_type.unwrap_or(2);
-                    let rfc = format!("mp4a.40.{aot}");
-                    let name = match aot {
+                    let object_type = info.audio_object_type.unwrap_or(2);
+                    let rfc = format!("mp4a.40.{object_type}");
+                    let name = match object_type {
                         1 => "AAC-Main",
                         2 => "AAC-LC",
                         3 => "AAC-SSR",
                         4 => "AAC-LTP",
                         5 => "HE-AAC",
                         29 => "HE-AACv2",
+                        42 => "USAC",
                         _ => "AAC",
                     };
                     return (rfc.clone(), name.to_owned(), Some(rfc));
                 }
-                Some(0x6B) => {
-                    return (
-                        "mp4a.6B".to_owned(),
-                        "MP3".to_owned(),
-                        Some("mp4a.6B".to_owned()),
-                    );
-                }
-                Some(0x69) => {
-                    return (
-                        "mp4a.69".to_owned(),
-                        "MP3".to_owned(),
-                        Some("mp4a.69".to_owned()),
-                    );
-                }
-                Some(0x67) => {
-                    return (
-                        "mp4a.67".to_owned(),
-                        "AAC-LC (MPEG-2)".to_owned(),
-                        Some("mp4a.67".to_owned()),
-                    );
-                }
-                Some(0xA5) => {
-                    return (
-                        "ac-3".to_owned(),
-                        "AC-3".to_owned(),
-                        Some("ac-3".to_owned()),
-                    );
-                }
-                Some(0xA6) => {
-                    return (
-                        "ec-3".to_owned(),
-                        "E-AC-3".to_owned(),
-                        Some("ec-3".to_owned()),
-                    );
-                }
-                Some(0xAD) => {
-                    return (
-                        "opus".to_owned(),
-                        "Opus".to_owned(),
-                        Some("opus".to_owned()),
-                    );
-                }
-                Some(oti) => {
-                    let rfc = format!("mp4a.{oti:02X}");
+                Some(object_type_indication) => {
+                    let static_mapping = match object_type_indication {
+                        0x66 => Some(("mp4a.66", "AAC-Main (MPEG-2)", "mp4a.66")),
+                        0x67 => Some(("mp4a.67", "AAC-LC (MPEG-2)", "mp4a.67")),
+                        0x68 => Some(("mp4a.68", "AAC-SSR (MPEG-2)", "mp4a.68")),
+                        0x69 => Some(("mp4a.69", "MP3", "mp4a.69")),
+                        0x6B => Some(("mp4a.6B", "MP3", "mp4a.6B")),
+                        0xA5 => Some(("ac-3", "AC-3", "ac-3")),
+                        0xA6 => Some(("ec-3", "E-AC-3", "ec-3")),
+                        0xA9 => Some(("dtsc", "DTS", "dtsc")),
+                        0xAA => Some(("dtsh", "DTS-HD", "dtsh")),
+                        0xAB => Some(("dtsl", "DTS-HD Master Audio", "dtsl")),
+                        0xAC => Some(("dtse", "DTS Express", "dtse")),
+                        0xAD => Some(("opus", "Opus", "opus")),
+                        0xAE => Some(("ac-4", "AC-4", "ac-4")),
+                        0xDD => Some(("mp4a.DD", "Vorbis", "vorbis")),
+                        0xE1 => Some(("mp4a.E1", "QCELP", "mp4a.E1")),
+                        _ => None,
+                    };
+                    if let Some((codec_id, codec_name, codec_rfc)) = static_mapping {
+                        return (
+                            codec_id.to_owned(),
+                            codec_name.to_owned(),
+                            Some(codec_rfc.to_owned()),
+                        );
+                    }
+                    let rfc = format!("mp4a.{object_type_indication:02X}");
                     return (rfc.clone(), "MPEG-4 Audio".to_owned(), Some(rfc));
                 }
                 None => {}
@@ -553,6 +665,11 @@ fn resolve_isobmff_audio_codec(
             "ec-3".to_owned(),
             "E-AC-3".to_owned(),
             Some("ec-3".to_owned()),
+        ),
+        "ac-4" => (
+            "ac-4".to_owned(),
+            "AC-4".to_owned(),
+            Some("ac-4".to_owned()),
         ),
         "alac" => (
             "alac".to_owned(),

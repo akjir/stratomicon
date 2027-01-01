@@ -15,6 +15,38 @@ pub(crate) const OGG_MAGIC: [u8; 4] = *b"OggS";
 /// Maximum Ogg pages scanned from the header window when enumerating BOS logical streams.
 const MAX_OGG_HEADER_PAGES: usize = 32;
 
+/// Parsed technical metadata from a raw Vorbis identification header (`\x01vorbis`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VorbisIdentHeader {
+    pub(crate) bitrate_kbps: Option<u32>,
+    pub(crate) channels: Option<u16>,
+    pub(crate) sample_rate_hz: Option<u32>,
+}
+
+/// Parses channel count, sample rate, and nominal bitrate from a raw Vorbis identification header
+/// packet starting with `b"\x01vorbis"`.
+#[must_use]
+pub(crate) fn parse_vorbis_ident_header(packet: &[u8]) -> Option<VorbisIdentHeader> {
+    if !packet.starts_with(b"\x01vorbis") || packet.len() < 28 {
+        return None;
+    }
+    let channels = Some(u16::from(packet[11])).filter(|&count| count > 0);
+    let sample_rate_hz = Some(u32::from_le_bytes([
+        packet[12], packet[13], packet[14], packet[15],
+    ]))
+    .filter(|&rate| rate > 0);
+    let nominal_bitrate = i32::from_le_bytes([packet[20], packet[21], packet[22], packet[23]]);
+    let bitrate_kbps = u32::try_from(nominal_bitrate)
+        .ok()
+        .filter(|&bps| bps >= 1_000)
+        .map(|bps| bps / 1_000);
+    Some(VorbisIdentHeader {
+        bitrate_kbps,
+        channels,
+        sample_rate_hz,
+    })
+}
+
 /// Inspects leading Ogg pages (`OggS`) and extracts audio/video codec tracks from BOS headers.
 pub(crate) fn probe_ogg_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
     report.set_container("ogg");
@@ -123,29 +155,15 @@ fn decode_ogg_bos_packet(payload: &[u8], report: &mut MediaProbeReport) {
             codec_rfc6381: Some("opus".to_owned()),
             sample_rate_hz: Some(input_rate),
         });
-    } else if payload.starts_with(b"\x01vorbis") && payload.len() >= 28 {
-        let channels = Some(u16::from(payload[11])).filter(|&count| count > 0);
-        let sample_rate_hz = Some(u32::from_le_bytes([
-            payload[12],
-            payload[13],
-            payload[14],
-            payload[15],
-        ]))
-        .filter(|&rate| rate > 0);
-        let nominal_bitrate =
-            i32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
-        let bitrate_kbps = u32::try_from(nominal_bitrate)
-            .ok()
-            .filter(|&bps| bps >= 1_000)
-            .map(|bps| bps / 1_000);
+    } else if let Some(header) = parse_vorbis_ident_header(payload) {
         report.push_audio_track(MediaProbeAudioTrack {
             bit_depth: None,
-            bitrate_kbps,
-            channels,
+            bitrate_kbps: header.bitrate_kbps,
+            channels: header.channels,
             codec_id: "vorbis".to_owned(),
             codec_name: "Vorbis".to_owned(),
             codec_rfc6381: Some("vorbis".to_owned()),
-            sample_rate_hz,
+            sample_rate_hz: header.sample_rate_hz,
         });
     } else if payload.starts_with(b"\x7fFLAC") {
         // Ogg FLAC 1.0 mapping: 9-byte prefix + 4-byte "fLaC" + 4-byte metadata block header + 34-byte STREAMINFO.

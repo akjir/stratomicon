@@ -11,6 +11,12 @@
  */
 
 import {
+    describeMediaErrorCode,
+    formatContainerIssueLogMessage,
+    formatStreamErrorLogMessage,
+    formatStreamLoadErrorMessage,
+} from "./media_error_messages.js";
+import {
     MAX_MEDIA_BLOB_FALLBACK_BYTES,
     decodeBase64ToBytes,
     extractLowercaseExtension,
@@ -27,12 +33,6 @@ import {
 
 const MAX_NATIVE_ERROR_MESSAGE_CHARS = 256;
 const MAX_RAW_NATIVE_ERROR_CHARS = 2048;
-const MEDIA_ERROR_CODE_NAMES = Object.freeze({
-    1: "MEDIA_ERR_ABORTED",
-    2: "MEDIA_ERR_NETWORK",
-    3: "MEDIA_ERR_DECODE",
-    4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
-});
 const NATIVE_ERROR_CONTROL_PATTERN =
     /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]+/g;
 const NATIVE_ERROR_PATH_PATTERN =
@@ -121,6 +121,8 @@ export function createManagedMediaStreamLoader(options) {
     let trimmed = false;
     let usedDirectUrl = false;
     let loadFailedForGeneration = false;
+    /** @type {{ emittedMessage: string, errorCode: number, fallbackBlockedReason: string, nativeErrorMessage: string } | null} */
+    let lastErrorForGeneration = null;
     let metadataLoadedForGeneration = false;
     let playbackInfoLoggedForGeneration = false;
     let loadedMetricsSnapshot = { durationSeconds: 0, naturalHeight: 0, naturalWidth: 0 };
@@ -231,18 +233,23 @@ export function createManagedMediaStreamLoader(options) {
         return { extension, mimeType, sourceKind: source?.kind ?? "unknown" };
     };
 
-    const formatLoadErrorMessage = (source, errorCode) => {
-        const { extension, mimeType } = describeSourceMetadata(source);
-        if (errorCode === 3 || errorCode === 4) {
-            const detail =
-                errorCode === 3 ? "decode error" : "unsupported codec or container";
-            return source?.kind === "system"
-                ? `Could not play ${extension} (${mimeType}) in the built-in viewer (${detail}, code ${errorCode}).`
-                : `Could not play ${extension} (${mimeType}) in the built-in viewer (${detail}, code ${errorCode}). Use Open externally to play it in your system player.`;
-        }
-        return source?.kind === "system"
-            ? `Could not load system ${mediaKind} (${extension}, ${mimeType}).`
-            : `Could not load vault ${mediaKind} (${extension}, ${mimeType}).`;
+    const formatLoadErrorMessage = (
+        source,
+        errorCode,
+        fallbackBlockedReason = "none",
+        nativeErrorMessage = ""
+    ) => {
+        const meta = describeSourceMetadata(source);
+        return formatStreamLoadErrorMessage({
+            errorCode,
+            extension: meta.extension,
+            fallbackBlockedReason,
+            mediaKind,
+            mimeType: meta.mimeType,
+            nativeErrorMessage,
+            probeState,
+            sourceKind: meta.sourceKind,
+        });
     };
 
     const mediaKindLabel = mediaKind === "audio" ? "Audio" : "Video";
@@ -278,7 +285,8 @@ export function createManagedMediaStreamLoader(options) {
             fields.sizeBytes = sizeBytes;
         }
         attachProbeFieldsToError(fields, probeState.report, probeState.capabilities);
-        const message = formatPlaybackErrorLogMessage({
+        const message = formatStreamErrorLogMessage({
+            capabilities: probeState.capabilities,
             code: errorCode,
             codeName,
             errorMessage,
@@ -286,12 +294,13 @@ export function createManagedMediaStreamLoader(options) {
             fallbackBlockedReason,
             mediaKindLabel,
             mimeType: meta.mimeType,
+            report: probeState.report,
             urlScheme,
         });
-        return { fields, message };
+        return { errorMessage, fields, message };
     };
 
-    const logPlaybackError = (source, errorCode, fallbackBlockedReason) => {
+    const reportPlaybackError = (source, errorCode, fallbackBlockedReason) => {
         loadFailedForGeneration = true;
         if (source !== null) {
             maybeLogPlaybackInfo(source);
@@ -308,6 +317,19 @@ export function createManagedMediaStreamLoader(options) {
             diagnostics.fields,
             diagnostics.message
         );
+        const uiMessage = formatLoadErrorMessage(
+            source,
+            errorCode,
+            fallbackBlockedReason,
+            diagnostics.errorMessage
+        );
+        lastErrorForGeneration = {
+            emittedMessage: uiMessage,
+            errorCode,
+            fallbackBlockedReason,
+            nativeErrorMessage: diagnostics.errorMessage,
+        };
+        options.onError?.(uiMessage);
     };
 
     const maybeLogPlaybackInfo = (source) => {
@@ -398,23 +420,43 @@ export function createManagedMediaStreamLoader(options) {
             probeState.report = report;
             probeState.capabilities = capabilities;
             if (report.issues.length > 0 || report.extensionMismatch) {
+                /** @type {Record<string, boolean | number | string>} */
+                const issueFields = {
+                    container: report.container,
+                    extension: report.extension || meta.extension,
+                    extensionMismatch: report.extensionMismatch,
+                    issues: report.issues.join(","),
+                    sourceKind: meta.sourceKind,
+                };
+                if (report.containerBrand) {
+                    issueFields.containerBrand = report.containerBrand;
+                }
+                if (report.detectedMime) {
+                    issueFields.detectedMime = report.detectedMime;
+                }
                 emitMediaLog(
                     log,
                     "warn",
                     `media.${mediaKind}_container_issue`,
-                    {
-                        container: report.container,
-                        extension: report.extension || meta.extension,
-                        extensionMismatch: report.extensionMismatch,
-                        issues: report.issues.join(","),
-                        sourceKind: meta.sourceKind,
-                    },
-                    `${mediaKindLabel} container header reported issues (${report.issues.join(", ") || "extension mismatch"}).`
+                    issueFields,
+                    formatContainerIssueLogMessage(mediaKindLabel, report, meta.extension)
                 );
             }
             audioWatchdog.setProbeResult(report, capabilities, extractSafeUrlScheme(expectedSrc));
             emitProbeState();
             maybeLogPlaybackInfo(source);
+            if (loadFailedForGeneration && lastErrorForGeneration !== null) {
+                const refinedMessage = formatLoadErrorMessage(
+                    source,
+                    lastErrorForGeneration.errorCode,
+                    lastErrorForGeneration.fallbackBlockedReason,
+                    lastErrorForGeneration.nativeErrorMessage
+                );
+                if (refinedMessage !== lastErrorForGeneration.emittedMessage) {
+                    lastErrorForGeneration.emittedMessage = refinedMessage;
+                    options.onError?.(refinedMessage);
+                }
+            }
         });
     };
 
@@ -473,8 +515,7 @@ export function createManagedMediaStreamLoader(options) {
             return;
         }
         if (handle === null || typeof handle.url !== "string" || handle.url.length === 0) {
-            logPlaybackError(source, 0, "pool_empty_handle");
-            options.onError?.(formatLoadErrorMessage(source, 0));
+            reportPlaybackError(source, 0, "pool_empty_handle");
             return;
         }
         if (handle.isBlob) {
@@ -495,8 +536,7 @@ export function createManagedMediaStreamLoader(options) {
         const rawBase64 =
             typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
         if (rawBase64 === null || rawBase64.length === 0) {
-            logPlaybackError(source, 0, "fallback_empty_payload");
-            options.onError?.(formatLoadErrorMessage(source, 0));
+            reportPlaybackError(source, 0, "fallback_empty_payload");
             return;
         }
         const bytes = decodeBase64ToBytes(rawBase64, globalObject);
@@ -509,8 +549,7 @@ export function createManagedMediaStreamLoader(options) {
             typeof BlobCtor !== "function" ||
             typeof createObjectURL !== "function"
         ) {
-            logPlaybackError(source, 0, "fallback_decode_failed");
-            options.onError?.(formatLoadErrorMessage(source, 0));
+            reportPlaybackError(source, 0, "fallback_decode_failed");
             return;
         }
         const mimeType = resolveBinaryMimeType(binaryFile, source);
@@ -582,14 +621,12 @@ export function createManagedMediaStreamLoader(options) {
                     : loadFromBase64Fallback(source, loadGeneration);
             void fallbackPromise.catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
-                    logPlaybackError(source, errorCode, "fallback_load_failed");
-                    options.onError?.(formatLoadErrorMessage(source, errorCode));
+                    reportPlaybackError(source, errorCode, "fallback_load_failed");
                 }
             });
             return;
         }
-        logPlaybackError(source, errorCode, fallbackDecision.blockedReason);
-        options.onError?.(formatLoadErrorMessage(source, errorCode));
+        reportPlaybackError(source, errorCode, fallbackDecision.blockedReason);
     };
 
     const completeLoadWithDirectUrl = (directUrl, normalizedSource, loadGeneration) => {
@@ -629,8 +666,7 @@ export function createManagedMediaStreamLoader(options) {
         if (mediaPool !== null) {
             void acquireFromMediaPool(normalizedSource, loadGeneration, false).catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
-                    logPlaybackError(normalizedSource, 0, "fallback_load_failed");
-                    options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
+                    reportPlaybackError(normalizedSource, 0, "fallback_load_failed");
                 }
             });
             return;
@@ -639,8 +675,7 @@ export function createManagedMediaStreamLoader(options) {
         fallbackAttempted = true;
         void loadFromBase64Fallback(normalizedSource, loadGeneration).catch(() => {
             if (!disposed && !trimmed && loadGeneration === generation) {
-                logPlaybackError(normalizedSource, 0, "fallback_load_failed");
-                options.onError?.(formatLoadErrorMessage(normalizedSource, 0));
+                reportPlaybackError(normalizedSource, 0, "fallback_load_failed");
             }
         });
     };
@@ -675,6 +710,7 @@ export function createManagedMediaStreamLoader(options) {
         fallbackAttempted = false;
         usedDirectUrl = false;
         loadFailedForGeneration = false;
+        lastErrorForGeneration = null;
         metadataLoadedForGeneration = false;
         playbackInfoLoggedForGeneration = false;
         loadedMetricsSnapshot = { durationSeconds: 0, naturalHeight: 0, naturalWidth: 0 };
@@ -1052,15 +1088,6 @@ function appendCacheBustParam(baseUrl, cacheBustToken) {
 }
 
 /**
- * Maps an `HTMLMediaElement.error.code` integer to its canonical DOM constant name.
- * @param {number} errorCode Media error code.
- * @returns {string}
- */
-function describeMediaErrorCode(errorCode) {
-    return MEDIA_ERROR_CODE_NAMES[/** @type {1 | 2 | 3 | 4} */ (errorCode)] ?? "UNKNOWN";
-}
-
-/**
  * Extracts a privacy-safe URL scheme label without host, port, path, query, or grant token.
  * @param {string | null} rawUrl Active media `src` URL.
  * @returns {string}
@@ -1078,32 +1105,6 @@ function extractSafeUrlScheme(rawUrl) {
     } catch {
         return "unknown";
     }
-}
-
-/**
- * Formats a concise factual Sentence-case log message summarizing a media playback failure.
- * @param {{
- *   code: number,
- *   codeName: string,
- *   errorMessage: string,
- *   extension: string,
- *   fallbackBlockedReason: string,
- *   mediaKindLabel: string,
- *   mimeType: string,
- *   urlScheme: string,
- * }} details Sanitized error summary fields.
- * @returns {string}
- */
-function formatPlaybackErrorLogMessage(details) {
-    const base = `${details.mediaKindLabel} playback failed (${details.codeName}, code ${details.code}) on ${details.urlScheme} (${details.extension}, ${details.mimeType})`;
-    const suffixParts = [];
-    if (details.fallbackBlockedReason !== "none") {
-        suffixParts.push(`fallback blocked (${details.fallbackBlockedReason})`);
-    }
-    if (details.errorMessage.length > 0) {
-        suffixParts.push(`engine detail: ${details.errorMessage}`);
-    }
-    return suffixParts.length > 0 ? `${base}; ${suffixParts.join("; ")}.` : `${base}.`;
 }
 
 /**

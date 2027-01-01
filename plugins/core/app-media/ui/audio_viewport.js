@@ -14,6 +14,10 @@
 import { extractAudioArtworkForFile } from "./audio_artwork.js";
 import { buildAudioViewportDom, mountAudioMoreMenu, syncAudioHudDom } from "./audio_hud.js";
 import { createManagedAudioLoader } from "./audio_source_loader.js";
+import {
+    formatProbeContextClause,
+    selectPrimaryProbeWarningMessage,
+} from "./media_error_messages.js";
 import { createMediaMetaBarController } from "./media_meta_bar.js";
 import {
     MEDIA_PLAYBACK_RATES,
@@ -171,14 +175,30 @@ export function createAudioViewportController(options) {
         }
     };
 
-    const setStatusError = (message) => {
-        if (typeof message === "string" && message.length > 0) {
-            dom.statusBanner.textContent = message;
+    let fatalStatusMessage = "";
+    let probeWarningMessage = "";
+
+    const syncStatusBanner = () => {
+        if (fatalStatusMessage.length > 0) {
+            dom.statusBanner.textContent = fatalStatusMessage;
+            dom.statusBanner.setAttribute("data-tone", "error");
+            dom.statusBanner.setAttribute("role", "alert");
+            dom.statusBanner.hidden = false;
+        } else if (probeWarningMessage.length > 0) {
+            dom.statusBanner.textContent = probeWarningMessage;
+            dom.statusBanner.setAttribute("data-tone", "warn");
+            dom.statusBanner.setAttribute("role", "status");
             dom.statusBanner.hidden = false;
         } else {
             dom.statusBanner.textContent = "";
+            dom.statusBanner.removeAttribute("data-tone");
             dom.statusBanner.hidden = true;
         }
+    };
+
+    const setStatusError = (message) => {
+        fatalStatusMessage = typeof message === "string" ? message : "";
+        syncStatusBanner();
     };
 
     let notifyPlaybackState = () => {};
@@ -336,13 +356,26 @@ export function createAudioViewportController(options) {
                 if (playResult && typeof playResult.catch === "function") {
                     void playResult.catch((error) => {
                         if (!disposed) {
+                            const currentProbeState = loader.getProbeState();
                             logMediaPlayRejection({
                                 error,
                                 log,
                                 mediaKind: "audio",
-                                probeReport: loader.getProbeState().report,
+                                probeCapabilities: currentProbeState.capabilities,
+                                probeReport: currentProbeState.report,
                                 source: playbackSource,
                             });
+                            if (error?.name === "NotSupportedError" && fatalStatusMessage.length === 0) {
+                                const probeContext = formatProbeContextClause(
+                                    currentProbeState.report,
+                                    currentProbeState.capabilities
+                                );
+                                setStatusError(
+                                    probeContext.length > 0
+                                        ? `Could not start audio playback (NotSupportedError): ${probeContext}.`
+                                        : "Could not start audio playback: this audio format or codec is not supported by the built-in viewer."
+                                );
+                            }
                             state.playing = false;
                             presentationOverlay.revealOverlay();
                             syncHud();
@@ -352,11 +385,13 @@ export function createAudioViewportController(options) {
                 }
                 state.playing = true;
             } catch (error) {
+                const currentProbeState = loader.getProbeState();
                 logMediaPlayRejection({
                     error,
                     log,
                     mediaKind: "audio",
-                    probeReport: loader.getProbeState().report,
+                    probeCapabilities: currentProbeState.capabilities,
+                    probeReport: currentProbeState.report,
                     source: playbackSource,
                 });
                 state.playing = false;
@@ -593,6 +628,8 @@ export function createAudioViewportController(options) {
         },
         onProbeReport: (probeState) => {
             if (!disposed) {
+                probeWarningMessage = selectPrimaryProbeWarningMessage(probeState);
+                syncStatusBanner();
                 options.onProbeReport?.({
                     relativePath: currentFile.relativePath,
                     sourceKey: getMediaSourceKey(currentFile),
@@ -857,6 +894,7 @@ export function createAudioViewportController(options) {
         autoplayPendingOnLoad = prefs.audioAutoplay;
         isSourceLoadPending = true;
         dom.audio.setAttribute("aria-label", currentFile.fileName || "Audio player");
+        probeWarningMessage = "";
         setStatusError("");
         siblingNav.updateControls();
         updateTrackHeader();

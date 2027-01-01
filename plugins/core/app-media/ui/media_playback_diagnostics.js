@@ -7,43 +7,18 @@
  * shared across `app-media` loaders, viewports, `.nom` blocks, and the Right `Inspector` drawer.
  */
 
+import {
+    ISSUE_DIAGNOSTIC_LABELS,
+    buildCodecUnsupportedDiagnostic,
+    formatAudioTrackSummary,
+    formatContainerDisplayLabel,
+    formatFpsValue,
+    formatProbeContextClause,
+    formatVideoTrackSummary,
+} from "./media_error_messages.js";
 import { extractLowercaseExtension } from "./media_model.js";
 
 const AUDIO_STALL_MIN_PROGRESS_SECONDS = 1.5;
-const CONTAINER_LABELS = new Map([
-    ["3gp", "3GP"],
-    ["adts_aac", "ADTS AAC"],
-    ["avi", "AVI"],
-    ["avif", "AVIF"],
-    ["bmp", "BMP"],
-    ["flac", "FLAC"],
-    ["gif", "GIF"],
-    ["heif", "HEIF"],
-    ["ico", "ICO"],
-    ["jpeg", "JPEG"],
-    ["m4a", "M4A"],
-    ["m4v", "M4V"],
-    ["matroska", "Matroska (MKV)"],
-    ["mov", "QuickTime (MOV)"],
-    ["mp3", "MP3"],
-    ["mp4", "MP4"],
-    ["ogg", "Ogg"],
-    ["png", "PNG"],
-    ["svg", "SVG"],
-    ["wav", "WAV"],
-    ["webm", "WebM"],
-    ["webp", "WebP"],
-]);
-const ISSUE_DIAGNOSTIC_LABELS = new Map([
-    ["box_limit_exceeded", "Container header box limit exceeded"],
-    ["container_extension_mismatch", "Container format does not match file extension"],
-    ["empty_file", "File is empty"],
-    ["missing_moov", "Missing MP4 moov metadata atom"],
-    ["moov_too_large", "MP4 moov atom exceeds header probe limit"],
-    ["truncated_header", "Media container header is truncated"],
-    ["unrecognized_container", "Unrecognized media or image container header"],
-    ["unsupported_wav_format_tag", "WAV uses an unsupported non-PCM audio format tag"],
-]);
 const MAX_PLAY_ERROR_MESSAGE_CHARS = 240;
 const PLAY_ERROR_CONTROL_PATTERN =
     /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]+/g;
@@ -55,9 +30,11 @@ const PLAY_ERROR_URL_PATTERN = /(?:stratomicon-plugin|https?|file|blob):\/\/[^\s
  * @typedef {{
  *   audioCodecCanPlay: string,
  *   audioDecodingSupported: boolean | null,
+ *   audioProbedMime?: string,
  *   containerCanPlay: string,
  *   videoCodecCanPlay: string,
  *   videoDecodingSupported: boolean | null,
+ *   videoProbedMime?: string,
  * }} MediaCapabilitySnapshot
  * @typedef {{
  *   code: string,
@@ -95,15 +72,29 @@ export function attachProbeFieldsToError(targetFields, report, capabilities = nu
             targetFields.moovPlacement = report.moovPlacement;
         }
         if (report.videoTracks.length > 0) {
-            targetFields.videoCodec = report.videoTracks[0].codecName;
-            if (report.videoTracks[0].codecRfc6381) {
-                targetFields.videoCodecRfc6381 = report.videoTracks[0].codecRfc6381;
+            const primaryVideo = report.videoTracks[0];
+            targetFields.videoCodec = primaryVideo.codecName;
+            if (primaryVideo.codecId) {
+                targetFields.videoCodecId = primaryVideo.codecId;
+            }
+            if (primaryVideo.codecRfc6381) {
+                targetFields.videoCodecRfc6381 = primaryVideo.codecRfc6381;
             }
         }
         if (report.audioTracks.length > 0) {
-            targetFields.audioCodec = report.audioTracks[0].codecName;
-            if (report.audioTracks[0].codecRfc6381) {
-                targetFields.audioCodecRfc6381 = report.audioTracks[0].codecRfc6381;
+            const primaryAudio = report.audioTracks[0];
+            targetFields.audioCodec = primaryAudio.codecName;
+            if (primaryAudio.codecId) {
+                targetFields.audioCodecId = primaryAudio.codecId;
+            }
+            if (primaryAudio.codecRfc6381) {
+                targetFields.audioCodecRfc6381 = primaryAudio.codecRfc6381;
+            }
+            if (primaryAudio.channels) {
+                targetFields.audioChannels = primaryAudio.channels;
+            }
+            if (primaryAudio.sampleRateHz) {
+                targetFields.audioSampleRateHz = primaryAudio.sampleRateHz;
             }
         }
         if (report.issues.length > 0) {
@@ -117,8 +108,17 @@ export function attachProbeFieldsToError(targetFields, report, capabilities = nu
         if (capabilities.audioCodecCanPlay !== "none") {
             targetFields.audioCodecCanPlay = capabilities.audioCodecCanPlay;
         }
+        if (typeof capabilities.videoDecodingSupported === "boolean") {
+            targetFields.videoDecodingSupported = capabilities.videoDecodingSupported;
+        }
         if (typeof capabilities.audioDecodingSupported === "boolean") {
             targetFields.audioDecodingSupported = capabilities.audioDecodingSupported;
+        }
+        if (capabilities.videoProbedMime) {
+            targetFields.videoProbedMime = capabilities.videoProbedMime;
+        }
+        if (capabilities.audioProbedMime) {
+            targetFields.audioProbedMime = capabilities.audioProbedMime;
         }
     }
 }
@@ -235,6 +235,9 @@ export function buildInspectorProbeMetadataRows(probeState, mediaKind) {
     const audioWarning = probeState.diagnostics.find((item) =>
         item.code.startsWith("audio_")
     );
+    const videoWarning = probeState.diagnostics.find((item) =>
+        item.code.startsWith("video_")
+    );
 
     if (report !== null) {
         const containerParts = [formatContainerDisplayLabel(report.container)];
@@ -266,6 +269,7 @@ export function buildInspectorProbeMetadataRows(probeState, mediaKind) {
                     report.videoTracks.length
                 );
                 const videoUnsupported =
+                    videoWarning !== undefined ||
                     capabilities?.videoCodecCanPlay === "unsupported" ||
                     capabilities?.videoDecodingSupported === false;
                 rows.push({
@@ -519,6 +523,7 @@ export function createAudioDecodeWatchdog(options) {
     let emittedDecodeStalled = false;
     let emittedStalledEvent = false;
     let emittedTrackUnavailable = false;
+    let emittedVideoCodecUnsupported = false;
     let unmutedProgressStartSeconds = -1;
 
     const recordWarning = (eventName, code, fields, message) => {
@@ -527,7 +532,34 @@ export function createAudioDecodeWatchdog(options) {
     };
 
     const checkCodecCapabilities = () => {
-        if (disposed || emittedCodecUnsupported || activeReport === null) {
+        if (disposed || activeReport === null) {
+            return;
+        }
+        if (mediaKind === "video" && !emittedVideoCodecUnsupported) {
+            const primaryVideo = activeReport.videoTracks[0] ?? null;
+            const isVideoUnsupported =
+                primaryVideo !== null &&
+                (activeCapabilities?.videoCodecCanPlay === "unsupported" ||
+                    activeCapabilities?.videoDecodingSupported === false);
+            if (isVideoUnsupported) {
+                emittedVideoCodecUnsupported = true;
+                const diagnostic = buildCodecUnsupportedDiagnostic({
+                    capabilities: activeCapabilities,
+                    extension: activeSourceExtension,
+                    mediaKind,
+                    report: activeReport,
+                    sourceKind: activeSourceKind,
+                    trackKind: "video",
+                });
+                recordWarning(
+                    "media.video_codec_unsupported",
+                    "video_codec_unsupported",
+                    diagnostic.fields,
+                    diagnostic.message
+                );
+            }
+        }
+        if (emittedCodecUnsupported) {
             return;
         }
         const primaryAudio = activeReport.audioTracks[0] ?? null;
@@ -543,41 +575,19 @@ export function createAudioDecodeWatchdog(options) {
             return;
         }
         emittedCodecUnsupported = true;
-        /** @type {Record<string, boolean | number | string>} */
-        const fields = {
-            audioCodec: primaryAudio?.codecName ?? "unknown",
-            audioCodecCanPlay: activeCapabilities?.audioCodecCanPlay ?? "unavailable",
-            container: activeReport.container,
-            extension: activeReport.extension || activeSourceExtension,
+        const diagnostic = buildCodecUnsupportedDiagnostic({
+            capabilities: activeCapabilities,
+            extension: activeSourceExtension,
+            mediaKind,
+            report: activeReport,
             sourceKind: activeSourceKind,
-        };
-        if (primaryAudio?.codecId) {
-            fields.audioCodecId = primaryAudio.codecId;
-        }
-        if (primaryAudio?.codecRfc6381) {
-            fields.audioCodecRfc6381 = primaryAudio.codecRfc6381;
-        }
-        if (primaryAudio?.channels) {
-            fields.audioChannels = primaryAudio.channels;
-        }
-        if (primaryAudio?.sampleRateHz) {
-            fields.audioSampleRateHz = primaryAudio.sampleRateHz;
-        }
-        if (typeof activeCapabilities?.audioDecodingSupported === "boolean") {
-            fields.audioDecodingSupported = activeCapabilities.audioDecodingSupported;
-        }
-        if (activeReport.issues.length > 0) {
-            fields.issues = activeReport.issues.join(",");
-        }
-        const audioLabel =
-            primaryAudio !== null
-                ? formatAudioTrackSummary(primaryAudio, activeReport.audioTracks.length)
-                : "WAV audio stream";
+            trackKind: "audio",
+        });
         recordWarning(
             `media.${mediaKind}_audio_codec_unsupported`,
             "audio_codec_unsupported",
-            fields,
-            `Audio codec ${audioLabel} is unsupported by this WebView engine.`
+            diagnostic.fields,
+            diagnostic.message
         );
     };
 
@@ -609,11 +619,21 @@ export function createAudioDecodeWatchdog(options) {
         if (primaryAudio.codecRfc6381) {
             fields.audioCodecRfc6381 = primaryAudio.codecRfc6381;
         }
+        if (primaryAudio.channels) {
+            fields.audioChannels = primaryAudio.channels;
+        }
+        if (primaryAudio.sampleRateHz) {
+            fields.audioSampleRateHz = primaryAudio.sampleRateHz;
+        }
+        const audioLabel = formatAudioTrackSummary(primaryAudio, activeReport.audioTracks.length, {
+            includeContainerTag: true,
+        });
+        const containerLabel = formatContainerDisplayLabel(activeReport.container);
         recordWarning(
             `media.${mediaKind}_audio_track_unavailable`,
             "audio_track_unavailable",
             fields,
-            `Container declares ${primaryAudio.codecName} audio, but the WebView media engine exposed 0 playable audio tracks.`
+            `${containerLabel} declares audio ${audioLabel}, but the WebView media engine exposed 0 playable audio tracks (playback will be silent).`
         );
     };
 
@@ -669,17 +689,30 @@ export function createAudioDecodeWatchdog(options) {
         if (primaryAudio.codecId) {
             fields.audioCodecId = primaryAudio.codecId;
         }
+        if (primaryAudio.codecRfc6381) {
+            fields.audioCodecRfc6381 = primaryAudio.codecRfc6381;
+        }
+        if (primaryAudio.channels) {
+            fields.audioChannels = primaryAudio.channels;
+        }
+        if (primaryAudio.sampleRateHz) {
+            fields.audioSampleRateHz = primaryAudio.sampleRateHz;
+        }
         if (hasWebkitCounter) {
             fields.webkitAudioDecodedByteCount = decodedBytes;
         }
         if (hasMozAudioFlag) {
             fields.mozHasAudio = mozHasAudio;
         }
+        const audioLabel = formatAudioTrackSummary(primaryAudio, activeReport.audioTracks.length, {
+            includeContainerTag: true,
+        });
+        const containerLabel = formatContainerDisplayLabel(activeReport.container);
         recordWarning(
             `media.${mediaKind}_audio_decode_stalled`,
             "audio_decode_stalled",
             fields,
-            `No audio bytes were decoded for ${primaryAudio.codecName} after ${fields.elapsedSeconds}s of unmuted playback.`
+            `No audio bytes were decoded for ${audioLabel} in ${containerLabel} after ${fields.elapsedSeconds}s of unmuted playback (likely missing codec decoder or silent audio decode failure).`
         );
     };
 
@@ -743,6 +776,7 @@ export function createAudioDecodeWatchdog(options) {
             emittedDecodeStalled = false;
             emittedStalledEvent = false;
             emittedTrackUnavailable = false;
+            emittedVideoCodecUnsupported = false;
             unmutedProgressStartSeconds = -1;
         },
         setProbeResult(report, capabilities, urlScheme) {
@@ -823,18 +857,18 @@ export async function evaluateMediaCapabilities(
     const primaryAudio = report?.audioTracks?.[0] ?? null;
 
     let videoCodecCanPlay = "none";
+    let videoProbedMime = "";
     if (primaryVideo !== null) {
         if (primaryVideo.codecRfc6381 && containerMime.length > 0) {
-            videoCodecCanPlay = readCanPlayToken(
-                mediaElement,
-                `${containerMime}; codecs="${primaryVideo.codecRfc6381}"`
-            );
+            videoProbedMime = `${containerMime}; codecs="${primaryVideo.codecRfc6381}"`;
+            videoCodecCanPlay = readCanPlayToken(mediaElement, videoProbedMime);
         } else {
             videoCodecCanPlay = "unavailable";
         }
     }
 
     let audioCodecCanPlay = "none";
+    let audioProbedMime = "";
     if (primaryAudio !== null) {
         if (primaryAudio.codecRfc6381) {
             const candidateMimes = buildAudioCodecProbeMimes(
@@ -842,6 +876,7 @@ export async function evaluateMediaCapabilities(
                 containerMime,
                 primaryAudio.codecRfc6381
             );
+            audioProbedMime = candidateMimes[0] ?? "";
             audioCodecCanPlay = evaluateBestCanPlay(mediaElement, candidateMimes);
         } else {
             audioCodecCanPlay = "unavailable";
@@ -854,13 +889,13 @@ export async function evaluateMediaCapabilities(
         /** @type {any} */ (globalObject?.navigator)?.mediaCapabilities
     );
     if (typeof mediaCapabilities?.decodingInfo === "function") {
-        if (primaryVideo !== null && primaryVideo.codecRfc6381 && containerMime.length > 0) {
+        if (primaryVideo !== null && videoProbedMime.length > 0) {
             try {
                 const videoInfo = await mediaCapabilities.decodingInfo({
                     type: "file",
                     video: {
                         bitrate: (report?.bitrateKbps ?? 1000) * 1000,
-                        contentType: `${containerMime}; codecs="${primaryVideo.codecRfc6381}"`,
+                        contentType: videoProbedMime,
                         framerate: primaryVideo.fpsX100 ? primaryVideo.fpsX100 / 100 : 30,
                         height: primaryVideo.height ?? 720,
                         width: primaryVideo.width ?? 1280,
@@ -873,29 +908,22 @@ export async function evaluateMediaCapabilities(
                 // MediaCapabilities queries reject unsupported syntax on some engines; keep null.
             }
         }
-        if (primaryAudio !== null && primaryAudio.codecRfc6381) {
-            const audioMime = buildAudioCodecProbeMimes(
-                report?.container ?? "",
-                containerMime,
-                primaryAudio.codecRfc6381
-            )[0];
-            if (audioMime) {
-                try {
-                    const audioInfo = await mediaCapabilities.decodingInfo({
-                        audio: {
-                            bitrate: (primaryAudio.bitrateKbps ?? 128) * 1000,
-                            channels: String(primaryAudio.channels ?? 2),
-                            contentType: audioMime,
-                            samplerate: primaryAudio.sampleRateHz ?? 48_000,
-                        },
-                        type: "file",
-                    });
-                    if (typeof audioInfo?.supported === "boolean") {
-                        audioDecodingSupported = audioInfo.supported;
-                    }
-                } catch {
-                    // MediaCapabilities audio query rejected; keep null.
+        if (primaryAudio !== null && audioProbedMime.length > 0) {
+            try {
+                const audioInfo = await mediaCapabilities.decodingInfo({
+                    audio: {
+                        bitrate: (primaryAudio.bitrateKbps ?? 128) * 1000,
+                        channels: String(primaryAudio.channels ?? 2),
+                        contentType: audioProbedMime,
+                        samplerate: primaryAudio.sampleRateHz ?? 48_000,
+                    },
+                    type: "file",
+                });
+                if (typeof audioInfo?.supported === "boolean") {
+                    audioDecodingSupported = audioInfo.supported;
                 }
+            } catch {
+                // MediaCapabilities audio query rejected; keep null.
             }
         }
     }
@@ -903,9 +931,11 @@ export async function evaluateMediaCapabilities(
     return {
         audioCodecCanPlay,
         audioDecodingSupported,
+        audioProbedMime,
         containerCanPlay,
         videoCodecCanPlay,
         videoDecodingSupported,
+        videoProbedMime,
     };
 }
 
@@ -916,12 +946,20 @@ export async function evaluateMediaCapabilities(
  *   error: unknown,
  *   log: Readonly<PluginLogApi> | null | undefined,
  *   mediaKind: "audio" | "video",
+ *   probeCapabilities?: MediaCapabilitySnapshot | null,
  *   probeReport?: MediaProbeReport | null,
  *   source?: { displayPath?: string, fileName?: string, kind?: string, relativePath?: string, sourceKind?: string } | null,
  * }} input Rejection context.
  */
 export function logMediaPlayRejection(input) {
-    const { error, log, mediaKind, probeReport = null, source = null } = input;
+    const {
+        error,
+        log,
+        mediaKind,
+        probeCapabilities = null,
+        probeReport = null,
+        source = null,
+    } = input;
     if (!log) {
         return;
     }
@@ -952,15 +990,17 @@ export function logMediaPlayRejection(input) {
     if (errorMessage.length > 0) {
         fields.errorMessage = errorMessage;
     }
-    attachProbeFieldsToError(fields, probeReport, null);
+    attachProbeFieldsToError(fields, probeReport, probeCapabilities);
     const kindLabel = mediaKind === "audio" ? "Audio" : "Video";
+    const probeClause = formatProbeContextClause(probeReport, probeCapabilities);
+    const probeSuffix = probeClause.length > 0 ? ` (${probeClause})` : "";
     const detail = errorMessage.length > 0 ? `: ${errorMessage}` : "";
     emitMediaLog(
         log,
         level,
         `media.${mediaKind}_play_rejected`,
         fields,
-        `${kindLabel} play() rejected (${errorName})${detail}.`
+        `${kindLabel} play() rejected (${errorName})${probeSuffix}${detail}.`
     );
 }
 
@@ -1088,61 +1128,6 @@ function evaluateBestCanPlay(mediaElement, candidates) {
 }
 
 /**
- * Formats one probed audio track into a compact technical summary string.
- * @param {MediaProbeAudioTrack} track Primary audio track.
- * @param {number} totalTracks Total audio track count in the container.
- * @returns {string}
- */
-function formatAudioTrackSummary(track, totalTracks) {
-    const parts = [track.codecName || track.codecId || "Unknown"];
-    if (track.codecRfc6381 && track.codecRfc6381 !== track.codecName) {
-        parts[0] = `${parts[0]} (${track.codecRfc6381})`;
-    }
-    if (track.channels) {
-        parts.push(track.channels === 1 ? "1ch" : `${track.channels}ch`);
-    }
-    if (track.sampleRateHz) {
-        const khz =
-            track.sampleRateHz % 1000 === 0
-                ? `${track.sampleRateHz / 1000} kHz`
-                : `${(track.sampleRateHz / 1000).toFixed(1)} kHz`;
-        parts.push(khz);
-    }
-    if (track.bitDepth) {
-        parts.push(`${track.bitDepth}-bit`);
-    }
-    if (track.bitrateKbps) {
-        parts.push(`${track.bitrateKbps} kbps`);
-    }
-    if (totalTracks > 1) {
-        parts.push(`(+${totalTracks - 1} more)`);
-    }
-    return parts.join(" · ");
-}
-
-/**
- * Formats a canonical lowercase container identifier for display.
- * @param {string} container Canonical container name.
- * @returns {string}
- */
-function formatContainerDisplayLabel(container) {
-    const key = String(container ?? "").toLowerCase();
-    return CONTAINER_LABELS.get(key) ?? (key.length > 0 ? key.toUpperCase() : "Unknown");
-}
-
-/**
- * Formats a scaled frame rate (`fpsX100`) cleanly without trailing `.00`.
- * @param {number} fpsX100 Frame rate multiplied by 100.
- * @returns {string}
- */
-function formatFpsValue(fpsX100) {
-    if (fpsX100 % 100 === 0) {
-        return String(fpsX100 / 100);
-    }
-    return (fpsX100 / 100).toFixed(2).replace(/0$/, "");
-}
-
-/**
  * Formats header-only image technical metadata into a compact Inspector summary string.
  * @param {MediaProbeImageInfo} info Probed image info.
  * @returns {string}
@@ -1167,29 +1152,6 @@ function formatImageInfoSummary(info) {
         parts.push(
             info.frameCountHint ? `Animated (${info.frameCountHint} frames)` : "Animated"
         );
-    }
-    return parts.join(" · ");
-}
-
-/**
- * Formats one probed video track into a compact technical summary string.
- * @param {MediaProbeVideoTrack} track Primary video track.
- * @param {number} totalTracks Total video track count in the container.
- * @returns {string}
- */
-function formatVideoTrackSummary(track, totalTracks) {
-    const parts = [track.codecName || track.codecId || "Unknown"];
-    if (track.codecRfc6381 && track.codecRfc6381 !== track.codecName) {
-        parts[0] = `${parts[0]} (${track.codecRfc6381})`;
-    }
-    if (track.width && track.height) {
-        parts.push(`${track.width}x${track.height}`);
-    }
-    if (track.fpsX100) {
-        parts.push(`${formatFpsValue(track.fpsX100)} fps`);
-    }
-    if (totalTracks > 1) {
-        parts.push(`(+${totalTracks - 1} more)`);
     }
     return parts.join(" · ");
 }

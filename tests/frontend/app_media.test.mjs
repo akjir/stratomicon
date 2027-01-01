@@ -7414,3 +7414,374 @@ test("audio_viewport embedded artwork option defaults to false, loads cover on t
     await flushMicrotasks();
     assert.equal(harness.configStore.audio_show_embedded_artwork, true);
 });
+
+test("app-media emits precise codec, container, and delayed-probe error diagnostics across logs, image/stream loaders, and viewport banners", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string, message: string | null }>} */
+    const logs = [];
+    const log = {
+        debug(event, fields, message = null) {
+            logs.push({ event, fields, level: "debug", message });
+        },
+        error(event, fields, message = null) {
+            logs.push({ event, fields, level: "error", message });
+        },
+        info(event, fields, message = null) {
+            logs.push({ event, fields, level: "info", message });
+        },
+        warn(event, fields, message = null) {
+            logs.push({ event, fields, level: "warn", message });
+        },
+    };
+
+    const mp4VorbisReport = {
+        audioTracks: [
+            {
+                bitDepth: null,
+                bitrateKbps: 122,
+                channels: 2,
+                codecId: "mp4a.DD",
+                codecName: "Vorbis",
+                codecRfc6381: "vorbis",
+                sampleRateHz: 44100,
+            },
+        ],
+        bitrateKbps: 2058,
+        container: "mp4",
+        containerBrand: "isom",
+        declaredMime: "video/mp4",
+        detectedMime: "video/mp4",
+        durationMs: 208_023,
+        extension: ".mp4",
+        extensionMismatch: false,
+        image: null,
+        issues: [],
+        moovPlacement: "eof",
+        sizeBytes: 53_506_798,
+        subtitleTrackCount: 0,
+        videoTracks: [
+            {
+                codecId: "avc1.640028",
+                codecName: "H.264",
+                codecRfc6381: "avc1.640028",
+                fpsX100: 2500,
+                height: 1080,
+                width: 1920,
+            },
+        ],
+    };
+
+    // 1. Video viewport displays a non-blocking warn status banner when H.264 plays while Vorbis audio is unsupported,
+    // and emits detailed structured fields + precise diagnostic message.
+    const viewportHost = doc.createElement("div");
+    const viewportGlobal = {
+        document: doc,
+        navigator: {
+            mediaCapabilities: {
+                async decodingInfo(config) {
+                    return { supported: !config.audio };
+                },
+            },
+        },
+    };
+    const controller = createVideoViewportController({
+        container: viewportHost,
+        documentObject: doc,
+        file: {
+            displayPath: "/home/stefan/Videos/private-clip.mp4",
+            fileName: "private-clip.mp4",
+            fileUrl: "stratomicon-plugin://localhost/system-file/token-xyz",
+            mimeType: "video/mp4",
+            probeMedia: async () => mp4VorbisReport,
+            sizeBytes: mp4VorbisReport.sizeBytes,
+            sourceKind: "system",
+        },
+        globalObject: viewportGlobal,
+        log,
+        preferences: normalizeMediaPreferences({}),
+        transport: {},
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+    controller.elements.video.canPlayType = (mime) => (mime.includes("vorbis") ? "" : "probably");
+    controller.reload(1);
+    await flushMicrotasks();
+
+    const audioWarnLogs = logs.filter((entry) => entry.event === "media.video_audio_codec_unsupported");
+    assert.equal(audioWarnLogs.length >= 1, true, "must emit media.video_audio_codec_unsupported");
+    const latestAudioWarn = audioWarnLogs[audioWarnLogs.length - 1];
+    assert.equal(latestAudioWarn.fields.reason, "can_play_and_decoding_unsupported");
+    assert.equal(latestAudioWarn.fields.probedMime, 'audio/mp4; codecs="vorbis"');
+    assert.equal(latestAudioWarn.fields.audioBitrateKbps, 122);
+    assert.equal(latestAudioWarn.fields.containerBrand, "isom");
+    assert.equal(latestAudioWarn.fields.detectedMime, "video/mp4");
+    assert.equal(latestAudioWarn.fields.videoCodec, "H.264");
+    const audioWarnMessage = String(latestAudioWarn.message ?? "");
+    assert.equal(audioWarnMessage.includes("Vorbis (vorbis, tag mp4a.DD)"), true);
+    assert.equal(audioWarnMessage.includes("2ch"), true);
+    assert.equal(audioWarnMessage.includes("in MP4"), true);
+    assert.equal(audioWarnMessage.includes("canPlayType=unsupported"), true);
+    assert.equal(audioWarnMessage.includes("decodingInfo=false"), true);
+    assert.equal(audioWarnMessage.includes('audio/mp4; codecs="vorbis"'), true);
+
+    // Status banner must show warn tone and survive loadedmetadata for silent-audio playback.
+    const statusBanner = viewportHost.querySelector(".media-viewer-status");
+    assert.equal(statusBanner !== null, true);
+    assert.equal(statusBanner.hidden, false, "unsupported audio warning banner must be visible");
+    assert.equal(statusBanner.getAttribute("data-tone"), "warn");
+    assert.equal(statusBanner.getAttribute("role"), "status");
+    assert.equal(statusBanner.textContent.includes("Vorbis (vorbis, tag mp4a.DD)"), true);
+
+    controller.elements.video.videoWidth = 1920;
+    controller.elements.video.videoHeight = 1080;
+    controller.elements.video.duration = 208;
+    controller.elements.video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(statusBanner.hidden, false, "loadedmetadata must preserve active codec warning");
+    assert.equal(statusBanner.getAttribute("data-tone"), "warn");
+
+    // Fatal NotSupportedError play() rejection overrides warn banner with error tone and container/codec context.
+    controller.elements.video.paused = true;
+    controller.elements.video.play = () =>
+        Promise.reject(Object.assign(new Error("The media resource is not suitable"), { name: "NotSupportedError" }));
+    controller.play();
+    await flushMicrotasks();
+    assert.equal(statusBanner.hidden, false);
+    assert.equal(statusBanner.getAttribute("data-tone"), "error");
+    assert.equal(statusBanner.getAttribute("role"), "alert");
+    assert.equal(statusBanner.textContent.includes("NotSupportedError"), true);
+    assert.equal(statusBanner.textContent.includes("Vorbis (vorbis, tag mp4a.DD)"), true);
+
+    // 2. Delayed probe refines fatal playback UI error with unsupported video codec & container issues,
+    // emits media.video_codec_unsupported, and keeps media.video_playback_error count at 1.
+    logs.length = 0;
+    /** @type {Array<string>} */
+    const delayedUiErrors = [];
+    let resolveHevcProbe = null;
+    const hevcVideoEl = doc.createElement("video");
+    hevcVideoEl.canPlayType = (mime) => (mime.includes("hvc1") ? "" : "probably");
+    const hevcLoader = createManagedVideoLoader({
+        files: {
+            probeVaultMedia() {
+                return new Promise((resolve) => {
+                    resolveHevcProbe = resolve;
+                });
+            },
+        },
+        globalObject: {
+            document: doc,
+            navigator: {
+                mediaCapabilities: {
+                    async decodingInfo(config) {
+                        return { supported: !config.video };
+                    },
+                },
+            },
+        },
+        log,
+        onError: (message) => delayedUiErrors.push(message),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+        videoElement: hevcVideoEl,
+    });
+    t.after(() => hevcLoader.dispose());
+
+    hevcLoader.load({ kind: "vault", relativePath: "clips/4k-hevc.mp4", sizeBytes: 64_000_000 });
+    hevcVideoEl.error = { code: 4, message: "Format not supported" };
+    hevcVideoEl.dispatchEvent({ type: "error" });
+    assert.equal(delayedUiErrors.length, 1);
+    assert.equal(
+        delayedUiErrors[0].includes("32 MiB fallback limit"),
+        true,
+        "initial error must note size-limited fallback"
+    );
+    assert.equal(logs.filter((entry) => entry.event === "media.video_playback_error").length, 1);
+
+    resolveHevcProbe({
+        audioTracks: [
+            {
+                bitDepth: null,
+                bitrateKbps: 192,
+                channels: 2,
+                codecId: "mp4a.40.2",
+                codecName: "AAC-LC",
+                codecRfc6381: "mp4a.40.2",
+                sampleRateHz: 48000,
+            },
+        ],
+        bitrateKbps: 8500,
+        container: "mp4",
+        containerBrand: "isom",
+        declaredMime: "video/mp4",
+        detectedMime: "video/mp4",
+        durationMs: 60_000,
+        extension: ".mp4",
+        extensionMismatch: false,
+        image: null,
+        issues: ["missing_moov"],
+        moovPlacement: null,
+        sizeBytes: 64_000_000,
+        subtitleTrackCount: 0,
+        videoTracks: [
+            {
+                codecId: "hvc1.1.6.L120.B0",
+                codecName: "HEVC",
+                codecRfc6381: "hvc1.1.6.L120.B0",
+                fpsX100: 2400,
+                height: 2160,
+                width: 3840,
+            },
+        ],
+    });
+    await flushMicrotasks();
+
+    assert.equal(delayedUiErrors.length, 2, "delayed probe must refine visible UI error message");
+    const refinedVideoError = delayedUiErrors[1];
+    assert.equal(refinedVideoError.includes("HEVC (hvc1.1.6.L120.B0)"), true);
+    assert.equal(refinedVideoError.includes("missing MP4 moov metadata atom"), true);
+    assert.equal(refinedVideoError.includes("Use Open externally"), true);
+    assert.equal(logs.filter((entry) => entry.event === "media.video_playback_error").length, 1);
+
+    const videoCodecWarnLogs = logs.filter((entry) => entry.event === "media.video_codec_unsupported");
+    assert.equal(videoCodecWarnLogs.length, 1, "must emit media.video_codec_unsupported");
+    assert.equal(videoCodecWarnLogs[0].fields.videoCodec, "HEVC");
+    assert.equal(videoCodecWarnLogs[0].fields.reason, "can_play_and_decoding_unsupported");
+    assert.equal(
+        videoCodecWarnLogs[0].fields.probedMime,
+        'video/mp4; codecs="hvc1.1.6.L120.B0"'
+    );
+
+    const containerIssueLogs = logs.filter((entry) => entry.event === "media.video_container_issue");
+    assert.equal(containerIssueLogs.length, 1);
+    assert.equal(
+        String(containerIssueLogs[0].message ?? "").includes("Missing MP4 moov metadata atom"),
+        true
+    );
+
+    // 3. When probe resolves BEFORE error, playback error log message itself includes container & codec details.
+    logs.length = 0;
+    const preProbedErrors = [];
+    const preProbedVideoEl = doc.createElement("video");
+    preProbedVideoEl.canPlayType = (mime) => (mime.includes("hvc1") ? "" : "probably");
+    const preProbedLoader = createManagedVideoLoader({
+        files: {
+            async probeVaultMedia() {
+                return {
+                    ...mp4VorbisReport,
+                    videoTracks: [
+                        {
+                            codecId: "hvc1.1.6.L120.B0",
+                            codecName: "HEVC",
+                            codecRfc6381: "hvc1.1.6.L120.B0",
+                            fpsX100: 2400,
+                            height: 2160,
+                            width: 3840,
+                        },
+                    ],
+                };
+            },
+        },
+        globalObject: viewportGlobal,
+        log,
+        onError: (message) => preProbedErrors.push(message),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+        videoElement: preProbedVideoEl,
+    });
+    t.after(() => preProbedLoader.dispose());
+
+    preProbedLoader.load({
+        kind: "vault",
+        relativePath: "clips/hevc-vorbis.mp4",
+        sizeBytes: mp4VorbisReport.sizeBytes,
+    });
+    await flushMicrotasks();
+    preProbedVideoEl.error = { code: 4, message: "Codec unsupported" };
+    preProbedVideoEl.dispatchEvent({ type: "error" });
+
+    const preProbedErrLog = logs.find((entry) => entry.event === "media.video_playback_error");
+    assert.equal(preProbedErrLog !== undefined, true);
+    const preProbedErrMsg = String(preProbedErrLog.message ?? "");
+    assert.equal(
+        preProbedErrMsg.includes("HEVC (hvc1.1.6.L120.B0) · 3840x2160 · 24 fps [unsupported]"),
+        true
+    );
+    assert.equal(
+        preProbedErrMsg.includes("Vorbis (vorbis, tag mp4a.DD) · 2ch · 44.1 kHz · 122 kbps [unsupported]"),
+        true
+    );
+    assert.equal(preProbedErrLog.fields.videoCodecId, "hvc1.1.6.L120.B0");
+    assert.equal(preProbedErrLog.fields.audioCodecId, "mp4a.DD");
+    assert.equal(preProbedErrLog.fields.audioChannels, 2);
+
+    // 4. Image loader surfaces probed extension mismatch / format details in UI error and log message
+    // without leaking paths or tokens.
+    logs.length = 0;
+    /** @type {Array<string>} */
+    const imageErrors = [];
+    const imgEl = doc.createElement("img");
+    const imgLoader = createManagedImageLoader({
+        globalObject: { document: doc },
+        imageElement: imgEl,
+        log,
+        onError: (message) => imageErrors.push(message),
+        scope: "workspace",
+    });
+    t.after(() => imgLoader.dispose());
+
+    imgLoader.load({
+        displayPath: "/home/stefan/Photos/secret-holiday.jpg",
+        fileName: "secret-holiday.jpg",
+        fileUrl: "stratomicon-plugin://localhost/system-file/secret-token-999",
+        kind: "system",
+        mimeType: "image/jpeg",
+        probeMedia: async () => ({
+            audioTracks: [],
+            bitrateKbps: null,
+            container: "heif",
+            containerBrand: "heic",
+            declaredMime: "image/jpeg",
+            detectedMime: "image/heic",
+            durationMs: null,
+            extension: ".jpg",
+            extensionMismatch: true,
+            image: {
+                animated: false,
+                bitDepth: 10,
+                colorSpace: "YCbCr",
+                compression: "HEVC",
+                format: "heif",
+                frameCountHint: null,
+                hasAlpha: false,
+                height: 3024,
+                width: 4032,
+            },
+            issues: ["container_extension_mismatch"],
+            moovPlacement: null,
+            sizeBytes: 3_200_000,
+            subtitleTrackCount: 0,
+            videoTracks: [],
+        }),
+        readBase64: async () => null,
+    });
+    await flushMicrotasks();
+    imgEl.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+
+    assert.equal(imageErrors.length >= 1, true);
+    const lastImageUiError = imageErrors[imageErrors.length - 1];
+    assert.equal(lastImageUiError.includes(".jpg"), true);
+    assert.equal(lastImageUiError.includes("HEIF"), true);
+    assert.equal(lastImageUiError.includes("HEVC"), true);
+    assert.equal(lastImageUiError.includes("secret-holiday"), false);
+
+    const imgErrLog = logs.find((entry) => entry.event === "media.image_load_error");
+    assert.equal(imgErrLog !== undefined, true);
+    assert.equal(String(imgErrLog.message ?? "").includes("HEIF"), true);
+    assert.equal(String(imgErrLog.message ?? "").includes("extension mismatch"), true);
+    assert.equal(JSON.stringify(imgErrLog).includes("secret-token-999"), false);
+    assert.equal(JSON.stringify(imgErrLog).includes("secret-holiday"), false);
+});
