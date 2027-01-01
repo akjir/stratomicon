@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Pure header inspection for `RIFF` `WAVE` (`.wav`) and `AVI ` (`.avi`) media containers,
+//! including `WAVE_FORMAT_EXTENSIBLE` `SubFormat` GUID resolution and browser-incompatible WAV
+//! format tag diagnostics.
+
+use crate::media_probe::types::{
+    compute_bitrate_kbps, sanitize_ascii_token, MediaProbeAudioTrack, MediaProbeKind,
+    MediaProbeReport, MediaProbeVideoTrack, MAX_MEDIA_PROBE_BOXES,
+};
+
+/// Canonical 4-byte RIFF container magic (`"RIFF"`).
+pub(crate) const RIFF_MAGIC: [u8; 4] = *b"RIFF";
+
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID (`00000003-0000-0010-8000-00aa00389b71`).
+const WAV_SUBFORMAT_IEEE_FLOAT_GUID: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// `KSDATAFORMAT_SUBTYPE_PCM` GUID (`00000001-0000-0010-8000-00aa00389b71`).
+const WAV_SUBFORMAT_PCM_GUID: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// Inspects a leading `RIFF` `AVI ` container buffer for video/audio stream codecs and timing.
+pub(crate) fn probe_avi_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
+    report.set_container("avi");
+    report.detected_mime = Some("video/x-msvideo".to_owned());
+    report.media_kind = MediaProbeKind::Video;
+
+    if bytes.len() < 12 {
+        report.push_issue("truncated_header");
+        return;
+    }
+    let mut chunks_scanned: usize = 0;
+    let mut default_width: Option<u32> = None;
+    let mut default_height: Option<u32> = None;
+    let mut default_fps_x100: Option<u32> = None;
+    let mut offset: usize = 12;
+
+    while offset.saturating_add(8) <= bytes.len() && chunks_scanned < MAX_MEDIA_PROBE_BOXES {
+        chunks_scanned += 1;
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size = usize::try_from(u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]))
+        .unwrap_or(0);
+        let payload_start = offset + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+        let padded_end = payload_start
+            .saturating_add(chunk_size.saturating_add(chunk_size & 1))
+            .min(bytes.len());
+
+        if chunk_id == b"LIST" && payload_end >= payload_start + 4 {
+            let list_type = &bytes[payload_start..payload_start + 4];
+            if list_type == b"hdrl" {
+                parse_avi_hdrl_list(
+                    &bytes[payload_start + 4..payload_end],
+                    &mut chunks_scanned,
+                    &mut default_width,
+                    &mut default_height,
+                    &mut default_fps_x100,
+                    report,
+                );
+                break;
+            }
+        }
+        if padded_end <= offset {
+            break;
+        }
+        offset = padded_end;
+    }
+
+    if report.video_tracks.is_empty() && report.audio_tracks.is_empty() {
+        report.push_issue("no_media_tracks");
+    }
+    if let Some(duration_ms) = report.duration_ms {
+        report.bitrate_kbps = compute_bitrate_kbps(report.size_bytes, duration_ms);
+    }
+}
+
+/// Inspects a leading `RIFF` `WAVE` container buffer for `fmt ` codec details and `data` duration.
+pub(crate) fn probe_wav_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
+    report.set_container("wav");
+    report.detected_mime = Some("audio/wav".to_owned());
+    report.media_kind = MediaProbeKind::Audio;
+
+    if bytes.len() < 12 {
+        report.push_issue("truncated_header");
+        return;
+    }
+    let mut chunks_scanned: usize = 0;
+    let mut offset: usize = 12;
+    let mut found_fmt = false;
+    let mut avg_bytes_per_sec: u32 = 0;
+    let mut data_chunk_bytes: Option<u64> = None;
+
+    while offset.saturating_add(8) <= bytes.len() && chunks_scanned < MAX_MEDIA_PROBE_BOXES {
+        chunks_scanned += 1;
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size_u32 = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        let chunk_size = usize::try_from(chunk_size_u32).unwrap_or(0);
+        let payload_start = offset + 8;
+
+        if chunk_id == b"fmt " && !found_fmt {
+            found_fmt = true;
+            let Some(fmt_payload) =
+                bytes.get(payload_start..payload_start.saturating_add(chunk_size))
+            else {
+                report.push_issue("truncated_header");
+                break;
+            };
+            if let Some((track, byte_rate, is_browser_supported)) = parse_wav_fmt_chunk(fmt_payload)
+            {
+                avg_bytes_per_sec = byte_rate;
+                report.push_audio_track(track);
+                if !is_browser_supported {
+                    report.push_issue("unsupported_wav_format_tag");
+                }
+            } else {
+                report.push_issue("corrupt_container_structure");
+            }
+        } else if chunk_id == b"data" {
+            data_chunk_bytes = Some(u64::from(chunk_size_u32));
+            if found_fmt {
+                break;
+            }
+        }
+
+        let padded_size = chunk_size.saturating_add(chunk_size & 1);
+        let Some(next_offset) = payload_start.checked_add(padded_size) else {
+            break;
+        };
+        if next_offset <= offset || next_offset > bytes.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+
+    if !found_fmt {
+        report.push_issue("no_media_tracks");
+        return;
+    }
+
+    if avg_bytes_per_sec > 0 {
+        let payload_bytes =
+            data_chunk_bytes.unwrap_or_else(|| report.size_bytes.saturating_sub(44));
+        if payload_bytes > 0 {
+            let denom = u128::from(avg_bytes_per_sec);
+            let duration_ms = u128::from(payload_bytes)
+                .checked_mul(1_000)
+                .and_then(|scaled| scaled.checked_add(denom / 2))
+                .map(|rounded| rounded / denom)
+                .and_then(|ms| u64::try_from(ms).ok())
+                .filter(|&ms| ms > 0);
+            report.duration_ms = duration_ms;
+        }
+        report.bitrate_kbps =
+            Some((avg_bytes_per_sec.saturating_mul(8) + 500) / 1_000).filter(|&kbps| kbps > 0);
+    }
+}
+
+/// Maps an AVI video `FourCC` string to a concise human-readable codec name.
+fn map_avi_video_fourcc_name(fourcc: &str) -> &'static str {
+    let upper = fourcc.to_ascii_uppercase();
+    match upper.as_str() {
+        "H264" | "X264" | "AVC1" => "H.264",
+        "HEVC" | "H265" | "HVC1" => "HEVC",
+        "XVID" | "DIVX" | "DX50" | "FMP4" | "MP4V" => "MPEG-4",
+        "MJPG" | "JPEG" => "MJPEG",
+        "VP80" => "VP8",
+        "VP90" => "VP9",
+        "AV01" => "AV1",
+        _ => "Unknown video",
+    }
+}
+
+/// Parses an AVI `hdrl` LIST payload for `avih` and nested `strl` stream descriptors.
+fn parse_avi_hdrl_list(
+    payload: &[u8],
+    chunks_scanned: &mut usize,
+    default_width: &mut Option<u32>,
+    default_height: &mut Option<u32>,
+    default_fps_x100: &mut Option<u32>,
+    report: &mut MediaProbeReport,
+) {
+    let mut offset: usize = 0;
+    while offset.saturating_add(8) <= payload.len() && *chunks_scanned < MAX_MEDIA_PROBE_BOXES {
+        *chunks_scanned += 1;
+        let chunk_id = &payload[offset..offset + 4];
+        let chunk_size = usize::try_from(u32::from_le_bytes([
+            payload[offset + 4],
+            payload[offset + 5],
+            payload[offset + 6],
+            payload[offset + 7],
+        ]))
+        .unwrap_or(0);
+        let body_start = offset + 8;
+        let body_end = body_start.saturating_add(chunk_size).min(payload.len());
+        let padded_end = body_start
+            .saturating_add(chunk_size.saturating_add(chunk_size & 1))
+            .min(payload.len());
+
+        if chunk_id == b"avih" && body_end >= body_start + 40 {
+            let avih = &payload[body_start..body_end];
+            let microsec_per_frame = u32::from_le_bytes([avih[0], avih[1], avih[2], avih[3]]);
+            let total_frames = u32::from_le_bytes([avih[16], avih[17], avih[18], avih[19]]);
+            let width = u32::from_le_bytes([avih[32], avih[33], avih[34], avih[35]]);
+            let height = u32::from_le_bytes([avih[36], avih[37], avih[38], avih[39]]);
+            if width > 0 && height > 0 {
+                *default_width = Some(width);
+                *default_height = Some(height);
+            }
+            if microsec_per_frame > 0 {
+                let denom = u64::from(microsec_per_frame);
+                *default_fps_x100 = u32::try_from((100_000_000_u64 + denom / 2) / denom)
+                    .ok()
+                    .filter(|&fps| fps > 0);
+                if total_frames > 0 && report.duration_ms.is_none() {
+                    let duration_us = u64::from(total_frames).saturating_mul(denom);
+                    report.duration_ms = Some((duration_us + 500) / 1_000).filter(|&ms| ms > 0);
+                }
+            }
+        } else if chunk_id == b"LIST" && body_end >= body_start + 4 {
+            let list_type = &payload[body_start..body_start + 4];
+            if list_type == b"strl" {
+                parse_avi_strl_list(
+                    &payload[body_start + 4..body_end],
+                    chunks_scanned,
+                    *default_width,
+                    *default_height,
+                    *default_fps_x100,
+                    report,
+                );
+            }
+        }
+        if padded_end <= offset {
+            break;
+        }
+        offset = padded_end;
+    }
+}
+
+/// Parses one AVI `strl` stream list (`strh` + `strf`) for video or audio codec metadata.
+fn parse_avi_strl_list(
+    payload: &[u8],
+    chunks_scanned: &mut usize,
+    default_width: Option<u32>,
+    default_height: Option<u32>,
+    default_fps_x100: Option<u32>,
+    report: &mut MediaProbeReport,
+) {
+    let mut offset: usize = 0;
+    let mut stream_type: Option<[u8; 4]> = None;
+    let mut handler_fourcc = String::new();
+    let mut stream_fps_x100 = default_fps_x100;
+    let mut strf_slice: Option<&[u8]> = None;
+
+    while offset.saturating_add(8) <= payload.len() && *chunks_scanned < MAX_MEDIA_PROBE_BOXES {
+        *chunks_scanned += 1;
+        let chunk_id = &payload[offset..offset + 4];
+        let chunk_size = usize::try_from(u32::from_le_bytes([
+            payload[offset + 4],
+            payload[offset + 5],
+            payload[offset + 6],
+            payload[offset + 7],
+        ]))
+        .unwrap_or(0);
+        let body_start = offset + 8;
+        let body_end = body_start.saturating_add(chunk_size).min(payload.len());
+        let padded_end = body_start
+            .saturating_add(chunk_size.saturating_add(chunk_size & 1))
+            .min(payload.len());
+
+        if chunk_id == b"strh" && body_end >= body_start + 28 {
+            let strh = &payload[body_start..body_end];
+            stream_type = Some([strh[0], strh[1], strh[2], strh[3]]);
+            handler_fourcc = sanitize_ascii_token(&strh[4..8], 8);
+            let scale = u32::from_le_bytes([strh[20], strh[21], strh[22], strh[23]]);
+            let rate = u32::from_le_bytes([strh[24], strh[25], strh[26], strh[27]]);
+            if scale > 0 && rate > 0 {
+                let scale_u64 = u64::from(scale);
+                stream_fps_x100 = u64::from(rate)
+                    .checked_mul(100)
+                    .map(|scaled| (scaled + scale_u64 / 2) / scale_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|&value| value > 0 && value <= 24_000);
+            }
+        } else if chunk_id == b"strf" {
+            strf_slice = Some(&payload[body_start..body_end]);
+        }
+        if padded_end <= offset {
+            break;
+        }
+        offset = padded_end;
+    }
+
+    match stream_type.as_ref() {
+        Some(b"vids") => {
+            let (width, height, compression_fourcc) = if let Some(bitmap) = strf_slice {
+                if bitmap.len() >= 20 {
+                    let bmp_width =
+                        u32::from_le_bytes([bitmap[4], bitmap[5], bitmap[6], bitmap[7]]);
+                    let bmp_height =
+                        i32::from_le_bytes([bitmap[8], bitmap[9], bitmap[10], bitmap[11]])
+                            .unsigned_abs();
+                    let comp = sanitize_ascii_token(&bitmap[16..20], 8);
+                    (
+                        (bmp_width > 0).then_some(bmp_width).or(default_width),
+                        (bmp_height > 0).then_some(bmp_height).or(default_height),
+                        comp,
+                    )
+                } else {
+                    (default_width, default_height, String::new())
+                }
+            } else {
+                (default_width, default_height, String::new())
+            };
+            let codec_id = if !compression_fourcc.is_empty() {
+                compression_fourcc
+            } else if !handler_fourcc.is_empty() {
+                handler_fourcc
+            } else {
+                "unknown".to_owned()
+            };
+            report.push_video_track(MediaProbeVideoTrack {
+                codec_name: map_avi_video_fourcc_name(&codec_id).to_owned(),
+                codec_id,
+                codec_rfc6381: None,
+                fps_x100: stream_fps_x100,
+                height,
+                width,
+            });
+        }
+        Some(b"auds") => {
+            if let Some(wavefmt) = strf_slice {
+                if let Some((track, _, _)) = parse_wav_fmt_chunk(wavefmt) {
+                    report.push_audio_track(track);
+                }
+            }
+        }
+        Some(b"txts") => {
+            report.subtitle_track_count = report.subtitle_track_count.saturating_add(1);
+        }
+        _ => {}
+    }
+}
+
+/// Parses a `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` buffer into `(track, avg_bytes_per_sec, browser_supported)`.
+fn parse_wav_fmt_chunk(payload: &[u8]) -> Option<(MediaProbeAudioTrack, u32, bool)> {
+    if payload.len() < 16 {
+        return None;
+    }
+    let format_tag = u16::from_le_bytes([payload[0], payload[1]]);
+    let channels = u16::from_le_bytes([payload[2], payload[3]]);
+    let sample_rate_hz = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let avg_bytes_per_sec = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+
+    let (codec_id, codec_name, codec_rfc6381, browser_supported) = match format_tag {
+        0x0001 => (
+            "pcm_0x0001".to_owned(),
+            "PCM".to_owned(),
+            Some("1".to_owned()),
+            true,
+        ),
+        0x0002 => (
+            "adpcm_ms_0x0002".to_owned(),
+            "MS ADPCM".to_owned(),
+            None,
+            false,
+        ),
+        0x0003 => (
+            "ieee_float_0x0003".to_owned(),
+            "IEEE Float PCM".to_owned(),
+            Some("3".to_owned()),
+            true,
+        ),
+        0x0006 => (
+            "alaw_0x0006".to_owned(),
+            "A-law PCM".to_owned(),
+            Some("6".to_owned()),
+            true,
+        ),
+        0x0007 => (
+            "mulaw_0x0007".to_owned(),
+            "mu-law PCM".to_owned(),
+            Some("7".to_owned()),
+            true,
+        ),
+        0x0011 => (
+            "adpcm_ima_0x0011".to_owned(),
+            "IMA ADPCM".to_owned(),
+            None,
+            false,
+        ),
+        0x0055 => (
+            "mp3_0x0055".to_owned(),
+            "MP3".to_owned(),
+            Some("mp3".to_owned()),
+            false,
+        ),
+        0x0161 | 0x0162 => ("wma".to_owned(), "WMA".to_owned(), None, false),
+        0x2000 => (
+            "ac3_0x2000".to_owned(),
+            "AC-3".to_owned(),
+            Some("ac-3".to_owned()),
+            false,
+        ),
+        0x2001 => (
+            "dts_0x2001".to_owned(),
+            "DTS".to_owned(),
+            Some("dtsc".to_owned()),
+            false,
+        ),
+        0xFFFE => {
+            if let Some(subformat) = payload.get(24..40) {
+                if subformat == WAV_SUBFORMAT_PCM_GUID {
+                    (
+                        "pcm_extensible".to_owned(),
+                        "PCM (Extensible)".to_owned(),
+                        Some("1".to_owned()),
+                        true,
+                    )
+                } else if subformat == WAV_SUBFORMAT_IEEE_FLOAT_GUID {
+                    (
+                        "ieee_float_extensible".to_owned(),
+                        "IEEE Float PCM (Extensible)".to_owned(),
+                        Some("3".to_owned()),
+                        true,
+                    )
+                } else {
+                    let sub_tag = u16::from_le_bytes([subformat[0], subformat[1]]);
+                    (
+                        format!("wav_ext_0x{sub_tag:04x}"),
+                        format!("WAV Extensible (0x{sub_tag:04X})"),
+                        None,
+                        false,
+                    )
+                }
+            } else {
+                (
+                    "wav_extensible".to_owned(),
+                    "WAV Extensible".to_owned(),
+                    None,
+                    false,
+                )
+            }
+        }
+        other => (
+            format!("wav_0x{other:04x}"),
+            format!("WAV Format 0x{other:04X}"),
+            None,
+            false,
+        ),
+    };
+
+    let bitrate_kbps = (avg_bytes_per_sec > 0)
+        .then(|| (avg_bytes_per_sec.saturating_mul(8) + 500) / 1_000)
+        .filter(|&kbps| kbps > 0);
+    let track = MediaProbeAudioTrack {
+        bit_depth: (bits_per_sample > 0).then_some(bits_per_sample),
+        bitrate_kbps,
+        channels: (channels > 0).then_some(channels),
+        codec_id,
+        codec_name,
+        codec_rfc6381,
+        sample_rate_hz: (sample_rate_hz > 0).then_some(sample_rate_hz),
+    };
+    Some((track, avg_bytes_per_sec, browser_supported))
+}

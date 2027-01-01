@@ -14,6 +14,7 @@ pub mod base64;
 pub mod http;
 pub mod identifier;
 pub mod image_xmp;
+pub mod media_probe;
 pub mod nom_base;
 pub mod nom_id;
 pub mod path;
@@ -52,6 +53,14 @@ pub use crate::image_xmp::{
     MAX_IMAGE_CONTAINER_SCAN_CHUNKS, MAX_JPEG_APP1_XMP_BYTES, PNG_XMP_ITXT_KEYWORD,
     TAGGABLE_AUDIO_EXTENSIONS, TAGGABLE_IMAGE_EXTENSIONS, TAGGABLE_MEDIA_EXTENSIONS,
     TAGGABLE_VIDEO_EXTENSIONS,
+};
+pub use crate::media_probe::{
+    compute_bitrate_kbps, finalize_isobmff_media_probe, inspect_media_header_follow_up,
+    probe_media_bytes, probe_media_bytes_at_offset, MediaProbeAudioTrack, MediaProbeFollowUp,
+    MediaProbeImageInfo, MediaProbeKind, MediaProbeReport, MediaProbeVideoTrack,
+    MAX_MEDIA_PROBE_AUDIO_TRACKS, MAX_MEDIA_PROBE_BOXES, MAX_MEDIA_PROBE_EBML_BYTES,
+    MAX_MEDIA_PROBE_HEADER_BYTES, MAX_MEDIA_PROBE_ID3V2_SKIP_BYTES, MAX_MEDIA_PROBE_ISSUES,
+    MAX_MEDIA_PROBE_MOOV_BYTES, MAX_MEDIA_PROBE_VIDEO_TRACKS,
 };
 pub use crate::nom_base::{
     format_canonical_entity_fields_block, format_canonical_top_level_block,
