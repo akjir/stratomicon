@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.23.0
+**Version:** 0.24.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -68,7 +68,7 @@ Single compact strip (`38px` desktop, `44px` mobile):
 ### 2.4 Theme, Motion, Radial Menus, i18n, Recovery, and Android Back
 
 - **Theme, Motion & Overlay Hygiene (`views/settings.js`, `shell/host_observers.js`):** Supports `global.theme = "dark" | "light" | "system"` (live OS `prefers-color-scheme`), polarity-aware `--backdrop`/`--scrim` tokens, consistent `:focus-visible` rings, and `app.reduced_motion = "system" | "reduce" | "no-preference"` (`data-motion="reduce"` across Shell, `stratomicon-ui`, and external iframes).
-- **Radial Context Menus (`shared/radial_*.js`, `views/radial_menu_editor.js`, `shell/context_menu_host.js`):** Kando-style pie menus configured in `Settings -> Context menu` via `device` `global:app.context_menu_mode` (`classic`, `radial_default` with `Shift+Right-Click` fallback, or `radial_trigger` via `global:app.radial_menu_trigger`) and `global:app.radial_marking_mode`. Container-responsive visual configurator (`@container (max-width: 620px)` single-column collapse + `"Discard changes"`) persists profiles in `device` `global:context-menus` (`MAX_CONTEXT_MENUS_BYTES = 128 KiB`, `<= 16` profiles, `8` slices/ring, `128` nodes/profile, depth `4`).
+- **Radial Context Menus & Native Menu Suppression (`shared/radial_*.js`, `views/radial_menu_editor.js`, `shell/context_menu_host.js`, `plugin-host/sandbox_bootstrap.js`):** Kando-style pie menus configured in `Settings -> Context menu` via `device` `global:app.context_menu_mode` (`classic`, `radial_default` with `Shift+Right-Click` fallback, or `radial_trigger` via `global:app.radial_menu_trigger`) and `global:app.radial_marking_mode`. Container-responsive visual configurator (`@container (max-width: 620px)` single-column collapse + `"Discard changes"`) persists profiles in `device` `global:context-menus` (`MAX_CONTEXT_MENUS_BYTES = 128 KiB`, `<= 16` profiles, `8` slices/ring, `128` nodes/profile, depth `4`). Unhandled `contextmenu` events in both the host document and sandboxed external plugin `<iframe>` documents call `preventDefault()` by default (backed by a Linux `WebKitGTK` `connect_context_menu` guard in `stratomicon-app`) so native browser/WebKit menus never open where no Stratomicon action exists.
 - **Live i18n (`shared/i18n.js`):** Zero-dependency `en`, `en-GB`, `de` catalog updating Shell chrome, Settings (`settings_nav.js` ARIA tablist), shortcuts, and notices live on `global.language` change.
 - **Startup Recovery (`#startup-error-screen`, `shell/dom.js`):** Bootstrap failure replaces the splash with an accessible overlay offering `"Retry connection"` (in-flight locked) and `"Copy error details"`.
 - **Vault Maintenance & Plugin Diagnostics:** `Settings -> General` exposes `"Rebuild SQLite index"`; `Settings -> Plugins` (`views/plugins.js`, `views/plugins_trust.js`) exposes `"Reload plugins"` and load/runtime error diagnostics on plugin cards.

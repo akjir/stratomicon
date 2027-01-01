@@ -1905,6 +1905,10 @@ fn protocol_sandbox_route_serves_static_loader_with_exact_csp_sha256_and_strict_
         html_body.contains("sandbox:loader-ready") && html_body.contains("host:bootstrap"),
         "sandbox loader must implement two-stage loader handshake"
     );
+    assert!(
+        html_body.contains("contextmenu") && html_body.contains("preventDefault"),
+        "sandbox loader must suppress unhandled native contextmenu events during pre-bootstrap"
+    );
 
     let script_start = html_body
         .find("<script>")

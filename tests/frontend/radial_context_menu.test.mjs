@@ -1001,3 +1001,118 @@ test("radial context menu attaches global listeners dynamically only while open 
     assert.equal(documentObject.listenerCount(), 0, "dispose must leave zero document listeners");
     assert.equal(globalObject.listenerCount(), 0, "dispose must leave zero global listeners");
 });
+
+test("createShellContextMenuHost suppresses unhandled native contextmenu across classic, modal, video, open-menu, and radial modes", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    /** @type {"classic" | "radial_default" | "radial_trigger"} */
+    let mode = "classic";
+    let modalOpen = false;
+    const host = createShellContextMenuHost({
+        documentObject,
+        getContextMenuMode: () => mode,
+        getRadialMarkingMode: () => false,
+        getRadialMenuTrigger: () => "ctrl+right-click",
+        globalObject,
+        isModalOpen: () => modalOpen,
+        onOpenCommandPalette: () => {},
+    });
+    const unbind = host.bindGlobalTriggers(documentObject);
+    t.after(() => {
+        unbind();
+        host.dispose();
+    });
+
+    const videoEl = documentObject.createElement("video");
+    const volumeSlider = documentObject.createElement("input");
+    volumeSlider.type = "range";
+    const speedSelect = documentObject.createElement("select");
+    documentObject.body.append(videoEl, volumeSlider, speedSelect);
+
+    const dispatchContextMenu = (target, extra = {}) => {
+        let preventCount = 0;
+        const event = target.dispatchEvent({
+            altKey: false,
+            clientX: 180,
+            clientY: 140,
+            ctrlKey: false,
+            defaultPrevented: false,
+            metaKey: false,
+            preventDefault() {
+                this.defaultPrevented = true;
+                preventCount += 1;
+            },
+            shiftKey: false,
+            type: "contextmenu",
+            ...extra,
+        });
+        return { defaultPrevented: Boolean(event.defaultPrevented), preventCount };
+    };
+
+    // 1. Classic mode suppresses unhandled right-clicks on body, <video>, range slider, and <select> without opening any menu.
+    for (const [label, target] of [
+        ["empty body", documentObject.body],
+        ["video element", videoEl],
+        ["range input", volumeSlider],
+        ["select element", speedSelect],
+    ]) {
+        const result = dispatchContextMenu(target);
+        assert.equal(result.defaultPrevented, true, `classic mode must suppress native contextmenu on ${label}`);
+        assert.equal(host.isOpen(), false, `classic mode must not open a menu on unhandled ${label}`);
+    }
+
+    // 2. Open modal suppresses native contextmenu without opening global radial menu.
+    mode = "radial_default";
+    modalOpen = true;
+    const modalResult = dispatchContextMenu(documentObject.body);
+    assert.equal(modalResult.defaultPrevented, true, "open modal must suppress native contextmenu");
+    assert.equal(host.isOpen(), false, "open modal must not open global radial menu");
+    modalOpen = false;
+
+    // 3. Shift+Right-Click in radial_default on unhandled target suppresses native menu without opening any menu.
+    const shiftResult = dispatchContextMenu(videoEl, { shiftKey: true });
+    assert.equal(shiftResult.defaultPrevented, true, "Shift+Right-Click in radial_default must suppress native contextmenu");
+    assert.equal(host.isOpen(), false, "Shift+Right-Click on unhandled target must not open radial menu");
+
+    // 4. Unmodified right-click in radial_trigger suppresses native menu without opening radial; matching trigger opens radial.
+    mode = "radial_trigger";
+    const plainTriggerResult = dispatchContextMenu(videoEl);
+    assert.equal(plainTriggerResult.defaultPrevented, true, "unmodified right-click in radial_trigger must suppress native contextmenu");
+    assert.equal(host.isOpen(), false, "unmodified right-click in radial_trigger must not open radial menu");
+
+    const matchingTriggerResult = dispatchContextMenu(videoEl, { ctrlKey: true });
+    assert.equal(matchingTriggerResult.defaultPrevented, true, "matching trigger in radial_trigger must prevent default");
+    assert.equal(host.getActivePresentation(), "radial", "matching trigger in radial_trigger must open radial menu");
+    host.close();
+
+    // 5. Right-clicking while a classic menu is already open suppresses native menu without replacing it with a radial menu.
+    mode = "radial_default";
+    host.open(120, 120, [{ actionId: "a", label: "Alpha", onSelect() {} }], null, {
+        shiftKey: true,
+        source: "contextmenu",
+    });
+    assert.equal(host.getActivePresentation(), "classic");
+    const openMenuNode = documentObject.body.querySelector(".context-menu");
+    assert.ok(openMenuNode !== null);
+    const overOpenMenuResult = dispatchContextMenu(openMenuNode);
+    assert.equal(overOpenMenuResult.defaultPrevented, true, "right-click over open classic menu must suppress native menu");
+    assert.equal(host.getActivePresentation(), "classic", "right-click over open classic menu must not open radial menu");
+    host.close();
+
+    // 6. Explicit surface handler still opens its menu cleanly and prevents double preventDefault.
+    mode = "classic";
+    const customRow = documentObject.createElement("div");
+    documentObject.body.appendChild(customRow);
+    customRow.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        host.open(event.clientX, event.clientY, [{ actionId: "custom", label: "Custom", onSelect() {} }]);
+    });
+    const customResult = dispatchContextMenu(customRow);
+    assert.equal(customResult.defaultPrevented, true);
+    assert.equal(customResult.preventCount, 1, "already-prevented surface contextmenu must not be prevented twice");
+    assert.equal(host.getActivePresentation(), "classic");
+
+    unbind();
+    host.dispose();
+    assert.equal(documentObject.listenerCount(), 0, "unbind + dispose must leave zero document listeners");
+});

@@ -137,6 +137,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
             bootstrap::initialize_system_fs_job_progress_bridge(app.handle());
             bootstrap::initialize_settings(app.handle());
             bootstrap::initialize_window_state(app.handle());
+            bootstrap::initialize_native_context_menu_guard(app.handle());
             bootstrap::initialize_core_plugins(app.handle());
             bootstrap::initialize_dev_plugins(app.handle(), &cli_options);
             bootstrap::initialize_embedded_server(app.handle());

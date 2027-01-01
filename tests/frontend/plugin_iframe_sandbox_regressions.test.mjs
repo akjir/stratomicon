@@ -2985,6 +2985,8 @@ test("Rust /sandbox static loader script executes single-use host:bootstrap and 
     const nonce = "0123456789abcdef0123456789abcdef";
     /** @type {Set<Function>} */
     const frameMessageListeners = new Set();
+    /** @type {Set<Function>} */
+    const frameContextMenuListeners = new Set();
     const sentToParent = [];
     const createdBlobs = [];
     const revokedUrls = [];
@@ -3022,6 +3024,8 @@ test("Rust /sandbox static loader script executes single-use host:bootstrap and 
         addEventListener(type, fn) {
             if (type === "message") {
                 frameMessageListeners.add(fn);
+            } else if (type === "contextmenu") {
+                frameContextMenuListeners.add(fn);
             }
         },
         location: { hash: `#nonce=${nonce}` },
@@ -3029,6 +3033,8 @@ test("Rust /sandbox static loader script executes single-use host:bootstrap and 
         removeEventListener(type, fn) {
             if (type === "message") {
                 frameMessageListeners.delete(fn);
+            } else if (type === "contextmenu") {
+                frameContextMenuListeners.delete(fn);
             }
         },
     };
@@ -3049,6 +3055,32 @@ test("Rust /sandbox static loader script executes single-use host:bootstrap and 
         document: fakeDocument,
         window: fakeWindow,
     });
+
+    assert.equal(
+        frameContextMenuListeners.size,
+        1,
+        "loader must suppress native contextmenu while /sandbox is bootstrapping"
+    );
+    let loaderPrevented = false;
+    for (const fn of [...frameContextMenuListeners]) {
+        fn({
+            defaultPrevented: false,
+            preventDefault() {
+                loaderPrevented = true;
+            },
+        });
+    }
+    assert.equal(loaderPrevented, true, "loader contextmenu listener must prevent unhandled native menus");
+    let alreadyHandledPrevented = false;
+    for (const fn of [...frameContextMenuListeners]) {
+        fn({
+            defaultPrevented: true,
+            preventDefault() {
+                alreadyHandledPrevented = true;
+            },
+        });
+    }
+    assert.equal(alreadyHandledPrevented, false, "loader contextmenu listener must ignore already-prevented events");
 
     assert.equal(sentToParent.length, 1);
     assert.equal(sentToParent[0].targetOrigin, "*");
@@ -3113,8 +3145,80 @@ test("Rust /sandbox static loader script executes single-use host:bootstrap and 
     assert.equal(appendedBody[0].tagName, "script");
     assert.equal(appendedBody[0].src, "blob:null/loader-1");
     assert.equal(revokedUrls.length, 0);
+    assert.equal(
+        frameContextMenuListeners.size,
+        1,
+        "loader contextmenu guard must stay active until bootstrap script finishes loading"
+    );
     appendedBody[0].onload();
     assert.deepEqual(revokedUrls, ["blob:null/loader-1"]);
+    assert.equal(
+        frameContextMenuListeners.size,
+        0,
+        "loader must hand off contextmenu suppression once bootstrap script loads"
+    );
+
+    // If bootstrap script fails to load (onerror), the loader retains native contextmenu suppression.
+    /** @type {Set<Function>} */
+    const errorContextMenuListeners = new Set();
+    /** @type {Set<Function>} */
+    const errorMessageListeners = new Set();
+    const errorAppendedBody = [];
+    const errorFakeWindow = {
+        addEventListener(type, fn) {
+            if (type === "message") {
+                errorMessageListeners.add(fn);
+            } else if (type === "contextmenu") {
+                errorContextMenuListeners.add(fn);
+            }
+        },
+        location: { hash: `#nonce=${nonce}` },
+        parent: { postMessage() {} },
+        removeEventListener(type, fn) {
+            if (type === "message") {
+                errorMessageListeners.delete(fn);
+            } else if (type === "contextmenu") {
+                errorContextMenuListeners.delete(fn);
+            }
+        },
+    };
+    const errorFakeDocument = {
+        body: {
+            appendChild(node) {
+                errorAppendedBody.push(node);
+                return node;
+            },
+        },
+        createElement(tagName) {
+            return { onerror: null, onload: null, src: "", tagName: tagName.toLowerCase(), textContent: "" };
+        },
+        head: { appendChild(node) { return node; } },
+    };
+    vm.runInNewContext(loaderScript, {
+        Blob,
+        URL: fakeUrl,
+        document: errorFakeDocument,
+        window: errorFakeWindow,
+    });
+    for (const fn of [...errorMessageListeners]) {
+        fn({
+            data: {
+                baseStyles: "",
+                bootstrapSource: "throw new Error('fail');",
+                nonce,
+                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                type: "host:bootstrap",
+            },
+            source: errorFakeWindow.parent,
+        });
+    }
+    assert.equal(errorAppendedBody.length, 1);
+    errorAppendedBody[0].onerror();
+    assert.equal(
+        errorContextMenuListeners.size,
+        1,
+        "loader must keep contextmenu suppression active when bootstrap script errors"
+    );
 
     // Second host:bootstrap must be ignored cleanly.
     dispatchToLoader({

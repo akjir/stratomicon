@@ -538,6 +538,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }
     };
 
+    const onSandboxContextMenu = (event) => {
+        if (!event || event.defaultPrevented) {
+            return;
+        }
+        event.preventDefault?.();
+    };
+
     const performUnmount = (unmountOptions = {}) => {
         if (runtime.disposed) {
             return;
@@ -554,6 +561,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         runtime.disposed = true;
         clearStateSaveTimer();
         for (const [eventType, listener] of [
+            ["contextmenu", onSandboxContextMenu],
             ["message", handleInitMessage],
             ["error", onWindowError],
             ["unhandledrejection", onUnhandledRejection],
@@ -1621,6 +1629,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         void loadAndMountPlugin(event.data).catch((error) => reportPluginError(error, true));
     };
 
+    windowObject.addEventListener?.("contextmenu", onSandboxContextMenu);
     windowObject.addEventListener?.("message", handleInitMessage);
     windowObject.parent.postMessage(
         { nonce: expectedNonce, protocol: PROTOCOL, type: "sandbox:ready" },

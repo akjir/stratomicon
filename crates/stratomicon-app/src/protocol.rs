@@ -80,6 +80,10 @@ static SANDBOX_HOST_PAYLOAD: OnceLock<SandboxHostPayload> = OnceLock::new();
 /// digest. Intentionally preserves `#nonce=` in `window.location.hash` for `runSandboxBootstrap`.
 const SANDBOX_HOST_SCRIPT: &str = r##"(() => {
 "use strict";
+const suppressContextMenu = (event) => {
+    if (event && !event.defaultPrevented) event.preventDefault();
+};
+window.addEventListener("contextmenu", suppressContextMenu);
 const PROTOCOL = "plugin-bridge/1";
 const rawHash = String(window.location.hash || "");
 if (!rawHash.startsWith("#nonce=")) return;
@@ -105,7 +109,10 @@ const onMessage = (event) => {
     );
     const scriptElement = document.createElement("script");
     const cleanup = () => { try { URL.revokeObjectURL(blobUrl); } catch {} };
-    scriptElement.onload = cleanup;
+    scriptElement.onload = () => {
+        window.removeEventListener("contextmenu", suppressContextMenu);
+        cleanup();
+    };
     scriptElement.onerror = cleanup;
     scriptElement.src = blobUrl;
     document.body.appendChild(scriptElement);

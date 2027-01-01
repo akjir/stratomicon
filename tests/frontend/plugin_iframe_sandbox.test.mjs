@@ -138,6 +138,74 @@ test("sandbox iframe enforces sandbox=\"allow-scripts\" without allow-same-origi
     assert.equal(harness.frames[0].frameWindow.listenerCount(), 0, "sandbox listeners must be cleared on unmount");
 });
 
+test("sandbox iframe suppresses unhandled native contextmenu while preserving plugin-handled menus and zero listener leaks", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const harness = createSandboxTestHarness({ testContext: t });
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "export function activate() {}",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: { id: "ext-contextmenu-guard", name: "Context menu guard", origin: "external", permissions: [] },
+        surface: "viewport",
+    });
+    t.after(async () => {
+        await handle.disposeAsync();
+    });
+
+    await handle.ready;
+    await settleSandboxMessages();
+
+    const frameWindow = harness.frames[0].frameWindow;
+    assert.equal(
+        frameWindow.listenerCount("contextmenu"),
+        1,
+        "sandbox iframe must attach one window-level contextmenu guard"
+    );
+
+    let unhandledPreventCount = 0;
+    const unhandledEvent = {
+        defaultPrevented: false,
+        preventDefault() {
+            this.defaultPrevented = true;
+            unhandledPreventCount += 1;
+        },
+        type: "contextmenu",
+    };
+    frameWindow.dispatchEvent("contextmenu", unhandledEvent);
+    assert.equal(
+        unhandledEvent.defaultPrevented,
+        true,
+        "unhandled contextmenu inside sandbox iframe must prevent native WebKit menu"
+    );
+    assert.equal(unhandledPreventCount, 1);
+
+    let handledPreventCount = 0;
+    const alreadyHandledEvent = {
+        defaultPrevented: true,
+        preventDefault() {
+            handledPreventCount += 1;
+        },
+        type: "contextmenu",
+    };
+    frameWindow.dispatchEvent("contextmenu", alreadyHandledEvent);
+    assert.equal(
+        handledPreventCount,
+        0,
+        "already-prevented plugin contextmenu must not be prevented again"
+    );
+
+    await handle.disposeAsync();
+    assert.equal(
+        frameWindow.listenerCount(),
+        0,
+        "unmounting sandbox iframe must remove contextmenu listener cleanly"
+    );
+});
+
 test("sandbox handshake rejects spoofed origin, source, protocol, and nonce before accepting authentic init", async () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");

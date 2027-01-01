@@ -26,6 +26,8 @@ use tauri::utils::config::{
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "android"))]
 use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
+#[cfg(target_os = "linux")]
+use webkit2gtk::WebViewExt;
 
 use crate::cli::AppCliOptions;
 use crate::commands;
@@ -280,6 +282,40 @@ pub(crate) fn initialize_credentials(app_handle: &AppHandle) {
         let _ = state.core().set_host_secret_store(store);
     }
     #[cfg(target_os = "android")]
+    {
+        let _ = app_handle;
+    }
+}
+
+/// Suppresses native `WebKitGTK` fallback context menus on Linux when no frontend surface handled
+/// the `contextmenu` event, preventing browser menus (`Back`/`Forward`/`Stop`/`Reload`) on empty
+/// chrome, media players, or non-JS frames without blocking Stratomicon's custom JS menus.
+pub(crate) fn initialize_native_context_menu_guard(app_handle: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(window) = app_handle.get_webview_window("main") else {
+            return;
+        };
+        if window
+            .with_webview(|platform_webview| {
+                let webkit_view = platform_webview.inner();
+                webkit_view.connect_context_menu(|_, _, _, _| true);
+            })
+            .is_err()
+        {
+            let state = app_handle.state::<AppState>();
+            let _ = state.core().log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Transport,
+                "transport.native_context_menu_guard_failed",
+                None,
+                |fields| {
+                    fields.insert("platform".to_owned(), "linux-webkitgtk".to_owned());
+                },
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = app_handle;
     }

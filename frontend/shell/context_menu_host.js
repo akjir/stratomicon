@@ -612,7 +612,12 @@ export function createShellContextMenuHost(options) {
                     return;
                 }
             }
-            if (event.defaultPrevented || isModalOpen()) {
+            if (event.defaultPrevented) {
+                return;
+            }
+            // Suppress the native browser/WebKit fallback context menu when no surface requested one.
+            event.preventDefault?.();
+            if (isModalOpen() || classicMenu.isOpen() || radialMenu.isOpen()) {
                 return;
             }
             const mode = normalizeContextMenuMode(getContextMenuMode());
@@ -627,7 +632,6 @@ export function createShellContextMenuHost(options) {
             if (!shouldOpen) {
                 return;
             }
-            event.preventDefault?.();
             openGlobalRadialAt(
                 Number.isFinite(event.clientX) ? event.clientX : readFallbackPointerPoint().x,
                 Number.isFinite(event.clientY) ? event.clientY : readFallbackPointerPoint().y,
