@@ -103,6 +103,7 @@ const BACKDROP_LABELS = Object.freeze({
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
+ *   onProbeReport?: ((payload: { relativePath: string, sourceKey: string, state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState }) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
  *   siblings?: Array<VaultFileEntry>,
@@ -366,6 +367,15 @@ export function createImageViewportController(options) {
                 naturalWidth,
                 relativePath: currentFile.relativePath,
             });
+        },
+        onProbeReport: (probeState) => {
+            if (!disposed) {
+                options.onProbeReport?.({
+                    relativePath: currentFile.relativePath,
+                    sourceKey: getMediaSourceKey(currentFile),
+                    state: probeState,
+                });
+            }
         },
         scope: options.loaderScope ?? "lazy",
         signal: options.signal ?? null,
@@ -942,6 +952,7 @@ export function createImageViewportController(options) {
                     fileUrl: currentFile.fileUrl,
                     kind: "system",
                     mimeType: currentFile.mimeType,
+                    probeMedia: currentFile.probeMedia,
                     readBase64: currentFile.readBase64,
                 },
                 loadOptions

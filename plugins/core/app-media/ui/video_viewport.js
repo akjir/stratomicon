@@ -31,6 +31,7 @@ import {
     splitStemExtension,
     stepZoomPercent,
 } from "./media_model.js";
+import { emitMediaLog, logMediaPlayRejection } from "./media_playback_diagnostics.js";
 import {
     RESUME_REPORT_INTERVAL_MS,
     bindScrubBarPointerDrag,
@@ -115,6 +116,7 @@ const DEFAULT_HUD_AUTOHIDE_MS = 2_600;
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
  *   onPlaybackStateChange?: ((snapshot: { canNext: boolean, canPrevious: boolean, currentTimeSeconds: number, durationSeconds: number, playbackRate: number, playing: boolean, subtitle: string, title: string }) => void) | null,
+ *   onProbeReport?: ((payload: { relativePath: string, sourceKey: string, state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState }) => void) | null,
  *   onSnapshotSaved?: ((createdRelativePath: string) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
@@ -158,7 +160,7 @@ export function createVideoViewportController(options) {
     let hudHideTimerId = null;
     /** @type {{ close: () => void } | null} */
     let activePopover = null;
-    /** @type {Array<HTMLTrackElement>} */
+    /** @type {Array<{ element: HTMLTrackElement, onError: () => void }>} */
     let mountedTrackElements = [];
 
     const overlayService =
@@ -404,8 +406,9 @@ export function createVideoViewportController(options) {
     };
 
     const clearMountedTracks = () => {
-        for (const trackEl of mountedTrackElements) {
-            trackEl.remove();
+        for (const mounted of mountedTrackElements) {
+            mounted.element.removeEventListener?.("error", mounted.onError);
+            mounted.element.remove();
         }
         mountedTrackElements = [];
     };
@@ -424,13 +427,13 @@ export function createVideoViewportController(options) {
             }
         }
         for (let index = 0; index < mountedTrackElements.length; index += 1) {
-            const el = mountedTrackElements[index];
-            el.setAttribute(
+            const element = mountedTrackElements[index].element;
+            element.setAttribute(
                 "data-active",
                 state.captionsEnabled && index === activeSubtitleIndex ? "true" : "false"
             );
-            if (el.track) {
-                el.track.mode =
+            if (element.track) {
+                element.track.mode =
                     state.captionsEnabled && index === activeSubtitleIndex
                         ? "showing"
                         : "disabled";
@@ -471,8 +474,27 @@ export function createVideoViewportController(options) {
             }
             trackEl.src = url;
             trackEl.setAttribute("src", url);
+            const trackIndex = index;
+            const srclang = trackInfo.srclang || "und";
+            const onError = () => {
+                if (disposed) {
+                    return;
+                }
+                emitMediaLog(
+                    log,
+                    "warn",
+                    "media.video_subtitle_load_failed",
+                    {
+                        extension: ".vtt",
+                        srclang,
+                        trackIndex,
+                    },
+                    `Could not load companion WebVTT subtitle track (${srclang}).`
+                );
+            };
+            trackEl.addEventListener?.("error", onError);
             dom.video.appendChild(trackEl);
-            mountedTrackElements.push(trackEl);
+            mountedTrackElements.push({ element: trackEl, onError });
         }
         syncSubtitleTrackModes();
     };
@@ -500,11 +522,19 @@ export function createVideoViewportController(options) {
             return;
         }
         if (typeof dom.video.play === "function") {
+            const playbackSource = currentFile;
             try {
                 const playResult = dom.video.play();
                 if (playResult && typeof playResult.catch === "function") {
-                    void playResult.catch(() => {
+                    void playResult.catch((error) => {
                         if (!disposed) {
+                            logMediaPlayRejection({
+                                error,
+                                log,
+                                mediaKind: "video",
+                                probeReport: loader.getProbeState().report,
+                                source: playbackSource,
+                            });
                             state.playing = false;
                             setHudVisible(true);
                             clearHudHideTimer();
@@ -515,7 +545,14 @@ export function createVideoViewportController(options) {
                     });
                 }
                 state.playing = true;
-            } catch {
+            } catch (error) {
+                logMediaPlayRejection({
+                    error,
+                    log,
+                    mediaKind: "video",
+                    probeReport: loader.getProbeState().report,
+                    source: playbackSource,
+                });
                 state.playing = false;
             }
         }
@@ -595,6 +632,15 @@ export function createVideoViewportController(options) {
                 options.isInteractionBlocked?.() !== true
             ) {
                 startPlayback();
+            }
+        },
+        onProbeReport: (probeState) => {
+            if (!disposed) {
+                options.onProbeReport?.({
+                    relativePath: currentFile.relativePath,
+                    sourceKey: getMediaSourceKey(currentFile),
+                    state: probeState,
+                });
             }
         },
         scope: options.loaderScope ?? "lazy",
@@ -1219,6 +1265,7 @@ export function createVideoViewportController(options) {
                     fileUrl: currentFile.fileUrl,
                     kind: "system",
                     mimeType: currentFile.mimeType,
+                    probeMedia: currentFile.probeMedia,
                     readBase64: currentFile.readBase64,
                     resolveMediaUrl: currentFile.resolveMediaUrl,
                     sizeBytes: currentFile.sizeBytes,

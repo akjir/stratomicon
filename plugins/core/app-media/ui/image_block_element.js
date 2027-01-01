@@ -204,6 +204,7 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
         },
         scope: "lazy",
         signal: getContext()?.signal ?? null,
+        skipProbe: true,
         transport: getContext()?.transport,
     });
     state.loader = previewLoader;
@@ -534,6 +535,7 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
                 onError: () => renderLoadError(null),
                 scope: "lazy",
                 signal: pluginContext.signal ?? null,
+                skipProbe: true,
                 transport: pluginContext.transport,
             });
             state.loader = loader;

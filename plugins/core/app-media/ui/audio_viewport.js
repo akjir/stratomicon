@@ -24,6 +24,7 @@ import {
     normalizeMediaPreferences,
     splitStemExtension,
 } from "./media_model.js";
+import { logMediaPlayRejection } from "./media_playback_diagnostics.js";
 import {
     LONG_SEEK_STEP_SECONDS,
     RESUME_REPORT_INTERVAL_MS,
@@ -81,6 +82,7 @@ import {
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   onPlaybackPositionUpdate?: ((relativePath: string, currentTimeSeconds: number, durationSeconds: number) => void) | null,
  *   onPlaybackStateChange?: ((snapshot: { canNext: boolean, canPrevious: boolean, currentTimeSeconds: number, durationSeconds: number, playbackRate: number, playing: boolean, subtitle: string, title: string }) => void) | null,
+ *   onProbeReport?: ((payload: { relativePath: string, sourceKey: string, state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState }) => void) | null,
  *   preferences?: Partial<import("./media_model.js").MediaPreferences> | null,
  *   shell?: Partial<ShellPluginApi> | null,
  *   siblings?: Array<VaultFileEntry>,
@@ -316,11 +318,19 @@ export function createAudioViewportController(options) {
         }
         endedNaturally = false;
         if (typeof dom.audio.play === "function") {
+            const playbackSource = currentFile;
             try {
                 const playResult = dom.audio.play();
                 if (playResult && typeof playResult.catch === "function") {
-                    void playResult.catch(() => {
+                    void playResult.catch((error) => {
                         if (!disposed) {
+                            logMediaPlayRejection({
+                                error,
+                                log,
+                                mediaKind: "audio",
+                                probeReport: loader.getProbeState().report,
+                                source: playbackSource,
+                            });
                             state.playing = false;
                             syncHud();
                             notifyPlaybackState();
@@ -328,7 +338,14 @@ export function createAudioViewportController(options) {
                     });
                 }
                 state.playing = true;
-            } catch {
+            } catch (error) {
+                logMediaPlayRejection({
+                    error,
+                    log,
+                    mediaKind: "audio",
+                    probeReport: loader.getProbeState().report,
+                    source: playbackSource,
+                });
                 state.playing = false;
             }
         }
@@ -454,6 +471,15 @@ export function createAudioViewportController(options) {
                 options.isInteractionBlocked?.() !== true
             ) {
                 startPlayback();
+            }
+        },
+        onProbeReport: (probeState) => {
+            if (!disposed) {
+                options.onProbeReport?.({
+                    relativePath: currentFile.relativePath,
+                    sourceKey: getMediaSourceKey(currentFile),
+                    state: probeState,
+                });
             }
         },
         scope: options.loaderScope ?? "lazy",
@@ -717,6 +743,7 @@ export function createAudioViewportController(options) {
                     fileUrl: currentFile.fileUrl,
                     kind: "system",
                     mimeType: currentFile.mimeType,
+                    probeMedia: currentFile.probeMedia,
                     readBase64: currentFile.readBase64,
                     resolveMediaUrl: currentFile.resolveMediaUrl,
                     sizeBytes: currentFile.sizeBytes,

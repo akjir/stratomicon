@@ -1,6 +1,6 @@
 # Stratomicon Diagnostic Logging Specification
 
-**Version:** 0.15.0
+**Version:** 0.16.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -114,9 +114,9 @@ Every event name, field key, field value, and message passes through single-pass
 | Layer | Representative Event Prefixes & Coverage |
 | :--- | :--- |
 | `core` & `protocol` | `mutation.*`, `index.{stage4_update_failed,rebuild*,repair*,sync_deferred}`, `entity.*`, `vault_file.*`, `reconcile.*`, `vault.*`, `settings.*`, `plugins.*`, `plugin.{permission.denied,command.*,secrets.*}`, `history.*`, `thumbnail.*`, `sync.*`, `transport.bridge.slow_lock`. |
-| `server` | `server.http.{host_denied,origin_denied,auth_denied,server_error}`, `server.sse.{limit_exceeded,lagged}`, `mcp.{request.rejected,tool.*}`. |
-| `app` | `protocol.request.failed` (no tokens/OS paths), `ipc.task_panicked`, `system_fs.permission_denied`, `server.{started,stopped}`, `app.shutdown`, startup checks (`plugin.core_whitelist.rejected`, `plugin.dev.load_failed`, `settings.init_failed`). |
-| Frontend & plugins | `transport.{sse,tauri}.*` (`TRANSPORT`), `logShellDiagnostic` (`12/s` + backoff, `UI`), `plugin_sandbox.security_denied`, and all 8 Core plugins via `context.log` (`PLUGIN:<id>`). |
+| `server` | `server.http.{host_denied,origin_denied,auth_denied,server_error}`, `server.media_stream.{read_failed,truncated_eof}`, `server.sse.{limit_exceeded,lagged}`, `mcp.{request.rejected,tool.*}`. |
+| `app` | `protocol.request.failed` (no tokens/OS paths), `media_stream.{started,request_failed,read_failed,truncated_eof}`, `ipc.task_panicked`, `system_fs.permission_denied`, `server.{started,stopped}`, `app.shutdown`, startup checks (`plugin.core_whitelist.rejected`, `plugin.dev.load_failed`, `settings.init_failed`). |
+| Frontend & plugins | `transport.{sse,tauri}.*` (`TRANSPORT`), `logShellDiagnostic` (`12/s` + backoff, `UI`), `plugin_sandbox.security_denied`, and all Core plugins via `context.log` (`PLUGIN:<id>`, including `app-media` container/codec/image debug telemetry and audio-codec failure diagnostics without paths, filenames, URLs, or container user metadata tags). |
 
 ## 7. Core `app-log` Viewer Plugin (Single-Window)
 

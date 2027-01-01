@@ -24,6 +24,7 @@ const DEFAULT_OVERLAY_AUTOHIDE_MS = 2_600;
  *   fileUrl: string | null,
  *   grantToken: string | null,
  *   mimeType: string,
+ *   probeMedia: (() => Promise<MediaProbeReport>) | null,
  *   readBase64: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
  *   relativePath: string,
  *   resolveMediaUrl: (() => string | null | Promise<string | null>) | null,
@@ -866,6 +867,7 @@ export function normalizeMediaFileDescriptor(file) {
                 ? file.grantToken
                 : null,
         mimeType: typeof file?.mimeType === "string" ? file.mimeType : "",
+        probeMedia: typeof file?.probeMedia === "function" ? file.probeMedia : null,
         readBase64: typeof file?.readBase64 === "function" ? file.readBase64 : null,
         relativePath,
         resolveMediaUrl:

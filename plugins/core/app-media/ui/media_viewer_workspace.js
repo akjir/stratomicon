@@ -47,6 +47,7 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   naturalHeight: number,
  *   naturalWidth: number,
  *   pendingEditMode: boolean,
+ *   probeState: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState | null,
  *   relativePath: string | null,
  *   scope: {
  *     add: (disposer: (() => void) | null | undefined) => () => void,
@@ -451,6 +452,7 @@ export function createMediaViewerWorkspaceController(options) {
                           }
                         : undefined,
                 pathLabel: pane.systemFile.displayPath,
+                probeState: pane.probeState,
                 sizeBytes: pane.systemFile.sizeBytes,
                 tagDetail: null,
                 ui: context.ui ?? null,
@@ -530,6 +532,7 @@ export function createMediaViewerWorkspaceController(options) {
                       }
                     : undefined,
             pathLabel: activeRelativePath,
+            probeState: pane.probeState,
             sizeBytes: activeEntry?.sizeBytes ?? pane.sizeBytes,
             tagDetail: pane.tagDetail,
             ui: context.ui ?? null,
@@ -597,6 +600,7 @@ export function createMediaViewerWorkspaceController(options) {
             pane.durationSeconds = 0;
             pane.naturalWidth = 0;
             pane.naturalHeight = 0;
+            pane.probeState = null;
             pane.explicitSiblingPaths = null;
             syncWindowView(pane);
         } catch (error) {
@@ -679,6 +683,7 @@ export function createMediaViewerWorkspaceController(options) {
                 pane.durationSeconds = 0;
                 pane.naturalWidth = 0;
                 pane.naturalHeight = 0;
+                pane.probeState = null;
                 pane.tagDetail = null;
                 syncWindowView(pane);
                 void loadPaneTags(pane);
@@ -703,6 +708,16 @@ export function createMediaViewerWorkspaceController(options) {
                           });
                       }
                     : null,
+            onProbeReport: (probeEvent) => {
+                const expectedSourceKey =
+                    pane.systemFile !== null
+                        ? `system:${pane.systemFile.grantToken ?? pane.systemFile.displayPath}`
+                        : `vault:${pane.relativePath ?? ""}`;
+                if (probeEvent?.sourceKey === expectedSourceKey) {
+                    pane.probeState = probeEvent.state;
+                    syncInspectorDrawer(pane);
+                }
+            },
             onSnapshotSaved: () => {
                 scheduleVaultRefresh();
             },
@@ -785,6 +800,7 @@ export function createMediaViewerWorkspaceController(options) {
                 fileUrl: pane.systemFile.fileUrl,
                 grantToken: pane.systemFile.grantToken,
                 mimeType: pane.systemFile.mimeType,
+                probeMedia: pane.systemFile.probeMedia ?? null,
                 readBase64: pane.systemFile.readBase64,
                 relativePath: pane.systemFile.displayPath,
                 resolveMediaUrl: pane.systemFile.resolveMediaUrl ?? null,
@@ -1014,6 +1030,7 @@ export function createMediaViewerWorkspaceController(options) {
             naturalHeight: 0,
             naturalWidth: 0,
             pendingEditMode: launch?.mode === "edit",
+            probeState: null,
             relativePath: seededPath,
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             sizeBytes: seededSizeBytes,
@@ -1179,6 +1196,7 @@ export function createMediaViewerWorkspaceController(options) {
                         mountedPane.durationSeconds = 0;
                         mountedPane.naturalWidth = 0;
                         mountedPane.naturalHeight = 0;
+                        mountedPane.probeState = null;
                         mountedPane.tagDetail = null;
                         mountedPane.isLoadingTags = false;
                         mountedPane.isSavingTags = false;
@@ -1245,6 +1263,7 @@ export function createMediaViewerWorkspaceController(options) {
                 pane.durationSeconds = 0;
                 pane.naturalWidth = 0;
                 pane.naturalHeight = 0;
+                pane.probeState = null;
                 pane.tagDetail = null;
                 pane.isLoadingTags = false;
                 pane.isSavingTags = false;
@@ -1442,6 +1461,7 @@ export function createMediaViewerWorkspaceController(options) {
             pane.durationSeconds = 0;
             pane.naturalWidth = 0;
             pane.naturalHeight = 0;
+            pane.probeState = null;
             pane.tagDetail = null;
             pane.isLoadingTags = false;
             pane.isSavingTags = false;
@@ -1490,6 +1510,7 @@ export function createMediaViewerWorkspaceController(options) {
                 pane.durationSeconds = 0;
                 pane.naturalWidth = 0;
                 pane.naturalHeight = 0;
+                pane.probeState = null;
                 pane.tagDetail = null;
             }
             pane.explicitSiblingPaths = nextSiblings;
@@ -1520,6 +1541,7 @@ export function createMediaViewerWorkspaceController(options) {
                 pane.durationSeconds = 0;
                 pane.naturalWidth = 0;
                 pane.naturalHeight = 0;
+                pane.probeState = null;
                 pane.tagDetail = null;
                 pane.isLoadingTags = false;
                 pane.isSavingTags = false;

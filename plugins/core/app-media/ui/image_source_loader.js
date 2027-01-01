@@ -15,6 +15,12 @@ import {
     extractLowercaseExtension,
     mimeTypeForMediaPath,
 } from "./media_model.js";
+import {
+    attachProbeFieldsToError,
+    buildImageDebugLogPayload,
+    emitMediaLog,
+    probeMediaSource,
+} from "./media_playback_diagnostics.js";
 
 /**
  * @typedef {"lazy" | "workspace"} ImageLoaderScope
@@ -24,6 +30,7 @@ import {
  *   fileUrl?: string | null,
  *   kind: "system",
  *   mimeType?: string,
+ *   probeMedia?: (() => Promise<MediaProbeReport>) | null,
  *   readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
  * }} SystemImageLoaderSource
  * @typedef {{ kind: "vault", relativePath: string } | SystemImageLoaderSource} ManagedImageSource
@@ -64,8 +71,10 @@ export function clearImagePreviewCache() {
  *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onError?: (message: string) => void,
  *   onLoaded?: (metrics: { naturalHeight: number, naturalWidth: number }) => void,
+ *   onProbeReport?: (state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState) => void,
  *   scope?: ImageLoaderScope,
  *   signal?: AbortSignal | null,
+ *   skipProbe?: boolean,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Controller dependencies.
  */
@@ -76,6 +85,7 @@ export function createManagedImageLoader(options) {
     const log = options.log ?? null;
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
+    const skipProbe = Boolean(options.skipProbe);
     const ownedMediaPool =
         !options.mediaUrlPool && typeof options.files?.createMediaUrlPool === "function"
             ? options.files.createMediaUrlPool({ signal: options.signal ?? null })
@@ -96,6 +106,27 @@ export function createManagedImageLoader(options) {
     /** @type {string | number | null} */
     let lastCacheBustToken = null;
     let trimmed = false;
+    let loadFailedForGeneration = false;
+    let imageLoadedForGeneration = false;
+    let imageInfoLoggedForGeneration = false;
+    let usedDirectUrl = false;
+    let loadedMetricsSnapshot = { naturalHeight: 0, naturalWidth: 0 };
+    /** @type {import("./media_playback_diagnostics.js").MediaProbeDiagnosticState} */
+    let probeState = {
+        capabilities: null,
+        diagnostics: [],
+        errorCode: null,
+        report: null,
+    };
+
+    const emitProbeState = () => {
+        options.onProbeReport?.({
+            capabilities: null,
+            diagnostics: [...probeState.diagnostics],
+            errorCode: probeState.errorCode,
+            report: probeState.report,
+        });
+    };
 
     const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | null | undefined} */ (
         globalObject?.URL
@@ -152,17 +183,127 @@ export function createManagedImageLoader(options) {
             ? "Could not load this system image."
             : "Could not load this image from the vault.";
 
-    const emitLoadError = (source) => {
+    const emitLoadError = (source, reason = "decode_or_network_error") => {
+        loadFailedForGeneration = true;
+        if (source !== null) {
+            maybeLogImageInfo(source);
+        }
         const pathCandidate =
             source?.kind === "system"
                 ? source.fileName || source.displayPath || ""
                 : source?.relativePath || "";
-        void log?.warn?.("media.image_load_error", {
-            extension: extractLowercaseExtension(pathCandidate) || ".image",
-            mimeType: source !== null ? resolveBinaryMimeType(null, source) : "application/octet-stream",
+        const extension = extractLowercaseExtension(pathCandidate) || ".image";
+        const mimeType =
+            source !== null ? resolveBinaryMimeType(null, source) : "application/octet-stream";
+        /** @type {Record<string, boolean | number | string>} */
+        const fields = {
+            extension,
+            fallbackAttempted,
+            mimeType,
+            reason,
             sourceKind: source?.kind ?? "unknown",
-        });
+            urlScheme: extractSafeImageUrlScheme(expectedSrc),
+            usedDirectUrl,
+        };
+        attachProbeFieldsToError(fields, probeState.report, null);
+        emitMediaLog(
+            log,
+            "error",
+            "media.image_load_error",
+            fields,
+            `Image load failed (${extension}, ${mimeType}, ${reason}).`
+        );
         options.onError?.(loadErrorMessage(source));
+    };
+
+    const maybeLogImageInfo = (source) => {
+        if (
+            disposed ||
+            trimmed ||
+            imageInfoLoggedForGeneration ||
+            (!imageLoadedForGeneration && !loadFailedForGeneration)
+        ) {
+            return;
+        }
+        if (probeState.report === null && probeState.errorCode === null) {
+            return;
+        }
+        imageInfoLoggedForGeneration = true;
+        const pathCandidate =
+            source?.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source?.relativePath || "";
+        const payload = buildImageDebugLogPayload({
+            declaredMime:
+                source !== null ? resolveBinaryMimeType(null, source) : "application/octet-stream",
+            extension: extractLowercaseExtension(pathCandidate) || ".image",
+            naturalHeight: loadedMetricsSnapshot.naturalHeight,
+            naturalWidth: loadedMetricsSnapshot.naturalWidth,
+            report: probeState.report,
+            sourceKind: source?.kind ?? "unknown",
+            urlScheme: extractSafeImageUrlScheme(expectedSrc),
+            usedDirectUrl,
+        });
+        emitMediaLog(log, "debug", "media.image_load_info", payload.fields, payload.message);
+    };
+
+    const startImageHeaderProbe = (source, loadGeneration) => {
+        const pathCandidate =
+            source?.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source?.relativePath || "";
+        const extension = extractLowercaseExtension(pathCandidate) || ".image";
+        void probeMediaSource({
+            files: options.files ?? null,
+            source,
+            transport: options.transport ?? null,
+        }).then(({ error, report }) => {
+            if (disposed || trimmed || loadGeneration !== generation) {
+                return;
+            }
+            if (error !== null) {
+                const errorCode =
+                    typeof (/** @type {{ code?: unknown }} */ (error)?.code) === "string"
+                        ? String(/** @type {{ code: string }} */ (error).code)
+                        : "probe_failed";
+                probeState.errorCode = errorCode;
+                emitMediaLog(
+                    log,
+                    "warn",
+                    "media.image_probe_failed",
+                    {
+                        code: errorCode,
+                        extension,
+                        sourceKind: source.kind,
+                    },
+                    `Image header probe failed (${errorCode}).`
+                );
+                emitProbeState();
+                maybeLogImageInfo(source);
+                return;
+            }
+            if (report === null) {
+                return;
+            }
+            probeState.report = report;
+            if (report.issues.length > 0 || report.extensionMismatch) {
+                emitMediaLog(
+                    log,
+                    "warn",
+                    "media.image_container_issue",
+                    {
+                        container: report.container,
+                        extension: report.extension || extension,
+                        extensionMismatch: report.extensionMismatch,
+                        issues: report.issues.join(","),
+                        sourceKind: source.kind,
+                    },
+                    `Image container header reported issues (${report.issues.join(", ") || "extension mismatch"}).`
+                );
+            }
+            emitProbeState();
+            maybeLogImageInfo(source);
+        });
     };
 
     const acquireFromMediaPool = async (source, loadGeneration, forceBlobFallback) => {
@@ -186,6 +327,7 @@ export function createManagedImageLoader(options) {
         }
         if (handle.isBlob) {
             fallbackAttempted = true;
+            usedDirectUrl = false;
         }
         releaseActiveMediaHandle();
         revokeActiveBlobUrl();
@@ -201,7 +343,7 @@ export function createManagedImageLoader(options) {
         const rawBase64 =
             typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
         if (rawBase64 === null || rawBase64.length === 0) {
-            emitLoadError(source);
+            emitLoadError(source, "fallback_empty_payload");
             return;
         }
         const bytes = decodeBase64ToBytes(rawBase64, globalObject);
@@ -214,7 +356,7 @@ export function createManagedImageLoader(options) {
             typeof BlobCtor !== "function" ||
             typeof createObjectURL !== "function"
         ) {
-            emitLoadError(source);
+            emitLoadError(source, "fallback_decode_failed");
             return;
         }
         const mimeType = resolveBinaryMimeType(binaryFile, source);
@@ -224,6 +366,7 @@ export function createManagedImageLoader(options) {
             revokeObjectUrlSafely(urlBridge, nextBlobUrl);
             return;
         }
+        usedDirectUrl = false;
         revokeActiveBlobUrl();
         activeBlobUrl = nextBlobUrl;
         setImageSrc(nextBlobUrl);
@@ -233,10 +376,15 @@ export function createManagedImageLoader(options) {
         if (disposed || trimmed || !matchesExpectedSrc()) {
             return;
         }
-        options.onLoaded?.({
+        loadedMetricsSnapshot = {
             naturalHeight: Number(imageElement.naturalHeight ?? 0),
             naturalWidth: Number(imageElement.naturalWidth ?? 0),
-        });
+        };
+        imageLoadedForGeneration = true;
+        if (currentSource !== null) {
+            maybeLogImageInfo(currentSource);
+        }
+        options.onLoaded?.(loadedMetricsSnapshot);
     };
 
     const handleError = () => {
@@ -273,13 +421,29 @@ export function createManagedImageLoader(options) {
         lastCacheBustToken = loadOptions?.cacheBustToken ?? null;
         trimmed = false;
         fallbackAttempted = false;
+        loadFailedForGeneration = false;
+        imageLoadedForGeneration = false;
+        imageInfoLoggedForGeneration = false;
+        usedDirectUrl = false;
+        loadedMetricsSnapshot = { naturalHeight: 0, naturalWidth: 0 };
+        probeState = {
+            capabilities: null,
+            diagnostics: [],
+            errorCode: null,
+            report: null,
+        };
         const loadGeneration = ++generation;
         releaseActiveMediaHandle();
         revokeActiveBlobUrl();
 
         if (normalizedSource === null) {
+            emitProbeState();
             clearImageSrc();
             return;
+        }
+
+        if (!skipProbe) {
+            startImageHeaderProbe(normalizedSource, loadGeneration);
         }
 
         const directUrl = resolveDirectImageUrl(
@@ -288,6 +452,7 @@ export function createManagedImageLoader(options) {
             lastCacheBustToken
         );
         if (directUrl !== null) {
+            usedDirectUrl = true;
             setImageSrc(directUrl);
             return;
         }
@@ -370,6 +535,12 @@ export function createManagedImageLoader(options) {
 
     return {
         dispose,
+        getProbeState: () => ({
+            capabilities: null,
+            diagnostics: [...probeState.diagnostics],
+            errorCode: probeState.errorCode,
+            report: probeState.report,
+        }),
         load,
         restoreIfTrimmed,
         trimMemory: unload,
@@ -431,10 +602,31 @@ function normalizeManagedImageSource(rawSource) {
             fileUrl,
             kind: "system",
             mimeType: typeof rawSource.mimeType === "string" ? rawSource.mimeType : "",
+            probeMedia: typeof rawSource.probeMedia === "function" ? rawSource.probeMedia : null,
             readBase64,
         };
     }
     return null;
+}
+
+/**
+ * Extracts a privacy-safe URL scheme label without host, port, path, query, or token.
+ * @param {string | null} rawUrl Active image `src` URL.
+ * @returns {string}
+ */
+function extractSafeImageUrlScheme(rawUrl) {
+    if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+        return "none";
+    }
+    const trimmed = rawUrl.trim();
+    if (trimmed.startsWith("/")) {
+        return "relative";
+    }
+    try {
+        return new URL(trimmed).protocol || "unknown";
+    } catch {
+        return "unknown";
+    }
 }
 
 /**

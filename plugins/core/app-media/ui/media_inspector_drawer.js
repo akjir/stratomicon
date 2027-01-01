@@ -21,6 +21,7 @@ import {
     getMediaFormatBadge,
     getMediaKind,
 } from "./media_model.js";
+import { buildInspectorProbeMetadataRows } from "./media_playback_diagnostics.js";
 
 const FORBIDDEN_TAG_CHARS_PATTERN =
     /[\s#,;\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]/;
@@ -119,6 +120,7 @@ export function normalizeInspectorTagInput(rawTag) {
  *   onOpenExternally?: () => void,
  *   onRevealInExplorer?: () => void,
  *   pathLabel: string | null,
+ *   probeState?: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState | null,
  *   sizeBytes?: number,
  *   tagDetail: VaultFileTagDetail | null,
  *   ui?: Readonly<StratomiconUiApi> | null,
@@ -144,6 +146,7 @@ export function renderMediaInspectorDrawer(options) {
         onOpenExternally,
         onRevealInExplorer,
         pathLabel,
+        probeState = null,
         sizeBytes = 0,
         tagDetail,
         ui = null,
@@ -188,7 +191,7 @@ export function renderMediaInspectorDrawer(options) {
 
     const mediaKind = getMediaKind(fileName || pathLabel, mimeType);
     const metaItems = buildMetadataItems({
-        animated,
+        animated: Boolean(animated || probeState?.report?.image?.animated),
         durationSeconds,
         fileName,
         isSystemFile,
@@ -198,6 +201,7 @@ export function renderMediaInspectorDrawer(options) {
         naturalHeight,
         naturalWidth,
         pathLabel,
+        probeState,
         sizeBytes,
     });
     if (handle.kvListHandle) {
@@ -311,28 +315,51 @@ function buildMetadataItems(info) {
     if (info.sizeBytes > 0) {
         items.push({ label: "Size", mono: true, tabular: true, value: formatByteSize(info.sizeBytes) });
     }
-    if (info.naturalWidth > 0 && info.naturalHeight > 0) {
+    const probeReport = info.probeState?.report ?? null;
+    const effectiveWidth =
+        info.naturalWidth > 0
+            ? info.naturalWidth
+            : (probeReport?.image?.width ?? probeReport?.videoTracks?.[0]?.width ?? 0);
+    const effectiveHeight =
+        info.naturalHeight > 0
+            ? info.naturalHeight
+            : (probeReport?.image?.height ?? probeReport?.videoTracks?.[0]?.height ?? 0);
+    if (effectiveWidth > 0 && effectiveHeight > 0) {
         items.push({
             label: "Dimensions",
             mono: true,
             tabular: true,
             value:
                 info.mediaKind === "video"
-                    ? formatVideoDimensionsSummary(info.naturalWidth, info.naturalHeight)
-                    : formatDimensionsSummary(info.naturalWidth, info.naturalHeight),
+                    ? formatVideoDimensionsSummary(effectiveWidth, effectiveHeight)
+                    : formatDimensionsSummary(effectiveWidth, effectiveHeight),
         });
     }
     if (info.animated) {
         items.push({ label: "Animated", tone: "accent", value: "Yes" });
     }
     const isTimedMedia = info.mediaKind === "video" || info.mediaKind === "audio";
-    const formattedDuration = isTimedMedia ? formatDuration(info.durationSeconds) : "";
+    const effectiveDurationSeconds =
+        info.durationSeconds > 0
+            ? info.durationSeconds
+            : typeof probeReport?.durationMs === "number" && probeReport.durationMs > 0
+              ? probeReport.durationMs / 1000
+              : 0;
+    const formattedDuration = isTimedMedia ? formatDuration(effectiveDurationSeconds) : "";
     if (formattedDuration.length > 0) {
         items.push({ label: "Duration", mono: true, tabular: true, value: formattedDuration });
     }
-    const bitrate = isTimedMedia ? formatBitrate(info.sizeBytes, info.durationSeconds) : "";
+    const bitrate = isTimedMedia
+        ? formatBitrate(info.sizeBytes, effectiveDurationSeconds) ||
+          (typeof probeReport?.bitrateKbps === "number" && probeReport.bitrateKbps > 0
+              ? `${probeReport.bitrateKbps} kbps`
+              : "")
+        : "";
     if (bitrate.length > 0) {
         items.push({ label: "Bitrate", mono: true, tabular: true, value: bitrate });
+    }
+    for (const probeRow of buildInspectorProbeMetadataRows(info.probeState, info.mediaKind)) {
+        items.push(probeRow);
     }
     const modifiedText = formatUtcTimestampMs(info.modifiedAtMs);
     if (modifiedText.length > 0) {
@@ -666,6 +693,9 @@ function renderFallbackMetaList(documentObject, list, items) {
         dt.textContent = item.label;
         const dd = documentObject.createElement("dd");
         dd.className = "app-media-inspector-value";
+        if (typeof item.tone === "string" && item.tone.length > 0) {
+            dd.setAttribute("data-tone", item.tone);
+        }
         dd.textContent = String(item.value ?? "");
         fragment.append(dt, dd);
     }

@@ -5359,3 +5359,1040 @@ test("app-media image, video, and audio viewports integrate metadata bar path co
     await flushMicrotasks();
     assert.equal(copiedTexts[copiedTexts.length - 1], "audio/track.mp3");
 });
+
+test("app-media timed loaders emit privacy-safe DEBUG codec telemetry, enrich playback errors, and surface probe/container warnings", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string, message: string | null }>} */
+    const logs = [];
+    const log = {
+        debug(event, fields, message = null) {
+            logs.push({ event, fields, level: "debug", message });
+        },
+        error(event, fields, message = null) {
+            logs.push({ event, fields, level: "error", message });
+        },
+        info(event, fields, message = null) {
+            logs.push({ event, fields, level: "info", message });
+        },
+        warn(event, fields, message = null) {
+            logs.push({ event, fields, level: "warn", message });
+        },
+    };
+
+    const mp4Report = {
+        audioTracks: [
+            {
+                bitDepth: null,
+                bitrateKbps: 192,
+                channels: 2,
+                codecId: "mp4a",
+                codecName: "AAC",
+                codecRfc6381: "mp4a.40.2",
+                language: "eng",
+                sampleRateHz: 48000,
+            },
+        ],
+        bitrateKbps: 2400,
+        container: "mp4",
+        containerBrand: "isom",
+        declaredMime: "video/mp4",
+        detectedMime: "video/mp4",
+        durationMs: 125_000,
+        extension: ".mp4",
+        extensionMismatch: false,
+        image: null,
+        issues: [],
+        moovPlacement: "faststart",
+        sizeBytes: 38_000_000,
+        subtitleTrackCount: 1,
+        videoTracks: [
+            {
+                codecId: "avc1",
+                codecName: "H.264",
+                codecRfc6381: "avc1.64001f",
+                fpsX100: 2997,
+                height: 1080,
+                width: 1920,
+            },
+        ],
+    };
+
+    const videoEl = doc.createElement("video");
+    videoEl.canPlayType = (mime) => (mime.includes("ac-3") ? "" : "probably");
+    /** @type {Array<any>} */
+    const probeUpdates = [];
+    const videoLoader = createManagedVideoLoader({
+        files: {
+            async probeVaultMedia() {
+                return mp4Report;
+            },
+        },
+        globalObject: { document: doc },
+        log,
+        onProbeReport: (state) => probeUpdates.push(state),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+        videoElement: videoEl,
+    });
+    t.after(() => videoLoader.dispose());
+
+    videoLoader.load({ kind: "vault", relativePath: "private/secret-family-video.mp4" });
+    videoEl.videoWidth = 1920;
+    videoEl.videoHeight = 1080;
+    videoEl.duration = 125;
+    videoEl.dispatchEvent({ type: "loadedmetadata" });
+    await flushMicrotasks();
+
+    const debugVideoLogs = logs.filter((entry) => entry.event === "media.video_playback_info");
+    assert.equal(debugVideoLogs.length, 1);
+    assert.equal(debugVideoLogs[0].level, "debug");
+    assert.equal(debugVideoLogs[0].fields.container, "mp4");
+    assert.equal(debugVideoLogs[0].fields.containerBrand, "isom");
+    assert.equal(debugVideoLogs[0].fields.moovPlacement, "faststart");
+    assert.equal(debugVideoLogs[0].fields.videoCodec, "H.264");
+    assert.equal(debugVideoLogs[0].fields.videoCodecRfc6381, "avc1.64001f");
+    assert.equal(debugVideoLogs[0].fields.audioCodec, "AAC");
+    assert.equal(debugVideoLogs[0].fields.audioChannels, 2);
+    assert.equal(debugVideoLogs[0].fields.audioSampleRateHz, 48000);
+    assert.equal(debugVideoLogs[0].fields.subtitleTrackCount, 1);
+    assert.equal(debugVideoLogs[0].fields.resolution, "1920x1080");
+    assert.equal(debugVideoLogs[0].fields.fps, "29.97");
+    assert.equal(debugVideoLogs[0].fields.audioCodecCanPlay, "probably");
+    const serializedVideoLog = JSON.stringify(debugVideoLogs[0]);
+    assert.equal(serializedVideoLog.includes("secret-family-video"), false);
+    assert.equal(serializedVideoLog.includes("vault-file"), false);
+    assert.equal(probeUpdates.length >= 1, true);
+    assert.equal(probeUpdates[probeUpdates.length - 1].report.container, "mp4");
+
+    // Audio loader emits FLAC DEBUG telemetry with bit depth and sample rate.
+    const flacReport = {
+        audioTracks: [
+            {
+                bitDepth: 24,
+                bitrateKbps: 1411,
+                channels: 2,
+                codecId: "fLaC",
+                codecName: "FLAC",
+                codecRfc6381: "flac",
+                language: null,
+                sampleRateHz: 96000,
+            },
+        ],
+        bitrateKbps: 1411,
+        container: "flac",
+        containerBrand: null,
+        declaredMime: "audio/flac",
+        detectedMime: "audio/flac",
+        durationMs: 240_000,
+        extension: ".flac",
+        extensionMismatch: false,
+        image: null,
+        issues: [],
+        moovPlacement: null,
+        sizeBytes: 42_000_000,
+        subtitleTrackCount: 0,
+        videoTracks: [],
+    };
+    const audioEl = doc.createElement("audio");
+    audioEl.canPlayType = () => "probably";
+    const audioLoader = createManagedAudioLoader({
+        audioElement: audioEl,
+        files: {
+            async probeVaultMedia() {
+                return flacReport;
+            },
+        },
+        globalObject: { document: doc },
+        log,
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `http://127.0.0.1:4312/api/files/raw/${path}`,
+        },
+    });
+    t.after(() => audioLoader.dispose());
+
+    audioLoader.load({ kind: "vault", relativePath: "music/private-master.flac" });
+    audioEl.duration = 240;
+    audioEl.dispatchEvent({ type: "loadedmetadata" });
+    await flushMicrotasks();
+
+    const debugAudioLogs = logs.filter((entry) => entry.event === "media.audio_playback_info");
+    assert.equal(debugAudioLogs.length, 1);
+    assert.equal(debugAudioLogs[0].fields.container, "flac");
+    assert.equal(debugAudioLogs[0].fields.audioCodec, "FLAC");
+    assert.equal(debugAudioLogs[0].fields.audioBitDepth, 24);
+    assert.equal(debugAudioLogs[0].fields.audioSampleRateHz, 96000);
+    assert.equal(JSON.stringify(debugAudioLogs[0]).includes("private-master"), false);
+
+    // Failed playback when error arrives BEFORE async probe resolves still enriches diagnostics and logs DEBUG info.
+    logs.length = 0;
+    let resolveDelayedProbe = null;
+    const delayedVideoEl = doc.createElement("video");
+    delayedVideoEl.canPlayType = () => "";
+    const delayedErrors = [];
+    const delayedLoader = createManagedVideoLoader({
+        files: {
+            probeVaultMedia() {
+                return new Promise((resolve) => {
+                    resolveDelayedProbe = resolve;
+                });
+            },
+        },
+        globalObject: { document: doc },
+        log,
+        onError: (msg) => delayedErrors.push(msg),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+        videoElement: delayedVideoEl,
+    });
+    t.after(() => delayedLoader.dispose());
+
+    delayedLoader.load({ kind: "vault", relativePath: "clips/bad-hevc.mp4" });
+    delayedVideoEl.error = { code: 4, message: "Format not supported" };
+    delayedVideoEl.dispatchEvent({ type: "error" });
+    assert.equal(delayedErrors.length, 1);
+    assert.equal(logs.filter((entry) => entry.event === "media.video_playback_error").length, 1);
+    assert.equal(logs.filter((entry) => entry.event === "media.video_playback_error")[0].level, "error");
+
+    resolveDelayedProbe({
+        ...mp4Report,
+        extensionMismatch: true,
+        issues: ["container_extension_mismatch", "missing_moov"],
+    });
+    await flushMicrotasks();
+
+    assert.equal(logs.filter((entry) => entry.event === "media.video_container_issue").length, 1);
+    assert.equal(
+        logs.filter((entry) => entry.event === "media.video_playback_info").length,
+        1,
+        "DEBUG playback info must still emit when playback fails before probe completes"
+    );
+
+    // Probe error logs WARN media.video_probe_failed without leaking paths.
+    logs.length = 0;
+    const probeErrUpdates = [];
+    const failingProbeEl = doc.createElement("video");
+    const failingProbeLoader = createManagedVideoLoader({
+        files: {
+            async probeVaultMedia() {
+                const err = new Error("ENOENT /home/stefan/vault/secret.mp4");
+                err.code = "io_error";
+                throw err;
+            },
+        },
+        globalObject: { document: doc },
+        log,
+        onProbeReport: (state) => probeErrUpdates.push(state),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+        videoElement: failingProbeEl,
+    });
+    t.after(() => failingProbeLoader.dispose());
+
+    failingProbeLoader.load({ kind: "vault", relativePath: "clips/secret.mp4" });
+    await flushMicrotasks();
+    const probeFailLogs = logs.filter((entry) => entry.event === "media.video_probe_failed");
+    assert.equal(probeFailLogs.length, 1);
+    assert.equal(probeFailLogs[0].level, "warn");
+    assert.equal(probeFailLogs[0].fields.code, "io_error");
+    assert.equal(JSON.stringify(probeFailLogs[0]).includes("/home/stefan"), false);
+    assert.equal(probeErrUpdates[probeErrUpdates.length - 1].errorCode, "io_error");
+
+    // Unsafe URL scheme logs WARN media.video_url_blocked without leaking raw URL.
+    logs.length = 0;
+    const blockedEl = doc.createElement("video");
+    const blockedLoader = createManagedVideoLoader({
+        globalObject: { document: doc },
+        log,
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: () => "javascript:alert(1)",
+        },
+        videoElement: blockedEl,
+    });
+    t.after(() => blockedLoader.dispose());
+    blockedLoader.load({ kind: "vault", relativePath: "clips/unsafe.mp4" });
+    const blockedLogs = logs.filter((entry) => entry.event === "media.video_url_blocked");
+    assert.equal(blockedLogs.length, 1);
+    assert.equal(blockedLogs[0].level, "warn");
+    assert.equal(JSON.stringify(blockedLogs[0]).includes("alert(1)"), false);
+});
+
+test("app-media detects unsupported audio codecs, missing WebKit audio tracks, and silent unmuted audio decode stalls", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string, message: string | null }>} */
+    const logs = [];
+    const log = {
+        debug(event, fields, message = null) {
+            logs.push({ event, fields, level: "debug", message });
+        },
+        error(event, fields, message = null) {
+            logs.push({ event, fields, level: "error", message });
+        },
+        warn(event, fields, message = null) {
+            logs.push({ event, fields, level: "warn", message });
+        },
+    };
+
+    const mkvAc3Report = {
+        audioTracks: [
+            {
+                bitDepth: null,
+                bitrateKbps: 640,
+                channels: 6,
+                codecId: "A_AC3",
+                codecName: "AC-3",
+                codecRfc6381: "ac-3",
+                language: "eng",
+                sampleRateHz: 48000,
+            },
+        ],
+        bitrateKbps: 4200,
+        container: "matroska",
+        containerBrand: null,
+        declaredMime: "video/x-matroska",
+        detectedMime: "video/x-matroska",
+        durationMs: 90_000,
+        extension: ".mkv",
+        extensionMismatch: false,
+        image: null,
+        issues: [],
+        moovPlacement: null,
+        sizeBytes: 47_000_000,
+        subtitleTrackCount: 2,
+        videoTracks: [
+            {
+                codecId: "V_MPEG4/ISO/AVC",
+                codecName: "H.264",
+                codecRfc6381: "avc1.64001f",
+                fpsX100: 2400,
+                height: 1080,
+                width: 1920,
+            },
+        ],
+    };
+
+    // 1. Unsupported AC-3 audio + WebKit audioTracks.length === 0 + silent unmuted decode stall + stalled event.
+    const videoEl = doc.createElement("video");
+    videoEl.canPlayType = (mime) => (mime.includes("ac-3") ? "" : "probably");
+    videoEl.audioTracks = { length: 0 };
+    videoEl.paused = false;
+    videoEl.ended = false;
+    videoEl.muted = false;
+    videoEl.volume = 1;
+    videoEl.webkitAudioDecodedByteCount = 0;
+    videoEl.readyState = 2;
+    videoEl.networkState = 2;
+    videoEl.currentTime = 0.2;
+
+    /** @type {Array<any>} */
+    const probeStates = [];
+    const loader = createManagedVideoLoader({
+        files: {
+            async probeVaultMedia() {
+                return mkvAc3Report;
+            },
+        },
+        globalObject: {
+            document: doc,
+            navigator: {
+                mediaCapabilities: {
+                    async decodingInfo(config) {
+                        return { supported: !config.audio };
+                    },
+                },
+            },
+        },
+        log,
+        onProbeReport: (state) => probeStates.push(state),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+        videoElement: videoEl,
+    });
+    t.after(() => loader.dispose());
+
+    loader.load({ kind: "vault", relativePath: "movies/surround-ac3.mkv" });
+    await flushMicrotasks();
+
+    const unsupportedLogs = logs.filter((entry) => entry.event === "media.video_audio_codec_unsupported");
+    assert.equal(unsupportedLogs.length, 1);
+    assert.equal(unsupportedLogs[0].level, "warn");
+    assert.equal(unsupportedLogs[0].fields.audioCodec, "AC-3");
+    assert.equal(unsupportedLogs[0].fields.audioDecodingSupported, false);
+
+    const trackUnavailableLogs = logs.filter(
+        (entry) => entry.event === "media.video_audio_track_unavailable"
+    );
+    assert.equal(trackUnavailableLogs.length, 1);
+    assert.equal(trackUnavailableLogs[0].fields.audioTrackRuntimeCount, 0);
+
+    // Advance unmuted playback >= 1.5s with webkitAudioDecodedByteCount === 0.
+    videoEl.currentTime = 0.2;
+    videoEl.dispatchEvent({ type: "timeupdate" });
+    videoEl.currentTime = 1.9;
+    videoEl.dispatchEvent({ type: "timeupdate" });
+    const stallDecodeLogs = logs.filter((entry) => entry.event === "media.video_audio_decode_stalled");
+    assert.equal(stallDecodeLogs.length, 1);
+    assert.equal(stallDecodeLogs[0].level, "warn");
+    assert.equal(stallDecodeLogs[0].fields.audioCodec, "AC-3");
+    assert.equal(stallDecodeLogs[0].fields.webkitAudioDecodedByteCount, 0);
+
+    // Stalled network event emits DEBUG media.video_stalled once.
+    videoEl.dispatchEvent({ type: "stalled" });
+    videoEl.dispatchEvent({ type: "stalled" });
+    assert.equal(logs.filter((entry) => entry.event === "media.video_stalled").length, 1);
+
+    const latestDiagnostics = probeStates[probeStates.length - 1].diagnostics.map((d) => d.code);
+    assert.equal(latestDiagnostics.includes("audio_codec_unsupported"), true);
+    assert.equal(latestDiagnostics.includes("audio_track_unavailable"), true);
+    assert.equal(latestDiagnostics.includes("audio_decode_stalled"), true);
+
+    // 2. Suppression guard: muted video OR silent (0-audio-track) video must NOT emit audio_decode_stalled.
+    logs.length = 0;
+    const mutedEl = doc.createElement("video");
+    mutedEl.canPlayType = () => "probably";
+    mutedEl.paused = false;
+    mutedEl.muted = true;
+    mutedEl.volume = 1;
+    mutedEl.webkitAudioDecodedByteCount = 0;
+    const mutedLoader = createManagedVideoLoader({
+        files: {
+            async probeVaultMedia() {
+                return { ...mkvAc3Report, audioTracks: [] };
+            },
+        },
+        globalObject: { document: doc },
+        log,
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+        videoElement: mutedEl,
+    });
+    t.after(() => mutedLoader.dispose());
+
+    mutedLoader.load({ kind: "vault", relativePath: "movies/silent.mp4" });
+    await flushMicrotasks();
+    mutedEl.currentTime = 0.1;
+    mutedEl.dispatchEvent({ type: "timeupdate" });
+    mutedEl.currentTime = 3.0;
+    mutedEl.dispatchEvent({ type: "timeupdate" });
+    assert.equal(logs.filter((entry) => entry.event === "media.video_audio_decode_stalled").length, 0);
+});
+
+test("app-media viewports log play() rejections with redacted URLs and subtitle track errors", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string, message: string | null }>} */
+    const logs = [];
+    const log = {
+        debug(event, fields, message = null) {
+            logs.push({ event, fields, level: "debug", message });
+        },
+        error(event, fields, message = null) {
+            logs.push({ event, fields, level: "error", message });
+        },
+        warn(event, fields, message = null) {
+            logs.push({ event, fields, level: "warn", message });
+        },
+    };
+    const transport = {
+        resolveVaultFileUrl: (path) => `http://127.0.0.1:4312/api/files/raw/${path}`,
+    };
+
+    const videoHost = doc.createElement("div");
+    doc.body.appendChild(videoHost);
+    const videoViewport = createVideoViewportController({
+        container: videoHost,
+        documentObject: doc,
+        file: {
+            fileName: "clip.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/clip.mp4",
+            sizeBytes: 2048,
+        },
+        globalObject: { document: doc },
+        hudAutoHideMs: 0,
+        loaderScope: "workspace",
+        log,
+        preferences: normalizeMediaPreferences({}),
+        subtitleTracks: [
+            {
+                fileName: "clip.en.vtt",
+                label: "English",
+                relativePath: "clips/clip.en.vtt",
+                srclang: "en",
+            },
+        ],
+        transport,
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => videoViewport.dispose());
+
+    const videoEl = videoHost.querySelector("video");
+    assert.equal(videoEl !== null, true);
+
+    // NotSupportedError -> ERROR with URL redacted.
+    videoEl.paused = true;
+    videoEl.play = () => {
+        const err = new Error("Failed to play http://127.0.0.1:4312/api/files/raw/clips/clip.mp4");
+        err.name = "NotSupportedError";
+        return Promise.reject(err);
+    };
+    videoHost.querySelector('[data-action="play-pause"]').click();
+    await flushMicrotasks();
+
+    const notSupportedLogs = logs.filter(
+        (entry) => entry.event === "media.video_play_rejected" && entry.level === "error"
+    );
+    assert.equal(notSupportedLogs.length, 1);
+    assert.equal(notSupportedLogs[0].fields.errorName, "NotSupportedError");
+    assert.equal(String(notSupportedLogs[0].fields.errorMessage).includes("[redacted-url]"), true);
+    assert.equal(JSON.stringify(notSupportedLogs[0]).includes("clips/clip.mp4"), false);
+
+    // AbortError -> DEBUG.
+    videoEl.play = () => {
+        const err = new Error("Aborted by new load");
+        err.name = "AbortError";
+        return Promise.reject(err);
+    };
+    videoHost.querySelector('[data-action="play-pause"]').click();
+    await flushMicrotasks();
+    const abortLogs = logs.filter(
+        (entry) => entry.event === "media.video_play_rejected" && entry.level === "debug"
+    );
+    assert.equal(abortLogs.length, 1);
+    assert.equal(abortLogs[0].fields.errorName, "AbortError");
+
+    // Companion .vtt <track> error emits WARN media.video_subtitle_load_failed without leaking path/URL.
+    const trackEl = videoEl.querySelector("track");
+    assert.equal(trackEl !== null, true);
+    trackEl.dispatchEvent({ type: "error" });
+    const subtitleLogs = logs.filter((entry) => entry.event === "media.video_subtitle_load_failed");
+    assert.equal(subtitleLogs.length, 1);
+    assert.equal(subtitleLogs[0].level, "warn");
+    assert.equal(subtitleLogs[0].fields.srclang, "en");
+    assert.equal(subtitleLogs[0].fields.extension, ".vtt");
+    assert.equal(JSON.stringify(subtitleLogs[0]).includes("clip.en.vtt"), false);
+
+    // Audio viewport NotSupportedError -> ERROR media.audio_play_rejected.
+    const audioHost = doc.createElement("div");
+    doc.body.appendChild(audioHost);
+    const audioViewport = createAudioViewportController({
+        container: audioHost,
+        documentObject: doc,
+        file: {
+            fileName: "podcast.ogg",
+            mimeType: "audio/ogg",
+            relativePath: "audio/podcast.ogg",
+            sizeBytes: 2048,
+        },
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        log,
+        preferences: normalizeMediaPreferences({}),
+        transport,
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => audioViewport.dispose());
+
+    const audioEl = audioHost.querySelector("audio");
+    audioEl.paused = true;
+    audioEl.play = () => {
+        const err = new Error("Audio codec unsupported");
+        err.name = "NotSupportedError";
+        return Promise.reject(err);
+    };
+    audioHost.querySelector('[data-action="play-pause"]').click();
+    await flushMicrotasks();
+    const audioRejectLogs = logs.filter((entry) => entry.event === "media.audio_play_rejected");
+    assert.equal(audioRejectLogs.length, 1);
+    assert.equal(audioRejectLogs[0].level, "error");
+    assert.equal(audioRejectLogs[0].fields.errorName, "NotSupportedError");
+});
+
+test("app-media image loader emits DEBUG header info, enriches errors, supports system probeMedia, and honors skipProbe", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string, message: string | null }>} */
+    const logs = [];
+    const log = {
+        debug(event, fields, message = null) {
+            logs.push({ event, fields, level: "debug", message });
+        },
+        error(event, fields, message = null) {
+            logs.push({ event, fields, level: "error", message });
+        },
+        warn(event, fields, message = null) {
+            logs.push({ event, fields, level: "warn", message });
+        },
+    };
+
+    const pngReport = {
+        audioTracks: [],
+        bitrateKbps: null,
+        container: "png",
+        containerBrand: null,
+        declaredMime: "image/png",
+        detectedMime: "image/png",
+        durationMs: null,
+        extension: ".png",
+        extensionMismatch: false,
+        image: {
+            animated: false,
+            bitDepth: 8,
+            colorSpace: "RGBA",
+            compression: "deflate",
+            format: "png",
+            frameCountHint: null,
+            hasAlpha: true,
+            height: 800,
+            width: 1200,
+        },
+        issues: [],
+        moovPlacement: null,
+        sizeBytes: 94_208,
+        subtitleTrackCount: 0,
+        videoTracks: [],
+    };
+
+    // 1. Vault image DEBUG telemetry.
+    const imgEl = doc.createElement("img");
+    const imgProbeStates = [];
+    const imgLoader = createManagedImageLoader({
+        files: {
+            async probeVaultMedia() {
+                return pngReport;
+            },
+        },
+        globalObject: { document: doc },
+        imageElement: imgEl,
+        log,
+        onProbeReport: (state) => imgProbeStates.push(state),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+    });
+    t.after(() => imgLoader.dispose());
+
+    imgLoader.load({ kind: "vault", relativePath: "photos/private-diagram.png" });
+    imgEl.naturalWidth = 1200;
+    imgEl.naturalHeight = 800;
+    imgEl.dispatchEvent({ type: "load" });
+    await flushMicrotasks();
+
+    const imageInfoLogs = logs.filter((entry) => entry.event === "media.image_load_info");
+    assert.equal(imageInfoLogs.length, 1);
+    assert.equal(imageInfoLogs[0].level, "debug");
+    assert.equal(imageInfoLogs[0].fields.imageFormat, "png");
+    assert.equal(imageInfoLogs[0].fields.colorSpace, "RGBA");
+    assert.equal(imageInfoLogs[0].fields.bitDepth, 8);
+    assert.equal(imageInfoLogs[0].fields.hasAlpha, true);
+    assert.equal(imageInfoLogs[0].fields.resolution, "1200x800");
+    assert.equal(JSON.stringify(imageInfoLogs[0]).includes("private-diagram"), false);
+    assert.equal(imgProbeStates[imgProbeStates.length - 1].report.image.colorSpace, "RGBA");
+
+    // 2. System file probeMedia + container mismatch + enriched image_load_error.
+    logs.length = 0;
+    let systemProbeCalls = 0;
+    const sysImgEl = doc.createElement("img");
+    const sysImgErrors = [];
+    const sysImgLoader = createManagedImageLoader({
+        globalObject: { document: doc },
+        imageElement: sysImgEl,
+        log,
+        onError: (msg) => sysImgErrors.push(msg),
+        scope: "workspace",
+    });
+    t.after(() => sysImgLoader.dispose());
+
+    sysImgLoader.load({
+        displayPath: "/home/stefan/Pictures/renamed.jpg",
+        fileName: "renamed.jpg",
+        fileUrl: "stratomicon-plugin://localhost/system-file/grant-abc",
+        kind: "system",
+        mimeType: "image/jpeg",
+        async probeMedia() {
+            systemProbeCalls += 1;
+            return {
+                ...pngReport,
+                container: "webp",
+                declaredMime: "image/jpeg",
+                detectedMime: "image/webp",
+                extension: ".jpg",
+                extensionMismatch: true,
+                image: {
+                    animated: true,
+                    bitDepth: 8,
+                    colorSpace: "RGBA",
+                    compression: "VP8X",
+                    format: "webp",
+                    frameCountHint: 12,
+                    hasAlpha: true,
+                    height: 600,
+                    width: 800,
+                },
+                issues: ["container_extension_mismatch"],
+            };
+        },
+        readBase64: async () => null,
+    });
+    await flushMicrotasks();
+    assert.equal(systemProbeCalls, 1);
+    assert.equal(logs.filter((entry) => entry.event === "media.image_container_issue").length, 1);
+
+    sysImgEl.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(sysImgErrors.length, 1);
+    const imgErrLogs = logs.filter((entry) => entry.event === "media.image_load_error");
+    assert.equal(imgErrLogs.length, 1);
+    assert.equal(imgErrLogs[0].level, "error");
+    assert.equal(imgErrLogs[0].fields.container, "webp");
+    assert.equal(imgErrLogs[0].fields.extensionMismatch, true);
+    assert.equal(JSON.stringify(imgErrLogs[0]).includes("grant-abc"), false);
+    assert.equal(JSON.stringify(imgErrLogs[0]).includes("/home/stefan"), false);
+
+    // 3. skipProbe: true performs zero probe calls (used by resting .nom block facades).
+    let skippedProbeCalls = 0;
+    const lazyImgEl = doc.createElement("img");
+    const lazyLoader = createManagedImageLoader({
+        files: {
+            async probeVaultMedia() {
+                skippedProbeCalls += 1;
+                return pngReport;
+            },
+        },
+        globalObject: { document: doc },
+        imageElement: lazyImgEl,
+        log,
+        scope: "lazy",
+        skipProbe: true,
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+        },
+    });
+    t.after(() => lazyLoader.dispose());
+    lazyLoader.load({ kind: "vault", relativePath: "photos/poster.png" });
+    await flushMicrotasks();
+    assert.equal(skippedProbeCalls, 0);
+});
+
+test("app-media Inspector drawer displays probed container, codec, image detail, and diagnostic rows without resetting live tag input", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+
+    // 1. Timed media with unsupported AC-3 audio and 2 embedded subtitle tracks; DOM metrics 0 -> falls back to probe report.
+    renderMediaInspectorDrawer({
+        container,
+        documentObject: doc,
+        durationSeconds: 0,
+        fileName: "movie.mkv",
+        isSystemFile: false,
+        mimeType: "video/x-matroska",
+        naturalHeight: 0,
+        naturalWidth: 0,
+        onChangeTags: () => {},
+        pathLabel: "videos/movie.mkv",
+        probeState: null,
+        sizeBytes: 47_000_000,
+        tagDetail: { sidecarPath: null, source: "none", tags: ["Cinema"] },
+        ui: STRATOMICON_UI,
+    });
+
+    const tagInputBefore = container.querySelector('[data-action="inspector-tag-input"]');
+    assert.equal(tagInputBefore !== null, true);
+    tagInputBefore.value = "unsaved-tag";
+
+    renderMediaInspectorDrawer({
+        container,
+        documentObject: doc,
+        durationSeconds: 0,
+        fileName: "movie.mkv",
+        isSystemFile: false,
+        mimeType: "video/x-matroska",
+        naturalHeight: 0,
+        naturalWidth: 0,
+        onChangeTags: () => {},
+        pathLabel: "videos/movie.mkv",
+        probeState: {
+            capabilities: {
+                audioCodecCanPlay: "unsupported",
+                audioDecodingSupported: false,
+                containerCanPlay: "maybe",
+                videoCodecCanPlay: "probably",
+                videoDecodingSupported: true,
+            },
+            diagnostics: [
+                {
+                    code: "audio_codec_unsupported",
+                    message: "Audio codec AC-3 (ac-3) · 6ch · 48 kHz is unsupported by this WebView engine.",
+                    severity: "warn",
+                },
+            ],
+            errorCode: null,
+            report: {
+                audioTracks: [
+                    {
+                        bitDepth: null,
+                        bitrateKbps: 640,
+                        channels: 6,
+                        codecId: "A_AC3",
+                        codecName: "AC-3",
+                        codecRfc6381: "ac-3",
+                        language: "eng",
+                        sampleRateHz: 48000,
+                    },
+                ],
+                bitrateKbps: 4200,
+                container: "matroska",
+                containerBrand: null,
+                declaredMime: "video/x-matroska",
+                detectedMime: "video/x-matroska",
+                durationMs: 90_000,
+                extension: ".mkv",
+                extensionMismatch: false,
+                image: null,
+                issues: [],
+                moovPlacement: null,
+                sizeBytes: 47_000_000,
+                subtitleTrackCount: 2,
+                videoTracks: [
+                    {
+                        codecId: "V_MPEG4/ISO/AVC",
+                        codecName: "H.264",
+                        codecRfc6381: "avc1.64001f",
+                        fpsX100: 2400,
+                        height: 1080,
+                        width: 1920,
+                    },
+                ],
+            },
+        },
+        sizeBytes: 47_000_000,
+        tagDetail: { sidecarPath: null, source: "none", tags: ["Cinema"] },
+        ui: STRATOMICON_UI,
+    });
+
+    const tagInputAfter = container.querySelector('[data-action="inspector-tag-input"]');
+    assert.equal(
+        tagInputBefore === tagInputAfter,
+        true,
+        "Incremental probe update must preserve live tag input DOM identity"
+    );
+    assert.equal(tagInputAfter.value, "unsaved-tag");
+
+    const inspectorText = container.textContent;
+    assert.equal(inspectorText.includes("Matroska (MKV)"), true);
+    assert.equal(inspectorText.includes("H.264 (avc1.64001f) · 1920x1080 · 24 fps"), true);
+    assert.equal(inspectorText.includes("AC-3 (ac-3) · 6ch · 48 kHz · 640 kbps · playback issue"), true);
+    assert.equal(inspectorText.includes("2 embedded tracks"), true);
+    assert.equal(inspectorText.includes("1920 × 1080"), true);
+    assert.equal(inspectorText.includes("1:30"), true);
+    assert.equal(inspectorText.includes("unsupported by this WebView engine"), true);
+
+    // 2. Animated WebP image renders Image details and Animated: Yes.
+    const imageContainer = doc.createElement("div");
+    renderMediaInspectorDrawer({
+        container: imageContainer,
+        documentObject: doc,
+        fileName: "anim.webp",
+        isSystemFile: true,
+        mimeType: "image/webp",
+        pathLabel: "/home/stefan/anim.webp",
+        probeState: {
+            capabilities: null,
+            diagnostics: [],
+            errorCode: null,
+            report: {
+                audioTracks: [],
+                bitrateKbps: null,
+                container: "webp",
+                containerBrand: null,
+                declaredMime: "image/webp",
+                detectedMime: "image/webp",
+                durationMs: null,
+                extension: ".webp",
+                extensionMismatch: false,
+                image: {
+                    animated: true,
+                    bitDepth: 8,
+                    colorSpace: "RGBA",
+                    compression: "VP8X",
+                    format: "webp",
+                    frameCountHint: 12,
+                    hasAlpha: true,
+                    height: 600,
+                    width: 800,
+                },
+                issues: [],
+                moovPlacement: null,
+                sizeBytes: 128_000,
+                subtitleTrackCount: 0,
+                videoTracks: [],
+            },
+        },
+        sizeBytes: 128_000,
+        tagDetail: null,
+        ui: STRATOMICON_UI,
+    });
+    const imageInspectorText = imageContainer.textContent;
+    assert.equal(imageInspectorText.includes("WebP"), true);
+    assert.equal(imageInspectorText.includes("RGBA · 8-bit · VP8X · Alpha · Animated (12 frames)"), true);
+    assert.equal(imageInspectorText.includes("Animated"), true);
+    assert.equal(imageInspectorText.includes("800 × 600"), true);
+
+    // 3. Prototype-chain keys in container/issues render safely as plain strings without invoking Object.prototype methods.
+    const protoContainer = doc.createElement("div");
+    renderMediaInspectorDrawer({
+        container: protoContainer,
+        documentObject: doc,
+        fileName: "weird.bin",
+        isSystemFile: true,
+        mimeType: "application/octet-stream",
+        pathLabel: "/home/stefan/weird.bin",
+        probeState: {
+            capabilities: null,
+            diagnostics: [],
+            errorCode: null,
+            report: {
+                audioTracks: [],
+                bitrateKbps: null,
+                container: "constructor",
+                containerBrand: null,
+                declaredMime: "application/octet-stream",
+                detectedMime: null,
+                durationMs: null,
+                extension: ".bin",
+                extensionMismatch: false,
+                image: null,
+                issues: ["toString"],
+                moovPlacement: null,
+                sizeBytes: 64,
+                subtitleTrackCount: 0,
+                videoTracks: [],
+            },
+        },
+        sizeBytes: 64,
+        tagDetail: null,
+        ui: STRATOMICON_UI,
+    });
+    const protoText = protoContainer.textContent;
+    assert.equal(protoText.includes("CONSTRUCTOR"), true);
+    assert.equal(protoText.includes("toString"), true);
+    assert.equal(protoText.includes("function "), false);
+});
+
+test("app-media resting image and video .nom blocks remain strictly lazy with zero eager header probes until play", async (t) => {
+    const doc = createMockDocument();
+    const customRegistry = new Map();
+    const globalObject = {
+        customElements: {
+            define(name, ctor) {
+                customRegistry.set(name, ctor);
+            },
+            get(name) {
+                return customRegistry.get(name);
+            },
+        },
+        document: doc,
+        HTMLElement: MockElement,
+    };
+    registerNomComponents(globalObject);
+
+    let probeCalls = 0;
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string }>} */
+    const logs = [];
+    const log = {
+        debug(event, fields) {
+            logs.push({ event, fields, level: "debug" });
+        },
+        error(event, fields) {
+            logs.push({ event, fields, level: "error" });
+        },
+        warn(event, fields) {
+            logs.push({ event, fields, level: "warn" });
+        },
+    };
+    const transport = {
+        async probeVaultMedia() {
+            probeCalls += 1;
+            return {
+                audioTracks: [],
+                bitrateKbps: 1200,
+                container: "mp4",
+                containerBrand: "isom",
+                declaredMime: "video/mp4",
+                detectedMime: "video/mp4",
+                durationMs: 10_000,
+                extension: ".mp4",
+                extensionMismatch: false,
+                image: null,
+                issues: [],
+                moovPlacement: "faststart",
+                sizeBytes: 1_500_000,
+                subtitleTrackCount: 0,
+                videoTracks: [],
+            };
+        },
+        resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault-file/${path}`,
+    };
+
+    const ImageBlockCtor = customRegistry.get("stratomicon-image-block");
+    const VideoBlockCtor = customRegistry.get("stratomicon-video-block");
+    const imageBlock = new ImageBlockCtor();
+    const videoBlock = new VideoBlockCtor();
+    imageBlock.ownerDocument = doc;
+    videoBlock.ownerDocument = doc;
+    t.after(() => {
+        imageBlock.disconnectedCallback();
+        videoBlock.disconnectedCallback();
+    });
+
+    imageBlock.setPluginContext({
+        log,
+        nom: {
+            block: {
+                children: [{ arguments: [{ kind: "quoted", value: "photos/hero.png" }], kind: "field", name: "src" }],
+                directive: "app-media::image",
+                id: "lazyImg001",
+                kind: "block",
+            },
+            globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport,
+    });
+    videoBlock.setPluginContext({
+        log,
+        nom: {
+            block: {
+                children: [
+                    { arguments: [{ kind: "quoted", value: "clips/demo.mp4" }], kind: "field", name: "src" },
+                    { arguments: [{ kind: "quoted", value: "photos/poster.png" }], kind: "field", name: "poster" },
+                ],
+                directive: "app-media::video",
+                id: "lazyVid001",
+                kind: "block",
+            },
+            globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport,
+    });
+    await flushMicrotasks();
+    assert.equal(probeCalls, 0, "Resting image and video poster facades must never probe media headers eagerly");
+
+    // Clicking play on the video block activates the player and triggers header probe once.
+    videoBlock.querySelector('[data-action="play-video-block"]').click();
+    await flushMicrotasks();
+    assert.equal(probeCalls, 1, "Playing a video block must probe media headers once");
+});

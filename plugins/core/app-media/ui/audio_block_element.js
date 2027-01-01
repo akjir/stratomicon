@@ -43,6 +43,7 @@ import {
     normalizeVideoTimestampSeconds,
     splitStemExtension,
 } from "./media_model.js";
+import { logMediaPlayRejection } from "./media_playback_diagnostics.js";
 
 export const AUDIO_BLOCK_TAG_NAME = "stratomicon-audio-block";
 
@@ -60,7 +61,7 @@ let activeShellHandle = null;
  *   disposed: boolean,
  *   editorBlock: NomBlock | null,
  *   generation: number,
- *   loader: { dispose: () => void, load?: (source: any, opts?: any) => void, restoreIfTrimmed?: () => void, trimMemory?: () => void } | null,
+ *   loader: { dispose: () => void, getProbeState?: () => import("./media_playback_diagnostics.js").MediaProbeDiagnosticState, load?: (source: any, opts?: any) => void, restoreIfTrimmed?: () => void, trimMemory?: () => void } | null,
  *   mediaLinkSession: Readonly<MediaLinkSessionHandle> | null,
  *   pickerDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   playCoordinationCleanup: (() => void) | null,
@@ -590,10 +591,24 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                         try {
                             const playPromise = audio.play?.();
                             if (playPromise && typeof playPromise.catch === "function") {
-                                void playPromise.catch(() => {});
+                                void playPromise.catch((error) => {
+                                    logMediaPlayRejection({
+                                        error,
+                                        log: pluginContext.log ?? null,
+                                        mediaKind: "audio",
+                                        probeReport: state.loader?.getProbeState?.().report ?? null,
+                                        source: { relativePath: sourcePath, sourceKind: "vault" },
+                                    });
+                                });
                             }
-                        } catch {
-                            // Ignore play errors.
+                        } catch (error) {
+                            logMediaPlayRejection({
+                                error,
+                                log: pluginContext.log ?? null,
+                                mediaKind: "audio",
+                                probeReport: state.loader?.getProbeState?.().report ?? null,
+                                source: { relativePath: sourcePath, sourceKind: "vault" },
+                            });
                         }
                         syncAudioMediaLink(true);
                     },
@@ -706,10 +721,24 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                         try {
                             const playPromise = audio.play();
                             if (playPromise && typeof playPromise.catch === "function") {
-                                void playPromise.catch(() => {});
+                                void playPromise.catch((error) => {
+                                    logMediaPlayRejection({
+                                        error,
+                                        log: pluginContext.log ?? null,
+                                        mediaKind: "audio",
+                                        probeReport: state.loader?.getProbeState?.().report ?? null,
+                                        source: { relativePath: sourcePath, sourceKind: "vault" },
+                                    });
+                                });
                             }
-                        } catch {
-                            // Ignore autoplay/play restrictions in synthetic test DOM.
+                        } catch (error) {
+                            logMediaPlayRejection({
+                                error,
+                                log: pluginContext.log ?? null,
+                                mediaKind: "audio",
+                                probeReport: state.loader?.getProbeState?.().report ?? null,
+                                source: { relativePath: sourcePath, sourceKind: "vault" },
+                            });
                         }
                     }
                 },
@@ -740,7 +769,15 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                                     state.shouldAutoPlayOnLoad = false;
                                 }
                             },
-                            () => {}
+                            (error) => {
+                                logMediaPlayRejection({
+                                    error,
+                                    log: pluginContext.log ?? null,
+                                    mediaKind: "audio",
+                                    probeReport: state.loader?.getProbeState?.().report ?? null,
+                                    source: { relativePath: sourcePath, sourceKind: "vault" },
+                                });
+                            }
                         );
                     } else {
                         state.shouldAutoPlayOnLoad = false;
