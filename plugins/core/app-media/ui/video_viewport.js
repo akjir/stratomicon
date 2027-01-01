@@ -33,6 +33,7 @@ import {
 } from "./media_model.js";
 import { emitMediaLog, logMediaPlayRejection } from "./media_playback_diagnostics.js";
 import {
+    LONG_SEEK_STEP_SECONDS,
     RESUME_REPORT_INTERVAL_MS,
     bindScrubBarPointerDrag,
     bindSharedMediaElementEvents,
@@ -1457,7 +1458,9 @@ function bindVideoInteractions(config) {
         on(dom.openInWindowButton, "click", () => config.onOpenInWindow());
     }
 
+    on(dom.skipBackButton, "click", () => config.seekBySeconds(-LONG_SEEK_STEP_SECONDS));
     on(dom.playPauseButton, "click", () => config.togglePlayback());
+    on(dom.skipForwardButton, "click", () => config.seekBySeconds(LONG_SEEK_STEP_SECONDS));
     on(dom.volumeButton, "click", () => config.toggleMute());
     on(dom.volumeSlider, "input", () => {
         const parsed = Number.parseFloat(dom.volumeSlider.value);

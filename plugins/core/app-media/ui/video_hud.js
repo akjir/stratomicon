@@ -57,6 +57,8 @@ export { openAnchoredMenuPopover };
  *   scrubThumb: HTMLDivElement,
  *   shell: HTMLDivElement,
  *   siblingReadout: HTMLSpanElement,
+ *   skipBackButton: HTMLButtonElement,
+ *   skipForwardButton: HTMLButtonElement,
  *   speedSelect: HTMLSelectElement,
  *   stage: HTMLDivElement,
  *   stageFrame: HTMLDivElement,
@@ -530,7 +532,9 @@ function buildBottomVideoHud(documentObject, ui, supportsPip) {
     const leftGroup = documentObject.createElement("div");
     leftGroup.className = "video-hud-group";
     leftGroup.append(
+        controls.skipBackButton,
         controls.playPauseButton,
+        controls.skipForwardButton,
         controls.volumeButton,
         controls.volumeSlider,
         controls.timecode
@@ -558,22 +562,13 @@ function buildBottomVideoHud(documentObject, ui, supportsPip) {
     pipButton.hidden = !supportsPip;
     pipButton.disabled = !supportsPip;
 
-    const fullscreenButton = makeMediaIconButton(documentObject, ui, {
-        action: "fullscreen",
-        ariaLabel: "Fullscreen (F)",
-        className: "video-hud-btn",
-        icon: "fullscreen",
-        pressed: false,
-    });
-    fullscreenButton.setAttribute("data-icon-name", "fullscreen");
-
     rightGroup.append(
         controls.speedSelect,
         controls.loopButton,
         controls.abLoopButton,
         captionsButton,
         pipButton,
-        fullscreenButton
+        controls.fullscreenButton
     );
     row.append(leftGroup, rightGroup);
     hud.append(scrubParts.scrubBar, row);
@@ -582,7 +577,6 @@ function buildBottomVideoHud(documentObject, ui, supportsPip) {
         ...scrubParts,
         ...controls,
         captionsButton,
-        fullscreenButton,
         hud,
         pipButton,
     };

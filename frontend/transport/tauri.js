@@ -31,6 +31,7 @@ import {
     assertValidClipboardImageBase64,
     assertValidClipboardText,
     bindSharedRpcMethods,
+    fetchBoundedByteRange,
     normalizeMediaStreamOrigin,
     resolvePluginAssetUrl,
     resolveSystemFileUrl,
@@ -73,6 +74,12 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
     };
 
     const protocolOrigin = buildPluginProtocolOrigin(globalObject);
+    const rawFetch =
+        typeof globalObject?.fetch === "function"
+            ? globalObject.fetch.bind(globalObject)
+            : typeof globalThis?.fetch === "function"
+              ? globalThis.fetch.bind(globalThis)
+              : null;
     const needsLoopbackMediaStream = protocolOrigin.startsWith("stratomicon-plugin:");
     /** @type {string | null} */
     let cachedMediaStreamOrigin = null;
@@ -217,6 +224,26 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async readClipboardSnapshot() {
             const payload = await invoke("read_clipboard_snapshot");
             return normalizeOsClipboardSnapshot(payload, "tauri");
+        },
+        readSystemFileRange(token, start, end, rangeOptions = null) {
+            const url = resolveSystemFileUrl(`${protocolOrigin}/system-file`, token);
+            return fetchBoundedByteRange({
+                end,
+                fetchFunction: rawFetch,
+                signal: rangeOptions?.signal ?? null,
+                start,
+                url,
+            });
+        },
+        readVaultFileRange(relativePath, start, end, rangeOptions = null) {
+            const url = resolveVaultFileUrl(`${protocolOrigin}/vault`, relativePath);
+            return fetchBoundedByteRange({
+                end,
+                fetchFunction: rawFetch,
+                signal: rangeOptions?.signal ?? null,
+                start,
+                url,
+            });
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return resolvePluginAssetUrl(

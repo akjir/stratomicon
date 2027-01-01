@@ -224,6 +224,17 @@ interface VaultRegistrySnapshot {
     vaults: VaultEntry[];
 }
 
+/** Optional abort parameters accepted by bounded byte-range transport readers. */
+interface TransportByteRangeOptions {
+    signal?: AbortSignal | null;
+}
+
+/** Bounded byte-range slice returned by `readVaultFileRange` and `readSystemFileRange`. */
+interface TransportByteRangeResult {
+    bytes: Uint8Array;
+    totalBytes: number | null;
+}
+
 /** High-level vault snapshot DTO returned when opening or switching a vault. */
 interface VaultSnapshot {
     entities: EntitySummary[];
@@ -743,9 +754,21 @@ interface StratomiconTransport {
     purgeVaultHistory?: () => Promise<PurgeHistoryResult>;
     queryVault: (query?: VaultQuery) => Promise<QueryResult>;
     readSystemFileGrantBase64?: (token: string) => Promise<SystemFileBinary>;
+    readSystemFileRange?: (
+        token: string,
+        start: number,
+        end: number,
+        options?: TransportByteRangeOptions | null
+    ) => Promise<TransportByteRangeResult | null>;
     readClipboardFingerprint?: () => Promise<OsClipboardFingerprint | null>;
     readClipboardSnapshot?: () => Promise<OsClipboardSnapshot | null>;
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
+    readVaultFileRange?: (
+        relativePath: string,
+        start: number,
+        end: number,
+        options?: TransportByteRangeOptions | null
+    ) => Promise<TransportByteRangeResult | null>;
     rebuildIndex: () => Promise<IndexStats>;
     reloadExternalPlugins: () => Promise<PluginDescriptor[]>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
@@ -1105,6 +1128,12 @@ interface ScopedPluginTransport {
     probeVaultMedia?: (relativePath: string) => Promise<MediaProbeReport>;
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
+    readVaultFileRange?: (
+        relativePath: string,
+        start: number,
+        end: number,
+        options?: TransportByteRangeOptions | null
+    ) => Promise<TransportByteRangeResult | null>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveSyncConflict?: (

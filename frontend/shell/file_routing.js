@@ -612,6 +612,24 @@ function buildSystemFileDescriptor(options) {
         }
         return activeTransport.readSystemFileGrantBase64(resolved.grantToken);
     };
+    const readSystemFileRange =
+        typeof activeTransport.readSystemFileRange === "function"
+            ? activeTransport.readSystemFileRange.bind(activeTransport)
+            : null;
+    const readByteRange =
+        readSystemFileRange !== null
+            ? /**
+               * @param {number} start
+               * @param {number} end
+               * @param {TransportByteRangeOptions | null} [rangeOptions]
+               */
+              (start, end, rangeOptions = null) => {
+                  if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
+                      return Promise.resolve(null);
+                  }
+                  return readSystemFileRange(resolved.grantToken, start, end, rangeOptions);
+              }
+            : null;
     const resolveMediaUrl = () => {
         if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
             return null;
@@ -674,6 +692,7 @@ function buildSystemFileDescriptor(options) {
         navigateSibling,
         probeMedia,
         readBase64,
+        readByteRange,
         resolveMediaUrl,
         revoke,
         siblingCount,

@@ -113,6 +113,7 @@ export const DEFAULT_MEDIA_PREFERENCES = Object.freeze({
     audioLoop: false,
     audioMuted: false,
     audioResumePosition: true,
+    audioShowEmbeddedArtwork: false,
     audioShowMetadata: true,
     defaultBackdrop: "theme",
     defaultFitMode: "fit",
@@ -156,6 +157,7 @@ let fallbackBlockIdCounter = 0;
  *   audioLoop: boolean,
  *   audioMuted: boolean,
  *   audioResumePosition: boolean,
+ *   audioShowEmbeddedArtwork: boolean,
  *   audioShowMetadata: boolean,
  *   defaultBackdrop: "theme" | "checkerboard" | "dark" | "light",
  *   defaultFitMode: "fit" | "width" | "actual",
@@ -1036,6 +1038,10 @@ export function normalizeMediaPreferences(rawSection) {
     const rawAudioLoop = readOwn("audio_loop", "audioLoop");
     const rawAudioMuted = readOwn("audio_muted", "audioMuted");
     const rawAudioResumePosition = readOwn("audio_resume_position", "audioResumePosition");
+    const rawAudioShowEmbeddedArtwork = readOwn(
+        "audio_show_embedded_artwork",
+        "audioShowEmbeddedArtwork"
+    );
     const rawAudioShowMetadata = readOwn("audio_show_metadata", "audioShowMetadata");
     const rawBackdrop = readOwn("default_backdrop", "defaultBackdrop");
     const rawFitMode = readOwn("default_fit_mode", "defaultFitMode");
@@ -1068,6 +1074,10 @@ export function normalizeMediaPreferences(rawSection) {
         typeof rawAudioResumePosition === "boolean"
             ? rawAudioResumePosition
             : DEFAULT_MEDIA_PREFERENCES.audioResumePosition;
+    const audioShowEmbeddedArtwork =
+        typeof rawAudioShowEmbeddedArtwork === "boolean"
+            ? rawAudioShowEmbeddedArtwork
+            : DEFAULT_MEDIA_PREFERENCES.audioShowEmbeddedArtwork;
     const audioShowMetadata =
         typeof rawAudioShowMetadata === "boolean"
             ? rawAudioShowMetadata
@@ -1117,6 +1127,7 @@ export function normalizeMediaPreferences(rawSection) {
         audioLoop,
         audioMuted,
         audioResumePosition,
+        audioShowEmbeddedArtwork,
         audioShowMetadata,
         defaultBackdrop,
         defaultFitMode,

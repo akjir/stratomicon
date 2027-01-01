@@ -19,6 +19,7 @@ import {
     assertValidClipboardFilePaths,
     assertValidClipboardText,
     bindSharedRpcMethods,
+    fetchBoundedByteRange,
     resolvePluginAssetUrl,
     resolveVaultFileUrl,
     resolveVaultThumbnailUrl,
@@ -176,6 +177,17 @@ export function createHttpTransport(configuration) {
         },
         async readClipboardSnapshot() {
             return null;
+        },
+        readVaultFileRange(relativePath, start, end, rangeOptions = null) {
+            const url = resolveVaultFileUrl(`${normalizedBaseUrl}/api/files/raw`, relativePath);
+            return fetchBoundedByteRange({
+                end,
+                fetchFunction,
+                signal: rangeOptions?.signal ?? null,
+                start,
+                timeoutMs,
+                url,
+            });
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return resolvePluginAssetUrl(

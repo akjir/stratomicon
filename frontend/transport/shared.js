@@ -105,6 +105,8 @@ import {
     normalizeVaultSnapshot,
 } from "./norm_vault_files.js";
 
+const DEFAULT_BYTE_RANGE_TIMEOUT_MS = 10_000;
+const MAX_BOUNDED_BYTE_RANGE_BYTES = 2 * 1024 * 1024;
 const MEDIA_STREAM_ORIGIN_PATTERN =
     /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/media\/[0-9A-Za-z]{44}$/;
 /** @type {() => null} */
@@ -873,6 +875,114 @@ export function bindSharedRpcMethods(transportKind, executors) {
 }
 
 /**
+ * Fetches one bounded inclusive byte range `[start, end]` from a validated local/protocol URL
+ * using HTTP `Range`, capping memory strictly at `2 MiB` even on `200 OK` full-body responses.
+ * @param {{
+ *   end: number,
+ *   fetchFunction: typeof fetch | null | undefined,
+ *   signal?: AbortSignal | null,
+ *   start: number,
+ *   timeoutMs?: number,
+ *   url: string | null | undefined,
+ * }} request Bounded range fetch parameters.
+ * @returns {Promise<{ bytes: Uint8Array, totalBytes: number | null } | null>}
+ */
+export async function fetchBoundedByteRange(request) {
+    if (
+        typeof request?.fetchFunction !== "function" ||
+        !isSafeByteRangeUrl(request.url) ||
+        !Number.isSafeInteger(request.start) ||
+        !Number.isSafeInteger(request.end) ||
+        request.start < 0 ||
+        request.end < request.start
+    ) {
+        return null;
+    }
+    const requestedLength = request.end - request.start + 1;
+    if (requestedLength <= 0 || requestedLength > MAX_BOUNDED_BYTE_RANGE_BYTES) {
+        return null;
+    }
+    const callerSignal = request.signal ?? null;
+    if (callerSignal?.aborted) {
+        return null;
+    }
+
+    const timeoutMs =
+        typeof request.timeoutMs === "number" &&
+        Number.isFinite(request.timeoutMs) &&
+        request.timeoutMs > 0
+            ? Math.min(request.timeoutMs, 30_000)
+            : DEFAULT_BYTE_RANGE_TIMEOUT_MS;
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal && typeof callerSignal.addEventListener === "function") {
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const timerId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+        const { fetchFunction } = request;
+        const response = await fetchFunction(request.url, {
+            cache: "no-store",
+            headers: {
+                Range: `bytes=${request.start}-${request.end}`,
+            },
+            method: "GET",
+            signal: controller.signal,
+        });
+        if (controller.signal.aborted) {
+            await cancelResponseBodySafely(response);
+            return null;
+        }
+        if (response.status !== 206 && response.status !== 200) {
+            await cancelResponseBodySafely(response);
+            return null;
+        }
+        const declaredLength = parseNonNegativeIntHeader(response.headers?.get?.("content-length"));
+        if (declaredLength !== null && declaredLength > MAX_BOUNDED_BYTE_RANGE_BYTES) {
+            await cancelResponseBodySafely(response);
+            return null;
+        }
+        const rawBytes = await readBoundedResponseBytes(
+            response,
+            MAX_BOUNDED_BYTE_RANGE_BYTES,
+            controller.signal
+        );
+        if (rawBytes === null || controller.signal.aborted) {
+            return null;
+        }
+        if (response.status === 206) {
+            const parsedRange = parseContentRangeHeader(response.headers?.get?.("content-range"));
+            if (parsedRange !== null && parsedRange.start !== request.start) {
+                return null;
+            }
+            return {
+                bytes:
+                    rawBytes.length > requestedLength
+                        ? rawBytes.subarray(0, requestedLength)
+                        : rawBytes,
+                totalBytes: parsedRange?.totalBytes ?? null,
+            };
+        }
+        if (request.start >= rawBytes.length) {
+            return null;
+        }
+        const sliceEnd = Math.min(rawBytes.length, request.end + 1);
+        return {
+            bytes: rawBytes.slice(request.start, sliceEnd),
+            totalBytes: rawBytes.length,
+        };
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timerId);
+        if (callerSignal && typeof callerSignal.removeEventListener === "function") {
+            callerSignal.removeEventListener("abort", onCallerAbort);
+        }
+    }
+}
+
+/**
  * Validates a host-issued Linux loopback media stream origin prefix
  * (`http://127.0.0.1:<port>/media/<44-char-base62-session>`).
  * @param {unknown} rawOrigin Candidate origin prefix returned by `get_media_stream_origin`.
@@ -971,4 +1081,155 @@ export function resolveVaultThumbnailUrl(basePrefix, bucket, relativePath) {
         return null;
     }
     return `${basePrefix}/${bucket}/${encodedPath}`;
+}
+
+/**
+ * Cancels an unread `Response.body` stream safely without throwing during error/abort exits.
+ * @param {Response | null | undefined} response Fetch response object.
+ */
+async function cancelResponseBodySafely(response) {
+    try {
+        if (response?.body && typeof response.body.cancel === "function") {
+            await response.body.cancel();
+        }
+    } catch {
+        // Ignore already-closed or synthetic response body errors.
+    }
+}
+
+/**
+ * Validates that a byte-range fetch target uses an allowlisted local/protocol URL without credentials.
+ * @param {unknown} rawUrl Candidate URL.
+ * @returns {rawUrl is string}
+ */
+function isSafeByteRangeUrl(rawUrl) {
+    if (typeof rawUrl !== "string") {
+        return false;
+    }
+    const candidate = rawUrl.trim();
+    if (candidate.length === 0 || candidate.length > 4096) {
+        return false;
+    }
+    for (let index = 0; index < candidate.length; index += 1) {
+        const code = candidate.charCodeAt(index);
+        if (code <= 0x1f || code === 0x7f) {
+            return false;
+        }
+    }
+    if (candidate.startsWith("/")) {
+        return !candidate.startsWith("//");
+    }
+    try {
+        const parsed = new URL(candidate);
+        if (parsed.username.length > 0 || parsed.password.length > 0) {
+            return false;
+        }
+        return (
+            parsed.protocol === "stratomicon-plugin:" ||
+            parsed.protocol === "http:" ||
+            parsed.protocol === "https:"
+        );
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Extracts validated start offset and total resource byte length from RFC 9110 `Content-Range`
+ * (`bytes <start>-<end>/<total|*>`) or returns `null` when absent/unrecognized.
+ * @param {string | null | undefined} rawHeader Header value.
+ * @returns {{ start: number, totalBytes: number | null } | null}
+ */
+function parseContentRangeHeader(rawHeader) {
+    if (typeof rawHeader !== "string") {
+        return null;
+    }
+    const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(rawHeader.trim());
+    if (match === null) {
+        return null;
+    }
+    const start = Number.parseInt(match[1], 10);
+    const end = Number.parseInt(match[2], 10);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+        return null;
+    }
+    if (match[3] === "*") {
+        return { start, totalBytes: null };
+    }
+    const totalBytes = Number.parseInt(match[3], 10);
+    return Number.isSafeInteger(totalBytes) && totalBytes > end
+        ? { start, totalBytes }
+        : { start, totalBytes: null };
+}
+
+/**
+ * Parses a strict decimal non-negative integer HTTP header value.
+ * @param {string | null | undefined} rawHeader Header value.
+ * @returns {number | null}
+ */
+function parseNonNegativeIntHeader(rawHeader) {
+    if (typeof rawHeader !== "string") {
+        return null;
+    }
+    const trimmed = rawHeader.trim();
+    if (!/^\d+$/.test(trimmed)) {
+        return null;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * Reads a fetch response body strictly up to `maxBytes`, aborting oversized streams cleanly.
+ * @param {Response} response Fetch response.
+ * @param {number} maxBytes Hard byte ceiling.
+ * @param {AbortSignal} signal Active abort signal.
+ * @returns {Promise<Uint8Array | null>}
+ */
+async function readBoundedResponseBytes(response, maxBytes, signal) {
+    if (response.body && typeof response.body.getReader === "function") {
+        const reader = response.body.getReader();
+        /** @type {Array<Uint8Array>} */
+        const chunks = [];
+        let total = 0;
+        try {
+            while (!signal.aborted) {
+                const step = await reader.read();
+                if (step.done) {
+                    break;
+                }
+                const value = step.value;
+                if (!(value instanceof Uint8Array)) {
+                    continue;
+                }
+                total += value.byteLength;
+                if (total > maxBytes) {
+                    await reader.cancel().catch(() => {});
+                    return null;
+                }
+                chunks.push(value);
+            }
+        } catch {
+            return null;
+        }
+        if (signal.aborted) {
+            await reader.cancel().catch(() => {});
+            return null;
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        return merged;
+    }
+    if (typeof response.arrayBuffer === "function") {
+        const buffer = await response.arrayBuffer();
+        if (signal.aborted || buffer.byteLength > maxBytes) {
+            return null;
+        }
+        return new Uint8Array(buffer);
+    }
+    return null;
 }

@@ -11,12 +11,14 @@
  * position resume, optional auto-advance, and unified keyboard shortcuts matching video.
  */
 
+import { extractAudioArtworkForFile } from "./audio_artwork.js";
 import { buildAudioViewportDom, mountAudioMoreMenu, syncAudioHudDom } from "./audio_hud.js";
 import { createManagedAudioLoader } from "./audio_source_loader.js";
 import { createMediaMetaBarController } from "./media_meta_bar.js";
 import {
     MEDIA_PLAYBACK_RATES,
     extractFileName,
+    extractLowercaseExtension,
     formatBitrate,
     formatByteSize,
     formatDuration,
@@ -108,10 +110,16 @@ export function createAudioViewportController(options) {
     let currentFile = normalizeMediaFileDescriptor(options.file);
     let siblings = Array.isArray(options.siblings) ? options.siblings : [];
     let autoplayPendingOnLoad = false;
+    let artworkGeneration = 0;
+    /** @type {AbortController | null} */
+    let artworkAbortController = null;
+    /** @type {string | null} */
+    let artworkBlobUrl = null;
     let disposed = false;
     let endedNaturally = false;
     let isApplyingProgrammaticVolume = false;
     let isSourceLoadPending = false;
+    let isTrimmed = false;
     let lastReportedPositionMs = 0;
     /** @type {{ close: () => void } | null} */
     let activePopover = null;
@@ -203,10 +211,11 @@ export function createAudioViewportController(options) {
     let metaBarController = null;
 
     const presentationOverlay = createPresentationOverlayController({
-        chromeElements: [dom.toolbar, dom.metaBar],
+        chromeElements: [dom.toolbar, dom.hud, dom.metaBar],
         documentObject,
         fullscreenButton: dom.fullscreenButton,
-        isKeepVisible: () => activePopover !== null || metaBarController?.isOverlayOpen() === true,
+        isKeepVisible: () =>
+            !state.playing || activePopover !== null || metaBarController?.isOverlayOpen() === true,
         onModeChange: (nextMode) => {
             state.presentationMode = nextMode;
             state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
@@ -310,6 +319,7 @@ export function createAudioViewportController(options) {
         }
         state.playing = false;
         reportPlaybackPosition(true);
+        presentationOverlay.revealOverlay();
         syncHud();
         notifyPlaybackState();
     };
@@ -334,6 +344,7 @@ export function createAudioViewportController(options) {
                                 source: playbackSource,
                             });
                             state.playing = false;
+                            presentationOverlay.revealOverlay();
                             syncHud();
                             notifyPlaybackState();
                         }
@@ -352,6 +363,7 @@ export function createAudioViewportController(options) {
             }
         }
         syncHud();
+        presentationOverlay.scheduleAutoHide();
         notifyPlaybackState();
     };
 
@@ -434,6 +446,110 @@ export function createAudioViewportController(options) {
             sourceKind: currentFile.sourceKind,
             visible: state.showMeta,
         });
+    };
+
+    const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | null | undefined} */ (
+        globalObject?.URL ?? globalThis.URL
+    );
+
+    const clearEmbeddedArtwork = () => {
+        if (artworkAbortController !== null) {
+            artworkAbortController.abort();
+            artworkAbortController = null;
+        }
+        if (artworkBlobUrl !== null) {
+            const urlToRevoke = artworkBlobUrl;
+            artworkBlobUrl = null;
+            if (typeof urlBridge?.revokeObjectURL === "function") {
+                try {
+                    urlBridge.revokeObjectURL(urlToRevoke);
+                } catch {
+                    // Ignore already-revoked artwork Blob URLs during teardown.
+                }
+            }
+        }
+        dom.artworkImage.removeAttribute("src");
+        dom.artworkImage.alt = "";
+        dom.artworkImage.hidden = true;
+        dom.infoSurface.hidden = false;
+        dom.stage.setAttribute("data-has-artwork", "false");
+    };
+
+    const refreshEmbeddedArtwork = () => {
+        artworkGeneration += 1;
+        clearEmbeddedArtwork();
+        if (disposed || isTrimmed || !prefs.audioShowEmbeddedArtwork) {
+            return;
+        }
+        const requestGeneration = artworkGeneration;
+        const capturedSourceKey = getMediaSourceKey(currentFile);
+        const capturedEpoch = shell?.getVaultEpoch?.() ?? null;
+        const capturedFile = currentFile;
+        const abortController = new AbortController();
+        artworkAbortController = abortController;
+
+        void extractAudioArtworkForFile({
+            file: capturedFile,
+            globalObject,
+            signal: abortController.signal,
+            transport: options.transport,
+        })
+            .then((artwork) => {
+                if (artworkAbortController === abortController) {
+                    artworkAbortController = null;
+                }
+                if (
+                    disposed ||
+                    isTrimmed ||
+                    abortController.signal.aborted ||
+                    artworkGeneration !== requestGeneration ||
+                    !prefs.audioShowEmbeddedArtwork ||
+                    getMediaSourceKey(currentFile) !== capturedSourceKey ||
+                    (shell?.getVaultEpoch?.() ?? null) !== capturedEpoch ||
+                    artwork === null
+                ) {
+                    return;
+                }
+                const BlobCtor = /** @type {typeof Blob | undefined} */ (
+                    globalObject?.Blob ?? globalThis.Blob
+                );
+                const createObjectURL = urlBridge?.createObjectURL;
+                if (typeof BlobCtor !== "function" || typeof createObjectURL !== "function") {
+                    return;
+                }
+                const blob = new BlobCtor([/** @type {BlobPart} */ (artwork.bytes)], {
+                    type: artwork.mimeType,
+                });
+                const nextUrl = createObjectURL.call(urlBridge, blob);
+                if (
+                    disposed ||
+                    isTrimmed ||
+                    artworkGeneration !== requestGeneration ||
+                    !prefs.audioShowEmbeddedArtwork
+                ) {
+                    if (typeof urlBridge?.revokeObjectURL === "function") {
+                        try {
+                            urlBridge.revokeObjectURL(nextUrl);
+                        } catch {
+                            // Ignore teardown revocation errors.
+                        }
+                    }
+                    return;
+                }
+                artworkBlobUrl = nextUrl;
+                const displayName =
+                    capturedFile.fileName || extractFileName(capturedFile.displayPath) || "Audio";
+                dom.artworkImage.alt = `Cover artwork for ${displayName}`;
+                dom.artworkImage.src = nextUrl;
+                dom.artworkImage.hidden = false;
+                dom.infoSurface.hidden = true;
+                dom.stage.setAttribute("data-has-artwork", "true");
+            })
+            .catch(() => {
+                if (artworkAbortController === abortController) {
+                    artworkAbortController = null;
+                }
+            });
     };
 
     const loader = createManagedAudioLoader({
@@ -601,8 +717,6 @@ export function createAudioViewportController(options) {
                                 transport: options.transport,
                             });
                         },
-                        seekBackward: () => seekBySeconds(-LONG_SEEK_STEP_SECONDS),
-                        seekForward: () => seekBySeconds(LONG_SEEK_STEP_SECONDS),
                         setPresentationMode: (mode) => {
                             void presentationOverlay.setMode(mode);
                         },
@@ -632,9 +746,28 @@ export function createAudioViewportController(options) {
         isInteractionBlocked: options.isInteractionBlocked ?? null,
         isSourceLoadPending: () => isSourceLoadPending,
         navigateSiblingByOffset: (offset, navOptions) => siblingNav.navigate(offset, navOptions),
+        onArtworkError: () => {
+            if (disposed || artworkBlobUrl === null) {
+                return;
+            }
+            const extension =
+                extractLowercaseExtension(currentFile.fileName || currentFile.displayPath) ||
+                ".audio";
+            void log?.warn?.(
+                "media.audio_artwork_decode_failed",
+                {
+                    extension,
+                    reason: "artwork_decode_failed",
+                    sourceKind: currentFile.sourceKind,
+                },
+                `Embedded cover artwork failed to decode (${extension}); falling back to audio info.`
+            );
+            clearEmbeddedArtwork();
+        },
         onAudioEnded: () => {
             endedNaturally = true;
             state.playing = false;
+            presentationOverlay.revealOverlay();
             if (
                 currentFile.sourceKind === "vault" &&
                 typeof options.onPlaybackPositionUpdate === "function"
@@ -648,10 +781,12 @@ export function createAudioViewportController(options) {
             }
         },
         onAudioPause: () => {
+            presentationOverlay.revealOverlay();
             notifyPlaybackState();
         },
         onAudioPlay: () => {
             endedNaturally = false;
+            presentationOverlay.scheduleAutoHide();
             notifyPlaybackState();
         },
         onAudioRateChange: () => {
@@ -711,6 +846,7 @@ export function createAudioViewportController(options) {
         cancelActiveInteractions();
         pausePlayback();
         endedNaturally = false;
+        isTrimmed = false;
         siblingNav.resetPending();
         currentFile = normalizeMediaFileDescriptor(nextFile);
         state.currentTimeSeconds = 0;
@@ -727,6 +863,7 @@ export function createAudioViewportController(options) {
         updateMetadataBar();
         applyAudioPresentation();
         notifyPlaybackState();
+        refreshEmbeddedArtwork();
 
         const initialSeekSeconds =
             typeof loadOptions?.initialSeekSeconds === "number" &&
@@ -778,11 +915,13 @@ export function createAudioViewportController(options) {
     return {
         applyPreferences(nextPreferences) {
             const normalized = normalizeMediaPreferences(nextPreferences);
+            const previousShowArtwork = prefs.audioShowEmbeddedArtwork;
             prefs.audioAutoAdvance = normalized.audioAutoAdvance;
             prefs.audioAutoplay = normalized.audioAutoplay;
             prefs.audioLoop = normalized.audioLoop;
             prefs.audioMuted = normalized.audioMuted;
             prefs.audioResumePosition = normalized.audioResumePosition;
+            prefs.audioShowEmbeddedArtwork = normalized.audioShowEmbeddedArtwork;
             prefs.audioShowMetadata = normalized.audioShowMetadata;
             if (!userOverrides.loop) {
                 state.loop = prefs.audioLoop;
@@ -792,6 +931,14 @@ export function createAudioViewportController(options) {
             }
             if (!disposed) {
                 applyAudioPresentation();
+                if (prefs.audioShowEmbeddedArtwork !== previousShowArtwork) {
+                    if (prefs.audioShowEmbeddedArtwork) {
+                        refreshEmbeddedArtwork();
+                    } else {
+                        artworkGeneration += 1;
+                        clearEmbeddedArtwork();
+                    }
+                }
             }
         },
         canNavigateOffset: (offset) => siblingNav.canNavigateOffset(offset),
@@ -801,6 +948,8 @@ export function createAudioViewportController(options) {
             }
             reportPlaybackPosition(true);
             disposed = true;
+            artworkGeneration += 1;
+            clearEmbeddedArtwork();
             closeActivePopover();
             cancelActiveInteractions();
             pausePlayback();
@@ -826,7 +975,12 @@ export function createAudioViewportController(options) {
         },
         restoreIfTrimmed() {
             if (!disposed) {
+                const wasTrimmed = isTrimmed;
+                isTrimmed = false;
                 loader.restoreIfTrimmed();
+                if (wasTrimmed && prefs.audioShowEmbeddedArtwork && artworkBlobUrl === null) {
+                    refreshEmbeddedArtwork();
+                }
             }
         },
         seekBySeconds,
@@ -850,6 +1004,9 @@ export function createAudioViewportController(options) {
         },
         togglePlayback,
         trimMemory() {
+            isTrimmed = true;
+            artworkGeneration += 1;
+            clearEmbeddedArtwork();
             pausePlayback();
             loader.trimMemory();
         },
@@ -894,6 +1051,10 @@ function bindAudioInteractions(config) {
             config.setPlaybackRate(parsed);
         }
     });
+    on(dom.stage, "dblclick", () => {
+        void config.toggleFullscreen();
+    });
+    on(dom.artworkImage, "error", () => config.onArtworkError());
 
     bindSharedMediaElementEvents(dom.audio, {
         disposers,

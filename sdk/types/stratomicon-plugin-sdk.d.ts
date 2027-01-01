@@ -3231,6 +3231,17 @@ interface PlatformCapabilities {
     vaultWatcherSupported?: boolean;
 }
 
+/** Optional abort parameters accepted by bounded byte-range transport readers. */
+interface TransportByteRangeOptions {
+    signal?: AbortSignal | null;
+}
+
+/** Bounded byte-range slice returned by `readVaultFileRange` and `readSystemFileRange`. */
+interface TransportByteRangeResult {
+    bytes: Uint8Array;
+    totalBytes: number | null;
+}
+
 /** High-level vault snapshot DTO returned when opening or switching a vault. */
 interface VaultSnapshot {
     entities: EntitySummary[];
@@ -3465,6 +3476,12 @@ interface ScopedPluginTransport {
     probeVaultMedia?: (relativePath: string) => Promise<MediaProbeReport>;
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
+    readVaultFileRange?: (
+        relativePath: string,
+        start: number,
+        end: number,
+        options?: TransportByteRangeOptions | null
+    ) => Promise<TransportByteRangeResult | null>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveSyncConflict?: (
@@ -4415,6 +4432,13 @@ interface ShellSystemFileDescriptor {
     navigateSibling?: ((offset: -1 | 1) => Promise<Readonly<ShellSystemFileDescriptor> | null>) | null;
     probeMedia?: () => Promise<MediaProbeReport>;
     readBase64: () => Promise<SystemFileBinary>;
+    readByteRange?:
+        | ((
+              start: number,
+              end: number,
+              options?: TransportByteRangeOptions | null
+          ) => Promise<TransportByteRangeResult | null>)
+        | null;
     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null;
     revoke: () => Promise<boolean>;
     siblingCount?: number;

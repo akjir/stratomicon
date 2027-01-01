@@ -6115,3 +6115,112 @@ test("Tauri and HTTP transports normalize media probe reports across vault, plug
     assert.equal(httpPaths[0], "http://127.0.0.1:3847/api/files/probe-media");
     assert.equal(httpPaths[1], "http://127.0.0.1:3847/api/plugins/files/probe-media");
 });
+
+test("HTTP and Tauri transports read bounded byte ranges via Range headers and reject invalid inputs", async () => {
+    const grantToken = "A".repeat(44);
+    /** @type {Array<{ range: string | null, url: string }>} */
+    const recordedRequests = [];
+
+    const httpTransport = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            const headers = /** @type {Record<string, string>} */ (init.headers ?? {});
+            recordedRequests.push({
+                cache: init.cache ?? null,
+                range: headers.Range ?? headers.range ?? null,
+                url: String(url),
+            });
+            if (String(url).endsWith("/full.mp3")) {
+                return new Response(new Uint8Array([10, 11, 12, 13, 14, 15]), {
+                    headers: { "content-type": "audio/mpeg" },
+                    status: 200,
+                });
+            }
+            if (String(url).endsWith("/misaligned.mp3")) {
+                return new Response(new Uint8Array([1, 2, 3, 4]), {
+                    headers: { "content-range": "bytes 10-13/4096" },
+                    status: 206,
+                });
+            }
+            if (String(url).endsWith("/oversized.mp3")) {
+                return new Response(new Uint8Array(64), {
+                    headers: { "content-length": String(10 * 1024 * 1024) },
+                    status: 200,
+                });
+            }
+            if (String(url).endsWith("/missing.mp3")) {
+                return new Response("", { status: 404 });
+            }
+            return new Response(new Uint8Array([1, 2, 3, 4]), {
+                headers: { "content-range": "bytes 0-3/4096" },
+                status: 206,
+            });
+        },
+    });
+
+    const partial = await httpTransport.readVaultFileRange("audio/song.mp3", 0, 3);
+    assert.equal(partial !== null, true);
+    assert.deepEqual([...partial.bytes], [1, 2, 3, 4]);
+    assert.equal(partial.totalBytes, 4096);
+    assert.equal(recordedRequests[0].url, "http://127.0.0.1:3847/api/files/raw/audio/song.mp3");
+    assert.equal(recordedRequests[0].range, "bytes=0-3");
+    assert.equal(recordedRequests[0].cache, "no-store");
+
+    // Misaligned 206 Content-Range start offset is rejected cleanly.
+    assert.equal(await httpTransport.readVaultFileRange("audio/misaligned.mp3", 0, 3), null);
+
+    // 200 OK full-body fallback slices strictly to the requested range and preserves total length.
+    const fullSliced = await httpTransport.readVaultFileRange("audio/full.mp3", 2, 4);
+    assert.equal(fullSliced !== null, true);
+    assert.deepEqual([...fullSliced.bytes], [12, 13, 14]);
+    assert.equal(fullSliced.totalBytes, 6);
+
+    // Declared oversized 200 OK responses and 404 responses return null safely.
+    assert.equal(await httpTransport.readVaultFileRange("audio/oversized.mp3", 0, 15), null);
+    assert.equal(await httpTransport.readVaultFileRange("audio/missing.mp3", 0, 15), null);
+
+    // Invalid paths and malformed/oversized byte ranges reject cleanly without calling fetch.
+    const requestCountBeforeInvalid = recordedRequests.length;
+    assert.equal(await httpTransport.readVaultFileRange("../escape.mp3", 0, 15), null);
+    assert.equal(await httpTransport.readVaultFileRange("audio/song.mp3", -1, 15), null);
+    assert.equal(await httpTransport.readVaultFileRange("audio/song.mp3", 20, 10), null);
+    assert.equal(await httpTransport.readVaultFileRange("audio/song.mp3", 0, 10 * 1024 * 1024), null);
+    assert.equal(recordedRequests.length, requestCountBeforeInvalid);
+
+    // Tauri transport reads vault and system-file grants via stratomicon-plugin:// Range fetch.
+    /** @type {Array<{ range: string | null, url: string }>} */
+    const tauriRequests = [];
+    const tauriTransport = createTauriTransport(
+        {
+            core: {
+                async invoke() {
+                    return null;
+                },
+            },
+        },
+        {
+            async fetch(url, init = {}) {
+                const headers = /** @type {Record<string, string>} */ (init.headers ?? {});
+                tauriRequests.push({ range: headers.Range ?? headers.range ?? null, url: String(url) });
+                return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
+                    headers: { "content-range": "bytes 0-2/2048" },
+                    status: 206,
+                });
+            },
+            location: { hostname: "localhost", protocol: "tauri:" },
+            navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+        }
+    );
+
+    const tauriVaultRange = await tauriTransport.readVaultFileRange("audio/track.mp3", 0, 2);
+    assert.deepEqual([...tauriVaultRange.bytes], [0x49, 0x44, 0x33]);
+    assert.equal(tauriVaultRange.totalBytes, 2048);
+    assert.equal(tauriRequests[0].url, "stratomicon-plugin://localhost/vault/audio/track.mp3");
+    assert.equal(tauriRequests[0].range, "bytes=0-2");
+
+    const tauriSystemRange = await tauriTransport.readSystemFileRange(grantToken, 0, 2);
+    assert.deepEqual([...tauriSystemRange.bytes], [0x49, 0x44, 0x33]);
+    assert.equal(tauriSystemRange.totalBytes, 2048);
+    assert.equal(tauriRequests[1].url, `stratomicon-plugin://localhost/system-file/${grantToken}`);
+    assert.equal(await tauriTransport.readSystemFileRange("invalid-token", 0, 2), null);
+});

@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Audio-specific top utility bar, `More` overflow popover, track presentation card, and persistent
- * custom bottom transport HUD built on `media_viewport_shared.js` and `media_transport_shared.js`.
+ * Audio-specific top utility bar, `More` overflow popover, stage info/artwork surface, and
+ * unified floating bottom transport HUD built on `media_viewport_shared.js` and
+ * `media_transport_shared.js` to match the Video player layout and controls.
  */
 
 import { createMediaIcon } from "./media_icons.js";
@@ -28,6 +29,7 @@ import {
  *   abMarkerA: HTMLDivElement,
  *   abMarkerB: HTMLDivElement,
  *   abRangeBar: HTMLDivElement,
+ *   artworkImage: HTMLImageElement,
  *   audio: HTMLAudioElement,
  *   bufferedBar: HTMLDivElement,
  *   emblem: HTMLDivElement,
@@ -35,6 +37,7 @@ import {
  *   fullscreenButton: HTMLButtonElement,
  *   hud: HTMLDivElement,
  *   infoButton: HTMLButtonElement,
+ *   infoSurface: HTMLDivElement,
  *   loopButton: HTMLButtonElement,
  *   metaBar: HTMLDivElement,
  *   moreButton: HTMLButtonElement,
@@ -53,6 +56,7 @@ import {
  *   skipForwardButton: HTMLButtonElement,
  *   speedSelect: HTMLSelectElement,
  *   stage: HTMLDivElement,
+ *   stageFrame: HTMLDivElement,
  *   statusBadge: HTMLElement,
  *   statusBanner: HTMLDivElement,
  *   subtitleLine: HTMLDivElement,
@@ -65,8 +69,9 @@ import {
  */
 
 /**
- * Builds the safe-DOM structure for the compact audio toolbar, centered track card, hidden
- * `<audio>` element (without native `controls`), persistent custom transport HUD, and metadata bar.
+ * Builds the safe-DOM structure for the compact audio toolbar, full-bleed stage frame (hosting
+ * centered track info or optional embedded artwork plus hidden `<audio>` without native controls),
+ * unified floating bottom transport HUD, and collapsible metadata bar.
  * @param {Document} documentObject DOM factory.
  * @param {{
  *   hasOpenInWindow: boolean,
@@ -109,20 +114,13 @@ export function buildAudioViewportDom(documentObject, options) {
         pressed: false,
     });
     paneFullButton.hidden = true;
-    const fullscreenButton = makeMediaIconButton(documentObject, ui, {
-        action: "fullscreen",
-        ariaLabel: "Fullscreen (F)",
-        icon: "fullscreen",
-        pressed: false,
-    });
-    fullscreenButton.setAttribute("data-icon-name", "fullscreen");
     const infoButton = makeMediaIconButton(documentObject, ui, {
         action: "info",
         ariaLabel: "Toggle metadata bar (I)",
         icon: "info",
         pressed: true,
     });
-    rightControls.push(paneFullButton, fullscreenButton, infoButton);
+    rightControls.push(paneFullButton, infoButton);
 
     let openInWindowButton = null;
     if (options.hasOpenInWindow) {
@@ -166,11 +164,16 @@ export function buildAudioViewportDom(documentObject, options) {
     statusBanner.setAttribute("role", "alert");
     statusBanner.hidden = true;
 
-    const stage = documentObject.createElement("div");
-    stage.className = "audio-viewer-stage";
+    const stageFrame = documentObject.createElement("div");
+    stageFrame.className = "video-viewer-stage-frame audio-viewer-stage-frame";
+    stageFrame.setAttribute("data-hud-visible", "true");
 
-    const card = documentObject.createElement("div");
-    card.className = "audio-viewer-card";
+    const stage = documentObject.createElement("div");
+    stage.className = "media-viewer-stage audio-viewer-stage";
+    stage.setAttribute("data-has-artwork", "false");
+
+    const infoSurface = documentObject.createElement("div");
+    infoSurface.className = "audio-viewer-info";
 
     const emblem = documentObject.createElement("div");
     emblem.className = "audio-viewer-emblem";
@@ -194,28 +197,37 @@ export function buildAudioViewportDom(documentObject, options) {
 
     subtitleRow.append(formatPill, subtitleLine);
     trackInfo.append(titleNode, subtitleRow);
+    infoSurface.append(emblem, trackInfo);
+
+    const artworkImage = documentObject.createElement("img");
+    artworkImage.className = "audio-viewer-artwork";
+    artworkImage.alt = "";
+    artworkImage.draggable = false;
+    artworkImage.hidden = true;
 
     const audio = documentObject.createElement("audio");
     audio.className = "audio-viewer-audio";
     audio.controls = false;
     audio.preload = "metadata";
 
+    stage.append(infoSurface, artworkImage, audio);
+
     const hudParts = buildAudioTransportHud(documentObject, ui);
-    card.append(emblem, trackInfo, audio, hudParts.hud);
-    stage.appendChild(card);
+    stageFrame.append(stage, hudParts.hud);
 
     const metaBar = documentObject.createElement("div");
     metaBar.className = "media-viewer-meta-bar media-viewer-meta";
 
-    shell.append(toolbar, statusBanner, stage, metaBar);
+    shell.append(toolbar, statusBanner, stageFrame, metaBar);
 
     return {
         ...hudParts,
+        artworkImage,
         audio,
         emblem,
         formatPill,
-        fullscreenButton,
         infoButton,
+        infoSurface,
         metaBar,
         moreButton,
         navGroup,
@@ -226,6 +238,7 @@ export function buildAudioViewportDom(documentObject, options) {
         shell,
         siblingReadout,
         stage,
+        stageFrame,
         statusBadge,
         statusBanner,
         subtitleLine,
@@ -236,6 +249,7 @@ export function buildAudioViewportDom(documentObject, options) {
 
 /**
  * Mounts the `More` overflow menu content for the audio player inside a popover container.
+ * Keeps strictly audio-appropriate controls and omits video-only transforms and HUD duplicates.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} container Popover host container.
  * @param {() => void} closePopover Closes the active popover.
@@ -245,8 +259,6 @@ export function buildAudioViewportDom(documentObject, options) {
  *     openExternal: () => void,
  *     resetPlayback: () => void,
  *     revealInExplorer: () => void,
- *     seekBackward: () => void,
- *     seekForward: () => void,
  *     setPresentationMode?: (mode: WindowPresentationMode) => void,
  *   },
  *   hasWindowShell?: boolean,
@@ -276,20 +288,6 @@ export function mountAudioMoreMenu(documentObject, container, closePopover, conf
         container,
         closePopover,
         [
-            {
-                action: "seek-back-10",
-                icon: "skip-back",
-                label: "Seek backward 10s",
-                onSelect: () => actions.seekBackward(),
-                shortcut: "J",
-            },
-            {
-                action: "seek-forward-10",
-                icon: "skip-forward",
-                label: "Seek forward 10s",
-                onSelect: () => actions.seekForward(),
-                shortcut: "L",
-            },
             {
                 action: "copy-timestamp",
                 icon: "clock",
@@ -347,12 +345,7 @@ export function mountAudioMoreMenu(documentObject, container, closePopover, conf
  */
 export function syncAudioHudDom(dom, documentObject, snapshot, ui) {
     dom.emblem.setAttribute("data-playing", snapshot.playing ? "true" : "false");
-    const { abActive, abPending, effectiveMuted } = syncSharedTransportHudDom(
-        dom,
-        documentObject,
-        snapshot,
-        ui
-    );
+    const { abActive, abPending } = syncSharedTransportHudDom(dom, documentObject, snapshot, ui);
 
     /** @type {Array<string>} */
     const badgeParts = [];
@@ -361,24 +354,18 @@ export function syncAudioHudDom(dom, documentObject, snapshot, ui) {
     } else if (abPending) {
         badgeParts.push(`A ${formatTimecode(snapshot.loopA)}`);
     }
-    if (snapshot.playbackRate !== 1) {
-        badgeParts.push(`${snapshot.playbackRate}x`);
-    }
-    if (effectiveMuted) {
-        badgeParts.push("Muted");
-    }
     dom.statusBadge.textContent = badgeParts.join(" · ");
     dom.statusBadge.hidden = badgeParts.length === 0;
 }
 
 /**
- * Builds the persistent bottom audio HUD containing scrub slider and transport controls.
+ * Builds the unified floating bottom audio HUD matching the Video player layout and controls.
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
  */
 function buildAudioTransportHud(documentObject, ui) {
     const hud = documentObject.createElement("div");
-    hud.className = "audio-viewer-hud";
+    hud.className = "video-viewer-hud audio-viewer-hud";
     hud.setAttribute("role", "group");
     hud.setAttribute("aria-label", "Audio playback controls");
 
@@ -387,8 +374,7 @@ function buildAudioTransportHud(documentObject, ui) {
         extraClass: "audio-hud-scrub",
     });
     const controls = buildSharedTransportControls(documentObject, ui, {
-        buttonClassName: "audio-hud-btn",
-        playButtonExtraClass: "audio-hud-play-btn",
+        buttonClassName: "video-hud-btn audio-hud-btn",
     });
 
     const row = documentObject.createElement("div");
@@ -396,24 +382,10 @@ function buildAudioTransportHud(documentObject, ui) {
 
     const leftGroup = documentObject.createElement("div");
     leftGroup.className = "video-hud-group";
-
-    const skipBackButton = makeMediaIconButton(documentObject, ui, {
-        action: "skip-back",
-        ariaLabel: "Seek backward 10 seconds (J)",
-        className: "audio-hud-btn",
-        icon: "skip-back",
-    });
-    const skipForwardButton = makeMediaIconButton(documentObject, ui, {
-        action: "skip-forward",
-        ariaLabel: "Seek forward 10 seconds (L)",
-        className: "audio-hud-btn",
-        icon: "skip-forward",
-    });
-
     leftGroup.append(
-        skipBackButton,
+        controls.skipBackButton,
         controls.playPauseButton,
-        skipForwardButton,
+        controls.skipForwardButton,
         controls.volumeButton,
         controls.volumeSlider,
         controls.timecode
@@ -421,7 +393,12 @@ function buildAudioTransportHud(documentObject, ui) {
 
     const rightGroup = documentObject.createElement("div");
     rightGroup.className = "video-hud-group";
-    rightGroup.append(controls.speedSelect, controls.loopButton, controls.abLoopButton);
+    rightGroup.append(
+        controls.speedSelect,
+        controls.loopButton,
+        controls.abLoopButton,
+        controls.fullscreenButton
+    );
 
     row.append(leftGroup, rightGroup);
     hud.append(scrubParts.scrubBar, row);
@@ -430,7 +407,5 @@ function buildAudioTransportHud(documentObject, ui) {
         ...scrubParts,
         ...controls,
         hud,
-        skipBackButton,
-        skipForwardButton,
     };
 }

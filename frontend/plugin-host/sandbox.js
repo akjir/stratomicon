@@ -609,6 +609,15 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
             scoped.pluginReadVaultFileBase64(pluginId, relativePath);
     }
 
+    const readVaultFileRange = rawTransport?.readVaultFileRange;
+    if (typeof readVaultFileRange === "function") {
+        scoped.readVaultFileRange = async (relativePath, start, end, rangeOptions = null) => {
+            requirePermission("file:read");
+            guards.requireLiveActive();
+            return readVaultFileRange.call(rawTransport, relativePath, start, end, rangeOptions);
+        };
+    }
+
     const resolveVaultFileUrl = rawTransport?.resolveVaultFileUrl;
     if (typeof resolveVaultFileUrl === "function") {
         scoped.resolveVaultFileUrl = (relativePath) =>

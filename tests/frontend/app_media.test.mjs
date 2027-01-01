@@ -403,6 +403,7 @@ test("media_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             audioLoop: false,
             audioMuted: false,
             audioResumePosition: true,
+            audioShowEmbeddedArtwork: false,
             audioShowMetadata: true,
             defaultBackdrop: "checkerboard",
             defaultFitMode: "width",
@@ -3768,12 +3769,14 @@ test("audio model helpers, clipboard allAudio hint, and device-local audio prefe
         audio_loop: true,
         audio_muted: true,
         audio_resume_position: false,
+        audio_show_embedded_artwork: true,
     });
     assert.equal(normalizedPrefs.audioAutoAdvance, true);
     assert.equal(normalizedPrefs.audioAutoplay, true);
     assert.equal(normalizedPrefs.audioLoop, true);
     assert.equal(normalizedPrefs.audioMuted, true);
     assert.equal(normalizedPrefs.audioResumePosition, false);
+    assert.equal(normalizedPrefs.audioShowEmbeddedArtwork, true);
 
     const defaults = normalizeMediaPreferences({});
     assert.equal(defaults.audioAutoAdvance, false);
@@ -3781,6 +3784,7 @@ test("audio model helpers, clipboard allAudio hint, and device-local audio prefe
     assert.equal(defaults.audioLoop, false);
     assert.equal(defaults.audioMuted, false);
     assert.equal(defaults.audioResumePosition, true);
+    assert.equal(defaults.audioShowEmbeddedArtwork, false);
 
     const mixedFiles = [
         makeImageEntry("media/01-photo.png"),
@@ -7079,4 +7083,334 @@ test("app-media preserves concurrent metadata toggle writes against stale settin
 
     unmountImg();
     unmountVid();
+});
+
+test("video and audio players share unified HUD controls, bottom fullscreen placement, and context-specific More menus", async (t) => {
+    const doc = createMockDocument();
+    const makeMockWindowShell = () => {
+        let mode = "normal";
+        /** @type {Set<(detail: { mode: string, previousMode: string }) => void>} */
+        const listeners = new Set();
+        return {
+            exitPresentationMode() {
+                const previousMode = mode;
+                mode = "normal";
+                for (const listener of listeners) {
+                    listener({ mode, previousMode });
+                }
+                return mode;
+            },
+            getPresentationMode: () => mode,
+            onPresentationModeChange(callback) {
+                listeners.add(callback);
+                return () => listeners.delete(callback);
+            },
+            setPresentationMode(nextMode) {
+                const previousMode = mode;
+                mode = nextMode;
+                for (const listener of listeners) {
+                    listener({ mode, previousMode });
+                }
+                return mode;
+            },
+        };
+    };
+
+    const transport = {
+        resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+    };
+
+    // 1. Video player bottom HUD includes -10s / +10s seek buttons and fullscreen (F), and top bar omits fullscreen.
+    const videoHost = doc.createElement("div");
+    doc.body.appendChild(videoHost);
+    const videoWinShell = makeMockWindowShell();
+    const videoCtrl = createVideoViewportController({
+        container: videoHost,
+        documentObject: doc,
+        file: {
+            fileName: "clip.mp4",
+            mimeType: "video/mp4",
+            relativePath: "media/clip.mp4",
+            sizeBytes: 4096,
+        },
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        transport,
+        ui: STRATOMICON_UI,
+        windowShell: videoWinShell,
+    });
+    t.after(() => videoCtrl.dispose());
+
+    videoCtrl.elements.video.duration = 120;
+    videoCtrl.elements.video.currentTime = 30;
+    videoCtrl.elements.video.dispatchEvent({ type: "loadedmetadata" });
+
+    assert.equal(
+        videoCtrl.elements.toolbar.querySelector('[data-action="fullscreen"]') === null,
+        true,
+        "video top toolbar must not contain fullscreen button"
+    );
+    assert.equal(
+        videoCtrl.elements.hud.querySelector('[data-action="fullscreen"]') !== null,
+        true,
+        "video bottom HUD must contain fullscreen button"
+    );
+    assert.equal(
+        videoCtrl.elements.hud.querySelector('[data-action="skip-back"]') !== null,
+        true,
+        "video bottom HUD must contain -10s skip-back button"
+    );
+    assert.equal(
+        videoCtrl.elements.hud.querySelector('[data-action="skip-forward"]') !== null,
+        true,
+        "video bottom HUD must contain +10s skip-forward button"
+    );
+
+    videoCtrl.elements.skipForwardButton.click();
+    assert.equal(videoCtrl.elements.video.currentTime, 40);
+    videoCtrl.elements.skipBackButton.click();
+    assert.equal(videoCtrl.elements.video.currentTime, 30);
+
+    videoCtrl.elements.shell.dispatchEvent({
+        key: "f",
+        preventDefault() {},
+        target: videoCtrl.elements.shell,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(videoWinShell.getPresentationMode(), "os-fullscreen");
+
+    // 2. Audio player matches Video structure: stage frame + floating bottom HUD with -10s/+10s/fullscreen, zero top-bar fullscreen.
+    const audioHost = doc.createElement("div");
+    doc.body.appendChild(audioHost);
+    const audioWinShell = makeMockWindowShell();
+    const audioCtrl = createAudioViewportController({
+        container: audioHost,
+        documentObject: doc,
+        file: {
+            fileName: "song.mp3",
+            mimeType: "audio/mpeg",
+            relativePath: "media/song.mp3",
+            sizeBytes: 4096,
+        },
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        transport,
+        ui: STRATOMICON_UI,
+        windowShell: audioWinShell,
+    });
+    t.after(() => audioCtrl.dispose());
+
+    assert.equal(
+        audioCtrl.elements.toolbar.querySelector('[data-action="fullscreen"]') === null,
+        true,
+        "audio top toolbar must omit fullscreen button"
+    );
+    assert.equal(
+        audioCtrl.elements.hud.querySelector('[data-action="fullscreen"]') !== null,
+        true,
+        "audio bottom HUD must contain fullscreen button"
+    );
+    assert.equal(
+        audioCtrl.elements.stageFrame !== null &&
+            audioCtrl.elements.stageFrame.contains(audioCtrl.elements.stage) &&
+            audioCtrl.elements.stageFrame.contains(audioCtrl.elements.hud),
+        true,
+        "audio viewport must use stageFrame wrapping stage and floating bottom HUD like video"
+    );
+    assert.equal(
+        audioCtrl.elements.playPauseButton.classList.contains("audio-hud-play-btn"),
+        false,
+        "audio play/pause button must match video HUD styling"
+    );
+
+    // Clicking audio bottom HUD fullscreen enters fullscreen; pressing F exits.
+    audioCtrl.elements.fullscreenButton.click();
+    await flushMicrotasks();
+    assert.equal(audioWinShell.getPresentationMode(), "os-fullscreen");
+    audioCtrl.elements.shell.dispatchEvent({
+        key: "f",
+        preventDefault() {},
+        target: audioCtrl.elements.shell,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(audioWinShell.getPresentationMode(), "normal");
+
+    // 3. Audio More menu exposes only audio-relevant actions (no video-only transforms or redundant skip items).
+    audioCtrl.openMoreMenu();
+    const audioMenuActions = [...doc.body.querySelectorAll(".media-overflow-item")].map((el) =>
+        el.getAttribute("data-action")
+    );
+    assert.equal(audioMenuActions.includes("copy-timestamp"), true);
+    assert.equal(audioMenuActions.includes("reset"), true);
+    assert.equal(audioMenuActions.includes("mode-os-fullscreen"), true);
+    assert.equal(audioMenuActions.includes("open-external"), true);
+    assert.equal(audioMenuActions.includes("reveal"), true);
+    assert.equal(audioMenuActions.includes("seek-back-10"), false);
+    assert.equal(audioMenuActions.includes("seek-forward-10"), false);
+    assert.equal(audioMenuActions.includes("rotate-cw"), false);
+    assert.equal(audioMenuActions.includes("snapshot"), false);
+});
+
+test("audio_viewport embedded artwork option defaults to false, loads cover on toggle, revokes Blob URLs, and falls back to info", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    // Minimal valid ID3v2.3 MP3 header containing an APIC Front Cover with a valid 16-byte PNG signature.
+    const pngPayload = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const mimeBytes = new TextEncoder().encode("image/png\0");
+    const apicBody = new Uint8Array(1 + mimeBytes.length + 1 + 1 + pngPayload.length);
+    apicBody[0] = 0x00; // ISO-8859-1
+    apicBody.set(mimeBytes, 1);
+    apicBody[1 + mimeBytes.length] = 0x03; // Front Cover
+    apicBody[1 + mimeBytes.length + 1] = 0x00; // empty description
+    apicBody.set(pngPayload, 1 + mimeBytes.length + 2);
+    const frameHeader = new Uint8Array(10);
+    frameHeader.set(new TextEncoder().encode("APIC"), 0);
+    frameHeader[4] = (apicBody.length >>> 24) & 0xff;
+    frameHeader[5] = (apicBody.length >>> 16) & 0xff;
+    frameHeader[6] = (apicBody.length >>> 8) & 0xff;
+    frameHeader[7] = apicBody.length & 0xff;
+    const tagSize = frameHeader.length + apicBody.length;
+    const mp3WithArt = new Uint8Array(10 + tagSize);
+    mp3WithArt.set(new TextEncoder().encode("ID3"), 0);
+    mp3WithArt[3] = 3;
+    mp3WithArt[4] = 0;
+    mp3WithArt[5] = 0;
+    mp3WithArt[6] = (tagSize >>> 21) & 0x7f;
+    mp3WithArt[7] = (tagSize >>> 14) & 0x7f;
+    mp3WithArt[8] = (tagSize >>> 7) & 0x7f;
+    mp3WithArt[9] = tagSize & 0x7f;
+    mp3WithArt.set(frameHeader, 10);
+    mp3WithArt.set(apicBody, 20);
+
+    let rangeReads = 0;
+    let blobSeq = 0;
+    /** @type {Array<string>} */
+    const createdBlobUrls = [];
+    /** @type {Array<string>} */
+    const revokedBlobUrls = [];
+    const mockUrlBridge = {
+        createObjectURL() {
+            blobSeq += 1;
+            const url = `blob:mock-art-${blobSeq}`;
+            createdBlobUrls.push(url);
+            return url;
+        },
+        revokeObjectURL(url) {
+            revokedBlobUrls.push(url);
+        },
+    };
+    const loggedWarnings = [];
+
+    assert.equal(
+        normalizeMediaPreferences({}).audioShowEmbeddedArtwork,
+        false,
+        "audioShowEmbeddedArtwork must default to false"
+    );
+    assert.equal(
+        normalizeMediaPreferences({ audio_show_embedded_artwork: true }).audioShowEmbeddedArtwork,
+        true
+    );
+
+    const controller = createAudioViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "cover-song.mp3",
+            mimeType: "audio/mpeg",
+            relativePath: "audio/cover-song.mp3",
+            sizeBytes: mp3WithArt.length,
+        },
+        globalObject: { Blob, URL: mockUrlBridge, document: doc },
+        log: {
+            warn(event, fields, message) {
+                loggedWarnings.push({ event, fields, message });
+            },
+        },
+        preferences: normalizeMediaPreferences({}),
+        transport: {
+            async readVaultFileRange(_path, start, end) {
+                rangeReads += 1;
+                return {
+                    bytes: mp3WithArt.slice(start, Math.min(mp3WithArt.length, end + 1)),
+                    totalBytes: mp3WithArt.length,
+                };
+            },
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+    await flushMicrotasks();
+
+    // Default false: zero artwork reads, info view shown, artwork image hidden.
+    assert.equal(rangeReads, 0, "must not read artwork bytes while option is disabled");
+    assert.equal(controller.elements.stage.getAttribute("data-has-artwork"), "false");
+    assert.equal(controller.elements.infoSurface.hidden, false);
+    assert.equal(controller.elements.artworkImage.hidden, true);
+
+    // Live enable preference -> extracts artwork, hides info surface, displays artwork Blob URL.
+    controller.applyPreferences({ audio_show_embedded_artwork: true });
+    await flushMicrotasks();
+    assert.equal(rangeReads > 0, true);
+    assert.equal(createdBlobUrls.length, 1);
+    assert.equal(controller.elements.stage.getAttribute("data-has-artwork"), "true");
+    assert.equal(controller.elements.infoSurface.hidden, true);
+    assert.equal(controller.elements.artworkImage.hidden, false);
+    assert.equal(controller.elements.artworkImage.src, createdBlobUrls[0]);
+
+    // Image decode failure revokes Blob URL, logs diagnostic, and falls back cleanly to info surface.
+    controller.elements.artworkImage.dispatchEvent({ type: "error" });
+    assert.equal(controller.elements.stage.getAttribute("data-has-artwork"), "false");
+    assert.equal(controller.elements.infoSurface.hidden, false);
+    assert.equal(controller.elements.artworkImage.hidden, true);
+    assert.equal(revokedBlobUrls.includes(createdBlobUrls[0]), true);
+    assert.equal(
+        loggedWarnings.some((entry) => entry.event === "media.audio_artwork_decode_failed"),
+        true
+    );
+
+    // Re-load with option enabled, then trimMemory revokes Blob URL, and restoreIfTrimmed reloads artwork.
+    controller.reload(2);
+    await flushMicrotasks();
+    assert.equal(createdBlobUrls.length, 2);
+    assert.equal(controller.elements.stage.getAttribute("data-has-artwork"), "true");
+
+    controller.trimMemory();
+    assert.equal(revokedBlobUrls.includes(createdBlobUrls[1]), true);
+    assert.equal(controller.elements.stage.getAttribute("data-has-artwork"), "false");
+
+    controller.restoreIfTrimmed();
+    await flushMicrotasks();
+    assert.equal(createdBlobUrls.length, 3);
+    assert.equal(controller.elements.stage.getAttribute("data-has-artwork"), "true");
+
+    // Live disable preference revokes active Blob URL and returns to info view.
+    controller.applyPreferences({ audio_show_embedded_artwork: false });
+    assert.equal(revokedBlobUrls.includes(createdBlobUrls[2]), true);
+    assert.equal(controller.elements.stage.getAttribute("data-has-artwork"), "false");
+    assert.equal(controller.elements.infoSurface.hidden, false);
+    assert.equal(controller.elements.artworkImage.hidden, true);
+
+    // Settings -> Media renders the audio embedded artwork toggle persisting audio_show_embedded_artwork.
+    const harness = createFakeMediaShellHarness([]);
+    const pluginHandle = await activateAppMedia(harness.context);
+    t.after(() => pluginHandle.dispose());
+    const settingsHost = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsHost);
+    t.after(() => unmountSettings());
+    const artworkToggle = settingsHost.querySelector("#settings-media-audio-artwork");
+    assert.equal(artworkToggle !== null, true);
+    assert.equal(artworkToggle.getAttribute("aria-checked"), "false");
+    artworkToggle.click();
+    await flushMicrotasks();
+    assert.equal(harness.configStore.audio_show_embedded_artwork, true);
 });

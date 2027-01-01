@@ -248,24 +248,36 @@ export function buildSharedScrubBar(documentObject, options) {
 }
 
 /**
- * Builds the shared transport control primitives (Play/Pause, Mute, Volume slider, Timecode,
- * Speed select, Loop toggle, A-B loop button) used by both Video and Audio HUDs.
+ * Builds the shared transport control primitives (Skip -10s, Play/Pause, Skip +10s, Mute, Volume
+ * slider, Timecode, Speed select, Loop toggle, A-B loop button, Fullscreen) used identically by
+ * both Video and Audio HUDs.
  * @param {Document} documentObject DOM factory.
  * @param {Readonly<StratomiconUiApi> | null} ui Optional host UI kit.
- * @param {{ buttonClassName: string, playButtonExtraClass?: string }} options Control styling.
+ * @param {{ buttonClassName: string }} options Control styling.
  */
 export function buildSharedTransportControls(documentObject, ui, options) {
-    const playPauseClass = options.playButtonExtraClass
-        ? `${options.buttonClassName} ${options.playButtonExtraClass}`
-        : options.buttonClassName;
+    const skipBackButton = makeMediaIconButton(documentObject, ui, {
+        action: "skip-back",
+        ariaLabel: "Seek backward 10 seconds (J)",
+        className: options.buttonClassName,
+        icon: "skip-back",
+    });
+
     const playPauseButton = makeMediaIconButton(documentObject, ui, {
         action: "play-pause",
         ariaLabel: "Play (Space / K)",
-        className: playPauseClass,
+        className: options.buttonClassName,
         icon: "play",
         pressed: false,
     });
     playPauseButton.setAttribute("data-icon-name", "play");
+
+    const skipForwardButton = makeMediaIconButton(documentObject, ui, {
+        action: "skip-forward",
+        ariaLabel: "Seek forward 10 seconds (L)",
+        className: options.buttonClassName,
+        icon: "skip-forward",
+    });
 
     const volumeButton = makeMediaIconButton(documentObject, ui, {
         action: "mute",
@@ -329,10 +341,22 @@ export function buildSharedTransportControls(documentObject, ui, options) {
     abLoopButton.setAttribute("aria-label", "A-B loop (A start, B end, Shift+A clear)");
     abLoopButton.textContent = "A-B";
 
+    const fullscreenButton = makeMediaIconButton(documentObject, ui, {
+        action: "fullscreen",
+        ariaLabel: "Fullscreen (F)",
+        className: options.buttonClassName,
+        icon: "fullscreen",
+        pressed: false,
+    });
+    fullscreenButton.setAttribute("data-icon-name", "fullscreen");
+
     return {
         abLoopButton,
+        fullscreenButton,
         loopButton,
         playPauseButton,
+        skipBackButton,
+        skipForwardButton,
         speedSelect,
         timecode,
         volumeButton,

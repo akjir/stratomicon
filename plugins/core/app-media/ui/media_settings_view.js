@@ -44,6 +44,7 @@ const SCOPE_BADGE_LABELS = Object.freeze({
 export function createMediaSettingsController(options) {
     /**
      * @type {{
+     *   audioArtworkToggle: UiToggleHandle,
      *   audioAutoAdvanceToggle: UiToggleHandle,
      *   audioAutoplayToggle: UiToggleHandle,
      *   audioLoopToggle: UiToggleHandle,
@@ -88,6 +89,7 @@ export function createMediaSettingsController(options) {
         targetElements.audioMutedToggle.setChecked(preferences.audioMuted);
         targetElements.audioResumeToggle.setChecked(preferences.audioResumePosition);
         targetElements.audioAutoAdvanceToggle.setChecked(preferences.audioAutoAdvance);
+        targetElements.audioArtworkToggle.setChecked(preferences.audioShowEmbeddedArtwork);
         targetElements.audioShowMetadataToggle.setChecked(preferences.audioShowMetadata);
     };
 
@@ -334,6 +336,20 @@ export function createMediaSettingsController(options) {
             },
             signal: scope.signal,
         });
+        const audioArtworkToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Display embedded cover images from MP3, FLAC, M4A, or Ogg audio files in the player stage when available.",
+            id: "settings-media-audio-artwork",
+            label: "Show embedded cover artwork",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "audio_show_embedded_artwork",
+                    checked,
+                    "Updated embedded audio artwork preference."
+                );
+            },
+            signal: scope.signal,
+        });
         const audioShowMetadataToggle = buildToggleControl(documentObject, ui, {
             description:
                 "Show the bottom metadata bar by default when opening audio files in Media viewer.",
@@ -379,6 +395,7 @@ export function createMediaSettingsController(options) {
                 wrapToggleWithScopeBadge(documentObject, ui, audioMutedToggle, "device"),
                 wrapToggleWithScopeBadge(documentObject, ui, audioResumeToggle, "device"),
                 wrapToggleWithScopeBadge(documentObject, ui, audioAutoAdvanceToggle, "device"),
+                wrapToggleWithScopeBadge(documentObject, ui, audioArtworkToggle, "device"),
                 wrapToggleWithScopeBadge(documentObject, ui, audioShowMetadataToggle, "vault_shared"),
             ],
             description: "Playback, resume, navigation, and metadata bar defaults for audio files.",
@@ -389,6 +406,7 @@ export function createMediaSettingsController(options) {
         container.replaceChildren(root);
 
         const mountedElements = {
+            audioArtworkToggle,
             audioAutoAdvanceToggle,
             audioAutoplayToggle,
             audioLoopToggle,

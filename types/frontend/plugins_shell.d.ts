@@ -1409,6 +1409,13 @@ interface ShellSystemFileDescriptor {
     navigateSibling?: ((offset: -1 | 1) => Promise<Readonly<ShellSystemFileDescriptor> | null>) | null;
     probeMedia?: () => Promise<MediaProbeReport>;
     readBase64: () => Promise<SystemFileBinary>;
+    readByteRange?:
+        | ((
+              start: number,
+              end: number,
+              options?: TransportByteRangeOptions | null
+          ) => Promise<TransportByteRangeResult | null>)
+        | null;
     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null;
     revoke: () => Promise<boolean>;
     siblingCount?: number;
