@@ -34,6 +34,7 @@ import { createMediaIcon } from "./media_icons.js";
 import {
     BLOCK_ALIGN_VALUES,
     BLOCK_WIDTH_VALUES,
+    DEFAULT_MEDIA_PREFERENCES,
     VIDEO_BLOCK_BACKDROP_VALUES,
     collectVaultVideoFiles,
     extractFileName,
@@ -46,6 +47,7 @@ import {
     splitStemExtension,
 } from "./media_model.js";
 import { logMediaPlayRejection } from "./media_playback_diagnostics.js";
+import { exitVideoElementFullscreen } from "./media_viewport_shared.js";
 import { createManagedVideoLoader } from "./video_source_loader.js";
 
 export const VIDEO_BLOCK_TAG_NAME = "stratomicon-video-block";
@@ -801,11 +803,24 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                 notifyDocumentVideoPlay(documentObject, host);
                 syncVideoMediaLink(true);
             });
+            const isActiveBlockVideo = () =>
+                !state.disposed &&
+                state.generation === renderGeneration &&
+                state.activeVideoElement === video;
+
+            const shouldExitFullscreenOnEnd = () =>
+                isActiveBlockVideo() &&
+                (activePreferencesGetter?.().videoExitFullscreenOnEnd ??
+                    DEFAULT_MEDIA_PREFERENCES.videoExitFullscreenOnEnd) === true;
+
             video.addEventListener("pause", () => {
                 syncVideoMediaLink(false);
             });
             video.addEventListener("ended", () => {
                 syncVideoMediaLink(false);
+                if (!fields.loop && !video.loop && shouldExitFullscreenOnEnd()) {
+                    exitVideoElementFullscreen(documentObject, video);
+                }
             });
             video.addEventListener("emptied", () => {
                 if (
@@ -842,10 +857,14 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                             // Ignore seek errors in synthetic mocks.
                         }
                     } else {
+                        const wasPlaying = video.paused === false;
                         try {
                             video.pause?.();
                         } catch {
                             // Ignore pause errors in synthetic mocks.
+                        }
+                        if (wasPlaying && !video.loop && shouldExitFullscreenOnEnd()) {
+                            exitVideoElementFullscreen(documentObject, video);
                         }
                     }
                 }

@@ -4,7 +4,7 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.5.0
     id app-media
     name "Media"
-    version 0.50.0
+    version 0.51.0
     description "Optional core multi-window image, video, and audio viewer, standalone fallback, and .nom app-media::image / app-media::video / app-media::audio embed blocks."
     origin core
     permissions clipboard:read clipboard:write file:read file:write settings:read settings:write

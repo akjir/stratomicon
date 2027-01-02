@@ -140,6 +140,7 @@ export const DEFAULT_MEDIA_PREFERENCES = Object.freeze({
     pixelatedRendering: false,
     videoAutoAdvance: false,
     videoAutoplay: false,
+    videoExitFullscreenOnEnd: true,
     videoLoop: false,
     videoMuted: false,
     videoPauseOnBackground: false,
@@ -184,6 +185,7 @@ let fallbackBlockIdCounter = 0;
  *   pixelatedRendering: boolean,
  *   videoAutoAdvance: boolean,
  *   videoAutoplay: boolean,
+ *   videoExitFullscreenOnEnd: boolean,
  *   videoLoop: boolean,
  *   videoMuted: boolean,
  *   videoPauseOnBackground: boolean,
@@ -1142,6 +1144,10 @@ export function normalizeMediaPreferences(rawSection) {
     const rawPixelated = readOwn("pixelated_rendering", "pixelatedRendering");
     const rawVideoAutoAdvance = readOwn("video_auto_advance", "videoAutoAdvance");
     const rawVideoAutoplay = readOwn("video_autoplay", "videoAutoplay");
+    const rawVideoExitFullscreenOnEnd = readOwn(
+        "video_exit_fullscreen_on_end",
+        "videoExitFullscreenOnEnd"
+    );
     const rawVideoLoop = readOwn("video_loop", "videoLoop");
     const rawVideoMuted = readOwn("video_muted", "videoMuted");
     const rawVideoPauseOnBackground = readOwn(
@@ -1197,6 +1203,10 @@ export function normalizeMediaPreferences(rawSection) {
         typeof rawVideoAutoplay === "boolean"
             ? rawVideoAutoplay
             : DEFAULT_MEDIA_PREFERENCES.videoAutoplay;
+    const videoExitFullscreenOnEnd =
+        typeof rawVideoExitFullscreenOnEnd === "boolean"
+            ? rawVideoExitFullscreenOnEnd
+            : DEFAULT_MEDIA_PREFERENCES.videoExitFullscreenOnEnd;
     const videoLoop =
         typeof rawVideoLoop === "boolean" ? rawVideoLoop : DEFAULT_MEDIA_PREFERENCES.videoLoop;
     const videoMuted =
@@ -1228,6 +1238,7 @@ export function normalizeMediaPreferences(rawSection) {
         pixelatedRendering,
         videoAutoAdvance,
         videoAutoplay,
+        videoExitFullscreenOnEnd,
         videoLoop,
         videoMuted,
         videoPauseOnBackground,

@@ -57,6 +57,7 @@ import {
     createPresentationOverlayController,
     createSiblingNavigationHelper,
     createVaultMediaDeleter,
+    exitVideoElementFullscreen,
     getMediaSourceKey,
     normalizeMediaFileDescriptor,
     openAnchoredMenuPopover,
@@ -1198,6 +1199,9 @@ export function createVideoViewportController(options) {
             ? () => options.onOpenInWindow?.(currentFile.relativePath)
             : null,
         onVideoEnded: () => {
+            if (disposed) {
+                return;
+            }
             state.playing = false;
             setHudVisible(true);
             clearHudHideTimer();
@@ -1210,8 +1214,20 @@ export function createVideoViewportController(options) {
             }
             syncHud();
             notifyPlaybackState();
-            if (!state.loop && prefs.videoAutoAdvance) {
-                siblingNav.navigate(1, { skipReportPosition: true });
+            const hasLoop =
+                state.loop ||
+                Boolean(dom.video.loop) ||
+                (state.loopA !== null && state.loopB !== null && state.loopB > state.loopA);
+            const advancedToSibling =
+                !hasLoop && prefs.videoAutoAdvance
+                    ? siblingNav.navigate(1, { skipReportPosition: true })
+                    : false;
+            if (!hasLoop && !advancedToSibling && prefs.videoExitFullscreenOnEnd) {
+                if (presentationOverlay.isFullscreen()) {
+                    void presentationOverlay.exitFullscreen();
+                } else {
+                    exitVideoElementFullscreen(documentObject, dom.video);
+                }
             }
         },
         onVideoPause: () => {
@@ -1485,6 +1501,7 @@ export function createVideoViewportController(options) {
             prefs.pixelatedRendering = normalized.pixelatedRendering;
             prefs.videoAutoAdvance = normalized.videoAutoAdvance;
             prefs.videoAutoplay = normalized.videoAutoplay;
+            prefs.videoExitFullscreenOnEnd = normalized.videoExitFullscreenOnEnd;
             prefs.videoLoop = normalized.videoLoop;
             prefs.videoMuted = normalized.videoMuted;
             prefs.videoResumePosition = normalized.videoResumePosition;

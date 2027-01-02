@@ -432,6 +432,7 @@ test("media_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             pixelatedRendering: true,
             videoAutoAdvance: false,
             videoAutoplay: false,
+            videoExitFullscreenOnEnd: true,
             videoLoop: false,
             videoMuted: false,
             videoPauseOnBackground: false,
@@ -10101,4 +10102,479 @@ test("media_viewer_workspace and embedded stratomicon-media-viewer advance sibli
     await flushMicrotasks();
     assert.deepEqual(embeddedDeleted, ["solo/a.png", "solo/b.png"]);
     assert.equal(hostEl.querySelector(".app-media-viewer-empty") !== null, true);
+});
+
+test("video_exit_fullscreen_on_end preference normalizes safely and exits fullscreen across video_viewport, Settings -> Media, and video_block_element", async (t) => {
+    // 1. Preference normalization: default true, snake/camel false, invalid & prototype fallback to true.
+    assert.equal(normalizeMediaPreferences({}).videoExitFullscreenOnEnd, true);
+    assert.equal(
+        normalizeMediaPreferences({ video_exit_fullscreen_on_end: false }).videoExitFullscreenOnEnd,
+        false
+    );
+    assert.equal(
+        normalizeMediaPreferences({ videoExitFullscreenOnEnd: false }).videoExitFullscreenOnEnd,
+        false
+    );
+    assert.equal(
+        normalizeMediaPreferences({ video_exit_fullscreen_on_end: "false" }).videoExitFullscreenOnEnd,
+        true
+    );
+    const protoPref = Object.create({ video_exit_fullscreen_on_end: false });
+    assert.equal(normalizeMediaPreferences(protoPref).videoExitFullscreenOnEnd, true);
+
+    const makeMockPresentationWindowShell = () => {
+        /** @type {Array<WindowPresentationMode>} */
+        const history = [];
+        /** @type {WindowPresentationMode} */
+        let mode = "normal";
+        /** @type {Set<(detail: { mode: WindowPresentationMode, previousMode: WindowPresentationMode }) => void>} */
+        const listeners = new Set();
+        const emit = (previousMode) => {
+            for (const listener of listeners) {
+                listener({ mode, previousMode });
+            }
+        };
+        return {
+            exitPresentationMode() {
+                const previousMode = mode;
+                mode = history.pop() ?? "normal";
+                emit(previousMode);
+                return mode;
+            },
+            getPresentationMode: () => mode,
+            onPresentationModeChange(callback) {
+                listeners.add(callback);
+                return () => listeners.delete(callback);
+            },
+            setPresentationMode(nextMode) {
+                const previousMode = mode;
+                if (nextMode === "normal") {
+                    history.length = 0;
+                } else if (nextMode !== mode) {
+                    history.push(mode);
+                }
+                mode = nextMode;
+                emit(previousMode);
+                return mode;
+            },
+        };
+    };
+
+    const doc = createMockDocument();
+    const transport = {
+        resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+    };
+    const siblings = [
+        {
+            fileName: "01-first.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/01-first.mp4",
+            sizeBytes: 4096,
+        },
+        {
+            fileName: "02-last.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/02-last.mp4",
+            sizeBytes: 4096,
+        },
+    ];
+    const navigatedPaths = [];
+    const windowShell = makeMockPresentationWindowShell();
+    const host = doc.createElement("div");
+    doc.body.appendChild(host);
+
+    const viewport = createVideoViewportController({
+        container: host,
+        documentObject: doc,
+        file: siblings[0],
+        globalObject: { document: doc },
+        loaderScope: "workspace",
+        onNavigateSibling: (nextPath) => {
+            navigatedPaths.push(nextPath);
+            const matched = siblings.find((entry) => entry.relativePath === nextPath);
+            if (matched) {
+                viewport.loadFile(matched);
+            }
+        },
+        preferences: normalizeMediaPreferences({}),
+        siblings,
+        transport,
+        windowShell,
+    });
+    t.after(() => viewport.dispose());
+
+    const videoEl = viewport.elements.video;
+    videoEl.duration = 12;
+    videoEl.videoWidth = 1280;
+    videoEl.videoHeight = 720;
+    videoEl.dispatchEvent({ type: "loadedmetadata" });
+
+    // 2. os-fullscreen -> ended without loop -> exits to normal.
+    await viewport.setPresentationMode("os-fullscreen");
+    assert.equal(windowShell.getPresentationMode(), "os-fullscreen");
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(windowShell.getPresentationMode(), "normal");
+
+    // 3. app-fullscreen -> ended without loop -> exits to normal.
+    await viewport.setPresentationMode("app-fullscreen");
+    assert.equal(windowShell.getPresentationMode(), "app-fullscreen");
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(windowShell.getPresentationMode(), "normal");
+
+    // 4. Stacked pane-full -> app-fullscreen -> os-fullscreen unwinds past app-fullscreen to pane-full.
+    await viewport.setPresentationMode("pane-full");
+    await viewport.setPresentationMode("app-fullscreen");
+    await viewport.setPresentationMode("os-fullscreen");
+    assert.equal(windowShell.getPresentationMode(), "os-fullscreen");
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(windowShell.getPresentationMode(), "pane-full");
+
+    // 5. pane-full is not fullscreen and stays pane-full on ended.
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(windowShell.getPresentationMode(), "pane-full");
+    await viewport.setPresentationMode("normal");
+
+    // 6. Regular loop keeps fullscreen active on ended.
+    await viewport.setPresentationMode("os-fullscreen");
+    viewport.elements.loopButton.click();
+    assert.equal(viewport.getState().loop, true);
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(windowShell.getPresentationMode(), "os-fullscreen");
+    viewport.elements.loopButton.click();
+    assert.equal(viewport.getState().loop, false);
+
+    // 7. Active A-B loop keeps fullscreen active on ended.
+    videoEl.currentTime = 2;
+    viewport.elements.abLoopButton.click();
+    videoEl.currentTime = 10;
+    viewport.elements.abLoopButton.click();
+    assert.equal(viewport.getState().loopA, 2);
+    assert.equal(viewport.getState().loopB, 10);
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(windowShell.getPresentationMode(), "os-fullscreen");
+    viewport.elements.abLoopButton.click();
+    assert.equal(viewport.getState().loopA, null);
+
+    // 8. videoExitFullscreenOnEnd = false keeps fullscreen active on ended.
+    viewport.applyPreferences({ video_exit_fullscreen_on_end: false });
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(windowShell.getPresentationMode(), "os-fullscreen");
+
+    // 9. videoAutoAdvance keeps fullscreen when advancing to a next sibling, and exits on the last sibling.
+    viewport.applyPreferences({
+        video_auto_advance: true,
+        video_exit_fullscreen_on_end: true,
+    });
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.deepEqual(navigatedPaths, ["clips/02-last.mp4"]);
+    assert.equal(
+        windowShell.getPresentationMode(),
+        "os-fullscreen",
+        "auto-advancing to a next sibling must keep fullscreen active"
+    );
+    videoEl.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(
+        windowShell.getPresentationMode(),
+        "normal",
+        "ending on the final sibling with no next sibling must exit fullscreen"
+    );
+
+    // 10. Standalone DOM fullscreen fallback (no windowShell) calls document.exitFullscreen() on ended.
+    const standaloneDoc = createMockDocument();
+    let domExitCalls = 0;
+    /** @type {any} */ (standaloneDoc).fullscreenElement = null;
+    /** @type {any} */ (standaloneDoc).exitFullscreen = async () => {
+        domExitCalls += 1;
+        /** @type {any} */ (standaloneDoc).fullscreenElement = null;
+        standaloneDoc.dispatchEvent({ type: "fullscreenchange" });
+    };
+    const standaloneHost = standaloneDoc.createElement("div");
+    standaloneDoc.body.appendChild(standaloneHost);
+    const standaloneViewport = createVideoViewportController({
+        container: standaloneHost,
+        documentObject: standaloneDoc,
+        file: siblings[0],
+        globalObject: { document: standaloneDoc },
+        loaderScope: "lazy",
+        preferences: normalizeMediaPreferences({}),
+        transport,
+    });
+    t.after(() => standaloneViewport.dispose());
+    /** @type {any} */ (standaloneViewport.elements.shell).requestFullscreen = async () => {
+        /** @type {any} */ (standaloneDoc).fullscreenElement = standaloneViewport.elements.shell;
+        standaloneDoc.dispatchEvent({ type: "fullscreenchange" });
+    };
+    await standaloneViewport.setPresentationMode("os-fullscreen");
+    assert.equal(standaloneViewport.getPresentationMode(), "os-fullscreen");
+    standaloneViewport.elements.video.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(domExitCalls, 1);
+    assert.equal(standaloneViewport.getPresentationMode(), "normal");
+
+    // 11. Settings -> Media toggle persists video_exit_fullscreen_on_end and updates live video windows & blocks.
+    const harness = createFakeMediaShellHarness([
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "01-first.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "clips/01-first.mp4",
+            sizeBytes: 4096,
+        },
+    ]);
+    const pluginHandle = await activateAppMedia(harness.context);
+    t.after(() => pluginHandle.dispose());
+
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+    const exitFsToggle = settingsContainer.querySelector("#settings-media-video-exit-fullscreen");
+    assert.equal(exitFsToggle !== null, true, "Settings -> Media must expose video exit fullscreen switch");
+    assert.equal(exitFsToggle.getAttribute("aria-checked"), "true");
+
+    const livePaneContainer = harness.doc.createElement("div");
+    harness.doc.body.appendChild(livePaneContainer);
+    const liveWinShell = harness.createWindowShell();
+    const livePresShell = makeMockPresentationWindowShell();
+    liveWinShell.api.exitPresentationMode = livePresShell.exitPresentationMode;
+    liveWinShell.api.getPresentationMode = livePresShell.getPresentationMode;
+    liveWinShell.api.onPresentationModeChange = livePresShell.onPresentationModeChange;
+    liveWinShell.api.setPresentationMode = livePresShell.setPresentationMode;
+
+    const unmountLivePane = harness.getRegisteredWindowType().mount({
+        container: livePaneContainer,
+        launchParams: { relativePath: "clips/01-first.mp4" },
+        restoredState: null,
+        windowId: "win-live-exit-fs",
+        windowShell: liveWinShell.api,
+    });
+    t.after(() => unmountLivePane());
+    await flushMicrotasks();
+
+    const liveVideo = livePaneContainer.querySelector("video.video-viewer-video");
+    assert.equal(liveVideo !== null, true);
+
+    // Disable preference via Settings -> Media toggle: live open video stays in fullscreen on ended.
+    exitFsToggle.click();
+    await flushMicrotasks();
+    assert.equal(harness.configStore.video_exit_fullscreen_on_end, false);
+    assert.equal(exitFsToggle.getAttribute("aria-checked"), "false");
+    livePresShell.setPresentationMode("os-fullscreen");
+    liveVideo.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(livePresShell.getPresentationMode(), "os-fullscreen");
+
+    // Re-enable preference via Settings -> Media toggle: live open video exits fullscreen on ended.
+    exitFsToggle.click();
+    await flushMicrotasks();
+    assert.equal(harness.configStore.video_exit_fullscreen_on_end, true);
+    assert.equal(exitFsToggle.getAttribute("aria-checked"), "true");
+    liveVideo.dispatchEvent({ type: "ended" });
+    await flushMicrotasks();
+    assert.equal(livePresShell.getPresentationMode(), "normal");
+
+    // 12. Inline <stratomicon-video-block> exits fullscreen only when <video> owns fullscreen, !loop, and option enabled.
+    const VideoBlockCtor = harness.context.globalObject.customElements.get("stratomicon-video-block");
+    assert.equal(typeof VideoBlockCtor, "function");
+    let blockExitCalls = 0;
+    /** @type {any} */ (harness.doc).fullscreenElement = null;
+    /** @type {any} */ (harness.doc).exitFullscreen = async () => {
+        blockExitCalls += 1;
+        /** @type {any} */ (harness.doc).fullscreenElement = null;
+    };
+
+    const mountVideoBlock = (extraFields = []) => {
+        const blockEl = new VideoBlockCtor();
+        blockEl.ownerDocument = harness.doc;
+        harness.doc.body.appendChild(blockEl);
+        blockEl.setPluginContext({
+            nom: {
+                block: {
+                    children: [
+                        {
+                            arguments: [{ kind: "quoted", value: "clips/01-first.mp4" }],
+                            kind: "field",
+                            name: "src",
+                        },
+                        ...extraFields,
+                    ],
+                    directive: "app-media::video",
+                    id: "vidBlkFs01",
+                    kind: "block",
+                },
+                globalObject: harness.context.globalObject,
+                isEditing: false,
+                readOnly: false,
+            },
+            transport: harness.context.transport,
+        });
+        t.after(() => blockEl.disconnectedCallback());
+        blockEl.querySelector('[data-action="play-video-block"]').click();
+        return blockEl.querySelector("video.video-block-video");
+    };
+
+    const nonLoopBlockVideo = mountVideoBlock();
+    assert.equal(nonLoopBlockVideo !== null, true);
+    /** @type {any} */ (harness.doc).fullscreenElement = nonLoopBlockVideo;
+    nonLoopBlockVideo.dispatchEvent({ type: "ended" });
+    assert.equal(blockExitCalls, 1);
+    assert.equal(/** @type {any} */ (harness.doc).fullscreenElement === null, true);
+
+    // Unrelated ancestor fullscreen element must never be exited by an inline video block.
+    const unrelatedHost = harness.doc.createElement("div");
+    /** @type {any} */ (harness.doc).fullscreenElement = unrelatedHost;
+    nonLoopBlockVideo.dispatchEvent({ type: "ended" });
+    assert.equal(blockExitCalls, 1);
+    assert.equal(/** @type {any} */ (harness.doc).fullscreenElement === unrelatedHost, true);
+    /** @type {any} */ (harness.doc).fullscreenElement = null;
+
+    // Looping video block must NOT exit fullscreen on ended.
+    const loopBlockVideo = mountVideoBlock([
+        { arguments: [{ kind: "bare", value: "true" }], kind: "field", name: "loop" },
+    ]);
+    /** @type {any} */ (harness.doc).fullscreenElement = loopBlockVideo;
+    loopBlockVideo.dispatchEvent({ type: "ended" });
+    assert.equal(blockExitCalls, 1);
+    assert.equal(/** @type {any} */ (harness.doc).fullscreenElement === loopBlockVideo, true);
+    /** @type {any} */ (harness.doc).fullscreenElement = null;
+
+    // Clipped video block (`end 8`) exits fullscreen when active playback reaches end, not when paused.
+    const clippedBlockVideo = mountVideoBlock([
+        { arguments: [{ kind: "bare", value: "8" }], kind: "field", name: "end" },
+    ]);
+    clippedBlockVideo.pause = () => {
+        clippedBlockVideo.paused = true;
+    };
+    clippedBlockVideo.paused = true;
+    clippedBlockVideo.currentTime = 8.1;
+    /** @type {any} */ (harness.doc).fullscreenElement = clippedBlockVideo;
+    clippedBlockVideo.dispatchEvent({ type: "timeupdate" });
+    assert.equal(blockExitCalls, 1, "manual seek past end while already paused must not exit fullscreen");
+    clippedBlockVideo.paused = false;
+    clippedBlockVideo.currentTime = 8.1;
+    clippedBlockVideo.dispatchEvent({ type: "timeupdate" });
+    assert.equal(clippedBlockVideo.paused, true);
+    assert.equal(blockExitCalls, 2, "active playback reaching end offset must exit fullscreen");
+
+    // Turning off video_exit_fullscreen_on_end prevents inline video block fullscreen exit too.
+    exitFsToggle.click();
+    await flushMicrotasks();
+    assert.equal(harness.configStore.video_exit_fullscreen_on_end, false);
+    /** @type {any} */ (harness.doc).fullscreenElement = nonLoopBlockVideo;
+    nonLoopBlockVideo.dispatchEvent({ type: "ended" });
+    assert.equal(blockExitCalls, 2);
+    assert.equal(/** @type {any} */ (harness.doc).fullscreenElement === nonLoopBlockVideo, true);
+    /** @type {any} */ (harness.doc).fullscreenElement = null;
+
+    // 13. Audit regressions: WebKit fullscreen fallback, disposed video block guard, and concurrent setMode cancellation.
+    exitFsToggle.click();
+    await flushMicrotasks();
+    assert.equal(harness.configStore.video_exit_fullscreen_on_end, true);
+
+    let webkitVideoExitCalls = 0;
+    /** @type {any} */ (nonLoopBlockVideo).webkitDisplayingFullscreen = true;
+    /** @type {any} */ (nonLoopBlockVideo).webkitExitFullscreen = () => {
+        webkitVideoExitCalls += 1;
+        /** @type {any} */ (nonLoopBlockVideo).webkitDisplayingFullscreen = false;
+    };
+    nonLoopBlockVideo.dispatchEvent({ type: "ended" });
+    assert.equal(webkitVideoExitCalls, 1, "WebKit video fullscreen fallback must exit on ended");
+
+    // Detached/disposed block ignores late ended events and never calls exitFullscreen.
+    const disposableBlockEl = new VideoBlockCtor();
+    disposableBlockEl.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(disposableBlockEl);
+    disposableBlockEl.setPluginContext({
+        nom: {
+            block: {
+                children: [
+                    {
+                        arguments: [{ kind: "quoted", value: "clips/01-first.mp4" }],
+                        kind: "field",
+                        name: "src",
+                    },
+                ],
+                directive: "app-media::video",
+                id: "vidBlkFs02",
+                kind: "block",
+            },
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    disposableBlockEl.querySelector('[data-action="play-video-block"]').click();
+    const staleBlockVideo = disposableBlockEl.querySelector("video.video-block-video");
+    assert.equal(staleBlockVideo !== null, true);
+    disposableBlockEl.disconnectedCallback();
+    /** @type {any} */ (harness.doc).fullscreenElement = staleBlockVideo;
+    staleBlockVideo.dispatchEvent({ type: "ended" });
+    assert.equal(blockExitCalls, 2, "disposed video block must not exit fullscreen on late ended");
+    /** @type {any} */ (harness.doc).fullscreenElement = null;
+
+    // Newer setMode() mid-await cancels an in-flight exitFullscreen() unwind loop.
+    let resolveDeferredExit = null;
+    let deferredExitCalls = 0;
+    let asyncMode = "os-fullscreen";
+    const asyncShell = {
+        exitPresentationMode() {
+            deferredExitCalls += 1;
+            if (deferredExitCalls === 1) {
+                return new Promise((resolve) => {
+                    resolveDeferredExit = () => {
+                        asyncMode = "app-fullscreen";
+                        resolve(asyncMode);
+                    };
+                });
+            }
+            asyncMode = "normal";
+            return Promise.resolve(asyncMode);
+        },
+        getPresentationMode: () => asyncMode,
+        onPresentationModeChange: () => () => {},
+        setPresentationMode(nextMode) {
+            asyncMode = nextMode;
+            return Promise.resolve(asyncMode);
+        },
+    };
+    const raceDoc = createMockDocument();
+    const raceHost = raceDoc.createElement("div");
+    raceDoc.body.appendChild(raceHost);
+    const raceViewport = createVideoViewportController({
+        container: raceHost,
+        documentObject: raceDoc,
+        file: siblings[0],
+        globalObject: { document: raceDoc },
+        loaderScope: "workspace",
+        preferences: normalizeMediaPreferences({}),
+        transport,
+        windowShell: asyncShell,
+    });
+    t.after(() => raceViewport.dispose());
+    raceViewport.elements.video.dispatchEvent({ type: "ended" });
+    assert.equal(deferredExitCalls, 1);
+    await raceViewport.setPresentationMode("app-fullscreen");
+    resolveDeferredExit?.();
+    await flushMicrotasks();
+    assert.equal(
+        deferredExitCalls,
+        1,
+        "stale exitFullscreen loop must stop after concurrent setMode supersedes it"
+    );
+    assert.equal(raceViewport.getPresentationMode(), "app-fullscreen");
 });

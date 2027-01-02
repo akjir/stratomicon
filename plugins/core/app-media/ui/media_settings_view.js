@@ -57,6 +57,7 @@ export function createMediaSettingsController(options) {
      *   pixelatedToggle: UiToggleHandle,
      *   videoAutoAdvanceToggle: UiToggleHandle,
      *   videoAutoplayToggle: UiToggleHandle,
+     *   videoExitFullscreenOnEndToggle: UiToggleHandle,
      *   videoLoopToggle: UiToggleHandle,
      *   videoMutedToggle: UiToggleHandle,
      *   videoPauseOnBackgroundToggle: UiToggleHandle,
@@ -83,6 +84,9 @@ export function createMediaSettingsController(options) {
         );
         targetElements.videoResumeToggle.setChecked(preferences.videoResumePosition);
         targetElements.videoAutoAdvanceToggle.setChecked(preferences.videoAutoAdvance);
+        targetElements.videoExitFullscreenOnEndToggle.setChecked(
+            preferences.videoExitFullscreenOnEnd
+        );
         targetElements.videoShowMetadataToggle.setChecked(preferences.videoShowMetadata);
         targetElements.audioAutoplayToggle.setChecked(preferences.audioAutoplay);
         targetElements.audioLoopToggle.setChecked(preferences.audioLoop);
@@ -239,6 +243,20 @@ export function createMediaSettingsController(options) {
             },
             signal: scope.signal,
         });
+        const videoExitFullscreenOnEndToggle = buildToggleControl(documentObject, ui, {
+            description:
+                "Automatically exit fullscreen when a non-looping video finishes playing.",
+            id: "settings-media-video-exit-fullscreen",
+            label: "Exit fullscreen when video ends",
+            onChange: (checked) => {
+                void options.onUpdatePreference(
+                    "video_exit_fullscreen_on_end",
+                    checked,
+                    "Updated video fullscreen exit preference."
+                );
+            },
+            signal: scope.signal,
+        });
         const videoPauseOnBackgroundToggle = buildToggleControl(documentObject, ui, {
             description:
                 "Pause video playback when switching to another workspace. Leave off to keep playing in the background via Media Link.",
@@ -382,6 +400,12 @@ export function createMediaSettingsController(options) {
                 wrapToggleWithScopeBadge(documentObject, ui, videoMutedToggle, "device"),
                 wrapToggleWithScopeBadge(documentObject, ui, videoResumeToggle, "device"),
                 wrapToggleWithScopeBadge(documentObject, ui, videoAutoAdvanceToggle, "device"),
+                wrapToggleWithScopeBadge(
+                    documentObject,
+                    ui,
+                    videoExitFullscreenOnEndToggle,
+                    "device"
+                ),
                 wrapToggleWithScopeBadge(documentObject, ui, videoPauseOnBackgroundToggle, "device"),
                 wrapToggleWithScopeBadge(documentObject, ui, videoShowMetadataToggle, "vault_shared"),
             ],
@@ -419,6 +443,7 @@ export function createMediaSettingsController(options) {
             pixelatedToggle,
             videoAutoAdvanceToggle,
             videoAutoplayToggle,
+            videoExitFullscreenOnEndToggle,
             videoLoopToggle,
             videoMutedToggle,
             videoPauseOnBackgroundToggle,

@@ -15,6 +15,7 @@ import {
 } from "./media_model.js";
 
 const DEFAULT_OVERLAY_AUTOHIDE_MS = 2_600;
+const MAX_FULLSCREEN_EXIT_STEPS = 4;
 
 /**
  * @typedef {{
@@ -365,6 +366,7 @@ export function createPresentationOverlayController(options) {
         : "normal";
     let disposed = false;
     let isPointerInsideChrome = false;
+    let modeTransitionGeneration = 0;
     let overlayVisible = true;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let hideTimerId = null;
@@ -488,19 +490,20 @@ export function createPresentationOverlayController(options) {
         if (disposed) {
             return currentMode;
         }
+        const transitionGeneration = ++modeTransitionGeneration;
         if (hasWindowShellModeApi) {
             if (requestedMode === currentMode && requestedMode !== "normal") {
                 const exited =
                     (await windowShell.exitPresentationMode?.()) ??
                     (await windowShell.setPresentationMode?.("normal")) ??
                     "normal";
-                if (!disposed) {
+                if (!disposed && modeTransitionGeneration === transitionGeneration) {
                     applyMode(exited);
                 }
                 return currentMode;
             }
             const resolved = (await windowShell.setPresentationMode?.(requestedMode)) ?? currentMode;
-            if (!disposed) {
+            if (!disposed && modeTransitionGeneration === transitionGeneration) {
                 applyMode(resolved);
             }
             return currentMode;
@@ -508,17 +511,23 @@ export function createPresentationOverlayController(options) {
 
         const docAny = /** @type {any} */ (documentObject);
         const shellAny = /** @type {any} */ (shellElement);
+        const activeFullscreenElement =
+            docAny.fullscreenElement ?? docAny.webkitFullscreenElement ?? null;
         try {
-            if (requestedMode === "normal" || docAny.fullscreenElement === shellElement) {
-                if (docAny.fullscreenElement === shellElement && typeof docAny.exitFullscreen === "function") {
-                    await docAny.exitFullscreen();
+            if (requestedMode === "normal" || activeFullscreenElement === shellElement) {
+                if (activeFullscreenElement === shellElement) {
+                    if (typeof docAny.exitFullscreen === "function") {
+                        await docAny.exitFullscreen();
+                    } else if (typeof docAny.webkitExitFullscreen === "function") {
+                        await docAny.webkitExitFullscreen();
+                    }
                 }
-                if (!disposed) {
+                if (!disposed && modeTransitionGeneration === transitionGeneration) {
                     applyMode("normal");
                 }
             } else if (typeof shellAny.requestFullscreen === "function") {
                 await shellAny.requestFullscreen();
-                if (!disposed) {
+                if (!disposed && modeTransitionGeneration === transitionGeneration) {
                     applyMode("os-fullscreen");
                 }
             }
@@ -528,8 +537,61 @@ export function createPresentationOverlayController(options) {
         return currentMode;
     };
 
+    const isFullscreenMode = (mode) => mode === "app-fullscreen" || mode === "os-fullscreen";
+
+    const exitFullscreen = async () => {
+        if (disposed || !isFullscreenMode(currentMode)) {
+            return currentMode;
+        }
+        if (!hasWindowShellModeApi) {
+            return setMode("normal");
+        }
+        const transitionGeneration = ++modeTransitionGeneration;
+        if (typeof windowShell.exitPresentationMode === "function") {
+            for (
+                let step = 0;
+                step < MAX_FULLSCREEN_EXIT_STEPS &&
+                isFullscreenMode(currentMode) &&
+                modeTransitionGeneration === transitionGeneration;
+                step += 1
+            ) {
+                const previousMode = currentMode;
+                try {
+                    const resolved = await windowShell.exitPresentationMode();
+                    if (disposed || modeTransitionGeneration !== transitionGeneration) {
+                        return currentMode;
+                    }
+                    if (typeof resolved === "string") {
+                        applyMode(resolved);
+                    } else if (typeof windowShell.getPresentationMode === "function") {
+                        applyMode(windowShell.getPresentationMode());
+                    } else {
+                        break;
+                    }
+                } catch {
+                    break;
+                }
+                if (currentMode === previousMode) {
+                    break;
+                }
+            }
+        }
+        if (
+            !disposed &&
+            modeTransitionGeneration === transitionGeneration &&
+            isFullscreenMode(currentMode)
+        ) {
+            try {
+                return await setMode("normal");
+            } catch {
+                // Ignore host fullscreen exit errors after fallback.
+            }
+        }
+        return currentMode;
+    };
+
     const toggleFullscreen = () =>
-        currentMode === "app-fullscreen" || currentMode === "os-fullscreen"
+        isFullscreenMode(currentMode)
             ? hasWindowShellModeApi
                 ? Promise.resolve(windowShell.exitPresentationMode?.()).then((mode) => {
                       if (!disposed && typeof mode === "string") {
@@ -557,12 +619,17 @@ export function createPresentationOverlayController(options) {
             )
         );
     } else {
-        on(documentObject, "fullscreenchange", () => {
+        const handleDomFullscreenChange = () => {
             if (!disposed) {
-                const isDomFs = /** @type {any} */ (documentObject).fullscreenElement === shellElement;
+                const docAny = /** @type {any} */ (documentObject);
+                const isDomFs =
+                    (docAny.fullscreenElement ?? docAny.webkitFullscreenElement ?? null) ===
+                    shellElement;
                 applyMode(isDomFs ? "os-fullscreen" : "normal");
             }
-        });
+        };
+        on(documentObject, "fullscreenchange", handleDomFullscreenChange);
+        on(documentObject, "webkitfullscreenchange", handleDomFullscreenChange);
     }
 
     on(shellElement, "pointermove", () => {
@@ -644,9 +711,10 @@ export function createPresentationOverlayController(options) {
             }
             disposers.length = 0;
         },
+        exitFullscreen,
         getMode: () => currentMode,
         hasWindowShell: () => hasWindowShellModeApi,
-        isFullscreen: () => currentMode === "app-fullscreen" || currentMode === "os-fullscreen",
+        isFullscreen: () => isFullscreenMode(currentMode),
         isOverlayActive,
         revealOverlay,
         scheduleAutoHide,
@@ -950,6 +1018,56 @@ export function createVaultMediaDeleter(options) {
         deleteCurrentFile,
         isDeleting: () => deleting,
     };
+}
+
+/**
+ * Exits DOM or WebKit fullscreen when `videoElement` itself owns the active fullscreen session.
+ * Leaves fullscreen untouched when another ancestor or window element owns fullscreen.
+ * @param {Document | null | undefined} documentObject Owning document.
+ * @param {HTMLVideoElement | null | undefined} videoElement Candidate `<video>` element.
+ * @returns {boolean} True when a fullscreen exit call was initiated for `videoElement`.
+ */
+export function exitVideoElementFullscreen(documentObject, videoElement) {
+    if (!documentObject || !videoElement) {
+        return false;
+    }
+    const docAny = /** @type {any} */ (documentObject);
+    const videoAny = /** @type {any} */ (videoElement);
+    const fullscreenElement = docAny.fullscreenElement ?? docAny.webkitFullscreenElement ?? null;
+    if (fullscreenElement === videoElement) {
+        const exitFn =
+            typeof docAny.exitFullscreen === "function"
+                ? docAny.exitFullscreen
+                : typeof docAny.webkitExitFullscreen === "function"
+                  ? docAny.webkitExitFullscreen
+                  : null;
+        if (exitFn === null) {
+            return false;
+        }
+        try {
+            const result = exitFn.call(docAny);
+            if (result && typeof result.catch === "function") {
+                void result.catch(() => {
+                    // Ignore rejected DOM fullscreen exit (e.g., already exited).
+                });
+            }
+            return true;
+        } catch {
+            return false;
+        }
+    }
+    if (
+        videoAny.webkitDisplayingFullscreen === true &&
+        typeof videoAny.webkitExitFullscreen === "function"
+    ) {
+        try {
+            videoAny.webkitExitFullscreen();
+            return true;
+        } catch {
+            return false;
+        }
+    }
+    return false;
 }
 
 /**
