@@ -86,11 +86,28 @@ export function bindShellChromeListeners(context) {
 
 /**
  * Creates the external OS drag-and-drop highlight and per-window delivery controller.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, getStageClientRect?: () => DOMRect | null, getWindowShell: (windowId: string) => MountedWindowShell | null, isModalOpen: () => boolean, resolveWindowAtPoint: (clientX: number, clientY: number, getCachedStageClientRect?: () => DOMRect | null) => string | null }} context External drop routing context.
+ * Bridges inbound OS drags into `dataTransfer.handleExternalOsDragEvent` when the hovered window
+ * registers a `stratomicon/system-fs-entries` drop target, falling back cleanly to
+ * `windowShell.deliverExternalFileDrop` and `.is-external-drag-over`.
+ * @param {{
+ *   emit: (eventName: string, payload?: unknown) => void,
+ *   getDataTransfer?: () => { clearExternalOsDrag?: () => void, handleExternalOsDragEvent?: (eventPayload: any, callbacks?: { onFallback?: () => void, onHandled?: () => void }) => { handledByDropTarget: boolean, windowId: string | null } } | null,
+ *   getStageClientRect?: () => DOMRect | null,
+ *   getWindowShell: (windowId: string) => MountedWindowShell | null,
+ *   isModalOpen: () => boolean,
+ *   resolveWindowAtPoint: (clientX: number, clientY: number, getCachedStageClientRect?: () => DOMRect | null) => string | null,
+ * }} context External drop routing context.
  * @returns {{ clearHighlight: () => void, handleEvent: (eventPayload: any) => void }}
  */
 export function createExternalFileDropHandler(context) {
-    const { emit, getStageClientRect, getWindowShell, isModalOpen, resolveWindowAtPoint } = context;
+    const {
+        emit,
+        getDataTransfer,
+        getStageClientRect,
+        getWindowShell,
+        isModalOpen,
+        resolveWindowAtPoint,
+    } = context;
     /** @type {string | null} */
     let highlightedWindowId = null;
     /** @type {DOMRect | null} */
@@ -111,12 +128,17 @@ export function createExternalFileDropHandler(context) {
         return cachedStageClientRect;
     };
 
-    const clearHighlight = () => {
+    const clearLegacyHighlight = () => {
         resetCachedStageClientRect();
         if (highlightedWindowId !== null) {
             getWindowShell(highlightedWindowId)?.root?.classList?.remove("is-external-drag-over");
             highlightedWindowId = null;
         }
+    };
+
+    const clearHighlight = () => {
+        clearLegacyHighlight();
+        getDataTransfer?.()?.clearExternalOsDrag?.();
     };
 
     const handleEvent = (eventPayload) => {
@@ -129,12 +151,29 @@ export function createExternalFileDropHandler(context) {
         }
         const clientX = Number.isFinite(eventPayload.clientX) ? eventPayload.clientX : 0;
         const clientY = Number.isFinite(eventPayload.clientY) ? eventPayload.clientY : 0;
-        const windowId = resolveWindowAtPoint(
-            clientX,
-            clientY,
-            typeof getStageClientRect === "function" ? readCachedStageClientRect : undefined
-        );
+        const dataTransfer = getDataTransfer?.() ?? null;
+
         if (eventPayload.type === "enter" || eventPayload.type === "over") {
+            if (typeof dataTransfer?.handleExternalOsDragEvent === "function") {
+                const transferMatch = dataTransfer.handleExternalOsDragEvent(eventPayload);
+                if (transferMatch?.handledByDropTarget) {
+                    if (
+                        highlightedWindowId !== null &&
+                        highlightedWindowId !== transferMatch.windowId
+                    ) {
+                        getWindowShell(highlightedWindowId)?.root?.classList?.remove(
+                            "is-external-drag-over"
+                        );
+                        highlightedWindowId = null;
+                    }
+                    return;
+                }
+            }
+            const windowId = resolveWindowAtPoint(
+                clientX,
+                clientY,
+                typeof getStageClientRect === "function" ? readCachedStageClientRect : undefined
+            );
             if (highlightedWindowId !== windowId) {
                 if (highlightedWindowId !== null) {
                     getWindowShell(highlightedWindowId)?.root?.classList?.remove(
@@ -149,23 +188,45 @@ export function createExternalFileDropHandler(context) {
             }
             return;
         }
-        clearHighlight();
+
+        clearLegacyHighlight();
         if (eventPayload.type !== "drop") {
+            dataTransfer?.clearExternalOsDrag?.();
             return;
         }
         const paths = Array.isArray(eventPayload.paths)
             ? eventPayload.paths.filter((entry) => typeof entry === "string" && entry.length > 0)
             : [];
         if (paths.length === 0) {
+            dataTransfer?.clearExternalOsDrag?.();
             return;
         }
+        const windowId = resolveWindowAtPoint(
+            clientX,
+            clientY,
+            typeof getStageClientRect === "function" ? readCachedStageClientRect : undefined
+        );
         const frozenPaths = /** @type {string[]} */ (Object.freeze(paths));
         /** @type {ExternalFileDropEvent} */
         const payload = Object.freeze({ clientX, clientY, paths: frozenPaths, windowId });
-        if (windowId !== null) {
-            getWindowShell(windowId)?.deliverExternalFileDrop(payload);
+        const deliverFallback = () => {
+            if (windowId !== null) {
+                getWindowShell(windowId)?.deliverExternalFileDrop(payload);
+            }
+            emit("shell:external-file-drop", payload);
+        };
+        if (typeof dataTransfer?.handleExternalOsDragEvent === "function") {
+            const dropMatch = dataTransfer.handleExternalOsDragEvent(eventPayload, {
+                onFallback: deliverFallback,
+                onHandled: () => {
+                    emit("shell:external-file-drop", payload);
+                },
+            });
+            if (dropMatch?.handledByDropTarget) {
+                return;
+            }
         }
-        emit("shell:external-file-drop", payload);
+        deliverFallback();
     };
 
     return { clearHighlight, handleEvent };

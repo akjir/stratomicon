@@ -460,6 +460,8 @@ interface ExternalFileDropTransportEvent {
 interface ExternalFileDropEvent {
     clientX: number;
     clientY: number;
+    localX?: number;
+    localY?: number;
     paths: string[];
     windowId: string | null;
 }

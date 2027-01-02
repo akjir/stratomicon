@@ -43,12 +43,12 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `stratomicon-core` | `0.73.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.46.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.37.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.107.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.108.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.15.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.59.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-docs` | Documents | `0.60.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
 | `app-gallery` | Gallery | `0.23.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Graph | `0.19.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-infobox` | Infobox | `0.2.0` | `core` | `false` | [`plugins/core/app-infobox/plugin.nom`](../plugins/core/app-infobox/plugin.nom) |
@@ -69,11 +69,11 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `strat-core-state-events-spec` | `category-3` | `0.23.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.22.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
-| `strat-plugin-spec` | `category-2` | `0.35.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
+| `strat-plugin-spec` | `category-2` | `0.36.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
 | `strat-server-mcp-spec` | `category-2` | `0.23.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.17.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
-| `strat-ui-framework-spec` | `category-3` | `0.31.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
+| `strat-ui-framework-spec` | `category-3` | `0.32.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
 
 ### 1.3 Vertical-Slice Change Checklists
@@ -172,7 +172,7 @@ Authoritative versions live in Section 1.2; `plugins/examples/` ships unwhitelis
 
 | Plugin (`plugins/core/`) | Mode / Slot / Assets | Key Architecture and Subsystems |
 | :--- | :--- | :--- |
-| `app-docs/` (`required true`) | `multi`, `nom_entity_host` + `vault_file_host`, `rulesets/document.nom`, `assets/starter/*.nom` | Entry/runtime (`app-docs`, `app_docs_runtime`, `app_docs_registrations`, `editor_settings_view`); models (`workspace_*`, `file_tree_model`, `fixed_blocks_model`, `bookmarks_model`, `tags_model`, `xmp_sidecar_model`, `catalog_store`, `conflict_model`, `document_*`, `entity_patch_diff`, `editor_model`, `nom_*`, `template_*`, `inline`, `wiki_aids_model`, `hover_preview_model`); controllers (`save_*`, `undo_history`, `navigation`, `pane_*`, `window`, `inline_*`, `block_mutation_actions`, `clipboard_actions`, `explorer_*`, `bookmarks_tags`, `search_inspector`, `unlinked_mentions`, `file_actions`, `reactive_sync`, `external_conflict_sync`, `conflict`, `core_event_handlers`); views & 7 core block components (`display_*`, `raw_editor*`, `autocomplete`, `hover_preview*`, `block_drag`, `block_insert_picker`, `file_tree_drag`, `context_menu_*`, `*_block_component*`, `schema_*`). |
+| `app-docs/` (`required true`) | `multi`, `nom_entity_host` + `vault_file_host`, `rulesets/document.nom`, `assets/starter/*.nom` | Entry/runtime (`app-docs`, `app_docs_runtime`, `app_docs_registrations`, `editor_settings_view`); models (`workspace_*`, `file_tree_model`, `file_tree_drop_model`, `fixed_blocks_model`, `bookmarks_model`, `tags_model`, `xmp_sidecar_model`, `catalog_store`, `conflict_model`, `document_*`, `entity_patch_diff`, `editor_model`, `nom_*`, `template_*`, `inline`, `wiki_aids_model`, `hover_preview_model`); controllers (`save_*`, `undo_history`, `navigation`, `pane_*`, `window`, `inline_*`, `block_mutation_actions`, `clipboard_actions`, `explorer_*`, `bookmarks_tags`, `search_inspector`, `unlinked_mentions`, `file_actions`, `reactive_sync`, `external_conflict_sync`, `conflict`, `core_event_handlers`); views & 7 core block components (`display_*`, `raw_editor*`, `autocomplete`, `hover_preview*`, `block_drag`, `block_insert_picker`, `file_tree_drag`, `context_menu_*`, `*_block_component*`, `schema_*`). |
 | `app-media/` (`required false`) | `multi` (`placement none`), `rulesets/media.nom` (`app-media::{image,video,audio}`) | Entry/models (`app-media`, `media_model`, `media_security`, `media_icons`, `media_meta_bar`, `media_status_banner`, `media_block_shared`, `media_error_messages`, `media_playback_diagnostics`, `media_playback_watchdog`, `media_stream_loader`, `media_viewport_shared`, `media_transport_shared`, `media_visual_stage`, `image_export_diagnostics`, `image_source_loader`, `srt_converter`, `video_source_loader`, `video_subtitles`, `audio_source_loader`, `audio_artwork`); views/components (`media_viewer_workspace`, `media_inspector_drawer`, `image_viewport`, `image_annotator_{model,renderer,toolbar,controller}`, `video_hud`, `video_viewport`, `audio_hud`, `audio_viewport`, `media_viewer_element`, `image_block_element`, lazy click-to-load `video_block_element` & `audio_block_element`, `media_settings_view`). |
 | `app-gallery/` (`required false`) | `single` (`placement top`), `requires app-media` | Unified Images + Videos gallery: `app-gallery`, `gallery_model`, `gallery_tags_model`, `gallery_source_loader` (`context.thumbnails`), `gallery_grid_surface` (`createVirtualGrid`), `gallery_context_menu`, `gallery_view`, `gallery_actions`, `gallery_tag_editor`, `gallery_drawers`, `gallery_settings_view`. |
 | `app-graph/` (`required false`) | `multi` (`placement top`), zero WASM | Global/local link graph: `app-graph`, `graph_theme` (Tier 2 tokens), `graph_query`, `graph_path` (BFS), `graph_history`, `graph_state`, `graph_presets` (`vault_shared`), `graph_model`, `graph_spatial` (Barnes-Hut + spatial hash), `graph_layout_modes`, `graph_physics`, `graph_layout`, `graph_export` (SVG/PNG), `graph_data_loader`, `graph_canvas*`, `graph_drawer_{groups,filters,physics,inspector}`, `graph_toolbar`, `graph_shell_interactions`, `graph_view`, `graph_settings_view`. |

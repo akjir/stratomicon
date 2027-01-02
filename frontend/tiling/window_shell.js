@@ -836,6 +836,7 @@ export function createWindowShell(options) {
         getDrawerState: () => drawersController.getDrawerState(),
         getDropTargets: () => [...dropTargets],
         getPresentationMode: () => presentationMode,
+        hasExternalFileDropHandlers: () => externalFileDropHandlers.size > 0,
         mountPlugin: mountPluginContent,
         root,
         setDragSourceKeepAlive(active) {

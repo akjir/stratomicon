@@ -1576,3 +1576,539 @@ test("shell-backed file drag waits for 6px threshold and file tree drop target r
     assert.equal(dropResult.accepted, false, "Hidden viewport must reject onDrop");
     assert.equal(openedCount, 0);
 });
+
+test("createFileTreeDropTarget handles multi-selection vault-files and system-fs-entries (move, copy, nested prune, inside-vault vs import)", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const treeContainer = documentObject.createElement("div");
+    treeContainer.getBoundingClientRect = () => ({
+        bottom: 400,
+        height: 400,
+        left: 0,
+        right: 240,
+        top: 0,
+        width: 240,
+    });
+    const projectsGroup = documentObject.createElement("div");
+    projectsGroup.className = "tree-folder-group";
+    projectsGroup.setAttribute("data-folder-group-path", "projects");
+    projectsGroup.getBoundingClientRect = () => ({
+        bottom: 200,
+        height: 100,
+        left: 0,
+        right: 240,
+        top: 100,
+        width: 240,
+    });
+    const projectsRow = documentObject.createElement("div");
+    projectsRow.className = "tree-folder-row";
+    projectsRow.setAttribute("data-folder-path", "projects");
+    projectsGroup.appendChild(projectsRow);
+    treeContainer.appendChild(projectsGroup);
+
+    /** @type {Array<string>} */
+    const ops = [];
+    const dropTarget = createFileTreeDropTarget({
+        getScrollContainer: () => treeContainer,
+        getTreeContainer: () => treeContainer,
+        getVaultContext: () => ({
+            entityPathLookup: new Map([["a.nom", { id: "eNt0000001", relativePath: "a.nom" }]]),
+            vaultFiles: [
+                { relativePath: "a.nom" },
+                { relativePath: "b.png" },
+                { relativePath: "docs/child.nom" },
+                { relativePath: "projects/stay.nom" },
+            ],
+            vaultFolders: ["docs", "docs/sub", "projects"],
+            vaultPath: "/home/alice/Vault",
+        }),
+        getViewportContainer: () => null,
+        onCopyFileToFolder: async (source, target) => {
+            ops.push(`copy-file:${source}->${target}`);
+            return true;
+        },
+        onCopyFolderToFolder: async (source, target) => {
+            ops.push(`copy-folder:${source}->${target}`);
+            return true;
+        },
+        onImportSystemFilesToFolder: async (hostPaths, target) => {
+            ops.push(`import:${hostPaths.join(",")}->${target}`);
+            return hostPaths.map((path) => `${target}/${path.split("/").pop()}`);
+        },
+        onMoveFileToFolder: async (source, target) => {
+            ops.push(`move-file:${source}->${target}`);
+            return true;
+        },
+        onMoveFolderToFolder: async (source, target) => {
+            ops.push(`move-folder:${source}->${target}`);
+            return true;
+        },
+        onOpenDroppedFile: () => {},
+    });
+
+    assert.equal(dropTarget.accepts.includes("stratomicon/vault-files"), true);
+    assert.equal(dropTarget.accepts.includes("stratomicon/system-fs-entries"), true);
+
+    // 1. Multi-selection vault-files MOVE: prunes child inside selected folder and skips same-parent no-op.
+    const hoverMultiVault = dropTarget.onDragOver(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 80,
+            clientY: 140,
+            hints: { hasFiles: true, hasFolders: true, itemCount: 4 },
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 4,
+            localX: 80,
+            localY: 140,
+            requestedEffect: "move",
+            sessionId: 101,
+            sourceOrigin: "internal",
+            sourcePluginId: "files",
+            sourceWindowId: "w-files",
+            types: ["stratomicon/vault-files"],
+        })
+    );
+    assert.equal(hoverMultiVault.accepted, true);
+    assert.equal(hoverMultiVault.effect, "move");
+    assert.equal(hoverMultiVault.label, "Move 4 items to projects");
+
+    const dropMultiVault = await dropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 80,
+            clientY: 140,
+            effect: "move",
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 4,
+            localX: 80,
+            localY: 140,
+            payload: {
+                entries: [
+                    { kind: "file", relativePath: "a.nom" },
+                    { kind: "folder", relativePath: "docs" },
+                    { kind: "file", relativePath: "docs/child.nom" },
+                    { kind: "file", relativePath: "projects/stay.nom" },
+                ],
+            },
+            requestedEffect: "move",
+            sessionId: 101,
+            sourceOrigin: "internal",
+            sourcePluginId: "files",
+            sourceWindowId: "w-files",
+            types: ["stratomicon/vault-files"],
+        })
+    );
+    assert.equal(dropMultiVault.accepted, true);
+    assert.equal(dropMultiVault.effect, "move");
+    assert.deepEqual(ops, ["move-folder:docs->projects", "move-file:a.nom->projects"]);
+
+    // 2. Multi-selection vault-files COPY supports both files and folders.
+    ops.length = 0;
+    const dropMultiCopy = await dropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 80,
+            clientY: 140,
+            dataByType: {
+                "stratomicon/vault-files": {
+                    entries: [
+                        { isDir: false, relativePath: "b.png" },
+                        { isDir: true, relativePath: "docs" },
+                    ],
+                },
+            },
+            effect: "copy",
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 2,
+            localX: 80,
+            localY: 140,
+            payload: null,
+            requestedEffect: "copy",
+            sessionId: 102,
+            sourceOrigin: "internal",
+            sourcePluginId: "files",
+            sourceWindowId: "w-files",
+            types: ["stratomicon/vault-files"],
+        })
+    );
+    assert.equal(dropMultiCopy.accepted, true);
+    assert.equal(dropMultiCopy.effect, "copy");
+    assert.deepEqual(ops, ["copy-folder:docs->projects", "copy-file:b.png->projects"]);
+
+    // 3. Multi-selection system-fs-entries from Files plugin: inside-vault paths move via CoreApi.
+    ops.length = 0;
+    const dropInsideSystem = await dropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 80,
+            clientY: 140,
+            effect: "move",
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 3,
+            localX: 80,
+            localY: 140,
+            payload: {
+                entries: [
+                    { isDir: false, name: "a.nom", path: "/home/alice/Vault/a.nom" },
+                    { isDir: false, name: "b.png", path: "/home/alice/Vault/b.png" },
+                    { isDir: true, name: "docs", path: "/home/alice/Vault/docs" },
+                ],
+            },
+            requestedEffect: "move",
+            sessionId: 103,
+            sourceOrigin: "internal",
+            sourcePluginId: "files",
+            sourceWindowId: "w-files",
+            types: ["stratomicon/system-fs-entries"],
+        })
+    );
+    assert.equal(dropInsideSystem.accepted, true);
+    assert.equal(dropInsideSystem.effect, "move");
+    assert.deepEqual(ops, [
+        "move-folder:docs->projects",
+        "move-file:a.nom->projects",
+        "move-file:b.png->projects",
+    ]);
+
+    // 4. Multi-selection system-fs-entries from outside vault imports files and returns honest "copy" effect.
+    ops.length = 0;
+    const dropOutsideSystem = await dropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 80,
+            clientY: 140,
+            effect: "move",
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 3,
+            localX: 80,
+            localY: 140,
+            payload: {
+                entries: [
+                    { isDir: false, name: "photo1.png", path: "/home/alice/Downloads/photo1.png" },
+                    { isDir: false, name: "photo2.jpg", path: "/home/alice/Downloads/photo2.jpg" },
+                    { isDir: true, name: "album", path: "/home/alice/Downloads/album" },
+                ],
+            },
+            requestedEffect: "move",
+            sessionId: 104,
+            sourceOrigin: "internal",
+            sourcePluginId: "files",
+            sourceWindowId: "w-files",
+            types: ["stratomicon/system-fs-entries"],
+        })
+    );
+    assert.equal(dropOutsideSystem.accepted, true);
+    assert.equal(
+        dropOutsideSystem.effect,
+        "copy",
+        "importing outside-vault OS files must honestly report copy effect"
+    );
+    assert.deepEqual(ops, [
+        "import:/home/alice/Downloads/photo1.png,/home/alice/Downloads/photo2.jpg->projects",
+    ]);
+
+    // 5. OS inbound multi-file drag highlights hovered folder and copies/imports without deleting OS sources.
+    ops.length = 0;
+    const hoverOs = dropTarget.onDragOver(
+        /** @type {any} */ ({
+            allowedEffects: ["copy", "move"],
+            clientX: 80,
+            clientY: 140,
+            hints: { itemCount: 2, sourceOrigin: "os" },
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 2,
+            localX: 80,
+            localY: 140,
+            requestedEffect: "copy",
+            sessionId: 105,
+            sourceOrigin: "os",
+            sourcePluginId: "os",
+            sourceWindowId: "os",
+            types: ["stratomicon/system-fs-entries"],
+        })
+    );
+    assert.equal(hoverOs.accepted, true);
+    assert.equal(hoverOs.effect, "copy");
+    assert.equal(hoverOs.label, "Import 2 items to projects");
+    assert.equal(projectsRow.classList.contains("tree-folder-drop-target"), true);
+
+    const dropOs = await dropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["copy", "move"],
+            clientX: 80,
+            clientY: 140,
+            effect: "copy",
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 2,
+            localX: 80,
+            localY: 140,
+            payload: {
+                entries: [
+                    { isDir: false, name: "a.nom", path: "/home/alice/Vault/a.nom" },
+                    { isDir: false, name: "ext.pdf", path: "/tmp/ext.pdf" },
+                ],
+            },
+            requestedEffect: "copy",
+            sessionId: 105,
+            sourceOrigin: "os",
+            sourcePluginId: "os",
+            sourceWindowId: "os",
+            types: ["stratomicon/system-fs-entries"],
+        })
+    );
+    assert.equal(dropOs.accepted, true);
+    assert.equal(dropOs.effect, "copy");
+    assert.deepEqual(ops, ["copy-file:a.nom->projects", "import:/tmp/ext.pdf->projects"]);
+
+    // 6. Windows verbatim paths inside a Windows vault match case-insensitively and move via CoreApi.
+    const winOps = [];
+    const winDropTarget = createFileTreeDropTarget({
+        getScrollContainer: () => treeContainer,
+        getTreeContainer: () => treeContainer,
+        getVaultContext: () => ({
+            entityPathLookup: new Map([
+                ["Notes/Alpha.nom", { id: "eNt0000010", relativePath: "Notes/Alpha.nom" }],
+            ]),
+            vaultFiles: [{ relativePath: "Notes/Alpha.nom" }, { relativePath: "Assets/Img.png" }],
+            vaultFolders: ["Notes", "Assets", "projects"],
+            vaultPath: "C:\\Users\\Alice\\Vault",
+        }),
+        getViewportContainer: () => null,
+        onCopyFileToFolder: async () => false,
+        onMoveFileToFolder: async (source, target) => {
+            winOps.push(`move-file:${source}->${target}`);
+            return true;
+        },
+        onMoveFolderToFolder: async (source, target) => {
+            winOps.push(`move-folder:${source}->${target}`);
+            return true;
+        },
+        onOpenDroppedFile: () => {},
+    });
+    const dropWin = await winDropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 80,
+            clientY: 140,
+            effect: "move",
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 2,
+            localX: 80,
+            localY: 140,
+            payload: {
+                entries: [
+                    { isDir: false, name: "alpha.nom", path: "\\\\?\\c:\\users\\alice\\vault\\notes\\alpha.nom" },
+                    { isDir: false, name: "img.png", path: "C:\\Users\\Alice\\Vault\\ASSETS\\img.png" },
+                ],
+            },
+            requestedEffect: "move",
+            sessionId: 106,
+            sourceOrigin: "internal",
+            sourcePluginId: "files",
+            sourceWindowId: "w-files",
+            types: ["stratomicon/system-fs-entries"],
+        })
+    );
+    assert.equal(dropWin.accepted, true);
+    assert.equal(dropWin.effect, "move");
+    assert.deepEqual(winOps, [
+        "move-file:Notes/Alpha.nom->projects",
+        "move-file:Assets/Img.png->projects",
+    ]);
+
+    // 7. Internal .stratomicon paths (any casing) inside a vault are excluded and never imported.
+    const internalImported = [];
+    const internalDropTarget = createFileTreeDropTarget({
+        getScrollContainer: () => treeContainer,
+        getTreeContainer: () => treeContainer,
+        getVaultContext: () => ({
+            entityPathLookup: new Map(),
+            vaultFiles: [],
+            vaultFolders: ["projects"],
+            vaultPath: "C:\\Users\\Alice\\Vault",
+        }),
+        getViewportContainer: () => null,
+        onCopyFileToFolder: async () => false,
+        onImportSystemFilesToFolder: async (paths) => {
+            internalImported.push(...paths);
+            return paths;
+        },
+        onMoveFileToFolder: async () => false,
+        onMoveFolderToFolder: async () => false,
+        onOpenDroppedFile: () => {},
+    });
+    const dropInternal = await internalDropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 80,
+            clientY: 140,
+            effect: "copy",
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: 2,
+            localX: 80,
+            localY: 140,
+            payload: {
+                entries: [
+                    { isDir: false, name: "settings.nom", path: "C:\\Users\\Alice\\Vault\\.STRATOMICON\\settings.nom" },
+                    { isDir: false, name: "settings.json", path: "C:\\Users\\Alice\\Vault\\.stratomicon\\settings.json" },
+                ],
+            },
+            requestedEffect: "copy",
+            sessionId: 107,
+            sourceOrigin: "internal",
+            sourcePluginId: "files",
+            sourceWindowId: "w-files",
+            types: ["stratomicon/system-fs-entries"],
+        })
+    );
+    assert.equal(dropInternal.accepted, false);
+    assert.equal(internalImported.length, 0, "internal .stratomicon files must never route to external import");
+});
+
+test("app-docs accepts multi-file OS drag-and-drop onto a folder in Files drawer and imports all files", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const stageElement = documentObject.getElementById("tile-stage");
+    stageElement.getBoundingClientRect = () => ({
+        bottom: 800,
+        height: 762,
+        left: 44,
+        right: 1200,
+        top: 38,
+        width: 1156,
+    });
+
+    /** @type {Array<{ sourcePath: string, targetRelativePath: string }>} */
+    const importedCalls = [];
+    let emitExternalDrop = null;
+    const baseTransport = createFakeTransport({ includeRawTextFile: true });
+    const transport = {
+        ...baseTransport,
+        async pluginImportVaultFile(_pluginId, sourcePath, targetRelativePath) {
+            importedCalls.push({ sourcePath, targetRelativePath });
+            return {
+                entityId: null,
+                fileName: targetRelativePath.split("/").pop(),
+                isNom: false,
+                isSidecar: false,
+                relativePath: targetRelativePath,
+                sizeBytes: 64,
+            };
+        },
+        subscribeExternalFileDrop(handler) {
+            emitExternalDrop = handler;
+            return () => {
+                emitExternalDrop = null;
+            };
+        },
+    };
+
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 800,
+            innerWidth: 1200,
+            removeEventListener() {},
+        },
+        transport,
+    });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks(8);
+
+    const winRoot = documentObject.querySelector(".tile-window");
+    const leftToggle = winRoot.querySelector(".tile-window-left-toggle");
+    if (leftToggle && leftToggle.getAttribute("aria-pressed") !== "true") {
+        leftToggle.click();
+    }
+    const documentList = documentObject.getElementById("document-list");
+    const treeScroll = documentList?.parentNode ?? null;
+    treeScroll.getBoundingClientRect = () => ({
+        bottom: 760,
+        height: 690,
+        left: 44,
+        right: 264,
+        top: 70,
+        width: 220,
+    });
+    documentList.getBoundingClientRect = () => ({
+        bottom: 760,
+        height: 690,
+        left: 44,
+        right: 264,
+        top: 70,
+        width: 220,
+    });
+    const projectsGroup = documentList
+        .querySelectorAll(".tree-folder-group")
+        .find((group) => group.getAttribute("data-folder-group-path") === "projects");
+    projectsGroup.getBoundingClientRect = () => ({
+        bottom: 240,
+        height: 80,
+        left: 48,
+        right: 256,
+        top: 160,
+        width: 208,
+    });
+    const projectsRow = documentList
+        .querySelectorAll(".tree-folder-row")
+        .find((row) => row.getAttribute("data-folder-path") === "projects");
+
+    emitExternalDrop({
+        clientX: 120,
+        clientY: 200,
+        paths: ["/tmp/alpha.png", "/tmp/beta.pdf"],
+        type: "enter",
+    });
+    await flushMicrotasks(4);
+    assert.equal(
+        projectsRow.classList.contains("tree-folder-drop-target"),
+        true,
+        "hovering a Documents folder during OS file drag must highlight the folder row"
+    );
+
+    emitExternalDrop({
+        clientX: 120,
+        clientY: 200,
+        paths: ["/tmp/alpha.png", "/tmp/beta.pdf"],
+        type: "drop",
+    });
+    await flushMicrotasks(16);
+    assert.deepEqual(importedCalls, [
+        { sourcePath: "/tmp/alpha.png", targetRelativePath: "projects/alpha.png" },
+        { sourcePath: "/tmp/beta.pdf", targetRelativePath: "projects/beta.pdf" },
+    ]);
+    assert.equal(projectsRow.classList.contains("tree-folder-drop-target"), false);
+
+    // Dropping an already-in-vault OS file onto the central viewport still falls back to opening it.
+    const surface = winRoot.querySelector(".tile-window-surface");
+    surface.getBoundingClientRect = () => ({
+        bottom: 760,
+        height: 690,
+        left: 268,
+        right: 1190,
+        top: 70,
+        width: 922,
+    });
+    emitExternalDrop({
+        clientX: 600,
+        clientY: 300,
+        paths: ["/tmp/demo-vault/projects/Core architecture.nom"],
+        type: "drop",
+    });
+    await flushMicrotasks(16);
+    const activeTitle = winRoot.querySelector(".tile-window-title")?.textContent ?? "";
+    assert.equal(
+        activeTitle.includes("Core architecture"),
+        true,
+        `OS drop on central viewport must still open vault file, got title: ${activeTitle}`
+    );
+});

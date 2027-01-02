@@ -1194,6 +1194,8 @@ interface SystemFsHostApi {
 interface ExternalFileDropEvent {
     clientX: number;
     clientY: number;
+    localX?: number;
+    localY?: number;
     paths: string[];
     windowId: string | null;
 }
@@ -4127,19 +4129,23 @@ interface WindowTransferPreview {
     label: string;
 }
 
+/** Transfer source origin (`"internal"` plugin drag or `"os"` desktop file drag). */
+type WindowTransferSourceOrigin = "internal" | "os";
+
 /** Caller specification passed to `windowShell.startDrag(pointerEvent, spec)`. */
 interface WindowTransferDragSpec {
     allowedEffects?: ReadonlyArray<WindowTransferEffect>;
+    dataByType?: Record<string, unknown> | null;
     hints?: Record<string, unknown> | null;
     itemCount?: number;
-    payload: unknown;
+    payload?: unknown;
     preview?: WindowTransferPreview;
     samePluginMeta?: Record<string, unknown> | null;
     thresholdPx?: number;
     types: ReadonlyArray<string>;
 }
 
-/** Metadata-only hover offer delivered to `onDragOver` (never carries `payload`). */
+/** Metadata-only hover offer delivered to `onDragOver` (never carries `payload` or `dataByType`). */
 interface WindowTransferOffer {
     allowedEffects: ReadonlyArray<WindowTransferEffect>;
     clientX: number;
@@ -4153,6 +4159,7 @@ interface WindowTransferOffer {
     requestedEffect: WindowTransferEffect;
     samePluginMeta?: Record<string, unknown> | null;
     sessionId: number;
+    sourceOrigin: WindowTransferSourceOrigin;
     sourcePluginId: string;
     sourceWindowId: string;
     types: ReadonlyArray<string>;
@@ -4160,6 +4167,7 @@ interface WindowTransferOffer {
 
 /** Final accepted transfer payload delivered to `onDrop` after pointer release. */
 interface WindowTransferDropPayload extends WindowTransferOffer {
+    dataByType?: Readonly<Record<string, unknown>> | null;
     effect: WindowTransferEffect;
     payload: unknown;
 }

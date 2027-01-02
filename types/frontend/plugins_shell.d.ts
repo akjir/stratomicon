@@ -922,12 +922,16 @@ interface WindowTransferPreview {
     label: string;
 }
 
+/** Transfer source origin (`"internal"` plugin drag or `"os"` desktop file drag). */
+type WindowTransferSourceOrigin = "internal" | "os";
+
 /** Caller specification passed to `windowShell.startDrag(pointerEvent, spec)`. */
 interface WindowTransferDragSpec {
     allowedEffects?: ReadonlyArray<WindowTransferEffect>;
+    dataByType?: Record<string, unknown> | null;
     hints?: Record<string, unknown> | null;
     itemCount?: number;
-    payload: unknown;
+    payload?: unknown;
     preview?: WindowTransferPreview;
     samePluginMeta?: Record<string, unknown> | null;
     thresholdPx?: number;
@@ -937,6 +941,7 @@ interface WindowTransferDragSpec {
 /** Normalized and deeply frozen drag spec stored by the Shell transfer broker. */
 interface NormalizedWindowTransferDragSpec {
     allowedEffects: ReadonlyArray<WindowTransferEffect>;
+    dataByType: Readonly<Record<string, unknown>> | null;
     hints: Record<string, unknown> | null;
     itemCount: number;
     payload: unknown;
@@ -946,7 +951,7 @@ interface NormalizedWindowTransferDragSpec {
     types: ReadonlyArray<string>;
 }
 
-/** Metadata-only hover offer delivered to `onDragOver` (never carries `payload`). */
+/** Metadata-only hover offer delivered to `onDragOver` (never carries `payload` or `dataByType`). */
 interface WindowTransferOffer {
     allowedEffects: ReadonlyArray<WindowTransferEffect>;
     clientX: number;
@@ -960,6 +965,7 @@ interface WindowTransferOffer {
     requestedEffect: WindowTransferEffect;
     samePluginMeta?: Record<string, unknown> | null;
     sessionId: number;
+    sourceOrigin: WindowTransferSourceOrigin;
     sourcePluginId: string;
     sourceWindowId: string;
     types: ReadonlyArray<string>;
@@ -967,6 +973,7 @@ interface WindowTransferOffer {
 
 /** Final accepted transfer payload delivered to `onDrop` after pointer release. */
 interface WindowTransferDropPayload extends WindowTransferOffer {
+    dataByType?: Readonly<Record<string, unknown>> | null;
     effect: WindowTransferEffect;
     payload: unknown;
 }
@@ -1340,6 +1347,7 @@ interface MountedWindowShell {
     getDrawerState: () => WindowDrawerState;
     getDropTargets?: () => ReadonlyArray<RegisteredWindowDropTarget>;
     getPresentationMode?: () => WindowPresentationMode;
+    hasExternalFileDropHandlers?: () => boolean;
     mountPlugin: (
         typeSpec: TileWindowTypeRegistration | null,
         workspaceId: number,

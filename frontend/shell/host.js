@@ -850,6 +850,7 @@ export function createShellHost(options) {
 
     externalFileDrop = createExternalFileDropHandler({
         emit,
+        getDataTransfer: () => dataTransferController,
         getStageClientRect: () => elements.stage?.getBoundingClientRect?.() ?? null,
         getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
         isModalOpen: () => isModalOpen() || dataTransferController.isDragging(),

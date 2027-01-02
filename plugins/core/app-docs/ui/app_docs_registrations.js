@@ -7,7 +7,7 @@
  * and global keyboard listeners for `app-docs`.
  */
 
-import { cancelRuntimeTimer } from "./app_docs_runtime.js";
+import { cancelRuntimeTimer, logDocsDiagnostic } from "./app_docs_runtime.js";
 import { createBlockDragController } from "./block_drag.js";
 import {
     buildPasteAsSubmenuItems,
@@ -27,6 +27,11 @@ import { registerAppDocsContextActions } from "./context_menu_actions.js";
 import { resolveContextMenuDescriptor } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
 import { createFileTreeDragController, createFileTreeDropTarget } from "./file_tree_drag.js";
+import {
+    buildCanonicalVaultPathMap,
+    normalizeOsPathForVaultMatch,
+    toAsciiLowerCase,
+} from "./file_tree_drop_model.js";
 import { buildHistoryDrawerDom, refreshHistoryDrawer } from "./history_drawer_view.js";
 import { displayOpenedInvalidNom, displayOpenedVaultFile } from "./pane_loader.js";
 import { openOrRenderCachedSearch } from "./search_inspector_controller.js";
@@ -49,6 +54,7 @@ import {
     buildViewportDom,
 } from "./workspace_dom.js";
 import {
+    expandAncestorFolders,
     focusAndPlaceCaret,
     formatErrorMessage,
     normalizeVaultRelativePath,
@@ -66,13 +72,10 @@ import {
 } from "./workspace_pane_state.js";
 
 export const APP_DOCS_WINDOW_TYPE_ID = "app-docs:documents";
-const ASCII_UPPERCASE_PATTERN = /[A-Z]/g;
 const DUPLICATE_SLASH_PATTERN = /\/{2,}/g;
 const PREFERRED_STARTER_ENTITY_ID = "4wElC0mE1a";
 const TRAILING_SLASH_PATTERN = /\/+$/;
 const WINDOWS_OS_PATH_PATTERN = /^(?:[A-Za-z]:(?:\/|$)|\/\/[^/])/;
-const WINDOWS_VERBATIM_PREFIX_PATTERN = /^\/\/\?\//;
-const WINDOWS_VERBATIM_UNC_PREFIX_PATTERN = /^\/\/\?\/UNC\//i;
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseContextMenuActions} AppBaseContextMenuActions
@@ -613,12 +616,122 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                             createFileTreeDropTarget({
                                 getScrollContainer: () => pane.drawers.files?.treeScroll ?? null,
                                 getTreeContainer: () => pane.drawers.files?.documentList ?? null,
+                                getVaultContext: () => ({
+                                    entityPathLookup: runtime.state.entityPathLookup,
+                                    vaultFiles: runtime.state.vaultFiles,
+                                    vaultFolders: runtime.state.vaultFolders,
+                                    vaultPath: runtime.shell.getVaultSnapshot?.()?.vaultPath ?? "",
+                                }),
+                                getVaultGeneration: () => runtime.state.vaultGeneration,
                                 getViewportContainer: () => pane.container ?? null,
+                                isDisposed: () => runtime.disposed,
+                                onBatchComplete: (summary) => {
+                                    if (summary.targetFolderPath.length > 0) {
+                                        expandAncestorFolders(
+                                            runtime.state.expandedFolders,
+                                            `${summary.targetFolderPath}/_`
+                                        );
+                                    }
+                                    const skippedOutsideCount =
+                                        summary.skippedOutsideEntries.length;
+                                    const totalSucceeded =
+                                        summary.movedCount +
+                                        summary.copiedCount +
+                                        summary.importedCount;
+                                    if (
+                                        summary.totalRequested > 1 ||
+                                        summary.importedCount > 0 ||
+                                        skippedOutsideCount > 0 ||
+                                        summary.failedCount > 0
+                                    ) {
+                                        logDocsDiagnostic(
+                                            runtime,
+                                            summary.failedCount > 0 ? "warn" : "info",
+                                            "docs.drop_batch_completed",
+                                            null,
+                                            {
+                                                copiedCount: summary.copiedCount,
+                                                failedCount: summary.failedCount,
+                                                importedCount: summary.importedCount,
+                                                movedCount: summary.movedCount,
+                                                skippedCount: summary.skippedCount,
+                                                skippedOutsideCount,
+                                                totalRequested: summary.totalRequested,
+                                            }
+                                        );
+                                    }
+                                    if (totalSucceeded === 0 && skippedOutsideCount > 0) {
+                                        controllers.save.setNotice(
+                                            skippedOutsideCount === 1
+                                                ? "Skipped 1 unsupported external item (folders and external .nom files cannot be imported directly)."
+                                                : `Skipped ${skippedOutsideCount} unsupported external items (folders and external .nom files cannot be imported directly).`,
+                                            "info"
+                                        );
+                                        return;
+                                    }
+                                    if (
+                                        summary.totalRequested <= 1 &&
+                                        summary.importedCount === 0 &&
+                                        skippedOutsideCount === 0
+                                    ) {
+                                        return;
+                                    }
+                                    const targetLabel =
+                                        summary.targetFolderPath.length > 0
+                                            ? summary.targetFolderPath
+                                            : "Vault root";
+                                    const parts = [];
+                                    if (summary.movedCount > 0) {
+                                        parts.push(
+                                            summary.movedCount === 1
+                                                ? "Moved 1 item"
+                                                : `Moved ${summary.movedCount} items`
+                                        );
+                                    }
+                                    if (summary.copiedCount > 0) {
+                                        parts.push(
+                                            summary.copiedCount === 1
+                                                ? "Copied 1 item"
+                                                : `Copied ${summary.copiedCount} items`
+                                        );
+                                    }
+                                    if (summary.importedCount > 0) {
+                                        parts.push(
+                                            summary.importedCount === 1
+                                                ? "Imported 1 file"
+                                                : `Imported ${summary.importedCount} files`
+                                        );
+                                    }
+                                    if (parts.length === 0) {
+                                        return;
+                                    }
+                                    const suffix =
+                                        skippedOutsideCount > 0
+                                            ? ` (${skippedOutsideCount} unsupported skipped)`
+                                            : "";
+                                    controllers.save.setNotice(
+                                        `${parts.join(", ")} to ${targetLabel}${suffix}.`,
+                                        "success"
+                                    );
+                                },
                                 onCopyFileToFolder: (sourceRelativePath, targetFolderPath) =>
                                     controllers.explorer.copyFileToFolder?.(
                                         sourceRelativePath,
                                         targetFolderPath
                                     ) ?? false,
+                                onCopyFolderToFolder: (sourceFolderPath, targetFolderPath) =>
+                                    controllers.explorer.copyFolderToFolder?.(
+                                        sourceFolderPath,
+                                        targetFolderPath
+                                    ) ?? false,
+                                onImportSystemFilesToFolder: (hostPaths, targetFolderPath) =>
+                                    importOsFilesIntoFolder(
+                                        runtime,
+                                        controllers,
+                                        hostPaths,
+                                        targetFolderPath,
+                                        { silentNotice: true }
+                                    ),
                                 onMoveFileToFolder: (sourceRelativePath, targetFolderPath) =>
                                     controllers.explorer.moveFileToFolder(
                                         sourceRelativePath,
@@ -629,7 +742,7 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                                         sourceFolderPath,
                                         targetFolderPath
                                     ) ?? false,
-                                onOpenDroppedFile: ({ entityId, relativePath }) => {
+                                onOpenDroppedFile: ({ entityId, inNewWindow = false, relativePath }) => {
                                     const resolvedEntityId =
                                         entityId ??
                                         runtime.state.allEntities.find(
@@ -640,12 +753,12 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                                         return controllers.navigation.openEntityById(
                                             resolvedEntityId,
                                             null,
-                                            { paneId: windowId }
+                                            { inNewWindow, paneId: windowId }
                                         );
                                     }
                                     return controllers.navigation.openVaultFileByPath(
                                         relativePath,
-                                        { paneId: windowId }
+                                        { inNewWindow, paneId: windowId }
                                     );
                                 },
                             })
@@ -1549,66 +1662,4 @@ async function updateEditorConfigOption(runtime, controllers, key, value, succes
         controllers.save.setNotice(formatErrorMessage(error), "error");
         await controllers.save.refreshEditorConfig();
     }
-}
-
-/**
- * Builds an ASCII-lowercased lookup map from vault files and indexed entity paths to canonical paths.
- * @param {Array<VaultFileEntry>} vaultFiles Discovered vault files.
- * @param {Map<string, EntitySummary> | null | undefined} entityPathLookup Indexed entity map keyed by relative path.
- * @returns {Map<string, string>}
- */
-function buildCanonicalVaultPathMap(vaultFiles, entityPathLookup) {
-    /** @type {Map<string, string>} */
-    const lookup = new Map();
-    if (entityPathLookup) {
-        for (const key of entityPathLookup.keys()) {
-            const normalizedKey = normalizeVaultRelativePath(key);
-            if (normalizedKey.length > 0) {
-                const lowered = toAsciiLowerCase(normalizedKey);
-                if (!lookup.has(lowered)) {
-                    lookup.set(lowered, normalizedKey);
-                }
-            }
-        }
-    }
-    for (const file of vaultFiles ?? []) {
-        const normalizedFile = normalizeVaultRelativePath(file?.relativePath);
-        if (normalizedFile.length > 0) {
-            const lowered = toAsciiLowerCase(normalizedFile);
-            if (!lookup.has(lowered)) {
-                lookup.set(lowered, normalizedFile);
-            }
-        }
-    }
-    return lookup;
-}
-
-/**
- * Normalizes an OS path for vault-root prefix matching, stripping Windows verbatim `\\?\` / `\\?\UNC\` prefixes.
- * @param {unknown} rawPath Candidate host filesystem path.
- * @returns {string}
- */
-function normalizeOsPathForVaultMatch(rawPath) {
-    if (typeof rawPath !== "string" || rawPath.length === 0) {
-        return "";
-    }
-    const slashPath = rawPath.replace(/\\/g, "/");
-    if (WINDOWS_VERBATIM_UNC_PREFIX_PATTERN.test(slashPath)) {
-        return `//${slashPath.slice(8)}`;
-    }
-    if (WINDOWS_VERBATIM_PREFIX_PATTERN.test(slashPath)) {
-        return slashPath.slice(4);
-    }
-    return slashPath;
-}
-
-/**
- * Lowercases ASCII letters (`A-Z`) without locale-dependent Unicode case folding.
- * @param {string} value Candidate path text.
- * @returns {string}
- */
-function toAsciiLowerCase(value) {
-    return value.replace(ASCII_UPPERCASE_PATTERN, (character) =>
-        String.fromCharCode(character.charCodeAt(0) + 32)
-    );
 }

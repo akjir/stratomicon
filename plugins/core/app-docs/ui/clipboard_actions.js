@@ -411,9 +411,16 @@ export async function pasteIntoFolder(
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {ReadonlyArray<string>} hostPaths Host filesystem paths.
  * @param {string} [targetFolderPath] Destination folder (`""` for vault root).
+ * @param {{ silentNotice?: boolean }} [options] Optional notification options.
  * @returns {Promise<Array<string>>}
  */
-export async function importOsFilesIntoFolder(runtime, controllers, hostPaths, targetFolderPath = "") {
+export async function importOsFilesIntoFolder(
+    runtime,
+    controllers,
+    hostPaths,
+    targetFolderPath = "",
+    options = {}
+) {
     const { filesApi, state } = runtime;
     if (runtime.disposed || typeof filesApi?.importVaultFile !== "function") {
         return [];
@@ -455,7 +462,11 @@ export async function importOsFilesIntoFolder(runtime, controllers, hostPaths, t
     }
     if (importedPaths.length > 0 && !runtime.disposed && state.vaultGeneration === expectedGeneration) {
         await controllers.save.refreshCatalogAndStats?.();
-        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+        if (
+            !options?.silentNotice &&
+            !runtime.disposed &&
+            state.vaultGeneration === expectedGeneration
+        ) {
             controllers.save.setNotice(
                 importedPaths.length === 1
                     ? `Imported ${importedPaths[0]}.`

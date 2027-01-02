@@ -6,6 +6,16 @@
  */
 
 import {
+    SYSTEM_FS_ENTRIES_TRANSFER_TYPE,
+    VAULT_FILES_TRANSFER_TYPE,
+    classifySystemDropEntriesForVault,
+    extractDroppedSystemFsEntries,
+    extractDroppedVaultFileEntries,
+    formatDropActionLabel,
+    planVaultDropBatch,
+    resolveDropOfferSummary,
+} from "./file_tree_drop_model.js";
+import {
     applyEdgeAutoScroll,
     capturePointerSafely,
     releasePointerCaptureSafely,
@@ -18,7 +28,7 @@ const CLICK_SUPPRESSION_WINDOW_MS = 250;
 const DRAG_ACTIVATION_THRESHOLD_PX = 6;
 const GHOST_OFFSET_X_PX = 14;
 const GHOST_OFFSET_Y_PX = 12;
-export const VAULT_FILES_TRANSFER_TYPE = "stratomicon/vault-files";
+export { SYSTEM_FS_ENTRIES_TRANSFER_TYPE, VAULT_FILES_TRANSFER_TYPE };
 
 /**
  * @typedef {{
@@ -507,16 +517,34 @@ export function createFileTreeDragController(options) {
 
 /**
  * Builds a `windowShell.registerDropTarget` handler for one `app-docs` window supporting:
- * - Moving or `Ctrl`-copying files and folders onto any folder or vault root in the Left Files drawer.
- * - Opening a dragged file directly when dropped onto a sibling window's central viewport.
+ * - Moving or `Ctrl`-copying single or multi-selected vault files and folders onto any folder or
+ *   vault root in the Left `Files` drawer (`stratomicon/vault-files`).
+ * - Moving, copying, or streaming-importing single or multi-selected OS entries from external
+ *   plugins (such as `Files`) or directly from the OS (`stratomicon/system-fs-entries`).
+ * - Opening dragged vault files directly when dropped onto a sibling window's central viewport.
  * @param {{
  *   getScrollContainer: () => HTMLElement | null,
  *   getTreeContainer: () => HTMLElement | null,
+ *   getVaultContext?: () => import("./file_tree_drop_model.js").DropVaultContext | null,
+ *   getVaultGeneration?: () => number,
  *   getViewportContainer: () => HTMLElement | null,
+ *   isDisposed?: () => boolean,
+ *   onBatchComplete?: (summary: {
+ *     copiedCount: number,
+ *     failedCount: number,
+ *     importedCount: number,
+ *     movedCount: number,
+ *     skippedCount: number,
+ *     skippedOutsideEntries: ReadonlyArray<{ isDir: boolean, name: string, path: string, reason: "folder" | "nom_file" }>,
+ *     targetFolderPath: string,
+ *     totalRequested: number,
+ *   }) => void,
  *   onCopyFileToFolder: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean> | boolean,
+ *   onCopyFolderToFolder?: (sourceFolderPath: string, targetFolderPath: string) => Promise<boolean> | boolean,
+ *   onImportSystemFilesToFolder?: (hostPaths: ReadonlyArray<string>, targetFolderPath: string) => Promise<ReadonlyArray<string>> | ReadonlyArray<string>,
  *   onMoveFileToFolder: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean> | boolean,
  *   onMoveFolderToFolder: (sourceFolderPath: string, targetFolderPath: string) => Promise<boolean> | boolean,
- *   onOpenDroppedFile: (entry: { entityId: string | null, relativePath: string }) => Promise<void> | void,
+ *   onOpenDroppedFile: (entry: { entityId: string | null, inNewWindow?: boolean, relativePath: string }) => Promise<void> | void,
  * }} options Drop target bindings.
  * @returns {WindowDropTargetSpec}
  */
@@ -524,8 +552,14 @@ export function createFileTreeDropTarget(options) {
     const {
         getScrollContainer,
         getTreeContainer,
+        getVaultContext = null,
+        getVaultGeneration = null,
         getViewportContainer,
+        isDisposed = null,
+        onBatchComplete = null,
         onCopyFileToFolder,
+        onCopyFolderToFolder = null,
+        onImportSystemFilesToFolder = null,
         onMoveFileToFolder,
         onMoveFolderToFolder,
         onOpenDroppedFile,
@@ -580,24 +614,6 @@ export function createFileTreeDropTarget(options) {
         cachedFolderRowsByPath = collectFolderRowsByPath(treeContainer);
     };
 
-    const resolveOfferEntryMeta = (offer) => {
-        const metaEntries = Array.isArray(offer?.samePluginMeta?.entries)
-            ? offer.samePluginMeta.entries
-            : null;
-        const firstMeta = metaEntries?.[0] ?? null;
-        if (firstMeta && typeof firstMeta === "object" && typeof firstMeta.relativePath === "string") {
-            return {
-                dragKind: firstMeta.kind === "folder" ? "folder" : "file",
-                sourceRelativePath: firstMeta.relativePath,
-            };
-        }
-        const hintKinds = Array.isArray(offer?.hints?.kinds) ? offer.hints.kinds : [];
-        return {
-            dragKind: hintKinds[0] === "folder" ? "folder" : "file",
-            sourceRelativePath: "__external_vault_entry__",
-        };
-    };
-
     const isPointOverViewport = (pointerX, pointerY) => {
         const viewportContainer = getViewportContainer();
         if (viewportContainer === null || isElementHidden(viewportContainer)) {
@@ -613,7 +629,7 @@ export function createFileTreeDropTarget(options) {
         return isPointInsideRect(viewportRect, pointerX, pointerY);
     };
 
-    const resolveTreeDestination = (sessionId, pointerX, pointerY, dragKind, sourceRelativePath, allowSameParent, allowAutoScroll) => {
+    const resolveTreeDestination = (sessionId, pointerX, pointerY, allowAutoScroll) => {
         const treeContainer = getTreeContainer();
         const scrollContainer = getScrollContainer();
         if (treeContainer === null || isElementHidden(treeContainer)) {
@@ -636,48 +652,84 @@ export function createFileTreeDropTarget(options) {
         const resolution = resolveFileDropTarget(
             cachedFolderMetrics,
             cachedRootBounds,
-            sourceRelativePath,
+            "__drop_target_probe__",
             pointerX,
             pointerY,
             scrollDelta,
-            dragKind,
-            allowSameParent
+            "file",
+            true
         );
         return { resolution, treeContainer };
     };
 
+    const resolveHoverIntent = (offer, summary) => {
+        const allowedEffects = Array.isArray(offer?.allowedEffects) && offer.allowedEffects.length > 0
+            ? offer.allowedEffects
+            : ["move"];
+        const canCopyFolders = typeof onCopyFolderToFolder === "function";
+        const canCopyAll = allowedEffects.includes("copy") && (!summary.hasFolders || canCopyFolders);
+
+        if (summary.sourceOrigin === "os") {
+            const effect = allowedEffects.includes("copy") ? "copy" : allowedEffects[0];
+            return { effect, verb: /** @type {"Import"} */ ("Import") };
+        }
+        if (!summary.hasVaultFiles && summary.hasSystemFsEntries && summary.inVaultHint === false) {
+            const effect = allowedEffects.includes("copy") ? "copy" : allowedEffects[0];
+            return { effect, verb: /** @type {"Import"} */ ("Import") };
+        }
+        if (offer.requestedEffect === "copy" && canCopyAll) {
+            return { effect: /** @type {"copy"} */ ("copy"), verb: /** @type {"Copy"} */ ("Copy") };
+        }
+        if (allowedEffects.includes("move")) {
+            return { effect: /** @type {"move"} */ ("move"), verb: /** @type {"Move"} */ ("Move") };
+        }
+        if (canCopyAll) {
+            return { effect: /** @type {"copy"} */ ("copy"), verb: /** @type {"Copy"} */ ("Copy") };
+        }
+        return { effect: allowedEffects[0], verb: allowedEffects[0] === "copy" ? "Copy" : "Move" };
+    };
+
     return {
-        accepts: [VAULT_FILES_TRANSFER_TYPE],
+        accepts: [VAULT_FILES_TRANSFER_TYPE, SYSTEM_FS_ENTRIES_TRANSFER_TYPE],
         onDragLeave() {
             clearHighlights();
             resetCache();
         },
         onDragOver(offer) {
-            const { dragKind, sourceRelativePath } = resolveOfferEntryMeta(offer);
-            const effect =
-                offer.requestedEffect === "copy" &&
-                dragKind === "file" &&
-                offer.allowedEffects.includes("copy")
-                    ? "copy"
-                    : "move";
-            const allowSameParent = effect === "copy" && dragKind === "file";
+            const summary = resolveDropOfferSummary(offer);
+            if (!summary.hasVaultFiles && !summary.hasSystemFsEntries) {
+                clearHighlights();
+                return { accepted: false };
+            }
+            const { effect, verb } = resolveHoverIntent(offer, summary);
             const treeMatch = resolveTreeDestination(
                 offer.sessionId,
                 offer.clientX,
                 offer.clientY,
-                dragKind,
-                sourceRelativePath,
-                allowSameParent,
                 true
             );
             if (treeMatch !== null) {
                 clearHighlights();
-                if (!treeMatch.resolution.changed || treeMatch.resolution.targetFolderPath === null) {
+                const targetFolderPath = treeMatch.resolution.targetFolderPath;
+                if (!treeMatch.resolution.changed || targetFolderPath === null) {
                     return { accepted: false };
                 }
+                if (summary.samePluginEntries.length > 0) {
+                    const allowSameParent =
+                        effect === "copy" &&
+                        (!summary.hasFolders || typeof onCopyFolderToFolder === "function");
+                    const batchPlan = planVaultDropBatch(
+                        summary.samePluginEntries,
+                        targetFolderPath,
+                        effect,
+                        { allowSameParent }
+                    );
+                    if (batchPlan.actionableEntries.length === 0) {
+                        return { accepted: false };
+                    }
+                }
                 if (treeMatch.resolution.targetKind === "folder") {
-                    const folderRow =
-                        cachedFolderRowsByPath.get(treeMatch.resolution.targetFolderPath) ?? null;
+                    const folderRow = cachedFolderRowsByPath.get(targetFolderPath) ?? null;
                     if (folderRow !== null) {
                         folderRow.classList.add("tree-folder-drop-target");
                         highlightedFolderRow = folderRow;
@@ -686,19 +738,24 @@ export function createFileTreeDropTarget(options) {
                     treeMatch.treeContainer.classList.add("file-tree-drop-root");
                     highlightedRootTree = treeMatch.treeContainer;
                 }
-                const targetName =
-                    treeMatch.resolution.targetFolderPath.length > 0
-                        ? treeMatch.resolution.targetFolderPath.split("/").pop() ||
-                          treeMatch.resolution.targetFolderPath
-                        : "Vault root";
-                const verb = effect === "copy" ? "Copy" : "Move";
-                return { accepted: true, effect, label: `${verb} to ${targetName}` };
+                return {
+                    accepted: true,
+                    effect,
+                    label: formatDropActionLabel({
+                        count: summary.itemCount,
+                        targetFolderPath,
+                        verb: /** @type {"Copy" | "Import" | "Move"} */ (verb),
+                    }),
+                };
             }
 
             clearHighlights();
             if (
+                summary.sourceOrigin !== "os" &&
                 !offer.isSameWindow &&
-                dragKind === "file" &&
+                summary.hasVaultFiles &&
+                summary.hasFiles &&
+                !summary.hasFolders &&
                 isPointOverViewport(offer.clientX, offer.clientY)
             ) {
                 return {
@@ -706,46 +763,21 @@ export function createFileTreeDropTarget(options) {
                     effect: offer.allowedEffects.includes("copy")
                         ? "copy"
                         : offer.allowedEffects[0],
-                    label: "Open in window",
+                    label: summary.itemCount > 1 ? `Open ${summary.itemCount} files` : "Open in window",
                 };
             }
             return { accepted: false };
         },
         async onDrop(transfer) {
-            const payloadRecord =
-                transfer?.payload && typeof transfer.payload === "object"
-                    ? /** @type {{ entries?: unknown }} */ (transfer.payload)
-                    : null;
-            const rawEntries = Array.isArray(payloadRecord?.entries)
-                ? payloadRecord.entries
-                : [];
-            const firstEntry = rawEntries[0] ?? null;
-            const sourceRelativePath =
-                firstEntry && typeof firstEntry.relativePath === "string"
-                    ? firstEntry.relativePath.trim()
-                    : "";
-            const dragKind = firstEntry?.kind === "folder" ? "folder" : "file";
-            const entityId =
-                typeof firstEntry?.entityId === "string" && firstEntry.entityId.length > 0
-                    ? firstEntry.entityId
-                    : null;
-
-            const effect =
-                transfer.effect === "copy" &&
-                dragKind === "file" &&
-                transfer.allowedEffects.includes("copy")
-                    ? "copy"
-                    : "move";
-            const allowSameParent = effect === "copy" && dragKind === "file";
+            const vaultEntries = extractDroppedVaultFileEntries(transfer);
+            const systemEntries =
+                vaultEntries.length === 0 ? extractDroppedSystemFsEntries(transfer) : [];
             const treeMatch =
-                sourceRelativePath.length > 0
+                vaultEntries.length > 0 || systemEntries.length > 0
                     ? resolveTreeDestination(
                           transfer.sessionId,
                           transfer.clientX,
                           transfer.clientY,
-                          dragKind,
-                          sourceRelativePath,
-                          allowSameParent,
                           false
                       )
                     : null;
@@ -753,29 +785,159 @@ export function createFileTreeDropTarget(options) {
             clearHighlights();
             resetCache();
 
-            if (sourceRelativePath.length === 0) {
+            if (vaultEntries.length === 0 && systemEntries.length === 0) {
                 return { accepted: false };
             }
+
+            const allowedEffects =
+                Array.isArray(transfer?.allowedEffects) && transfer.allowedEffects.length > 0
+                    ? transfer.allowedEffects
+                    : ["move"];
+            const sourceOrigin = transfer?.sourceOrigin === "os" ? "os" : "internal";
+            const capturedGeneration =
+                typeof getVaultGeneration === "function" ? getVaultGeneration() : null;
+            const checkDropStale = () =>
+                Boolean(isDisposed?.()) ||
+                (capturedGeneration !== null &&
+                    typeof getVaultGeneration === "function" &&
+                    getVaultGeneration() !== capturedGeneration);
+
             if (treeMatch !== null) {
-                if (!treeMatch.resolution.changed || treeMatch.resolution.targetFolderPath === null) {
+                const targetFolderPath = treeMatch.resolution.targetFolderPath;
+                if (!treeMatch.resolution.changed || targetFolderPath === null) {
                     return { accepted: false };
                 }
-                const targetFolderPath = treeMatch.resolution.targetFolderPath;
-                const succeeded =
-                    dragKind === "folder"
-                        ? await onMoveFolderToFolder(sourceRelativePath, targetFolderPath)
-                        : effect === "copy"
-                          ? await onCopyFileToFolder(sourceRelativePath, targetFolderPath)
-                          : await onMoveFileToFolder(sourceRelativePath, targetFolderPath);
-                return succeeded ? { accepted: true, effect } : { accepted: false };
+
+                const classified =
+                    vaultEntries.length > 0
+                        ? {
+                              insideVaultEntries: vaultEntries,
+                              outsideImportFilePaths: /** @type {Array<string>} */ ([]),
+                              skippedOutsideEntries: /** @type {Array<{ isDir: boolean, name: string, path: string, reason: "folder" | "nom_file" }>} */ ([]),
+                          }
+                        : classifySystemDropEntriesForVault(systemEntries, getVaultContext?.());
+
+                const requestedVaultEffect =
+                    sourceOrigin === "os"
+                        ? "copy"
+                        : transfer.effect === "copy" && allowedEffects.includes("copy")
+                          ? "copy"
+                          : "move";
+                const allowSameParent =
+                    sourceOrigin !== "os" && requestedVaultEffect === "copy";
+                const batchPlan = planVaultDropBatch(
+                    classified.insideVaultEntries,
+                    targetFolderPath,
+                    requestedVaultEffect,
+                    { allowSameParent }
+                );
+
+                let movedCount = 0;
+                let copiedCount = 0;
+                let failedCount = 0;
+                let importedCount = 0;
+
+                for (const entry of batchPlan.actionableEntries) {
+                    if (checkDropStale()) {
+                        break;
+                    }
+                    let succeeded = false;
+                    if (entry.kind === "folder") {
+                        if (requestedVaultEffect === "copy" && typeof onCopyFolderToFolder === "function") {
+                            succeeded = Boolean(
+                                await onCopyFolderToFolder(entry.relativePath, targetFolderPath)
+                            );
+                        } else if (requestedVaultEffect === "move") {
+                            succeeded = Boolean(
+                                await onMoveFolderToFolder(entry.relativePath, targetFolderPath)
+                            );
+                        }
+                    } else if (requestedVaultEffect === "copy") {
+                        succeeded = Boolean(
+                            await onCopyFileToFolder(entry.relativePath, targetFolderPath)
+                        );
+                    } else {
+                        succeeded = Boolean(
+                            await onMoveFileToFolder(entry.relativePath, targetFolderPath)
+                        );
+                    }
+                    if (checkDropStale()) {
+                        break;
+                    }
+                    if (succeeded) {
+                        if (requestedVaultEffect === "copy") {
+                            copiedCount += 1;
+                        } else {
+                            movedCount += 1;
+                        }
+                    } else {
+                        failedCount += 1;
+                    }
+                }
+
+                if (
+                    !checkDropStale() &&
+                    classified.outsideImportFilePaths.length > 0 &&
+                    typeof onImportSystemFilesToFolder === "function"
+                ) {
+                    const imported = await onImportSystemFilesToFolder(
+                        classified.outsideImportFilePaths,
+                        targetFolderPath
+                    );
+                    if (!checkDropStale() && Array.isArray(imported)) {
+                        importedCount = imported.length;
+                    }
+                }
+
+                const totalRequested =
+                    vaultEntries.length > 0 ? vaultEntries.length : systemEntries.length;
+                if (!checkDropStale()) {
+                    onBatchComplete?.({
+                        copiedCount,
+                        failedCount,
+                        importedCount,
+                        movedCount,
+                        skippedCount: batchPlan.skippedCount,
+                        skippedOutsideEntries: classified.skippedOutsideEntries,
+                        targetFolderPath,
+                        totalRequested,
+                    });
+                }
+
+                const succeededTotal = movedCount + copiedCount + importedCount;
+                if (succeededTotal === 0) {
+                    return { accepted: false };
+                }
+                const resolvedEffect =
+                    importedCount > 0 || copiedCount > 0
+                        ? allowedEffects.includes("copy")
+                            ? "copy"
+                            : transfer.effect
+                        : allowedEffects.includes("move")
+                          ? "move"
+                          : transfer.effect;
+                return { accepted: true, effect: resolvedEffect };
             }
 
+            const fileEntries = vaultEntries.filter((entry) => entry.kind === "file");
             if (
+                sourceOrigin !== "os" &&
                 !transfer.isSameWindow &&
-                dragKind === "file" &&
+                fileEntries.length > 0 &&
+                fileEntries.length === vaultEntries.length &&
                 isPointOverViewport(transfer.clientX, transfer.clientY)
             ) {
-                await onOpenDroppedFile({ entityId, relativePath: sourceRelativePath });
+                for (let index = 0; index < fileEntries.length; index += 1) {
+                    if (checkDropStale()) {
+                        break;
+                    }
+                    const entry = fileEntries[index];
+                    await onOpenDroppedFile({
+                        entityId: entry.entityId,
+                        inNewWindow: index > 0,
+                        relativePath: entry.relativePath,
+                    });
+                }
                 return { accepted: true, effect: transfer.effect };
             }
             return { accepted: false };

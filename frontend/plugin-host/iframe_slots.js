@@ -1582,9 +1582,33 @@ function registerManifestSlotsInSandbox(args) {
                             : () => {};
                     const unsubscribeExternalDrop =
                         typeof windowShell?.onExternalFileDrop === "function"
-                            ? windowShell.onExternalFileDrop((dropEvent) =>
-                                  mounted.handle.sendEvent("window:external-file-drop", dropEvent)
-                              )
+                            ? windowShell.onExternalFileDrop((dropEvent) => {
+                                  let deliveredEvent = dropEvent;
+                                  if (
+                                      dropEvent !== null &&
+                                      typeof dropEvent === "object" &&
+                                      Number.isFinite(dropEvent.clientX) &&
+                                      Number.isFinite(dropEvent.clientY)
+                                  ) {
+                                      const iframeRect =
+                                          mounted.handle.element?.getBoundingClientRect?.() ?? null;
+                                      if (
+                                          iframeRect !== null &&
+                                          Number.isFinite(iframeRect.left) &&
+                                          Number.isFinite(iframeRect.top)
+                                      ) {
+                                          deliveredEvent = Object.freeze({
+                                              ...dropEvent,
+                                              localX: dropEvent.clientX - iframeRect.left,
+                                              localY: dropEvent.clientY - iframeRect.top,
+                                          });
+                                      }
+                                  }
+                                  mounted.handle.sendEvent(
+                                      "window:external-file-drop",
+                                      deliveredEvent
+                                  );
+                              })
                             : () => {};
                     const unsubscribePresentationMode =
                         typeof windowShell?.onPresentationModeChange === "function"

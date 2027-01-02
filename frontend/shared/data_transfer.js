@@ -21,10 +21,12 @@ export const MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN = 16;
 export const MAX_CLIPBOARD_TARGETS_PER_WINDOW = 8;
 export const MAX_DROP_TARGETS_PER_WINDOW = 8;
 export const MAX_TRANSFER_DRAG_THRESHOLD_PX = 48;
+export const MAX_TRANSFER_ENTRIES = 256;
 export const MAX_TRANSFER_HINTS_BYTES = 16_384;
 export const MAX_TRANSFER_JSON_BYTES = 262_144;
 export const MAX_TRANSFER_JSON_DEPTH = 16;
 export const MAX_TRANSFER_LABEL_CHARS = 120;
+export const MAX_TRANSFER_PATH_CHARS = 4_096;
 export const MAX_TRANSFER_PREVIEW_COUNT = 1_000_000;
 export const MAX_TRANSFER_SAME_PLUGIN_META_BYTES = 32_768;
 export const MAX_TRANSFER_TYPES = 8;
@@ -35,14 +37,22 @@ export const STANDARD_TRANSFER_TYPES = Object.freeze([
     "stratomicon/vault-files",
     "text/plain",
 ]);
+export const SYSTEM_FS_ENTRIES_TRANSFER_TYPE = "stratomicon/system-fs-entries";
+export const VAULT_FILES_TRANSFER_TYPE = "stratomicon/vault-files";
 
+const BACKSLASH_PATTERN = /\\+/g;
 const CLIPBOARD_ACTION_ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
 const CLIPBOARD_SURFACE_SET = new Set(CLIPBOARD_SURFACES);
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f]+/g;
 const CUSTOM_TRANSFER_TYPE_PATTERN = /^plugin:[a-z][a-z0-9-]{0,31}\/[a-z][a-z0-9._-]{0,63}$/;
+const FORBIDDEN_CONTROL_PATH_PATTERN = /[\u0000-\u001f\u007f]/;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ICON_NAME_PATTERN = /^[a-z0-9-]{1,32}$/;
+const MAX_ENTITY_ID_CHARS = 64;
+const MAX_MIME_CHARS = 128;
+const SAFE_SCALAR_TOKEN_PATTERN = /^[^\u0000-\u001f\u007f]+$/;
 const STANDARD_TRANSFER_TYPE_SET = new Set(STANDARD_TRANSFER_TYPES);
+const TRIM_SLASH_PATTERN = /^\/+|\/+$/g;
 
 /**
  * Deeply clones and freezes a JSON-compatible value while stripping prototype-pollution keys
@@ -65,122 +75,78 @@ export function cloneBoundedTransferData(rawValue, options = {}) {
             ? Math.trunc(options.maxDepth)
             : MAX_TRANSFER_JSON_DEPTH;
 
-    const visited = new Set();
     const state = { budget: maxBytes, error: /** @type {string | null} */ (null) };
+    return cloneBoundedTransferDataWithState(rawValue, state, maxBytes, maxDepth);
+}
 
-    const consumeBytes = (amount) => {
-        state.budget -= amount;
-        if (state.budget < 0) {
-            state.error = `Transfer payload exceeds maximum size (${maxBytes} bytes).`;
-            return false;
-        }
-        return true;
-    };
-
-    const visit = (value, depth) => {
-        if (state.error !== null) {
-            return null;
-        }
-        if (depth > maxDepth) {
-            state.error = `Transfer payload exceeds maximum nesting depth (${maxDepth}).`;
-            return null;
-        }
-        if (value === null || value === undefined) {
-            consumeBytes(4);
-            return null;
-        }
-        const valueType = typeof value;
-        if (valueType === "boolean") {
-            consumeBytes(value ? 4 : 5);
-            return value;
-        }
-        if (valueType === "number") {
-            if (!Number.isFinite(value)) {
-                consumeBytes(4);
-                return null;
-            }
-            consumeBytes(String(value).length);
-            return value;
-        }
-        if (valueType === "string") {
-            const text = /** @type {string} */ (value);
-            if (!consumeBytes(estimateUtf8JsonBytes(text))) {
-                return null;
-            }
-            return text;
-        }
-        if (valueType !== "object") {
-            state.error = `Unsupported transfer payload value type: ${valueType}.`;
-            return null;
-        }
-        if (visited.has(value)) {
-            state.error = "Transfer payload must not contain cyclic references.";
-            return null;
-        }
-        visited.add(value);
-        try {
-            if (Array.isArray(value)) {
-                if (!consumeBytes(2)) {
-                    return null;
-                }
-                const clonedArray = [];
-                for (let index = 0; index < value.length; index += 1) {
-                    if (index > 0 && !consumeBytes(1)) {
-                        return null;
-                    }
-                    const clonedEntry = visit(value[index], depth + 1);
-                    if (state.error !== null) {
-                        return null;
-                    }
-                    clonedArray.push(clonedEntry);
-                }
-                return Object.freeze(clonedArray);
-            }
-            const prototype = Object.getPrototypeOf(value);
-            if (prototype !== Object.prototype && prototype !== null) {
-                state.error = "Transfer payload objects must be plain JSON-compatible objects.";
-                return null;
-            }
-            if (!consumeBytes(2)) {
-                return null;
-            }
-            /** @type {Record<string, unknown>} */
-            const clonedObject = {};
-            const keys = Object.keys(value);
-            let emitted = 0;
-            for (const key of keys) {
-                if (FORBIDDEN_OBJECT_KEYS.has(key)) {
-                    continue;
-                }
-                const rawProperty = /** @type {Record<string, unknown>} */ (value)[key];
-                if (rawProperty === undefined) {
-                    continue;
-                }
-                if (
-                    !consumeBytes(
-                        (emitted > 0 ? 1 : 0) + estimateUtf8JsonBytes(key) + 1
-                    )
-                ) {
-                    return null;
-                }
-                const clonedProperty = visit(rawProperty, depth + 1);
-                if (state.error !== null) {
-                    return null;
-                }
-                clonedObject[key] = clonedProperty;
-                emitted += 1;
-            }
-            return Object.freeze(clonedObject);
-        } finally {
-            visited.delete(value);
-        }
-    };
-
-    const cloned = visit(rawValue, 0);
-    if (state.error !== null) {
-        return { ok: false, reason: state.error, value: null };
+/**
+ * Extracts bounded, deduplicated desktop OS filesystem entries (`stratomicon/system-fs-entries`)
+ * from a transfer drop payload, `dataByType` map, or raw entry collection.
+ * @param {unknown} transferOrPayload Transfer drop payload or raw representation value.
+ * @param {{ maxEntries?: number }} [options] Optional entry cap override (clamped to `MAX_TRANSFER_ENTRIES`).
+ * @returns {ReadonlyArray<Readonly<{ isDir: boolean, mimeType: string | null, name: string, path: string }>>}
+ */
+export function extractTransferSystemFsEntries(transferOrPayload, options = {}) {
+    const maxEntries = resolveEntryLimit(options?.maxEntries);
+    const representation = resolveTypedTransferRepresentation(
+        transferOrPayload,
+        SYSTEM_FS_ENTRIES_TRANSFER_TYPE
+    );
+    const rawList = extractRawSystemEntryList(representation);
+    if (rawList === null || rawList.length === 0) {
+        return Object.freeze([]);
     }
-    return { ok: true, reason: null, value: cloned };
+    /** @type {Array<Readonly<{ isDir: boolean, mimeType: string | null, name: string, path: string }>>} */
+    const entries = [];
+    /** @type {Set<string>} */
+    const seenPaths = new Set();
+    for (const item of rawList) {
+        if (entries.length >= maxEntries) {
+            break;
+        }
+        const parsed = normalizeSystemFsEntryItem(item);
+        if (parsed === null || seenPaths.has(parsed.path)) {
+            continue;
+        }
+        seenPaths.add(parsed.path);
+        entries.push(parsed);
+    }
+    return Object.freeze(entries);
+}
+
+/**
+ * Extracts bounded, deduplicated vault file and folder entries (`stratomicon/vault-files`)
+ * from a transfer drop payload, `dataByType` map, or raw entry collection.
+ * @param {unknown} transferOrPayload Transfer drop payload or raw representation value.
+ * @param {{ maxEntries?: number }} [options] Optional entry cap override (clamped to `MAX_TRANSFER_ENTRIES`).
+ * @returns {ReadonlyArray<Readonly<{ displayName: string, entityId: string | null, kind: "file" | "folder", relativePath: string }>>}
+ */
+export function extractTransferVaultFileEntries(transferOrPayload, options = {}) {
+    const maxEntries = resolveEntryLimit(options?.maxEntries);
+    const representation = resolveTypedTransferRepresentation(
+        transferOrPayload,
+        VAULT_FILES_TRANSFER_TYPE
+    );
+    const rawList = extractRawVaultEntryList(representation);
+    if (rawList === null || rawList.length === 0) {
+        return Object.freeze([]);
+    }
+    /** @type {Array<Readonly<{ displayName: string, entityId: string | null, kind: "file" | "folder", relativePath: string }>>} */
+    const entries = [];
+    /** @type {Set<string>} */
+    const seenPaths = new Set();
+    for (const item of rawList) {
+        if (entries.length >= maxEntries) {
+            break;
+        }
+        const parsed = normalizeVaultFileEntryItem(item);
+        if (parsed === null || seenPaths.has(parsed.relativePath)) {
+            continue;
+        }
+        seenPaths.add(parsed.relativePath);
+        entries.push(parsed);
+    }
+    return Object.freeze(entries);
 }
 
 /**
@@ -340,8 +306,7 @@ export function normalizeTransferDragSpec(rawSpec) {
         };
     }
     const allowedEffects = normalizeAllowedTransferEffects(specRecord.allowedEffects);
-    const preview = normalizeTransferPreview(specRecord.preview);
-    const itemCount = normalizeItemCount(specRecord.itemCount, preview.count);
+    const rawPreview = normalizeTransferPreview(specRecord.preview);
     const rawThreshold = specRecord.thresholdPx;
     const thresholdPx =
         typeof rawThreshold === "number" && Number.isFinite(rawThreshold)
@@ -389,25 +354,88 @@ export function normalizeTransferDragSpec(rawSpec) {
         samePluginMeta = /** @type {Record<string, unknown>} */ (clonedMeta.value);
     }
 
-    const clonedPayload = cloneBoundedTransferData(specRecord.payload ?? null, {
-        maxBytes: MAX_TRANSFER_JSON_BYTES,
-    });
-    if (!clonedPayload.ok) {
-        return {
-            ok: false,
-            reason: clonedPayload.reason ?? "Invalid transfer payload.",
-            value: null,
-        };
+    const sharedBudgetState = {
+        budget: MAX_TRANSFER_JSON_BYTES,
+        error: /** @type {string | null} */ (null),
+    };
+
+    /** @type {Readonly<Record<string, unknown>> | null} */
+    let dataByType = null;
+    if (specRecord.dataByType !== undefined && specRecord.dataByType !== null) {
+        if (!isPlainTransferObject(specRecord.dataByType)) {
+            return {
+                ok: false,
+                reason: "Transfer dataByType must be a plain object.",
+                value: null,
+            };
+        }
+        const offeredTypeSet = new Set(types);
+        const rawDataByType = /** @type {Record<string, unknown>} */ (specRecord.dataByType);
+        /** @type {Record<string, unknown>} */
+        const filteredDataByType = {};
+        for (const key of Object.keys(rawDataByType)) {
+            if (FORBIDDEN_OBJECT_KEYS.has(key) || !offeredTypeSet.has(key)) {
+                continue;
+            }
+            const entryValue = rawDataByType[key];
+            if (entryValue !== undefined) {
+                filteredDataByType[key] = entryValue;
+            }
+        }
+        const clonedDataByType = cloneBoundedTransferDataWithState(
+            filteredDataByType,
+            sharedBudgetState,
+            MAX_TRANSFER_JSON_BYTES,
+            MAX_TRANSFER_JSON_DEPTH
+        );
+        if (!clonedDataByType.ok) {
+            return {
+                ok: false,
+                reason: clonedDataByType.reason ?? "Invalid transfer dataByType.",
+                value: null,
+            };
+        }
+        dataByType = /** @type {Readonly<Record<string, unknown>>} */ (clonedDataByType.value);
     }
+
+    /** @type {unknown} */
+    let payload = null;
+    if (specRecord.payload === undefined && dataByType !== null) {
+        const primaryType = types.find((candidate) => Object.hasOwn(dataByType, candidate)) ?? types[0];
+        payload = dataByType[primaryType] ?? null;
+    } else {
+        const clonedPayload = cloneBoundedTransferDataWithState(
+            specRecord.payload ?? null,
+            sharedBudgetState,
+            MAX_TRANSFER_JSON_BYTES,
+            MAX_TRANSFER_JSON_DEPTH
+        );
+        if (!clonedPayload.ok) {
+            return {
+                ok: false,
+                reason: clonedPayload.reason ?? "Invalid transfer payload.",
+                value: null,
+            };
+        }
+        payload = clonedPayload.value;
+    }
+
+    const inferredCount = inferTransferItemCount(payload, dataByType, types);
+    const itemCount = normalizeItemCount(specRecord.itemCount, rawPreview.count, inferredCount);
+    const preview =
+        rawPreview.count === null && itemCount > 1
+            ? Object.freeze({ count: itemCount, icon: rawPreview.icon, label: rawPreview.label })
+            : rawPreview;
 
     return {
         ok: true,
         reason: null,
         value: Object.freeze({
             allowedEffects,
+            dataByType,
             hints,
             itemCount,
-            payload: clonedPayload.value,
+            payload,
             preview,
             samePluginMeta,
             thresholdPx,
@@ -664,6 +692,210 @@ export function resolveRequestedTransferEffect(allowedEffects, ctrlKey) {
 }
 
 /**
+ * Summarizes privacy-safe hover metadata from a `WindowTransferOffer` across `types`, `itemCount`,
+ * `hints`, `samePluginMeta`, and `sourceOrigin`.
+ * @param {unknown} rawOffer Candidate hover offer object.
+ * @returns {Readonly<{
+ *   hasFiles: boolean,
+ *   hasFolders: boolean,
+ *   hasSystemFsEntries: boolean,
+ *   hasVaultFiles: boolean,
+ *   inVaultHint: boolean | null,
+ *   itemCount: number,
+ *   samePluginEntries: ReadonlyArray<Readonly<{ kind: "file" | "folder", parentFolder: string | null, relativePath: string }>>,
+ *   sourceOrigin: "internal" | "os",
+ * }>}
+ */
+export function resolveTransferOfferSummary(rawOffer) {
+    const offer =
+        rawOffer !== null && typeof rawOffer === "object" && !Array.isArray(rawOffer)
+            ? /** @type {Record<string, unknown>} */ (rawOffer)
+            : {};
+    const types = Array.isArray(offer.types) ? offer.types : [];
+    const hasVaultFiles = types.includes(VAULT_FILES_TRANSFER_TYPE);
+    const hasSystemFsEntries = types.includes(SYSTEM_FS_ENTRIES_TRANSFER_TYPE);
+    const sourceOrigin = offer.sourceOrigin === "os" ? "os" : "internal";
+    const hints =
+        offer.hints !== null && typeof offer.hints === "object" && !Array.isArray(offer.hints)
+            ? /** @type {Record<string, unknown>} */ (offer.hints)
+            : null;
+    const inVaultHint = typeof hints?.inVault === "boolean" ? hints.inVault : null;
+
+    const samePluginEntries = extractSamePluginMetaEntries(offer.samePluginMeta);
+    let hasFiles = false;
+    let hasFolders = false;
+    if (samePluginEntries.length > 0) {
+        hasFiles = samePluginEntries.some((entry) => entry.kind === "file");
+        hasFolders = samePluginEntries.some((entry) => entry.kind === "folder");
+    } else if (hints !== null) {
+        if (typeof hints.hasFiles === "boolean") {
+            hasFiles = hints.hasFiles;
+        }
+        if (typeof hints.hasFolders === "boolean") {
+            hasFolders = hints.hasFolders;
+        }
+        if (Array.isArray(hints.kinds)) {
+            for (const kind of hints.kinds) {
+                if (kind === "folder") {
+                    hasFolders = true;
+                } else if (kind === "file") {
+                    hasFiles = true;
+                }
+            }
+        }
+    }
+    if (!hasFiles && !hasFolders) {
+        hasFiles = true;
+    }
+
+    const hintCount =
+        typeof hints?.itemCount === "number" && Number.isSafeInteger(hints.itemCount) && hints.itemCount >= 1
+            ? hints.itemCount
+            : null;
+    const itemCount = normalizeItemCount(
+        offer.itemCount,
+        samePluginEntries.length > 0 ? samePluginEntries.length : null,
+        hintCount
+    );
+
+    return Object.freeze({
+        hasFiles,
+        hasFolders,
+        hasSystemFsEntries,
+        hasVaultFiles,
+        inVaultHint,
+        itemCount,
+        samePluginEntries,
+        sourceOrigin,
+    });
+}
+
+/**
+ * Clones and freezes `rawValue` while tracking cumulative UTF-8 JSON bytes in `state`.
+ * @param {unknown} rawValue Untrusted transfer payload or metadata value.
+ * @param {{ budget: number, error: string | null }} state Shared byte-budget state.
+ * @param {number} maxBytes Byte limit reported in error messages.
+ * @param {number} maxDepth Maximum nesting depth.
+ * @returns {{ ok: boolean, reason: string | null, value: unknown }}
+ */
+function cloneBoundedTransferDataWithState(rawValue, state, maxBytes, maxDepth) {
+    const visited = new Set();
+
+    const consumeBytes = (amount) => {
+        state.budget -= amount;
+        if (state.budget < 0) {
+            state.error = `Transfer payload exceeds maximum size (${maxBytes} bytes).`;
+            return false;
+        }
+        return true;
+    };
+
+    const visit = (value, depth) => {
+        if (state.error !== null) {
+            return null;
+        }
+        if (depth > maxDepth) {
+            state.error = `Transfer payload exceeds maximum nesting depth (${maxDepth}).`;
+            return null;
+        }
+        if (value === null || value === undefined) {
+            consumeBytes(4);
+            return null;
+        }
+        const valueType = typeof value;
+        if (valueType === "boolean") {
+            consumeBytes(value ? 4 : 5);
+            return value;
+        }
+        if (valueType === "number") {
+            if (!Number.isFinite(value)) {
+                consumeBytes(4);
+                return null;
+            }
+            consumeBytes(String(value).length);
+            return value;
+        }
+        if (valueType === "string") {
+            const text = /** @type {string} */ (value);
+            if (!consumeBytes(estimateUtf8JsonBytes(text))) {
+                return null;
+            }
+            return text;
+        }
+        if (valueType !== "object") {
+            state.error = `Unsupported transfer payload value type: ${valueType}.`;
+            return null;
+        }
+        if (visited.has(value)) {
+            state.error = "Transfer payload must not contain cyclic references.";
+            return null;
+        }
+        visited.add(value);
+        try {
+            if (Array.isArray(value)) {
+                if (!consumeBytes(2)) {
+                    return null;
+                }
+                const clonedArray = [];
+                for (let index = 0; index < value.length; index += 1) {
+                    if (index > 0 && !consumeBytes(1)) {
+                        return null;
+                    }
+                    const clonedEntry = visit(value[index], depth + 1);
+                    if (state.error !== null) {
+                        return null;
+                    }
+                    clonedArray.push(clonedEntry);
+                }
+                return Object.freeze(clonedArray);
+            }
+            if (!isPlainTransferObject(value)) {
+                state.error = "Transfer payload objects must be plain JSON-compatible objects.";
+                return null;
+            }
+            if (!consumeBytes(2)) {
+                return null;
+            }
+            /** @type {Record<string, unknown>} */
+            const clonedObject = {};
+            const keys = Object.keys(value);
+            let emitted = 0;
+            for (const key of keys) {
+                if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+                    continue;
+                }
+                const rawProperty = /** @type {Record<string, unknown>} */ (value)[key];
+                if (rawProperty === undefined) {
+                    continue;
+                }
+                if (
+                    !consumeBytes(
+                        (emitted > 0 ? 1 : 0) + estimateUtf8JsonBytes(key) + 1
+                    )
+                ) {
+                    return null;
+                }
+                const clonedProperty = visit(rawProperty, depth + 1);
+                if (state.error !== null) {
+                    return null;
+                }
+                clonedObject[key] = clonedProperty;
+                emitted += 1;
+            }
+            return Object.freeze(clonedObject);
+        } finally {
+            visited.delete(value);
+        }
+    };
+
+    const cloned = visit(rawValue, 0);
+    if (state.error !== null) {
+        return { ok: false, reason: state.error, value: null };
+    }
+    return { ok: true, reason: null, value: cloned };
+}
+
+/**
  * Estimates the UTF-8 JSON byte cost of a string without allocating an encoded buffer.
  * @param {string} text Input string.
  * @returns {number}
@@ -686,14 +918,290 @@ function estimateUtf8JsonBytes(text) {
     return bytes;
 }
 
-function normalizeItemCount(rawItemCount, previewCount) {
+function extractPathBaseName(rawPath) {
+    const normalized = String(rawPath ?? "").replace(BACKSLASH_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "");
+    const parts = normalized.split("/");
+    return parts[parts.length - 1] || normalized || "Item";
+}
+
+function extractRawSystemEntryList(rawValue) {
+    if (Array.isArray(rawValue)) {
+        return rawValue;
+    }
+    if (rawValue === null || typeof rawValue !== "object") {
+        return null;
+    }
+    const record = /** @type {{ entries?: unknown, paths?: unknown }} */ (rawValue);
+    if (Array.isArray(record.entries)) {
+        return record.entries;
+    }
+    if (Array.isArray(record.paths)) {
+        return record.paths;
+    }
+    return null;
+}
+
+function extractRawVaultEntryList(rawValue) {
+    if (Array.isArray(rawValue)) {
+        return rawValue;
+    }
+    if (rawValue === null || typeof rawValue !== "object") {
+        return null;
+    }
+    const record = /** @type {{ entries?: unknown }} */ (rawValue);
+    return Array.isArray(record.entries) ? record.entries : null;
+}
+
+function extractSamePluginMetaEntries(rawMeta) {
+    if (rawMeta === null || typeof rawMeta !== "object" || Array.isArray(rawMeta)) {
+        return Object.freeze([]);
+    }
+    const rawEntries = /** @type {{ entries?: unknown }} */ (rawMeta).entries;
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+        return Object.freeze([]);
+    }
+    /** @type {Array<Readonly<{ kind: "file" | "folder", parentFolder: string | null, relativePath: string }>>} */
+    const entries = [];
+    for (const item of rawEntries) {
+        if (entries.length >= MAX_TRANSFER_ENTRIES) {
+            break;
+        }
+        if (item === null || typeof item !== "object" || Array.isArray(item)) {
+            continue;
+        }
+        const record = /** @type {Record<string, unknown>} */ (item);
+        const relativePath = sanitizeSafeVaultRelativePath(record.relativePath);
+        if (relativePath === null) {
+            continue;
+        }
+        const kind = record.kind === "folder" || record.isDir === true ? "folder" : "file";
+        const parentFolder =
+            typeof record.parentFolder === "string"
+                ? record.parentFolder.replace(BACKSLASH_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "")
+                : null;
+        entries.push(Object.freeze({ kind, parentFolder, relativePath }));
+    }
+    return Object.freeze(entries);
+}
+
+function inferCollectionLength(rawValue) {
+    if (Array.isArray(rawValue) && rawValue.length > 0) {
+        return rawValue.length;
+    }
+    if (rawValue === null || typeof rawValue !== "object") {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (rawValue);
+    for (const key of ["entries", "paths", "entities", "blocks"]) {
+        const list = record[key];
+        if (Array.isArray(list) && list.length > 0) {
+            return list.length;
+        }
+    }
+    return null;
+}
+
+function inferTransferItemCount(payload, dataByType, types) {
+    if (dataByType !== null) {
+        for (const transferType of types) {
+            const count = inferCollectionLength(dataByType[transferType]);
+            if (count !== null) {
+                return count;
+            }
+        }
+    }
+    const directCount = inferCollectionLength(payload);
+    if (directCount !== null) {
+        return directCount;
+    }
+    if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {
+        const record = /** @type {Record<string, unknown>} */ (payload);
+        for (const transferType of types) {
+            const count = inferCollectionLength(record[transferType]);
+            if (count !== null) {
+                return count;
+            }
+        }
+    }
+    return null;
+}
+
+function isPlainTransferObject(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        return false;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * Resolves a bounded positive item count from explicit count, preview count, or inferred collection size.
+ * @param {unknown} rawItemCount Explicit `itemCount` candidate.
+ * @param {number | null | undefined} previewCount Normalized preview count.
+ * @param {number | null} [inferredCount] Inferred multi-entry payload length.
+ * @returns {number}
+ */
+function normalizeItemCount(rawItemCount, previewCount, inferredCount = null) {
     if (typeof rawItemCount === "number" && Number.isSafeInteger(rawItemCount) && rawItemCount >= 1) {
         return Math.min(MAX_TRANSFER_PREVIEW_COUNT, rawItemCount);
     }
     if (typeof previewCount === "number" && Number.isSafeInteger(previewCount) && previewCount >= 1) {
         return Math.min(MAX_TRANSFER_PREVIEW_COUNT, previewCount);
     }
+    if (typeof inferredCount === "number" && Number.isSafeInteger(inferredCount) && inferredCount >= 1) {
+        return Math.min(MAX_TRANSFER_PREVIEW_COUNT, inferredCount);
+    }
     return 1;
+}
+
+function normalizeSystemFsEntryItem(item) {
+    if (typeof item === "string") {
+        const path = sanitizeSafeSystemPath(item);
+        if (path === null) {
+            return null;
+        }
+        return Object.freeze({
+            isDir: false,
+            mimeType: null,
+            name: extractPathBaseName(path),
+            path,
+        });
+    }
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (item);
+    const path = sanitizeSafeSystemPath(record.path);
+    if (path === null) {
+        return null;
+    }
+    const name = sanitizeTransferLabel(record.name, 160) ?? extractPathBaseName(path);
+    const rawMime = typeof record.mimeType === "string" ? record.mimeType.trim().toLowerCase() : "";
+    const mimeType =
+        rawMime.length > 0 && rawMime.length <= MAX_MIME_CHARS && SAFE_SCALAR_TOKEN_PATTERN.test(rawMime)
+            ? rawMime
+            : null;
+    return Object.freeze({
+        isDir: Boolean(record.isDir || record.kind === "folder"),
+        mimeType,
+        name,
+        path,
+    });
+}
+
+function normalizeVaultFileEntryItem(item) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (item);
+    const relativePath = sanitizeSafeVaultRelativePath(record.relativePath ?? record.path);
+    if (relativePath === null) {
+        return null;
+    }
+    const kind = record.kind === "folder" || record.isDir === true ? "folder" : "file";
+    const displayName =
+        sanitizeTransferLabel(record.displayName ?? record.name, 160) ??
+        extractPathBaseName(relativePath);
+    const rawEntityId = typeof record.entityId === "string" ? record.entityId.trim() : "";
+    const entityId =
+        rawEntityId.length > 0 &&
+        rawEntityId.length <= MAX_ENTITY_ID_CHARS &&
+        SAFE_SCALAR_TOKEN_PATTERN.test(rawEntityId)
+            ? rawEntityId
+            : null;
+    return Object.freeze({
+        displayName,
+        entityId,
+        kind,
+        relativePath,
+    });
+}
+
+function resolveEntryLimit(rawLimit) {
+    if (typeof rawLimit === "number" && Number.isSafeInteger(rawLimit) && rawLimit >= 1) {
+        return Math.min(MAX_TRANSFER_ENTRIES, rawLimit);
+    }
+    return MAX_TRANSFER_ENTRIES;
+}
+
+function resolveTypedTransferRepresentation(transferOrPayload, targetType) {
+    if (transferOrPayload === null || transferOrPayload === undefined) {
+        return null;
+    }
+    if (Array.isArray(transferOrPayload)) {
+        return transferOrPayload;
+    }
+    if (typeof transferOrPayload !== "object") {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (transferOrPayload);
+    const dataByType =
+        record.dataByType !== null &&
+        typeof record.dataByType === "object" &&
+        !Array.isArray(record.dataByType)
+            ? /** @type {Record<string, unknown>} */ (record.dataByType)
+            : null;
+    if (dataByType !== null && Object.hasOwn(dataByType, targetType)) {
+        return dataByType[targetType];
+    }
+    const types = Array.isArray(record.types) ? record.types : null;
+    if (types !== null && !types.includes(targetType)) {
+        return null;
+    }
+    if ("payload" in record) {
+        const inner = record.payload;
+        if (inner !== null && typeof inner === "object" && !Array.isArray(inner)) {
+            const innerRecord = /** @type {Record<string, unknown>} */ (inner);
+            if (Object.hasOwn(innerRecord, targetType)) {
+                return innerRecord[targetType];
+            }
+        }
+        return inner;
+    }
+    if (Object.hasOwn(record, targetType)) {
+        return record[targetType];
+    }
+    return record;
+}
+
+function sanitizeSafeSystemPath(rawPath) {
+    if (typeof rawPath !== "string") {
+        return null;
+    }
+    const trimmed = rawPath.trim();
+    if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_TRANSFER_PATH_CHARS ||
+        FORBIDDEN_CONTROL_PATH_PATTERN.test(trimmed)
+    ) {
+        return null;
+    }
+    return trimmed;
+}
+
+function sanitizeSafeVaultRelativePath(rawPath) {
+    if (typeof rawPath !== "string") {
+        return null;
+    }
+    const trimmed = rawPath.trim();
+    if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_TRANSFER_PATH_CHARS ||
+        FORBIDDEN_CONTROL_PATH_PATTERN.test(trimmed)
+    ) {
+        return null;
+    }
+    const normalized = trimmed.replace(BACKSLASH_PATTERN, "/");
+    if (normalized.startsWith("/") || normalized.endsWith("/")) {
+        return null;
+    }
+    const segments = normalized.split("/");
+    for (const segment of segments) {
+        if (segment.length === 0 || segment === "." || segment === "..") {
+            return null;
+        }
+    }
+    return normalized;
 }
 
 function normalizeTransferPreview(rawPreview) {

@@ -10,7 +10,10 @@
  */
 
 import {
+    MAX_TRANSFER_ENTRIES,
+    SYSTEM_FS_ENTRIES_TRANSFER_TYPE,
     createRejectedTransferResult,
+    extractTransferSystemFsEntries,
     hasMatchingTransferType,
     normalizeDropCommitResult,
     normalizeDropEvaluation,
@@ -36,6 +39,14 @@ const DEFAULT_WORKSPACE_HOVER_SWITCH_DELAY_MS = 450;
 const GHOST_OFFSET_X_PX = 14;
 const GHOST_OFFSET_Y_PX = 12;
 const HARD_CANCEL_STORE_REASONS = new Set(["hydrate", "mode", "plugin-unloaded", "reset"]);
+const OS_DRAG_ALLOWED_EFFECTS = /** @type {ReadonlyArray<"copy" | "move">} */ (
+    Object.freeze(["copy", "move"])
+);
+const OS_DRAG_OFFER_TYPES = Object.freeze([SYSTEM_FS_ENTRIES_TRANSFER_TYPE]);
+const OS_DRAG_SESSION_SPEC = Object.freeze({
+    allowedEffects: OS_DRAG_ALLOWED_EFFECTS,
+    types: OS_DRAG_OFFER_TYPES,
+});
 
 /**
  * Creates the Shell-wide cross-window data transfer broker.
@@ -99,6 +110,8 @@ export function createShellDataTransferController(options) {
     const externalAcceptedTypesByWindowId = new Map();
     /** @type {Record<string, any> | null} */
     let activeSession = null;
+    /** @type {Record<string, any> | null} */
+    let activeOsSession = null;
     let disposed = false;
     let isSwitchingWorkspace = false;
     let nextSessionId = 1;
@@ -223,6 +236,7 @@ export function createShellDataTransferController(options) {
 
         const targetShell = getTilingStage()?.getWindowShell?.(previousWindowId) ?? null;
         targetShell?.setTransferDropState?.(null);
+        targetShell?.root?.classList?.remove("is-external-drag-over");
 
         const externalBridge = externalBridgesByWindowId.get(previousWindowId) ?? null;
         if (externalBridge !== null) {
@@ -298,7 +312,308 @@ export function createShellDataTransferController(options) {
         }
     };
 
+    const clearExternalOsDrag = () => {
+        if (activeOsSession === null) {
+            return;
+        }
+        const osSession = activeOsSession;
+        activeOsSession = null;
+        osSession.settled = true;
+        osSession.probeSequence += 1;
+        osSession.pendingExternalOver = null;
+        leaveCurrentTarget(osSession);
+    };
+
+    const createOsSessionRecord = (itemCount) => ({
+        cachedStageRect: null,
+        cachedWindowRects: /** @type {Map<string, DOMRect | null>} */ (new Map()),
+        committing: false,
+        externalOverInFlight: false,
+        hoveredCoreTargets: new Set(),
+        hoveredWindowId: null,
+        itemCount: Math.max(1, Math.min(MAX_TRANSFER_ENTRIES, itemCount)),
+        lastAcceptedCoreTarget: null,
+        lastEvaluation: null,
+        lastHostX: 0,
+        lastHostY: 0,
+        pendingExternalOver: null,
+        probeSequence: 0,
+        sessionId: nextSessionId++,
+        settled: false,
+        sourceOrigin: /** @type {"os"} */ ("os"),
+        sourcePluginId: "os",
+        sourceWindowId: "os",
+        spec: OS_DRAG_SESSION_SPEC,
+        vaultEpoch: getVaultEpoch(),
+    });
+
+    const buildOsHoverOffer = (osSession, targetWindowId, targetShell, hostX, hostY) => {
+        const externalBridge = externalBridgesByWindowId.get(targetWindowId) ?? null;
+        let clientX = hostX;
+        let clientY = hostY;
+        let localX = hostX;
+        let localY = hostY;
+        const targetRect = readCachedTargetWindowRect(
+            osSession,
+            targetWindowId,
+            targetShell,
+            externalBridge
+        );
+        if (externalBridge !== null) {
+            if (targetRect !== null) {
+                localX = hostX - targetRect.left;
+                localY = hostY - targetRect.top;
+            }
+            clientX = localX;
+            clientY = localY;
+        } else if (targetRect !== null) {
+            localX = hostX - targetRect.left;
+            localY = hostY - targetRect.top;
+        }
+        return Object.freeze({
+            allowedEffects: OS_DRAG_ALLOWED_EFFECTS,
+            clientX,
+            clientY,
+            hints: Object.freeze({
+                itemCount: osSession.itemCount,
+                sourceOrigin: "os",
+            }),
+            isSamePlugin: false,
+            isSameWindow: false,
+            itemCount: osSession.itemCount,
+            localX,
+            localY,
+            requestedEffect: /** @type {"copy"} */ ("copy"),
+            sessionId: osSession.sessionId,
+            sourceOrigin: /** @type {"os"} */ ("os"),
+            sourcePluginId: "os",
+            sourceWindowId: "os",
+            types: OS_DRAG_OFFER_TYPES,
+        });
+    };
+
+    const applyOsEvaluationVisuals = (osSession, targetShell, evaluation) => {
+        osSession.lastEvaluation = evaluation;
+        if (evaluation.accepted) {
+            targetShell?.root?.classList?.remove("is-external-drag-over");
+            targetShell?.setTransferDropState?.("valid");
+            return;
+        }
+        if (targetShell?.hasExternalFileDropHandlers?.()) {
+            targetShell?.setTransferDropState?.(null);
+            targetShell?.root?.classList?.add("is-external-drag-over");
+            return;
+        }
+        targetShell?.root?.classList?.remove("is-external-drag-over");
+        targetShell?.setTransferDropState?.("rejected");
+    };
+
+    const evaluateOsTargetWindow = (osSession, targetWindowId, hostX, hostY) => {
+        const targetShell = getTilingStage()?.getWindowShell?.(targetWindowId) ?? null;
+        if (!targetShell) {
+            return {
+                evaluation: Object.freeze({
+                    accepted: false,
+                    effect: /** @type {"none"} */ ("none"),
+                    label: null,
+                }),
+                matchedTarget: null,
+                offer: null,
+            };
+        }
+        const acceptedTypes = resolveTargetAcceptedTypes(targetWindowId, targetShell);
+        if (!hasMatchingTransferType(acceptedTypes, OS_DRAG_OFFER_TYPES)) {
+            return {
+                evaluation: Object.freeze({
+                    accepted: false,
+                    effect: /** @type {"none"} */ ("none"),
+                    label: null,
+                }),
+                matchedTarget: null,
+                offer: null,
+            };
+        }
+        const offer = buildOsHoverOffer(osSession, targetWindowId, targetShell, hostX, hostY);
+        const externalBridge = externalBridgesByWindowId.get(targetWindowId) ?? null;
+        if (externalBridge !== null) {
+            return externalBridge
+                .requestOver(osSession.sessionId, offer, hoverProbeTimeoutMs)
+                .then((rawResult) => ({
+                    evaluation: normalizeDropEvaluation(rawResult, OS_DRAG_ALLOWED_EFFECTS, "copy"),
+                    matchedTarget: null,
+                    offer,
+                }));
+        }
+        const coreResult = probeCoreTarget(osSession, targetShell, offer);
+        if (isThenable(coreResult)) {
+            return Promise.resolve(coreResult).then((resolved) => ({ ...resolved, offer }));
+        }
+        return { ...coreResult, offer };
+    };
+
+    const scheduleOsExternalHoverProbe = (osSession, targetWindowId, targetShell, hostX, hostY) => {
+        if (osSession.externalOverInFlight) {
+            osSession.pendingExternalOver = { hostX, hostY, targetWindowId };
+            return;
+        }
+        const seq = osSession.probeSequence + 1;
+        osSession.probeSequence = seq;
+        osSession.externalOverInFlight = true;
+        void evaluateOsTargetWindow(osSession, targetWindowId, hostX, hostY)
+            .then(({ evaluation }) => {
+                osSession.externalOverInFlight = false;
+                if (
+                    activeOsSession === osSession &&
+                    !osSession.committing &&
+                    !osSession.settled &&
+                    osSession.hoveredWindowId === targetWindowId &&
+                    osSession.probeSequence === seq
+                ) {
+                    applyOsEvaluationVisuals(osSession, targetShell, evaluation);
+                }
+                const nextPending = osSession.pendingExternalOver;
+                osSession.pendingExternalOver = null;
+                if (
+                    nextPending !== null &&
+                    activeOsSession === osSession &&
+                    !osSession.committing &&
+                    !osSession.settled &&
+                    osSession.hoveredWindowId === nextPending.targetWindowId
+                ) {
+                    const nextShell =
+                        getTilingStage()?.getWindowShell?.(nextPending.targetWindowId) ?? null;
+                    if (nextShell) {
+                        scheduleOsExternalHoverProbe(
+                            osSession,
+                            nextPending.targetWindowId,
+                            nextShell,
+                            nextPending.hostX,
+                            nextPending.hostY
+                        );
+                    }
+                }
+            })
+            .catch((error) => {
+                osSession.externalOverInFlight = false;
+                reportError(`data_transfer.os_external_over:${targetWindowId}`, error);
+            });
+    };
+
+    const commitExternalOsDrop = async (
+        osSession,
+        targetWindowId,
+        hostX,
+        hostY,
+        paths,
+        callbacks
+    ) => {
+        if (osSession.committing || osSession.settled) {
+            return;
+        }
+        osSession.committing = true;
+        osSession.probeSequence += 1;
+        osSession.pendingExternalOver = null;
+        let handled = false;
+        try {
+            if (
+                disposed ||
+                isModalOpen() ||
+                getVaultEpoch() !== osSession.vaultEpoch ||
+                (activeSession !== null && activeSession.activated)
+            ) {
+                return;
+            }
+            const evaluated = evaluateOsTargetWindow(osSession, targetWindowId, hostX, hostY);
+            const { evaluation, matchedTarget, offer } = isThenable(evaluated)
+                ? await evaluated
+                : evaluated;
+            if (
+                disposed ||
+                osSession.settled ||
+                isModalOpen() ||
+                getVaultEpoch() !== osSession.vaultEpoch ||
+                !evaluation.accepted ||
+                offer === null
+            ) {
+                return;
+            }
+            const normalizedEntries = extractTransferSystemFsEntries({
+                paths: paths.slice(0, MAX_TRANSFER_ENTRIES),
+            });
+            if (normalizedEntries.length === 0) {
+                return;
+            }
+            const systemFsPayload = Object.freeze({ entries: normalizedEntries });
+            const transfer = Object.freeze({
+                ...offer,
+                dataByType: Object.freeze({
+                    [SYSTEM_FS_ENTRIES_TRANSFER_TYPE]: systemFsPayload,
+                }),
+                effect: evaluation.effect,
+                itemCount: normalizedEntries.length,
+                payload: systemFsPayload,
+            });
+            const targetShell = getTilingStage()?.getWindowShell?.(targetWindowId) ?? null;
+            targetShell?.setTransferDropState?.(null);
+            targetShell?.root?.classList?.remove("is-external-drag-over");
+
+            /** @type {unknown} */
+            let rawCommitResult = null;
+            const externalBridge = externalBridgesByWindowId.get(targetWindowId) ?? null;
+            if (externalBridge !== null) {
+                rawCommitResult = await externalBridge.requestDrop(
+                    osSession.sessionId,
+                    transfer,
+                    dropCommitTimeoutMs
+                );
+            } else if (matchedTarget !== null && typeof matchedTarget.onDrop === "function") {
+                try {
+                    const pendingDrop = matchedTarget.onDrop(transfer);
+                    rawCommitResult = isThenable(pendingDrop)
+                        ? await raceWithTimeout(pendingDrop, dropCommitTimeoutMs, {
+                              accepted: false,
+                              effect: "none",
+                          })
+                        : pendingDrop;
+                } catch (error) {
+                    reportError(`data_transfer.os_drop:${targetWindowId}`, error);
+                    rawCommitResult = { accepted: false, effect: "none" };
+                }
+            }
+            if (disposed || osSession.settled) {
+                return;
+            }
+            const normalizedCommit = normalizeDropCommitResult(
+                rawCommitResult,
+                OS_DRAG_ALLOWED_EFFECTS,
+                evaluation.effect
+            );
+            handled = normalizedCommit.accepted;
+        } catch (error) {
+            reportError(`data_transfer.os_commit:${targetWindowId}`, error);
+        } finally {
+            const canDeliverFallback =
+                !handled &&
+                !disposed &&
+                !isModalOpen() &&
+                getVaultEpoch() === osSession.vaultEpoch &&
+                !(activeSession !== null && activeSession.activated);
+            if (activeOsSession === osSession) {
+                clearExternalOsDrag();
+            } else if (!osSession.settled) {
+                osSession.settled = true;
+                leaveCurrentTarget(osSession);
+            }
+            if (handled) {
+                callbacks?.onHandled?.();
+            } else if (canDeliverFallback) {
+                callbacks?.onFallback?.();
+            }
+        }
+    };
+
     const cancelActiveSession = () => {
+        clearExternalOsDrag();
         if (activeSession === null) {
             return;
         }
@@ -393,6 +708,7 @@ export function createShellDataTransferController(options) {
                 ? { samePluginMeta: session.spec.samePluginMeta }
                 : {}),
             sessionId: session.sessionId,
+            sourceOrigin: /** @type {"internal"} */ ("internal"),
             sourcePluginId: session.sourcePluginId,
             sourceWindowId: session.sourceWindowId,
             types: session.spec.types,
@@ -810,6 +1126,7 @@ export function createShellDataTransferController(options) {
 
             const transfer = Object.freeze({
                 ...offer,
+                dataByType: session.spec.dataByType,
                 effect: evaluation.effect,
                 payload: session.spec.payload,
             });
@@ -905,6 +1222,7 @@ export function createShellDataTransferController(options) {
 
     const activateCoreSession = (session, hostX, hostY, ctrlKey) => {
         session.activated = true;
+        clearExternalOsDrag();
         getDragController?.()?.cancel?.();
         getExternalFileDrop?.()?.clearHighlight?.();
         session.captureElement = tryCapturePointer(session.captureCandidate, session.pointerId);
@@ -1091,6 +1409,7 @@ export function createShellDataTransferController(options) {
             const hostX = offsetLeft + payload.clientX;
             const hostY = offsetTop + payload.clientY;
 
+            clearExternalOsDrag();
             getDragController?.()?.cancel?.();
             getExternalFileDrop?.()?.clearHighlight?.();
             const session = createSessionRecord(
@@ -1144,16 +1463,177 @@ export function createShellDataTransferController(options) {
             }
         },
 
+        clearExternalOsDrag,
+
         dispose() {
             if (disposed) {
                 return;
             }
             disposed = true;
             cancelActiveSession();
+            clearExternalOsDrag();
             clickSuppressor.clear();
             externalBridgesByWindowId.clear();
             externalAcceptedTypesByWindowId.clear();
             ghostElement.remove();
+        },
+
+        handleExternalOsDragEvent(eventPayload, callbacks = {}) {
+            if (
+                disposed ||
+                !eventPayload ||
+                isModalOpen() ||
+                (activeSession !== null && activeSession.activated)
+            ) {
+                clearExternalOsDrag();
+                return { handledByDropTarget: false, windowId: null };
+            }
+            if (eventPayload.type === "leave") {
+                if (activeOsSession !== null && activeOsSession.committing) {
+                    return { handledByDropTarget: true, windowId: activeOsSession.hoveredWindowId };
+                }
+                clearExternalOsDrag();
+                return { handledByDropTarget: false, windowId: null };
+            }
+            const hostX = Number.isFinite(eventPayload.clientX) ? eventPayload.clientX : 0;
+            const hostY = Number.isFinite(eventPayload.clientY) ? eventPayload.clientY : 0;
+            const rawPaths = Array.isArray(eventPayload.paths)
+                ? eventPayload.paths.filter((entry) => typeof entry === "string" && entry.length > 0)
+                : [];
+
+            if (eventPayload.type === "enter" || eventPayload.type === "over") {
+                if (activeOsSession !== null && activeOsSession.committing) {
+                    return { handledByDropTarget: true, windowId: activeOsSession.hoveredWindowId };
+                }
+                if (
+                    eventPayload.type === "enter" ||
+                    activeOsSession === null ||
+                    activeOsSession.vaultEpoch !== getVaultEpoch()
+                ) {
+                    clearExternalOsDrag();
+                    activeOsSession = createOsSessionRecord(
+                        rawPaths.length > 0 ? rawPaths.length : 1
+                    );
+                } else if (rawPaths.length > 0) {
+                    activeOsSession.itemCount = Math.min(MAX_TRANSFER_ENTRIES, rawPaths.length);
+                }
+                const osSession = activeOsSession;
+                osSession.lastHostX = hostX;
+                osSession.lastHostY = hostY;
+
+                const targetWindowId =
+                    getTilingStage()?.resolveWindowAtPoint?.(
+                        hostX,
+                        hostY,
+                        () => readCachedStageRect(osSession),
+                        { fallbackToFocused: false }
+                    ) ?? null;
+
+                if (targetWindowId !== osSession.hoveredWindowId) {
+                    leaveCurrentTarget(osSession);
+                    osSession.hoveredWindowId = targetWindowId;
+                }
+                if (targetWindowId === null) {
+                    return { handledByDropTarget: false, windowId: null };
+                }
+                const targetShell = getTilingStage()?.getWindowShell?.(targetWindowId) ?? null;
+                if (!targetShell) {
+                    return { handledByDropTarget: false, windowId: targetWindowId };
+                }
+                const acceptedTypes = resolveTargetAcceptedTypes(targetWindowId, targetShell);
+                if (!hasMatchingTransferType(acceptedTypes, OS_DRAG_OFFER_TYPES)) {
+                    return { handledByDropTarget: false, windowId: targetWindowId };
+                }
+
+                if (externalBridgesByWindowId.has(targetWindowId)) {
+                    scheduleOsExternalHoverProbe(
+                        osSession,
+                        targetWindowId,
+                        targetShell,
+                        hostX,
+                        hostY
+                    );
+                    return { handledByDropTarget: true, windowId: targetWindowId };
+                }
+
+                const seq = osSession.probeSequence + 1;
+                osSession.probeSequence = seq;
+                const applyCoreProbe = ({ evaluation, matchedTarget }) => {
+                    if (
+                        activeOsSession !== osSession ||
+                        osSession.committing ||
+                        osSession.settled ||
+                        osSession.hoveredWindowId !== targetWindowId ||
+                        osSession.probeSequence !== seq
+                    ) {
+                        return;
+                    }
+                    osSession.lastAcceptedCoreTarget = matchedTarget;
+                    applyOsEvaluationVisuals(osSession, targetShell, evaluation);
+                };
+                const probed = evaluateOsTargetWindow(osSession, targetWindowId, hostX, hostY);
+                if (isThenable(probed)) {
+                    void Promise.resolve(probed).then(applyCoreProbe);
+                } else {
+                    applyCoreProbe(probed);
+                }
+                return { handledByDropTarget: true, windowId: targetWindowId };
+            }
+
+            if (eventPayload.type !== "drop") {
+                clearExternalOsDrag();
+                return { handledByDropTarget: false, windowId: null };
+            }
+
+            if (rawPaths.length === 0) {
+                clearExternalOsDrag();
+                return { handledByDropTarget: false, windowId: null };
+            }
+
+            const osSession =
+                activeOsSession !== null &&
+                !activeOsSession.committing &&
+                activeOsSession.vaultEpoch === getVaultEpoch()
+                    ? activeOsSession
+                    : createOsSessionRecord(rawPaths.length);
+            activeOsSession = osSession;
+            osSession.itemCount = Math.min(MAX_TRANSFER_ENTRIES, rawPaths.length);
+
+            const targetWindowId =
+                getTilingStage()?.resolveWindowAtPoint?.(
+                    hostX,
+                    hostY,
+                    () => readCachedStageRect(osSession),
+                    { fallbackToFocused: false }
+                ) ?? null;
+
+            if (targetWindowId !== osSession.hoveredWindowId) {
+                leaveCurrentTarget(osSession);
+                osSession.hoveredWindowId = targetWindowId;
+            }
+            if (targetWindowId === null) {
+                clearExternalOsDrag();
+                return { handledByDropTarget: false, windowId: null };
+            }
+            const targetShell = getTilingStage()?.getWindowShell?.(targetWindowId) ?? null;
+            if (!targetShell) {
+                clearExternalOsDrag();
+                return { handledByDropTarget: false, windowId: targetWindowId };
+            }
+            const acceptedTypes = resolveTargetAcceptedTypes(targetWindowId, targetShell);
+            if (!hasMatchingTransferType(acceptedTypes, OS_DRAG_OFFER_TYPES)) {
+                clearExternalOsDrag();
+                return { handledByDropTarget: false, windowId: targetWindowId };
+            }
+            void commitExternalOsDrop(
+                osSession,
+                targetWindowId,
+                hostX,
+                hostY,
+                rawPaths,
+                callbacks
+            );
+            return { handledByDropTarget: true, windowId: targetWindowId };
         },
 
         finishExternalDrag(sourceWindowId, payload) {
@@ -1209,6 +1689,12 @@ export function createShellDataTransferController(options) {
 
         handleExternalWindowDisconnected(windowId) {
             externalAcceptedTypesByWindowId.delete(windowId);
+            if (activeOsSession !== null) {
+                activeOsSession.cachedWindowRects.delete(windowId);
+                if (activeOsSession.hoveredWindowId === windowId) {
+                    leaveCurrentTarget(activeOsSession);
+                }
+            }
             if (activeSession === null) {
                 return;
             }
@@ -1221,6 +1707,9 @@ export function createShellDataTransferController(options) {
         },
 
         handleWorkspaceStoreChange(reason) {
+            if (activeOsSession !== null) {
+                clearExternalOsDrag();
+            }
             if (activeSession === null) {
                 return;
             }
@@ -1272,6 +1761,12 @@ export function createShellDataTransferController(options) {
                     externalBridgesByWindowId.delete(windowId);
                 }
                 externalAcceptedTypesByWindowId.delete(windowId);
+                if (activeOsSession !== null) {
+                    activeOsSession.cachedWindowRects.delete(windowId);
+                    if (activeOsSession.hoveredWindowId === windowId) {
+                        leaveCurrentTarget(activeOsSession);
+                    }
+                }
                 if (activeSession !== null) {
                     activeSession.cachedWindowRects.delete(windowId);
                     if (activeSession.sourceWindowId === windowId) {

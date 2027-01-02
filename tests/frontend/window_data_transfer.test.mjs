@@ -11,14 +11,18 @@ import test from "node:test";
 
 import { createSandboxWindowTransferController } from "../../frontend/plugin-host/sandbox_transfer.js";
 import {
+    MAX_TRANSFER_ENTRIES,
     MAX_TRANSFER_JSON_BYTES,
     MAX_TRANSFER_TYPES,
     cloneBoundedTransferData,
+    extractTransferSystemFsEntries,
+    extractTransferVaultFileEntries,
     isValidTransferType,
     normalizeDropCommitResult,
     normalizeDropEvaluation,
     normalizeTransferDragSpec,
     normalizeTransferTypes,
+    resolveTransferOfferSummary,
 } from "../../frontend/shared/data_transfer.js";
 import { createShellDataTransferController } from "../../frontend/shell/data_transfer.js";
 import { createShellHost } from "../../frontend/shell/host.js";
@@ -1150,4 +1154,458 @@ test("regression: data_transfer settles rejected commitDrop, enforces Core async
     assert.equal(broker.isDragging(), false, "window blur must cancel active external drag");
     assert.equal(extCompletions.length, 1);
     assert.equal(extCompletions[0].result.cancelled, true);
+});
+
+test("multi-selection transfer spec normalizes dataByType, infers itemCount/preview.count, and extracts bounded entries", () => {
+    const dualSpec = normalizeTransferDragSpec({
+        allowedEffects: ["move", "copy"],
+        dataByType: JSON.parse(
+            JSON.stringify({
+                __proto__: { polluted: true },
+                "plugin:ignored/unlisted": { bad: true },
+                "stratomicon/system-fs-entries": {
+                    entries: [
+                        { isDir: false, name: "a.png", path: "/vault/a.png" },
+                        { isDir: false, name: "b.png", path: "/vault/b.png" },
+                        { isDir: true, name: "sub", path: "/vault/sub" },
+                    ],
+                },
+                "stratomicon/vault-files": {
+                    entries: [
+                        { kind: "file", relativePath: "a.png" },
+                        { kind: "file", relativePath: "b.png" },
+                        { kind: "folder", relativePath: "sub" },
+                    ],
+                },
+            })
+        ),
+        preview: { icon: "files", label: "3 items" },
+        types: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+    });
+    assert.equal(dualSpec.ok, true);
+    assert.equal(dualSpec.value.itemCount, 3, "itemCount must be inferred from multi-entry dataByType");
+    assert.equal(
+        dualSpec.value.preview.count,
+        3,
+        "preview.count must default to inferred itemCount when > 1"
+    );
+    assert.equal(Object.isFrozen(dualSpec.value.dataByType), true);
+    assert.equal(Object.hasOwn(dualSpec.value.dataByType, "plugin:ignored/unlisted"), false);
+    assert.equal(Object.hasOwn(dualSpec.value.dataByType, "__proto__"), false);
+    assert.equal(({}).polluted, undefined);
+    assert.deepEqual(
+        extractTransferVaultFileEntries({
+            dataByType: dualSpec.value.dataByType,
+            payload: dualSpec.value.payload,
+            types: dualSpec.value.types,
+        }).map((entry) => `${entry.kind}:${entry.relativePath}`),
+        ["file:a.png", "file:b.png", "folder:sub"]
+    );
+    assert.deepEqual(
+        extractTransferSystemFsEntries({
+            dataByType: dualSpec.value.dataByType,
+            payload: dualSpec.value.payload,
+            types: dualSpec.value.types,
+        }).map((entry) => `${entry.isDir ? "dir" : "file"}:${entry.path}`),
+        ["file:/vault/a.png", "file:/vault/b.png", "dir:/vault/sub"]
+    );
+
+    // Combined payload + dataByType must share the MAX_TRANSFER_JSON_BYTES budget.
+    const halfChunk = "a".repeat(Math.floor(MAX_TRANSFER_JSON_BYTES * 0.6));
+    const combinedOversize = normalizeTransferDragSpec({
+        dataByType: { "text/plain": halfChunk },
+        payload: { text: halfChunk },
+        types: ["text/plain"],
+    });
+    assert.equal(
+        combinedOversize.ok,
+        false,
+        "combined payload and dataByType exceeding MAX_TRANSFER_JSON_BYTES must be rejected"
+    );
+
+    // Entry extraction caps at MAX_TRANSFER_ENTRIES and filters traversal/invalid paths.
+    const hugeList = Array.from({ length: MAX_TRANSFER_ENTRIES + 25 }, (_, index) => ({
+        kind: "file",
+        relativePath: `dir/file-${index}.txt`,
+    }));
+    hugeList.unshift({ kind: "file", relativePath: "../escape.txt" });
+    hugeList.unshift({ kind: "file", relativePath: "dir/file-0.txt" });
+    const extracted = extractTransferVaultFileEntries({
+        payload: { entries: hugeList },
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(extracted.length, MAX_TRANSFER_ENTRIES);
+    assert.equal(extracted.some((entry) => entry.relativePath.includes("..")), false);
+
+    // Offer summary aggregates hints, itemCount, sourceOrigin, and samePluginMeta entries.
+    const summary = resolveTransferOfferSummary({
+        hints: { hasFiles: true, hasFolders: true, inVault: true, itemCount: 4 },
+        itemCount: 4,
+        sourceOrigin: "internal",
+        types: ["stratomicon/system-fs-entries"],
+    });
+    assert.equal(summary.hasFiles, true);
+    assert.equal(summary.hasFolders, true);
+    assert.equal(summary.hasSystemFsEntries, true);
+    assert.equal(summary.hasVaultFiles, false);
+    assert.equal(summary.inVaultHint, true);
+    assert.equal(summary.itemCount, 4);
+    assert.equal(summary.sourceOrigin, "internal");
+});
+
+test("OS inbound drag bridge routes multi-file hover/leave/drop through registerDropTarget with privacy and external fallback", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const stageElement = documentObject.getElementById("tile-stage");
+    attachRect(stageElement, makeRect(44, 38, 1156, 762));
+
+    /** @type {Array<Record<string, any>>} */
+    const coreOffers = [];
+    /** @type {Array<Record<string, any>>} */
+    const coreDrops = [];
+    let coreLeaves = 0;
+    /** @type {Array<Record<string, any>>} */
+    const fallbackDrops = [];
+    /** @type {Array<Record<string, any>>} */
+    const extOffers = [];
+    /** @type {Array<Record<string, any>>} */
+    const extDrops = [];
+    let extLeaves = 0;
+    let coreAcceptHover = true;
+    let emitExternalDropEvent = null;
+
+    const sandboxHarness = createSandboxTestHarness({
+        baseGlobal: {
+            innerHeight: 800,
+            innerWidth: 1200,
+        },
+        modulesByPluginId: {
+            "ext-files": {
+                activate(context) {
+                    const dispose = context.shell.mountWindowSlot(
+                        "ext-files:files-pane",
+                        ({ windowShell }) => {
+                            const unregDrop = windowShell.registerDropTarget({
+                                accepts: ["stratomicon/system-fs-entries"],
+                                onDragLeave() {
+                                    extLeaves += 1;
+                                },
+                                onDragOver(offer) {
+                                    extOffers.push({
+                                        hasDataByType: "dataByType" in offer,
+                                        hasPayload: "payload" in offer,
+                                        itemCount: offer.itemCount,
+                                        localX: offer.localX,
+                                        localY: offer.localY,
+                                        sourceOrigin: offer.sourceOrigin,
+                                        types: [...offer.types],
+                                    });
+                                    return {
+                                        accepted: true,
+                                        effect: "copy",
+                                        label: "Drop into Files",
+                                    };
+                                },
+                                onDrop(transfer) {
+                                    extDrops.push({
+                                        effect: transfer.effect,
+                                        entryPaths: (
+                                            transfer.dataByType?.["stratomicon/system-fs-entries"]
+                                                ?.entries ?? []
+                                        ).map((entry) => entry.path),
+                                        sourceOrigin: transfer.sourceOrigin,
+                                    });
+                                    return { accepted: true, effect: "copy" };
+                                },
+                            });
+                            return () => unregDrop();
+                        }
+                    );
+                    return { dispose };
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const coreModule = {
+        activate(context) {
+            const disposeSlot = context.shell.mountWindowSlot("docs-pane", ({ windowShell }) => {
+                const unregDrop = windowShell.registerDropTarget({
+                    accepts: ["stratomicon/system-fs-entries"],
+                    onDragLeave() {
+                        coreLeaves += 1;
+                    },
+                    onDragOver(offer) {
+                        coreOffers.push({
+                            hasDataByType: "dataByType" in offer,
+                            hasPayload: "payload" in offer,
+                            itemCount: offer.itemCount,
+                            sourceOrigin: offer.sourceOrigin,
+                            types: [...offer.types],
+                        });
+                        return coreAcceptHover
+                            ? { accepted: true, effect: "copy", label: "Import to folder" }
+                            : { accepted: false };
+                    },
+                    onDrop(transfer) {
+                        coreDrops.push({
+                            effect: transfer.effect,
+                            paths: (transfer.payload?.entries ?? []).map((entry) => entry.path),
+                            sourceOrigin: transfer.sourceOrigin,
+                        });
+                        return { accepted: true, effect: "copy" };
+                    },
+                });
+                const unregFallback = windowShell.onExternalFileDrop((dropEvent) => {
+                    fallbackDrops.push({
+                        clientX: dropEvent.clientX,
+                        clientY: dropEvent.clientY,
+                        paths: [...dropEvent.paths],
+                        windowId: dropEvent.windowId,
+                    });
+                });
+                return () => {
+                    unregDrop();
+                    unregFallback();
+                };
+            });
+            return { dispose: disposeSlot };
+        },
+    };
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                createCoreTestPluginDescriptor("core-docs", "docs-pane", "Docs", true),
+                createExternalTestPluginDescriptor("ext-files", "files-pane", "Files"),
+            ];
+        },
+        subscribeExternalFileDrop(handler) {
+            emitExternalDropEvent = handler;
+            return () => {
+                emitExternalDropEvent = null;
+            };
+        },
+    });
+
+    const host = createShellHost({
+        documentObject,
+        fetchPluginAssetText: sandboxHarness.fetchPluginAssetText,
+        globalObject: sandboxHarness.globalObject,
+        importPluginModule: async () => coreModule,
+        onSandboxIframeMounted: sandboxHarness.onSandboxIframeMounted,
+    });
+    t.after(() => host.dispose());
+    await host.bootstrap(transport);
+    await settleSandboxMessages(20);
+
+    const coreWinId = host.workspaceStore
+        .getAllWindows()
+        .find((win) => win.pluginId === "core-docs")?.windowId;
+    assert.ok(coreWinId);
+    const extWinId = host.workspaceStore.spawnWindow("ext-files:files-pane", {
+        axis: "row",
+        targetWindowId: coreWinId,
+        workspaceId: 1,
+    })?.windowId;
+    assert.ok(extWinId);
+    await waitForSandboxCondition(
+        () => sandboxHarness.frames.some((frame) => frame.initPayload.windowId === extWinId),
+        "external files iframe mount"
+    );
+    await settleSandboxMessages(20);
+
+    const coreTile = documentObject.querySelector(`.tile-window[data-window-id="${coreWinId}"]`);
+    const extTile = documentObject.querySelector(`.tile-window[data-window-id="${extWinId}"]`);
+    const extFrame = sandboxHarness.frames.find((frame) => frame.initPayload.windowId === extWinId);
+    assert.ok(extFrame);
+    const extIframe = extFrame.iframe;
+    attachRect(extIframe, makeRect(622, 74, 578, 726));
+
+    // 1. OS drag enter + path-less over onto Core target preserves itemCount and hides raw paths during hover.
+    emitExternalDropEvent({
+        clientX: 200,
+        clientY: 200,
+        paths: ["/tmp/one.png", "/tmp/two.png", "/tmp/three.png"],
+        type: "enter",
+    });
+    emitExternalDropEvent({
+        clientX: 210,
+        clientY: 210,
+        paths: [],
+        type: "over",
+    });
+    assert.equal(coreOffers.length >= 2, true);
+    assert.equal(coreOffers[0].sourceOrigin, "os");
+    assert.equal(coreOffers[0].hasPayload, false, "OS hover must not expose raw paths");
+    assert.equal(coreOffers[0].hasDataByType, false);
+    assert.equal(coreOffers[1].itemCount, 3, "path-less drag-over must preserve enter itemCount");
+    assert.equal(coreTile.classList.contains("is-transfer-drop-valid"), true);
+
+    // 2. OS drop accepted by registerDropTarget commits via onDrop and does NOT double-fire onExternalFileDrop.
+    emitExternalDropEvent({
+        clientX: 210,
+        clientY: 210,
+        paths: ["/tmp/one.png", "/tmp/two.png", "/tmp/three.png"],
+        type: "drop",
+    });
+    await flushMicrotasks(8);
+    assert.equal(coreDrops.length, 1);
+    assert.deepEqual(coreDrops[0].paths, ["/tmp/one.png", "/tmp/two.png", "/tmp/three.png"]);
+    assert.equal(coreDrops[0].sourceOrigin, "os");
+    assert.equal(
+        fallbackDrops.length,
+        0,
+        "accepted registerDropTarget must not double-trigger onExternalFileDrop"
+    );
+    assert.equal(coreTile.classList.contains("is-transfer-drop-valid"), false);
+
+    // 3. Rejected registerDropTarget hover/drop falls back cleanly to onExternalFileDrop.
+    coreAcceptHover = false;
+    emitExternalDropEvent({
+        clientX: 210,
+        clientY: 210,
+        paths: ["/tmp/fallback.nom"],
+        type: "enter",
+    });
+    assert.equal(coreTile.classList.contains("is-external-drag-over"), true);
+    emitExternalDropEvent({
+        clientX: 210,
+        clientY: 210,
+        paths: ["/tmp/fallback.nom"],
+        type: "drop",
+    });
+    await flushMicrotasks(8);
+    assert.equal(fallbackDrops.length, 1);
+    assert.deepEqual(fallbackDrops[0].paths, ["/tmp/fallback.nom"]);
+
+    // 4. OS drag over and drop onto External sandboxed Files iframe delivers iframe-local coords and all paths.
+    emitExternalDropEvent({
+        clientX: 722,
+        clientY: 174,
+        paths: ["/tmp/ext-1.txt", "/tmp/ext-2.txt"],
+        type: "enter",
+    });
+    await settleSandboxMessages(20);
+    assert.equal(extOffers.length >= 1, true, "external iframe drop target must receive OS onDragOver");
+    assert.equal(extOffers[0].hasPayload, false);
+    assert.equal(extOffers[0].itemCount, 2);
+    assert.equal(extOffers[0].localX, 100, "external OS hover must translate localX relative to iframe");
+    assert.equal(extOffers[0].localY, 100, "external OS hover must translate localY relative to iframe");
+    assert.equal(extOffers[0].sourceOrigin, "os");
+    assert.equal(extTile.classList.contains("is-transfer-drop-valid"), true);
+
+    emitExternalDropEvent({
+        clientX: 722,
+        clientY: 174,
+        paths: ["/tmp/ext-1.txt", "/tmp/ext-2.txt"],
+        type: "drop",
+    });
+    await settleSandboxMessages(20);
+    assert.equal(extDrops.length, 1);
+    assert.deepEqual(extDrops[0].entryPaths, ["/tmp/ext-1.txt", "/tmp/ext-2.txt"]);
+    assert.equal(extDrops[0].sourceOrigin, "os");
+    assert.equal(extTile.classList.contains("is-transfer-drop-valid"), false);
+
+    // 5. OS drag leave clears hover highlight and triggers onDragLeave.
+    coreAcceptHover = true;
+    emitExternalDropEvent({
+        clientX: 200,
+        clientY: 200,
+        paths: ["/tmp/leave.txt"],
+        type: "enter",
+    });
+    const leavesBefore = coreLeaves;
+    emitExternalDropEvent({ clientX: 0, clientY: 0, paths: [], type: "leave" });
+    assert.equal(coreLeaves > leavesBefore, true);
+    assert.equal(coreTile.classList.contains("is-transfer-drop-valid"), false);
+    assert.equal(extLeaves >= 1, true);
+});
+
+test("regression: OS drop ignores trailing over/leave while committing and blocks fallback on stale vault epoch", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject({ innerHeight: 800, innerWidth: 1200 });
+    const stageElement = documentObject.getElementById("tile-stage");
+    attachRect(stageElement, makeRect(0, 0, 1200, 800));
+
+    let vaultEpoch = 1;
+    let resolveAsyncDrop = null;
+    const mockShell = {
+        getAcceptedDropTypes: () => ["stratomicon/system-fs-entries"],
+        getBodyClientRect: () => makeRect(0, 0, 1200, 800),
+        getDropTargets: () => [
+            {
+                accepts: ["stratomicon/system-fs-entries"],
+                onDragLeave: null,
+                onDragOver: () => ({ accepted: true, effect: "copy" }),
+                onDrop: () =>
+                    new Promise((resolve) => {
+                        resolveAsyncDrop = resolve;
+                    }),
+            },
+        ],
+        hasExternalFileDropHandlers: () => true,
+        root: documentObject.createElement("div"),
+        setDragSourceKeepAlive() {},
+        setTransferDropState() {},
+    };
+
+    const broker = createShellDataTransferController({
+        documentObject,
+        dropCommitTimeoutMs: 2_000,
+        getStageElement: () => stageElement,
+        getTilingStage: () => ({
+            getWindowShell: () => mockShell,
+            resolveWindowAtPoint: () => "win-1",
+        }),
+        getVaultEpoch: () => vaultEpoch,
+        globalObject,
+        isModalOpen: () => false,
+        workspaceStore: /** @type {any} */ ({
+            getActiveWorkspaceId: () => 1,
+            getWindow: () => ({ pluginId: "app-docs", windowId: "win-1" }),
+            switchWorkspace() {},
+        }),
+    });
+    t.after(() => broker.dispose());
+
+    // 1. Trailing over/leave during in-flight async OS drop must not cancel commit or trigger fallback.
+    let handledCount = 0;
+    let fallbackCount = 0;
+    broker.handleExternalOsDragEvent(
+        { clientX: 100, clientY: 100, paths: ["/tmp/a.png"], type: "drop" },
+        {
+            onFallback: () => {
+                fallbackCount += 1;
+            },
+            onHandled: () => {
+                handledCount += 1;
+            },
+        }
+    );
+    broker.handleExternalOsDragEvent({ clientX: 110, clientY: 110, paths: [], type: "over" });
+    broker.handleExternalOsDragEvent({ clientX: 0, clientY: 0, paths: [], type: "leave" });
+    resolveAsyncDrop?.({ accepted: true, effect: "copy" });
+    await flushMicrotasks(8);
+    assert.equal(handledCount, 1);
+    assert.equal(fallbackCount, 0);
+
+    // 2. Vault epoch change during in-flight OS drop must suppress fallback onto the new vault.
+    resolveAsyncDrop = null;
+    broker.handleExternalOsDragEvent(
+        { clientX: 100, clientY: 100, paths: ["/tmp/stale.png"], type: "drop" },
+        {
+            onFallback: () => {
+                fallbackCount += 1;
+            },
+            onHandled: () => {
+                handledCount += 1;
+            },
+        }
+    );
+    vaultEpoch = 2;
+    resolveAsyncDrop?.({ accepted: false, effect: "none" });
+    await flushMicrotasks(8);
+    assert.equal(handledCount, 1);
+    assert.equal(fallbackCount, 0, "stale vault epoch must block fallback delivery onto new vault");
 });
