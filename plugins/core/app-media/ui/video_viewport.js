@@ -56,6 +56,7 @@ import {
 import {
     createPresentationOverlayController,
     createSiblingNavigationHelper,
+    createVaultMediaDeleter,
     getMediaSourceKey,
     normalizeMediaFileDescriptor,
     openAnchoredMenuPopover,
@@ -124,6 +125,7 @@ const DEFAULT_HUD_AUTOHIDE_MS = 2_600;
  *   loaderScope?: "lazy" | "workspace",
  *   log?: Readonly<PluginLogApi> | null,
  *   onDimensionsLoaded?: ((metrics: { durationSeconds: number, naturalHeight: number, naturalWidth: number, relativePath: string }) => void) | null,
+ *   onFileDeleted?: ((relativePath: string) => void) | null,
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
@@ -171,6 +173,8 @@ export function createVideoViewportController(options) {
     let isSourceLoadPending = false;
     let lastReportedPositionMs = 0;
     let revealGeneration = 0;
+    /** @type {string | null} */
+    let suppressedResumePath = null;
     /** @type {number | null} */
     let revealRafId = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
@@ -415,7 +419,10 @@ export function createVideoViewportController(options) {
         documentObject,
         fullscreenButton: dom.fullscreenButton,
         isKeepVisible: () =>
-            !state.playing || activePopover !== null || metaBarController?.isOverlayOpen() === true,
+            !state.playing ||
+            activePopover !== null ||
+            overlayService?.isModalOpen?.() === true ||
+            metaBarController?.isOverlayOpen() === true,
         onModeChange: (nextMode) => {
             state.presentationMode = nextMode;
             state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
@@ -453,6 +460,7 @@ export function createVideoViewportController(options) {
             disposed ||
             currentFile.sourceKind !== "vault" ||
             currentFile.relativePath.length === 0 ||
+            suppressedResumePath === currentFile.relativePath ||
             typeof options.onPlaybackPositionUpdate !== "function"
         ) {
             return;
@@ -1003,6 +1011,33 @@ export function createVideoViewportController(options) {
         applyVideoPresentation();
     };
 
+    const fileDeleter = createVaultMediaDeleter({
+        fallbackErrorMessage: "Could not delete this video.",
+        files: options.files ?? null,
+        getCurrentFile: () => currentFile,
+        isDisposed: () => disposed,
+        log,
+        mediaKind: "video",
+        onAfterDelete: (deletedPath) => {
+            suppressedResumePath = deletedPath;
+            pausePlayback();
+        },
+        onBeforeDelete: (targetPath) => {
+            suppressedResumePath = targetPath;
+            pausePlayback();
+        },
+        onDeleteFailed: (targetPath) => {
+            if (suppressedResumePath === targetPath) {
+                suppressedResumePath = null;
+            }
+        },
+        onFileDeleted: options.onFileDeleted ?? null,
+        overlayService,
+        setStatusError,
+        shell,
+        signal: options.signal ?? null,
+    });
+
     const openMoreMenu = () => {
         metaBarController.closeOverlay();
         if (activePopover !== null) {
@@ -1025,6 +1060,9 @@ export function createVideoViewportController(options) {
                             userOverrides.backdrop = true;
                             state.backdrop = nextVideoBackdropMode(state.backdrop);
                             applyVideoPresentation();
+                        },
+                        deleteFile: () => {
+                            void fileDeleter.deleteCurrentFile();
                         },
                         flipHorizontal: () => {
                             state.flipHorizontal = !state.flipHorizontal;
@@ -1074,7 +1112,9 @@ export function createVideoViewportController(options) {
                         },
                         stepZoom,
                     },
+                    canDeleteFile: fileDeleter.canDelete(),
                     hasWindowShell: presentationOverlay.hasWindowShell(),
+                    isDeletingFile: fileDeleter.isDeleting(),
                     isSystemFile: currentFile.sourceKind === "system",
                     presentationMode: presentationOverlay.getMode(),
                     state,
@@ -1302,6 +1342,7 @@ export function createVideoViewportController(options) {
         pausePlayback();
         subtitleController.clear();
         siblingNav.resetPending();
+        suppressedResumePath = null;
         currentFile = normalizeMediaFileDescriptor(nextFile);
         state.currentTimeSeconds = 0;
         state.durationSeconds = 0;

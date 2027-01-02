@@ -9491,3 +9491,614 @@ test("app-media supports .mpg, .mpeg, .avi, .mov, .3gp, and .rm across model, se
         mediaHandle?.release();
     }
 });
+
+test("image, video, and audio viewers place Delete file at bottom of More menu with confirmation, logging, and playback pause", async (t) => {
+    const cases = [
+        {
+            create: createImageViewportController,
+            extension: ".png",
+            file: makeImageEntry("media/photo.png", 2048),
+            kind: "image",
+        },
+        {
+            create: createVideoViewportController,
+            extension: ".mp4",
+            file: {
+                fileName: "clip.mp4",
+                mimeType: "video/mp4",
+                relativePath: "media/clip.mp4",
+                sizeBytes: 8192,
+            },
+            kind: "video",
+        },
+        {
+            create: createAudioViewportController,
+            extension: ".mp3",
+            file: {
+                fileName: "track.mp3",
+                mimeType: "audio/mpeg",
+                relativePath: "media/track.mp3",
+                sizeBytes: 4096,
+            },
+            kind: "audio",
+        },
+    ];
+
+    for (const entry of cases) {
+        const doc = createMockDocument();
+        const container = doc.createElement("div");
+        doc.body.appendChild(container);
+        const confirmCalls = [];
+        const deletedPaths = [];
+        const notified = [];
+        const onDeletedCalls = [];
+        const resumeReports = [];
+        const infoLogs = [];
+        let confirmResponse = false;
+
+        const controller = entry.create({
+            container,
+            documentObject: doc,
+            file: entry.file,
+            files: {
+                async deleteVaultFile(relativePath) {
+                    deletedPaths.push(relativePath);
+                    return { entityCount: 0, fileCount: 0, indexStatus: "ready" };
+                },
+            },
+            globalObject: { Blob, URL, document: doc },
+            loaderScope: "workspace",
+            log: {
+                info(event, fields) {
+                    infoLogs.push({ event, fields });
+                },
+                warn() {},
+            },
+            onFileDeleted(relativePath) {
+                onDeletedCalls.push(relativePath);
+            },
+            onPlaybackPositionUpdate(relativePath, currentTime) {
+                resumeReports.push({ currentTime, relativePath });
+            },
+            shell: {
+                getVaultEpoch: () => 3,
+                notify(message, tone) {
+                    notified.push({ message, tone });
+                },
+                async showConfirm(spec) {
+                    confirmCalls.push(spec);
+                    return confirmResponse;
+                },
+            },
+            transport: {
+                resolveVaultFileUrl: (relativePath) =>
+                    `stratomicon-plugin://localhost/vault/${relativePath}`,
+            },
+            ui: STRATOMICON_UI,
+        });
+        t.after(() => controller.dispose());
+
+        // Start playback on video/audio to verify deletion pauses playback and does not re-record resume position on dispose.
+        if (entry.kind === "video" || entry.kind === "audio") {
+            const mediaEl =
+                entry.kind === "video" ? controller.elements.video : controller.elements.audio;
+            let pauseCalls = 0;
+            mediaEl.paused = false;
+            mediaEl.duration = 120;
+            mediaEl.currentTime = 42;
+            mediaEl.pause = () => {
+                pauseCalls += 1;
+                mediaEl.paused = true;
+            };
+            mediaEl.dispatchEvent({ type: "loadedmetadata" });
+            mediaEl.dispatchEvent({ type: "play" });
+            resumeReports.length = 0;
+
+            controller.openMoreMenu();
+            const menuItems = [...doc.body.querySelectorAll(".media-overflow-item")];
+            const lastItem = menuItems[menuItems.length - 1] ?? null;
+            assert.equal(
+                lastItem?.getAttribute("data-action"),
+                "delete-file",
+                `${entry.kind}: Delete file must be the last item in the More menu`
+            );
+            assert.equal(
+                lastItem?.classList.contains("is-danger"),
+                true,
+                `${entry.kind}: Delete file menu item must carry danger styling`
+            );
+            assert.equal(
+                lastItem?.textContent?.trim(),
+                "Delete file",
+                `${entry.kind}: Delete file menu item must use Sentence case label`
+            );
+            const menuEl = lastItem?.parentNode ?? null;
+            const prevSibling = menuEl?.children?.[menuEl.children.length - 2] ?? null;
+            assert.equal(
+                prevSibling?.getAttribute?.("role"),
+                "separator",
+                `${entry.kind}: Delete file must be separated from neutral actions by a divider`
+            );
+
+            // 1. Cancelled confirmation must neither delete nor pause playback.
+            confirmResponse = false;
+            lastItem.click();
+            await flushMicrotasks();
+            assert.equal(confirmCalls.length, 1);
+            assert.equal(confirmCalls[0].title, "Delete file");
+            assert.equal(confirmCalls[0].confirmDanger, true);
+            assert.equal(confirmCalls[0].confirmLabel, "Delete");
+            assert.equal(confirmCalls[0].body.includes(entry.file.relativePath), true);
+            assert.deepEqual(deletedPaths, []);
+            assert.equal(pauseCalls, 0);
+            assert.deepEqual(onDeletedCalls, []);
+
+            // 2. Confirmed deletion pauses playback, deletes file, logs redacted info, notifies, and suppresses resume report on dispose.
+            confirmResponse = true;
+            controller.openMoreMenu();
+            doc.body.querySelector('[data-action="delete-file"]').click();
+            await flushMicrotasks();
+            assert.equal(pauseCalls >= 1, true, `${entry.kind}: must pause playback before deletion`);
+            assert.deepEqual(deletedPaths, [entry.file.relativePath]);
+            assert.deepEqual(onDeletedCalls, [entry.file.relativePath]);
+            assert.equal(
+                notified.some(
+                    (note) => note.tone === "info" && note.message.includes(entry.file.fileName)
+                ),
+                true
+            );
+            assert.deepEqual(infoLogs, [
+                {
+                    event: "media.file_deleted",
+                    fields: { extension: entry.extension, mediaKind: entry.kind },
+                },
+            ]);
+            resumeReports.length = 0;
+            controller.dispose();
+            assert.deepEqual(
+                resumeReports,
+                [],
+                `${entry.kind}: dispose after delete must not re-report resume position for deleted file`
+            );
+        } else {
+            controller.openMoreMenu();
+            const menuItems = [...doc.body.querySelectorAll(".media-overflow-item")];
+            const lastItem = menuItems[menuItems.length - 1] ?? null;
+            assert.equal(
+                lastItem?.getAttribute("data-action"),
+                "delete-file",
+                "image: Delete file must be the last item in the More menu"
+            );
+            assert.equal(lastItem?.classList.contains("is-danger"), true);
+            assert.equal(lastItem?.textContent?.trim(), "Delete file");
+            const menuEl = lastItem?.parentNode ?? null;
+            const prevSibling = menuEl?.children?.[menuEl.children.length - 2] ?? null;
+            assert.equal(prevSibling?.getAttribute?.("role"), "separator");
+
+            confirmResponse = false;
+            lastItem.click();
+            await flushMicrotasks();
+            assert.equal(confirmCalls.length, 1);
+            assert.equal(confirmCalls[0].confirmDanger, true);
+            assert.deepEqual(deletedPaths, []);
+            assert.deepEqual(onDeletedCalls, []);
+
+            confirmResponse = true;
+            controller.openMoreMenu();
+            doc.body.querySelector('[data-action="delete-file"]').click();
+            await flushMicrotasks();
+            assert.deepEqual(deletedPaths, ["media/photo.png"]);
+            assert.deepEqual(onDeletedCalls, ["media/photo.png"]);
+            assert.equal(
+                notified.some((note) => note.tone === "info" && note.message.includes("photo.png")),
+                true
+            );
+            assert.deepEqual(infoLogs, [
+                {
+                    event: "media.file_deleted",
+                    fields: { extension: ".png", mediaKind: "image" },
+                },
+            ]);
+        }
+    }
+});
+
+test("viewer Delete file hides on system grants, fails closed without confirm, reports errors, and guards stale epoch/file/disposal", async (t) => {
+    // 1. Out-of-vault system grants hide Delete file in image, video, and audio viewers.
+    for (const [kind, create, file] of [
+        [
+            "image",
+            createImageViewportController,
+            {
+                displayPath: "/tmp/ext.png",
+                fileName: "ext.png",
+                fileUrl: "stratomicon-plugin://localhost/system-file/tok-img",
+                grantToken: "tok-img",
+                mimeType: "image/png",
+                relativePath: "/tmp/ext.png",
+                sizeBytes: 128,
+                sourceKind: "system",
+            },
+        ],
+        [
+            "video",
+            createVideoViewportController,
+            {
+                displayPath: "/tmp/ext.mp4",
+                fileName: "ext.mp4",
+                fileUrl: "stratomicon-plugin://localhost/system-file/tok-vid",
+                grantToken: "tok-vid",
+                mimeType: "video/mp4",
+                relativePath: "/tmp/ext.mp4",
+                sizeBytes: 256,
+                sourceKind: "system",
+            },
+        ],
+        [
+            "audio",
+            createAudioViewportController,
+            {
+                displayPath: "/tmp/ext.mp3",
+                fileName: "ext.mp3",
+                fileUrl: "stratomicon-plugin://localhost/system-file/tok-aud",
+                grantToken: "tok-aud",
+                mimeType: "audio/mpeg",
+                relativePath: "/tmp/ext.mp3",
+                sizeBytes: 256,
+                sourceKind: "system",
+            },
+        ],
+    ]) {
+        const doc = createMockDocument();
+        const container = doc.createElement("div");
+        doc.body.appendChild(container);
+        const controller = create({
+            container,
+            documentObject: doc,
+            file,
+            files: {
+                async deleteVaultFile() {
+                    throw new Error("must not be called on system file");
+                },
+            },
+            globalObject: { Blob, URL, document: doc },
+            shell: { showConfirm: async () => true },
+            ui: STRATOMICON_UI,
+        });
+        t.after(() => controller.dispose());
+        controller.openMoreMenu();
+        const deleteItem = doc.body.querySelector('[data-action="delete-file"]');
+        assert.equal(
+            deleteItem === null || deleteItem.hidden === true,
+            true,
+            `${kind}: system grant must hide Delete file`
+        );
+    }
+
+    // 2. Fail closed when neither overlayService.confirm nor shell.showConfirm is available.
+    {
+        const doc = createMockDocument();
+        const container = doc.createElement("div");
+        doc.body.appendChild(container);
+        const deletedPaths = [];
+        const controller = createImageViewportController({
+            container,
+            documentObject: doc,
+            file: makeImageEntry("media/no-confirm.png"),
+            files: {
+                async deleteVaultFile(path) {
+                    deletedPaths.push(path);
+                },
+            },
+            globalObject: { Blob, URL, document: doc },
+            shell: {},
+            ui: null,
+        });
+        t.after(() => controller.dispose());
+        controller.openMoreMenu();
+        doc.body.querySelector('[data-action="delete-file"]').click();
+        await flushMicrotasks();
+        assert.deepEqual(deletedPaths, [], "must never delete without confirmation dialog");
+        assert.equal(controller.elements.statusBanner.hidden, false);
+    }
+
+    // 3. Stale source switch and vault epoch change across confirm await abort deletion safely.
+    {
+        const doc = createMockDocument();
+        const container = doc.createElement("div");
+        doc.body.appendChild(container);
+        const deletedPaths = [];
+        let vaultEpoch = 1;
+        /** @type {((value: boolean) => void) | null} */
+        let resolveConfirm = null;
+        const controller = createVideoViewportController({
+            container,
+            documentObject: doc,
+            file: {
+                fileName: "first.mp4",
+                mimeType: "video/mp4",
+                relativePath: "media/first.mp4",
+                sizeBytes: 1024,
+            },
+            files: {
+                async deleteVaultFile(path) {
+                    deletedPaths.push(path);
+                },
+            },
+            globalObject: { Blob, URL, document: doc },
+            shell: {
+                getVaultEpoch: () => vaultEpoch,
+                showConfirm: () =>
+                    new Promise((resolve) => {
+                        resolveConfirm = resolve;
+                    }),
+            },
+            ui: STRATOMICON_UI,
+        });
+        t.after(() => controller.dispose());
+
+        // Switching file while confirm is pending aborts deletion.
+        controller.openMoreMenu();
+        doc.body.querySelector('[data-action="delete-file"]').click();
+        controller.loadFile({
+            fileName: "second.mp4",
+            mimeType: "video/mp4",
+            relativePath: "media/second.mp4",
+            sizeBytes: 2048,
+        });
+        resolveConfirm?.(true);
+        await flushMicrotasks();
+        assert.deepEqual(deletedPaths, [], "stale confirm after file switch must not delete");
+
+        // Changing vault epoch while confirm is pending aborts deletion.
+        controller.openMoreMenu();
+        doc.body.querySelector('[data-action="delete-file"]').click();
+        vaultEpoch = 2;
+        resolveConfirm?.(true);
+        await flushMicrotasks();
+        assert.deepEqual(deletedPaths, [], "stale confirm after vault epoch change must not delete");
+    }
+
+    // 4. Delete failure logs redacted warning and notifies error without calling onFileDeleted.
+    {
+        const doc = createMockDocument();
+        const container = doc.createElement("div");
+        doc.body.appendChild(container);
+        const notifications = [];
+        const warnLogs = [];
+        const onDeletedCalls = [];
+        const controller = createAudioViewportController({
+            container,
+            documentObject: doc,
+            file: {
+                fileName: "locked.mp3",
+                mimeType: "audio/mpeg",
+                relativePath: "media/locked.mp3",
+                sizeBytes: 1024,
+            },
+            files: {
+                async deleteVaultFile() {
+                    const err = new Error("Permission denied");
+                    err.code = "permission_denied";
+                    throw err;
+                },
+            },
+            globalObject: { Blob, URL, document: doc },
+            log: {
+                info() {},
+                warn(event, fields) {
+                    warnLogs.push({ event, fields });
+                },
+            },
+            onFileDeleted(path) {
+                onDeletedCalls.push(path);
+            },
+            shell: {
+                getVaultEpoch: () => 1,
+                notify(message, tone) {
+                    notifications.push({ message, tone });
+                },
+                showConfirm: async () => true,
+            },
+            transport: {
+                resolveVaultFileUrl: (relativePath) =>
+                    `stratomicon-plugin://localhost/vault/${relativePath}`,
+            },
+            ui: STRATOMICON_UI,
+        });
+        t.after(() => controller.dispose());
+
+        controller.openMoreMenu();
+        doc.body.querySelector('[data-action="delete-file"]').click();
+        await flushMicrotasks();
+        assert.deepEqual(onDeletedCalls, []);
+        assert.equal(
+            notifications.some((note) => note.tone === "error" && note.message === "Permission denied"),
+            true
+        );
+        assert.deepEqual(
+            warnLogs.filter((entry) => entry.event === "media.file_delete_failed"),
+            [
+                {
+                    event: "media.file_delete_failed",
+                    fields: { code: "permission_denied", extension: ".mp3", mediaKind: "audio" },
+                },
+            ]
+        );
+    }
+});
+
+test("media_viewer_workspace and embedded stratomicon-media-viewer advance siblings or clear cleanly after Delete file", async (t) => {
+    // 1. Multi-window workspace advances across media kinds (image -> video -> audio -> empty) and exits overlay mode on empty.
+    const doc = createMockDocument();
+    const vaultFiles = [
+        makeImageEntry("media/01-photo.png", 1024),
+        {
+            fileName: "02-clip.mp4",
+            mimeType: "video/mp4",
+            relativePath: "media/02-clip.mp4",
+            sizeBytes: 4096,
+        },
+        {
+            fileName: "03-song.mp3",
+            mimeType: "audio/mpeg",
+            relativePath: "media/03-song.mp3",
+            sizeBytes: 2048,
+        },
+    ];
+    const deletedPaths = [];
+    const notifications = [];
+    let currentPresentationMode = "pane-full";
+    let headerTitle = "";
+    let headerSubtitle = null;
+    let stateChangeCount = 0;
+
+    const workspace = createMediaViewerWorkspaceController({
+        context: {
+            files: {
+                async deleteVaultFile(relativePath) {
+                    deletedPaths.push(relativePath);
+                    const index = vaultFiles.findIndex((entry) => entry.relativePath === relativePath);
+                    if (index >= 0) {
+                        vaultFiles.splice(index, 1);
+                    }
+                    return { entityCount: 0, fileCount: vaultFiles.length, indexStatus: "ready" };
+                },
+            },
+            log: { info() {}, warn() {} },
+            shell: {
+                getVaultEpoch: () => 1,
+                notify(message, tone) {
+                    notifications.push({ message, tone });
+                },
+                showConfirm: async () => true,
+            },
+            transport: {
+                listVaultFiles: async () => [...vaultFiles],
+                resolveVaultFileUrl: (relativePath) =>
+                    `stratomicon-plugin://localhost/vault/${relativePath}`,
+            },
+            ui: STRATOMICON_UI,
+        },
+        documentObject: doc,
+        eventRefreshDebounceMs: 0,
+        getPreferences: () => normalizeMediaPreferences({}),
+        globalObject: { Blob, URL, document: doc },
+        onStateChanged: () => {
+            stateChangeCount += 1;
+        },
+    });
+    t.after(() => workspace.dispose());
+
+    const paneContainer = doc.createElement("div");
+    doc.body.appendChild(paneContainer);
+    const unmount = workspace.mount({
+        container: paneContainer,
+        launchParams: { relativePath: "media/01-photo.png" },
+        windowId: "win-delete-test",
+        windowShell: {
+            getPresentationMode: () => currentPresentationMode,
+            onPresentationModeChange: () => () => {},
+            setDirty() {},
+            setHeaderBadge() {},
+            setPresentationMode: async (mode) => {
+                currentPresentationMode = mode;
+                return mode;
+            },
+            setSubtitle(value) {
+                headerSubtitle = value;
+            },
+            setTitle(value) {
+                headerTitle = value;
+            },
+        },
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    // Delete 01-photo.png (image) -> advances to 02-clip.mp4 (video).
+    paneContainer.querySelector('[data-action="more"]').click();
+    doc.body.querySelector('[data-action="delete-file"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(deletedPaths, ["media/01-photo.png"]);
+    assert.equal(headerTitle, "02-clip.mp4");
+    assert.equal(headerSubtitle, "media/02-clip.mp4");
+    assert.equal(paneContainer.querySelector("video.video-viewer-video") !== null, true);
+
+    // Delete 02-clip.mp4 (video) -> advances to 03-song.mp3 (audio).
+    paneContainer.querySelector('[data-action="more"]').click();
+    doc.body.querySelector('[data-action="delete-file"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(deletedPaths, ["media/01-photo.png", "media/02-clip.mp4"]);
+    assert.equal(headerTitle, "03-song.mp3");
+    assert.equal(headerSubtitle, "media/03-song.mp3");
+    assert.equal(paneContainer.querySelector("audio.audio-viewer-audio") !== null, true);
+
+    // Delete 03-song.mp3 (last media file) -> clears to empty state and exits pane-full mode.
+    paneContainer.querySelector('[data-action="more"]').click();
+    doc.body.querySelector('[data-action="delete-file"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(deletedPaths, ["media/01-photo.png", "media/02-clip.mp4", "media/03-song.mp3"]);
+    assert.equal(headerTitle, "Media viewer");
+    assert.equal(headerSubtitle, null);
+    assert.equal(currentPresentationMode, "normal");
+    assert.equal(paneContainer.querySelector(".app-media-viewer-empty") !== null, true);
+    assert.equal(stateChangeCount >= 3, true);
+    assert.equal(notifications.filter((note) => note.tone === "info").length, 3);
+
+    // 2. Embedded <stratomicon-media-viewer> advances to next sibling on delete and renders clean empty notice when none remain.
+    const embeddedDoc = createMockDocument();
+    const { hostEl, viewer } = mountMockViewer(embeddedDoc);
+    embeddedDoc.body.appendChild(hostEl);
+    const embeddedFiles = [makeImageEntry("solo/a.png", 512), makeImageEntry("solo/b.png", 512)];
+    const embeddedDeleted = [];
+    viewer.setPluginContext({
+        file: embeddedFiles[0],
+        files: {
+            async deleteVaultFile(relativePath) {
+                embeddedDeleted.push(relativePath);
+                const idx = embeddedFiles.findIndex((item) => item.relativePath === relativePath);
+                if (idx >= 0) {
+                    embeddedFiles.splice(idx, 1);
+                }
+            },
+        },
+        handler: { extensions: [".png"], mode: "view" },
+        hasWasm: false,
+        pluginId: "app-media",
+        signal: new AbortController().signal,
+        transport: {
+            listVaultFiles: async () => [...embeddedFiles],
+            resolveVaultFileUrl: (relativePath) =>
+                `stratomicon-plugin://localhost/vault/${relativePath}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => viewer.disconnectedCallback());
+    await flushMicrotasks();
+
+    // Uses local STRAT-UI confirm modal fallback (no shell handle) -> confirm Delete advances to solo/b.png.
+    hostEl.querySelector('[data-action="more"]').click();
+    embeddedDoc.body.querySelector('[data-action="delete-file"]').click();
+    await flushMicrotasks();
+    const firstConfirmButton = embeddedDoc.body.querySelector(".skit-modal-backdrop .skit-btn-danger-solid, .skit-modal-backdrop .skit-btn-danger");
+    assert.equal(firstConfirmButton !== null, true, "embedded viewer must render local confirm dialog");
+    firstConfirmButton.click();
+    await flushMicrotasks();
+    assert.deepEqual(embeddedDeleted, ["solo/a.png"]);
+    assert.equal(
+        hostEl.querySelector("img.media-viewer-img")?.src,
+        "stratomicon-plugin://localhost/vault/solo/b.png"
+    );
+
+    // Deleting the final embedded image renders a clean empty notice.
+    hostEl.querySelector('[data-action="more"]').click();
+    embeddedDoc.body.querySelector('[data-action="delete-file"]').click();
+    await flushMicrotasks();
+    const secondConfirmButton = embeddedDoc.body.querySelector(".skit-modal-backdrop .skit-btn-danger-solid, .skit-modal-backdrop .skit-btn-danger");
+    assert.equal(secondConfirmButton !== null, true);
+    secondConfirmButton.click();
+    await flushMicrotasks();
+    assert.deepEqual(embeddedDeleted, ["solo/a.png", "solo/b.png"]);
+    assert.equal(hostEl.querySelector(".app-media-viewer-empty") !== null, true);
+});

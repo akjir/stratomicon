@@ -13,6 +13,7 @@ import {
     syncSharedTransportHudDom,
 } from "./media_transport_shared.js";
 import {
+    buildDeleteFileMenuItems,
     buildOverflowMenu,
     buildPresentationMenuItems,
     buildSiblingNavGroup,
@@ -275,6 +276,7 @@ export function mountSubtitleTrackMenu(documentObject, container, closePopover, 
  *   actions: {
  *     copyTimestamp: () => void,
  *     cycleBackdrop: () => void,
+ *     deleteFile?: () => void,
  *     flipHorizontal: () => void,
  *     flipVertical: () => void,
  *     frameStep: (direction: -1 | 1) => void,
@@ -287,7 +289,9 @@ export function mountSubtitleTrackMenu(documentObject, container, closePopover, 
  *     snapshot: () => void,
  *     stepZoom: (direction: -1 | 1) => void,
  *   },
+ *   canDeleteFile?: boolean,
  *   hasWindowShell?: boolean,
+ *   isDeletingFile?: boolean,
  *   isSystemFile: boolean,
  *   presentationMode?: WindowPresentationMode,
  *   state: {
@@ -304,7 +308,9 @@ export function mountSubtitleTrackMenu(documentObject, container, closePopover, 
 export function mountVideoMoreMenu(documentObject, container, closePopover, config) {
     const {
         actions,
+        canDeleteFile = false,
         hasWindowShell = false,
+        isDeletingFile = false,
         isSystemFile,
         presentationMode = "normal",
         state,
@@ -318,6 +324,11 @@ export function mountVideoMoreMenu(documentObject, container, closePopover, conf
                   onSelectMode: actions.setPresentationMode,
               })
             : [];
+    const deleteItems = buildDeleteFileMenuItems({
+        canDelete: !isSystemFile && canDeleteFile,
+        disabled: isDeletingFile,
+        onDelete: actions.deleteFile ?? null,
+    });
     buildOverflowMenu(
         documentObject,
         container,
@@ -441,6 +452,7 @@ export function mountVideoMoreMenu(documentObject, container, closePopover, conf
                 label: "Reveal in explorer",
                 onSelect: () => actions.revealInExplorer(),
             },
+            ...deleteItems,
         ],
         ui
     );

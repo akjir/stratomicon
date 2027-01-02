@@ -29,6 +29,7 @@ import {
     shouldStoreResumePosition,
     splitStemExtension,
 } from "./media_model.js";
+import { resolveNextSiblingAfterDeletion } from "./media_viewport_shared.js";
 import { createVideoViewportController } from "./video_viewport.js";
 
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
@@ -675,6 +676,80 @@ export function createMediaViewerWorkspaceController(options) {
         return metadataPreferenceForMediaKind(getPreferences(), mediaKind);
     };
 
+    const handlePaneFileDeleted = (pane, deletedPath) => {
+        if (
+            disposed ||
+            !openWindows.has(pane.windowId) ||
+            pane.systemFile !== null ||
+            pane.relativePath !== deletedPath
+        ) {
+            return;
+        }
+        const currentSiblings = resolveSiblingsForPane(pane);
+        const nextSibling = resolveNextSiblingAfterDeletion(currentSiblings, deletedPath);
+        allImages = allImages.filter((entry) => entry.relativePath !== deletedPath);
+        allVaultFiles = allVaultFiles.filter((entry) => entry.relativePath !== deletedPath);
+        pendingReloadPaths.delete(deletedPath);
+        resumedPositions.delete(deletedPath);
+        for (const openPane of openWindows.values()) {
+            if (Array.isArray(openPane.explicitSiblingPaths)) {
+                const filtered = openPane.explicitSiblingPaths.filter(
+                    (siblingPath) => siblingPath !== deletedPath
+                );
+                openPane.explicitSiblingPaths = filtered.length > 0 ? filtered : null;
+            }
+        }
+        if (nextSibling !== null) {
+            pane.relativePath = nextSibling.relativePath;
+            pane.fileName = nextSibling.fileName || extractFileName(nextSibling.relativePath);
+            pane.sizeBytes = nextSibling.sizeBytes;
+            pane.modifiedAtMs =
+                typeof nextSibling.modifiedAtMs === "number" &&
+                Number.isFinite(nextSibling.modifiedAtMs)
+                    ? nextSibling.modifiedAtMs
+                    : null;
+            pane.durationSeconds = 0;
+            pane.naturalWidth = 0;
+            pane.naturalHeight = 0;
+            pane.probeState = null;
+            pane.tagDetail = null;
+            pane.isLoadingTags = false;
+            pane.isSavingTags = false;
+            pane.pendingEditMode = false;
+            syncWindowView(pane);
+            void loadPaneTags(pane);
+        } else {
+            pane.relativePath = null;
+            pane.fileName = "";
+            pane.sizeBytes = 0;
+            pane.modifiedAtMs = null;
+            pane.durationSeconds = 0;
+            pane.naturalWidth = 0;
+            pane.naturalHeight = 0;
+            pane.probeState = null;
+            pane.tagDetail = null;
+            pane.isLoadingTags = false;
+            pane.isSavingTags = false;
+            pane.explicitSiblingPaths = null;
+            pane.pendingEditMode = false;
+            if (
+                typeof pane.windowShell.getPresentationMode === "function" &&
+                pane.windowShell.getPresentationMode() !== "normal"
+            ) {
+                void pane.windowShell.setPresentationMode?.("normal");
+            }
+            syncWindowView(pane);
+        }
+        for (const otherPane of openWindows.values()) {
+            if (otherPane !== pane && otherPane.systemFile === null) {
+                syncWindowView(otherPane);
+            }
+        }
+        resumedPositions.delete(deletedPath);
+        onStateChanged();
+        scheduleVaultRefresh();
+    };
+
     const createViewportForPane = (pane, initialFile, initialSiblings, mediaKind) => {
         const activeElement = documentObject.activeElement ?? null;
         const hadViewportFocus = Boolean(
@@ -734,6 +809,9 @@ export function createMediaViewerWorkspaceController(options) {
             },
             onDirtyChange: (dirty) => {
                 pane.windowShell.setDirty?.(Boolean(dirty));
+            },
+            onFileDeleted: (deletedPath) => {
+                handlePaneFileDeleted(pane, deletedPath);
             },
             onNavigateSibling: (nextRelativePath) => {
                 const matched =

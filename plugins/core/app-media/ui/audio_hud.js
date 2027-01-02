@@ -15,6 +15,7 @@ import {
     syncSharedTransportHudDom,
 } from "./media_transport_shared.js";
 import {
+    buildDeleteFileMenuItems,
     buildOverflowMenu,
     buildPresentationMenuItems,
     buildSiblingNavGroup,
@@ -256,12 +257,15 @@ export function buildAudioViewportDom(documentObject, options) {
  * @param {{
  *   actions: {
  *     copyTimestamp: () => void,
+ *     deleteFile?: () => void,
  *     openExternal: () => void,
  *     resetPlayback: () => void,
  *     revealInExplorer: () => void,
  *     setPresentationMode?: (mode: WindowPresentationMode) => void,
  *   },
+ *   canDeleteFile?: boolean,
  *   hasWindowShell?: boolean,
+ *   isDeletingFile?: boolean,
  *   isSystemFile: boolean,
  *   presentationMode?: WindowPresentationMode,
  *   ui?: Readonly<StratomiconUiApi> | null,
@@ -270,7 +274,9 @@ export function buildAudioViewportDom(documentObject, options) {
 export function mountAudioMoreMenu(documentObject, container, closePopover, config) {
     const {
         actions,
+        canDeleteFile = false,
         hasWindowShell = false,
+        isDeletingFile = false,
         isSystemFile,
         presentationMode = "normal",
         ui = null,
@@ -283,6 +289,11 @@ export function mountAudioMoreMenu(documentObject, container, closePopover, conf
                   onSelectMode: actions.setPresentationMode,
               })
             : [];
+    const deleteItems = buildDeleteFileMenuItems({
+        canDelete: !isSystemFile && canDeleteFile,
+        disabled: isDeletingFile,
+        onDelete: actions.deleteFile ?? null,
+    });
     buildOverflowMenu(
         documentObject,
         container,
@@ -319,6 +330,7 @@ export function mountAudioMoreMenu(documentObject, container, closePopover, conf
                 label: "Reveal in explorer",
                 onSelect: () => actions.revealInExplorer(),
             },
+            ...deleteItems,
         ],
         ui
     );

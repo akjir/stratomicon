@@ -46,6 +46,7 @@ import {
 import {
     createPresentationOverlayController,
     createSiblingNavigationHelper,
+    createVaultMediaDeleter,
     getMediaSourceKey,
     normalizeMediaFileDescriptor,
     openAnchoredMenuPopover,
@@ -85,6 +86,7 @@ import {
  *   loaderScope?: "lazy" | "workspace",
  *   log?: Readonly<PluginLogApi> | null,
  *   onDimensionsLoaded?: ((metrics: { durationSeconds: number, naturalHeight: number, naturalWidth: number, relativePath: string }) => void) | null,
+ *   onFileDeleted?: ((relativePath: string) => void) | null,
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
@@ -126,6 +128,8 @@ export function createAudioViewportController(options) {
     let isSourceLoadPending = false;
     let isTrimmed = false;
     let lastReportedPositionMs = 0;
+    /** @type {string | null} */
+    let suppressedResumePath = null;
     /** @type {{ close: () => void } | null} */
     let activePopover = null;
 
@@ -236,7 +240,10 @@ export function createAudioViewportController(options) {
         documentObject,
         fullscreenButton: dom.fullscreenButton,
         isKeepVisible: () =>
-            !state.playing || activePopover !== null || metaBarController?.isOverlayOpen() === true,
+            !state.playing ||
+            activePopover !== null ||
+            overlayService?.isModalOpen?.() === true ||
+            metaBarController?.isOverlayOpen() === true,
         onModeChange: (nextMode) => {
             state.presentationMode = nextMode;
             state.isFullscreen = nextMode === "app-fullscreen" || nextMode === "os-fullscreen";
@@ -277,6 +284,7 @@ export function createAudioViewportController(options) {
             state.durationSeconds <= 0 ||
             currentFile.sourceKind !== "vault" ||
             currentFile.relativePath.length === 0 ||
+            suppressedResumePath === currentFile.relativePath ||
             typeof options.onPlaybackPositionUpdate !== "function"
         ) {
             return;
@@ -714,6 +722,33 @@ export function createAudioViewportController(options) {
         applyAudioPresentation();
     };
 
+    const fileDeleter = createVaultMediaDeleter({
+        fallbackErrorMessage: "Could not delete this audio file.",
+        files: options.files ?? null,
+        getCurrentFile: () => currentFile,
+        isDisposed: () => disposed,
+        log,
+        mediaKind: "audio",
+        onAfterDelete: (deletedPath) => {
+            suppressedResumePath = deletedPath;
+            pausePlayback();
+        },
+        onBeforeDelete: (targetPath) => {
+            suppressedResumePath = targetPath;
+            pausePlayback();
+        },
+        onDeleteFailed: (targetPath) => {
+            if (suppressedResumePath === targetPath) {
+                suppressedResumePath = null;
+            }
+        },
+        onFileDeleted: options.onFileDeleted ?? null,
+        overlayService,
+        setStatusError,
+        shell,
+        signal: options.signal ?? null,
+    });
+
     const openMoreMenu = () => {
         metaBarController.closeOverlay();
         if (activePopover !== null) {
@@ -731,6 +766,9 @@ export function createAudioViewportController(options) {
                     actions: {
                         copyTimestamp: () => {
                             void copyCurrentTimestamp();
+                        },
+                        deleteFile: () => {
+                            void fileDeleter.deleteCurrentFile();
                         },
                         openExternal: () => {
                             void openVaultMediaExternally({
@@ -761,7 +799,9 @@ export function createAudioViewportController(options) {
                             void presentationOverlay.setMode(mode);
                         },
                     },
+                    canDeleteFile: fileDeleter.canDelete(),
                     hasWindowShell: presentationOverlay.hasWindowShell(),
+                    isDeletingFile: fileDeleter.isDeleting(),
                     isSystemFile: currentFile.sourceKind === "system",
                     presentationMode: presentationOverlay.getMode(),
                     ui,
@@ -888,6 +928,7 @@ export function createAudioViewportController(options) {
         endedNaturally = false;
         isTrimmed = false;
         siblingNav.resetPending();
+        suppressedResumePath = null;
         currentFile = normalizeMediaFileDescriptor(nextFile);
         state.currentTimeSeconds = 0;
         state.durationSeconds = 0;

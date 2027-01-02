@@ -871,6 +871,16 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
     color: var(--accent);
 }
 
+.media-overflow-item.is-danger {
+    color: var(--danger);
+}
+
+.media-overflow-item.is-danger:hover:not(:disabled),
+.media-overflow-item.is-danger:focus-visible:not(:disabled) {
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
 .media-overflow-item-leading {
     display: inline-flex;
     align-items: center;

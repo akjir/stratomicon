@@ -38,6 +38,33 @@ const DEFAULT_OVERLAY_AUTOHIDE_MS = 2_600;
  */
 
 /**
+ * Builds the destructive `Delete file` overflow menu section placed at the bottom of Image,
+ * Video, and Audio `More` popovers when deletion is available for the active vault file.
+ * @param {{
+ *   canDelete: boolean,
+ *   disabled?: boolean,
+ *   onDelete?: (() => void) | null,
+ * }} config Delete menu item configuration.
+ * @returns {Array<Record<string, any>>}
+ */
+export function buildDeleteFileMenuItems(config) {
+    if (!config.canDelete || typeof config.onDelete !== "function") {
+        return [];
+    }
+    return [
+        { divider: true },
+        {
+            action: "delete-file",
+            danger: true,
+            disabled: Boolean(config.disabled),
+            icon: "trash",
+            label: "Delete file",
+            onSelect: () => config.onDelete?.(),
+        },
+    ];
+}
+
+/**
  * Builds the declarative overflow menu DOM inside `container` using safe DOM primitives.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} container Popover host container.
@@ -45,6 +72,7 @@ const DEFAULT_OVERLAY_AUTOHIDE_MS = 2_600;
  * @param {ReadonlyArray<{
  *   action?: string,
  *   active?: boolean,
+ *   danger?: boolean,
  *   disabled?: boolean,
  *   divider?: boolean,
  *   hidden?: boolean,
@@ -77,9 +105,14 @@ export function buildOverflowMenu(documentObject, container, closePopover, items
         }
         const button = documentObject.createElement("button");
         button.type = "button";
-        button.className = item.active
-            ? "media-overflow-item is-active"
-            : "media-overflow-item";
+        const itemClasses = ["media-overflow-item"];
+        if (item.active) {
+            itemClasses.push("is-active");
+        }
+        if (item.danger) {
+            itemClasses.push("is-danger");
+        }
+        button.className = itemClasses.join(" ");
         button.setAttribute("role", "menuitem");
         if (typeof item.action === "string" && item.action.length > 0) {
             button.setAttribute("data-action", item.action);
@@ -190,6 +223,20 @@ export function buildSiblingNavGroup(documentObject, ui, labels) {
     });
     navGroup.append(prevButton, siblingReadout, nextButton);
     return { navGroup, nextButton, prevButton, siblingReadout };
+}
+
+/**
+ * Returns true when `file` is a vault-contained media file and `filesApi.deleteVaultFile` is available.
+ * @param {NormalizedMediaFileDescriptor} file Active normalized media file descriptor.
+ * @param {Readonly<PluginFilesApi> | null | undefined} filesApi Scoped plugin files API.
+ * @returns {boolean}
+ */
+export function canDeleteVaultMediaFile(file, filesApi) {
+    return (
+        file.sourceKind !== "system" &&
+        file.relativePath.length > 0 &&
+        typeof filesApi?.deleteVaultFile === "function"
+    );
 }
 
 /**
@@ -748,6 +795,164 @@ export function createSiblingNavigationHelper(config) {
 }
 
 /**
+ * Creates a re-entrancy-safe vault media deletion helper with confirmation, vault-epoch and
+ * source-staleness guards, privacy-safe logging, and error reporting.
+ * @param {{
+ *   fallbackErrorMessage: string,
+ *   files?: Readonly<PluginFilesApi> | null,
+ *   getConfirmBodySuffix?: (() => string) | null,
+ *   getCurrentFile: () => NormalizedMediaFileDescriptor,
+ *   isDisposed: () => boolean,
+ *   log?: Readonly<PluginLogApi> | null,
+ *   mediaKind: "audio" | "image" | "video",
+ *   onAfterDelete?: ((relativePath: string) => void) | null,
+ *   onBeforeDelete?: ((relativePath: string) => void) | null,
+ *   onDeleteFailed?: ((relativePath: string) => void) | null,
+ *   onFileDeleted?: ((relativePath: string) => void) | null,
+ *   overlayService?: UiOverlayService | null,
+ *   setStatusError?: ((message: string) => void) | null,
+ *   shell?: Partial<ShellPluginApi> | null,
+ *   signal?: AbortSignal | null,
+ * }} options Deletion dependencies and lifecycle hooks.
+ * @returns {{
+ *   canDelete: () => boolean,
+ *   deleteCurrentFile: () => Promise<boolean>,
+ *   isDeleting: () => boolean,
+ * }}
+ */
+export function createVaultMediaDeleter(options) {
+    let deleting = false;
+
+    const canDelete = () =>
+        !options.isDisposed() &&
+        !options.signal?.aborted &&
+        canDeleteVaultMediaFile(options.getCurrentFile(), options.files);
+
+    const deleteCurrentFile = async () => {
+        if (deleting || options.isDisposed() || options.signal?.aborted) {
+            return false;
+        }
+        const file = options.getCurrentFile();
+        if (!canDeleteVaultMediaFile(file, options.files)) {
+            return false;
+        }
+        const capturedRelativePath = file.relativePath;
+        const capturedFileName = file.fileName || extractFileName(capturedRelativePath);
+        const capturedSourceKey = getMediaSourceKey(file);
+        const capturedEpoch = options.shell?.getVaultEpoch?.() ?? null;
+        const extension =
+            extractLowercaseExtension(capturedRelativePath) || `.${options.mediaKind}`;
+
+        const isLifecycleStale = () =>
+            options.isDisposed() ||
+            Boolean(options.signal?.aborted) ||
+            (capturedEpoch !== null && (options.shell?.getVaultEpoch?.() ?? null) !== capturedEpoch);
+
+        const isStale = () => {
+            if (isLifecycleStale()) {
+                return true;
+            }
+            const activeFile = options.getCurrentFile();
+            return (
+                getMediaSourceKey(activeFile) !== capturedSourceKey ||
+                activeFile.sourceKind !== "vault" ||
+                activeFile.relativePath !== capturedRelativePath
+            );
+        };
+
+        const confirmDialog =
+            typeof options.overlayService?.confirm === "function"
+                ? (spec) => options.overlayService.confirm(spec)
+                : typeof options.shell?.showConfirm === "function"
+                  ? (spec) => options.shell.showConfirm(spec)
+                  : null;
+        if (confirmDialog === null) {
+            const unavailableMessage =
+                "Delete confirmation is unavailable in this environment.";
+            void options.log?.warn?.("media.file_delete_confirm_unavailable", {
+                extension,
+                mediaKind: options.mediaKind,
+            });
+            if (typeof options.shell?.notify === "function") {
+                options.shell.notify(unavailableMessage, "warn");
+            } else {
+                options.setStatusError?.(unavailableMessage);
+            }
+            return false;
+        }
+
+        deleting = true;
+        let beforeDeleteCalled = false;
+        try {
+            const extraSuffix = options.getConfirmBodySuffix?.() ?? "";
+            const body =
+                extraSuffix.length > 0
+                    ? `Delete "${capturedRelativePath}" permanently from the vault? ${extraSuffix}`
+                    : `Delete "${capturedRelativePath}" permanently from the vault?`;
+            const confirmed = Boolean(
+                await confirmDialog({
+                    body,
+                    confirmDanger: true,
+                    confirmLabel: "Delete",
+                    title: "Delete file",
+                })
+            );
+            if (!confirmed || isStale()) {
+                return false;
+            }
+            beforeDeleteCalled = true;
+            options.onBeforeDelete?.(capturedRelativePath);
+            await options.files.deleteVaultFile(capturedRelativePath);
+            void options.log?.info?.("media.file_deleted", {
+                extension,
+                mediaKind: options.mediaKind,
+            });
+            if (isLifecycleStale()) {
+                return true;
+            }
+            options.onAfterDelete?.(capturedRelativePath);
+            options.shell?.notify?.(
+                `Deleted ${capturedFileName || capturedRelativePath}.`,
+                "info"
+            );
+            if (getMediaSourceKey(options.getCurrentFile()) === capturedSourceKey) {
+                options.onFileDeleted?.(capturedRelativePath);
+            }
+            return true;
+        } catch (error) {
+            if (beforeDeleteCalled) {
+                options.onDeleteFailed?.(capturedRelativePath);
+            }
+            if (!isStale()) {
+                void options.log?.warn?.("media.file_delete_failed", {
+                    code: String(error?.code ?? "unknown"),
+                    extension,
+                    mediaKind: options.mediaKind,
+                });
+                const message =
+                    typeof error?.message === "string" && error.message.length > 0
+                        ? error.message
+                        : options.fallbackErrorMessage;
+                if (typeof options.shell?.notify === "function") {
+                    options.shell.notify(message, "error");
+                } else {
+                    options.setStatusError?.(message);
+                }
+            }
+            return false;
+        } finally {
+            deleting = false;
+        }
+    };
+
+    return {
+        canDelete,
+        deleteCurrentFile,
+        isDeleting: () => deleting,
+    };
+}
+
+/**
  * Returns the canonical source identity key for a normalized vault or system media file.
  * @param {NormalizedMediaFileDescriptor} file Normalized descriptor.
  * @returns {string}
@@ -1024,6 +1229,36 @@ export async function openVaultMediaExternally(options) {
                 : options.fallbackErrorMessage
         );
     }
+}
+
+/**
+ * Selects the next media sibling to display after deleting `deletedRelativePath` from `siblings`
+ * (preferring the following sibling, then the preceding sibling, or `null` when none remain).
+ * @param {ReadonlyArray<VaultFileEntry>} siblings Active sibling list prior to removal.
+ * @param {string} deletedRelativePath Deleted vault-relative path.
+ * @returns {VaultFileEntry | null}
+ */
+export function resolveNextSiblingAfterDeletion(siblings, deletedRelativePath) {
+    if (!Array.isArray(siblings) || siblings.length === 0 || !deletedRelativePath) {
+        return null;
+    }
+    const deletedIndex = siblings.findIndex((entry) => entry?.relativePath === deletedRelativePath);
+    if (deletedIndex < 0) {
+        return null;
+    }
+    for (let index = deletedIndex + 1; index < siblings.length; index += 1) {
+        const candidate = siblings[index];
+        if (candidate && candidate.relativePath !== deletedRelativePath) {
+            return candidate;
+        }
+    }
+    for (let index = deletedIndex - 1; index >= 0; index -= 1) {
+        const candidate = siblings[index];
+        if (candidate && candidate.relativePath !== deletedRelativePath) {
+            return candidate;
+        }
+    }
+    return null;
 }
 
 /**

@@ -35,12 +35,14 @@ import {
 } from "./media_model.js";
 import { clampCanvasExportDimensions } from "./media_security.js";
 import {
+    buildDeleteFileMenuItems,
     buildOverflowMenu,
     buildPresentationMenuItems,
     buildSiblingNavGroup,
     createMediaFallbackToolbar,
     createPresentationOverlayController,
     createSiblingNavigationHelper,
+    createVaultMediaDeleter,
     getMediaSourceKey,
     makeMediaCompactButton,
     makeMediaIconButton,
@@ -103,6 +105,7 @@ const BACKDROP_LABELS = Object.freeze({
  *   onAnnotatedCopySaved?: ((createdRelativePath: string) => void) | null,
  *   onDimensionsLoaded?: ((metrics: { naturalHeight: number, naturalWidth: number, relativePath: string }) => void) | null,
  *   onDirtyChange?: ((dirty: boolean) => void) | null,
+ *   onFileDeleted?: ((relativePath: string) => void) | null,
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
  *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
@@ -313,6 +316,7 @@ export function createImageViewportController(options) {
         isKeepVisible: () =>
             annotatorController !== null ||
             activePopover !== null ||
+            overlayService?.isModalOpen?.() === true ||
             metaBarController?.isOverlayOpen() === true,
         onModeChange: (nextMode) => {
             state.presentationMode = nextMode;
@@ -707,6 +711,27 @@ export function createImageViewportController(options) {
         siblingNav.navigate(offset);
     };
 
+    const fileDeleter = createVaultMediaDeleter({
+        fallbackErrorMessage: "Could not delete this image.",
+        files: options.files ?? null,
+        getConfirmBodySuffix: () =>
+            annotatorController !== null && annotatorController.isDirty()
+                ? "Unsaved annotations will be discarded."
+                : "",
+        getCurrentFile: () => currentFile,
+        isDisposed: () => disposed,
+        log,
+        mediaKind: "image",
+        onAfterDelete: () => {
+            exitAnnotateMode();
+        },
+        onFileDeleted: options.onFileDeleted ?? null,
+        overlayService,
+        setStatusError,
+        shell,
+        signal: options.signal ?? null,
+    });
+
     const openMoreMenu = () => {
         metaBarController.closeOverlay();
         if (activePopover !== null) {
@@ -850,6 +875,13 @@ export function createImageViewportController(options) {
                                 });
                             },
                         },
+                        ...buildDeleteFileMenuItems({
+                            canDelete: fileDeleter.canDelete(),
+                            disabled: fileDeleter.isDeleting(),
+                            onDelete: () => {
+                                void fileDeleter.deleteCurrentFile();
+                            },
+                        }),
                     ],
                     ui
                 );

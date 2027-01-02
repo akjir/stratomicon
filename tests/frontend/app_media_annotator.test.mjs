@@ -1360,3 +1360,107 @@ test("annotator clamps oversized PNG export canvas, reuses single bounded redact
     assert.equal(typeof exportTrace.fields.duration_ms, "number");
     assert.equal(JSON.stringify(exportTrace).includes("secret-diagram"), false);
 });
+
+test("image viewport Delete file warns about unsaved annotations, preserves dirty state on cancel, and clears dirty state on confirm", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const confirmSpecs = [];
+    const deletedPaths = [];
+    const dirtyStates = [];
+    const onDeletedPaths = [];
+    let confirmAnswer = false;
+
+    const controller = createImageViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "markup.png",
+            relativePath: "media/markup.png",
+            sizeBytes: 2048,
+        },
+        files: {
+            async deleteVaultFile(relativePath) {
+                deletedPaths.push(relativePath);
+                return { entityCount: 0, fileCount: 0, indexStatus: "ready" };
+            },
+        },
+        globalObject: /** @type {any} */ ({
+            Blob,
+            URL,
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            devicePixelRatio: 1,
+        }),
+        initialEditMode: true,
+        onDirtyChange(dirty) {
+            dirtyStates.push(Boolean(dirty));
+        },
+        onFileDeleted(relativePath) {
+            onDeletedPaths.push(relativePath);
+        },
+        shell: /** @type {any} */ ({
+            getVaultEpoch: () => 1,
+            notify() {},
+            async showConfirm(spec) {
+                confirmSpecs.push(spec);
+                return confirmAnswer;
+            },
+        }),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    controller.elements.image.naturalWidth = 800;
+    controller.elements.image.naturalHeight = 600;
+    controller.elements.image.getBoundingClientRect = () => ({
+        bottom: 600,
+        height: 600,
+        left: 0,
+        right: 800,
+        top: 0,
+        width: 800,
+    });
+    controller.elements.image.dispatchEvent({ type: "load" });
+    const annotator = controller.getAnnotatorController();
+    assert.equal(annotator !== null, true);
+    annotator.elements.overlayCanvas.getBoundingClientRect = () => ({
+        bottom: 600,
+        height: 600,
+        left: 0,
+        right: 800,
+        top: 0,
+        width: 800,
+    });
+    dispatchPointer(annotator.elements.overlayCanvas, "pointerdown", { clientX: 40, clientY: 50 });
+    dispatchPointer(annotator.elements.overlayCanvas, "pointermove", { clientX: 200, clientY: 140 });
+    dispatchPointer(annotator.elements.overlayCanvas, "pointerup", { clientX: 200, clientY: 140 });
+    assert.equal(annotator.isDirty(), true);
+    assert.equal(dirtyStates[dirtyStates.length - 1], true);
+
+    // 1. Cancelling Delete file keeps annotations and dirty state intact.
+    confirmAnswer = false;
+    controller.openMoreMenu();
+    const deleteItem = doc.body.querySelector('[data-action="delete-file"]');
+    assert.equal(deleteItem !== null, true);
+    deleteItem.click();
+    await flushMicrotasks();
+    assert.equal(confirmSpecs.length, 1);
+    assert.equal(confirmSpecs[0].body.includes("Unsaved annotations"), true);
+    assert.deepEqual(deletedPaths, []);
+    assert.equal(controller.isAnnotating(), true);
+    assert.equal(dirtyStates[dirtyStates.length - 1], true);
+
+    // 2. Confirming Delete file deletes image, exits annotate mode, and reports dirty=false.
+    confirmAnswer = true;
+    controller.openMoreMenu();
+    doc.body.querySelector('[data-action="delete-file"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(deletedPaths, ["media/markup.png"]);
+    assert.deepEqual(onDeletedPaths, ["media/markup.png"]);
+    assert.equal(controller.isAnnotating(), false);
+    assert.equal(dirtyStates[dirtyStates.length - 1], false);
+});

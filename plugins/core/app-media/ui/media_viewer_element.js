@@ -19,6 +19,7 @@ import {
     metadataSettingKeyForMediaKind,
     readPluginPreferences,
 } from "./media_model.js";
+import { resolveNextSiblingAfterDeletion } from "./media_viewport_shared.js";
 import { createVideoViewportController } from "./video_viewport.js";
 
 export const MEDIA_VIEWER_TAG_NAME = "stratomicon-media-viewer";
@@ -275,6 +276,45 @@ function mountViewerIntoHost(host, pluginContext) {
               }
             : null;
 
+    const renderDeletedEmptyNotice = (deletedPath) => {
+        if (state.controller !== null) {
+            state.controller.dispose();
+            state.controller = null;
+        }
+        state.viewportKind = null;
+        const documentObject = host.ownerDocument;
+        const root = documentObject.createElement("div");
+        root.className = "app-media-viewer-root";
+        const empty = documentObject.createElement("div");
+        empty.className = "app-media-viewer-empty";
+        const title = documentObject.createElement("div");
+        title.className = "app-media-viewer-empty-title";
+        title.textContent = "Media file deleted";
+        const copy = documentObject.createElement("p");
+        copy.className = "app-media-viewer-empty-copy";
+        copy.textContent = deletedPath
+            ? `${deletedPath} was removed from the vault.`
+            : "This media file was removed from the vault.";
+        empty.append(title, copy);
+        root.appendChild(empty);
+        host.replaceChildren(root);
+    };
+
+    const handleEmbeddedFileDeleted = (deletedPath) => {
+        if (state.generation !== mountGeneration || signal?.aborted) {
+            return;
+        }
+        const nextSibling = resolveNextSiblingAfterDeletion(currentSiblings, deletedPath);
+        currentSiblings = currentSiblings.filter((entry) => entry.relativePath !== deletedPath);
+        currentVaultFiles = currentVaultFiles.filter((entry) => entry.relativePath !== deletedPath);
+        if (nextSibling !== null) {
+            mountControllerForFile(nextSibling);
+            state.controller?.setSiblings(currentSiblings);
+            return;
+        }
+        renderDeletedEmptyNotice(deletedPath);
+    };
+
     const mountControllerForFile = (fileDescriptor) => {
         const targetKind = getMediaKind(
             fileDescriptor?.relativePath ?? fileDescriptor?.fileName ?? "",
@@ -317,6 +357,7 @@ function mountViewerIntoHost(host, pluginContext) {
                 ),
             loaderScope: /** @type {"lazy"} */ ("lazy"),
             log: pluginContext?.log ?? null,
+            onFileDeleted: handleEmbeddedFileDeleted,
             onNavigateSibling: (nextRelativePath) => {
                 const matched = currentSiblings.find(
                     (entry) => entry.relativePath === nextRelativePath
