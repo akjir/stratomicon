@@ -643,6 +643,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         assert.deepEqual(nativeWrites, ["user-click-copy"]);
 
         // Core app-base mounting an external block_handler isolates it in iframe and strips Core onCopyText on mount & update.
+        await new Promise((resolve) => setTimeout(resolve, 110));
         assert.equal(coreShell.focusWindow(initialCoreWindowId), true);
         const blockHost = documentObject.createElement("div");
         const mountedExtBlock = await coreShell.nomViews.mountBlockView(

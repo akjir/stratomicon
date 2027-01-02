@@ -223,6 +223,7 @@ test("sandboxed external plugin windows share unified clipboard across realms wh
         assert.ok(winA && winB, "Both external windows must mount inside separate iframes");
 
         // 1. Focus Window A, cut a file via shell.clipboard.write, then paste in Window B!
+        await new Promise((resolve) => setTimeout(resolve, 110));
         assert.equal(coreShell.focusWindow(winAId), true);
         await settleSandboxMessages(10);
         const cutInfo = await winA.shell.clipboard.write({
@@ -258,6 +259,7 @@ test("sandboxed external plugin windows share unified clipboard across realms wh
         );
 
         // 2. Focus Window B and paste across realms via shell.clipboard.paste!
+        await new Promise((resolve) => setTimeout(resolve, 110));
         assert.equal(coreShell.focusWindow(winBId), true);
         await settleSandboxMessages(10);
         const pasteResult = await winB.shell.clipboard.paste({ surface: "file-tree" });

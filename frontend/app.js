@@ -11,7 +11,7 @@ import { createTransport } from "./transport/index.js";
 
 /**
  * Mounts the Stratomicon App Shell skeleton, connects transport, and activates discovered UI plugins.
- * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, transport?: StratomiconTransport, unfocusedMemoryTrimDelayMs?: number }} [options] Mount options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], focusSwitchMinIntervalMs?: number, globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, now?: () => number, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, transport?: StratomiconTransport, unfocusedMemoryTrimDelayMs?: number }} [options] Mount options.
  * @returns {{ dispose: () => void, ready: Promise<void> }}
  */
 export function mountApp(options = {}) {
@@ -22,9 +22,11 @@ export function mountApp(options = {}) {
         autoSaveDebounceMs: options.autoSaveDebounceMs,
         documentObject,
         fetchPluginAssetText: options.fetchPluginAssetText,
+        focusSwitchMinIntervalMs: options.focusSwitchMinIntervalMs,
         globalObject,
         idleMemoryTrimDelayMs: options.idleMemoryTrimDelayMs,
         importPluginModule: options.importPluginModule,
+        now: options.now,
         onSandboxIframeMounted: options.onSandboxIframeMounted,
         sessionStateDebounceMs: options.sessionStateDebounceMs,
         unfocusedMemoryTrimDelayMs: options.unfocusedMemoryTrimDelayMs,

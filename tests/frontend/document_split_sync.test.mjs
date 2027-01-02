@@ -653,6 +653,7 @@ test("split-view revert, cancel, raw-text dirty sync, scroll preservation, and c
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
         assert.ok(rawTextTreeItem);
+        await new Promise((resolve) => setTimeout(resolve, 110));
         rawTextTreeItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         secondWindowEl.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
@@ -661,6 +662,7 @@ test("split-view revert, cancel, raw-text dirty sync, scroll preservation, and c
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
         assert.ok(secondRawTextTreeItem);
+        await new Promise((resolve) => setTimeout(resolve, 110));
         secondRawTextTreeItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 

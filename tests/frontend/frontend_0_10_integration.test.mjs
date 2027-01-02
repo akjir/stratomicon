@@ -911,11 +911,13 @@ test("workspace pill context menu, presets, mobile window cycle buttons, and HTT
         const firstFocusedId = readFocusedWindowId();
         assert.ok(firstFocusedId);
 
+        await new Promise((resolve) => setTimeout(resolve, 110));
         nextCycleButton.click();
         await flushMicrotasks();
         const secondFocusedId = readFocusedWindowId();
         assert.ok(secondFocusedId && secondFocusedId !== firstFocusedId, "next button must cycle focus to sibling window");
 
+        await new Promise((resolve) => setTimeout(resolve, 110));
         previousCycleButton.click();
         await flushMicrotasks();
         assert.equal(readFocusedWindowId(), firstFocusedId, "prev button must cycle focus back to original window");

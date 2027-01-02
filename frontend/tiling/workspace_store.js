@@ -476,9 +476,20 @@ export function createWorkspaceStore(options = {}) {
         },
         findEntityHostWindowType: () => findHostTypeByCapability("nom_entity_host"),
         findVaultFileHostWindowType: () => findHostTypeByCapability("vault_file_host"),
-        focusSpatialNeighbor(direction, stageRect) {
+        /**
+         * @param {string} direction
+         * @param {TileRect} stageRect
+         * @param {{ canFocus?: (currentWindowId: string | null, nextWindowId: string) => boolean } | null} [focusOptions]
+         */
+        focusSpatialNeighbor(direction, stageRect, focusOptions = null) {
             const resolved = resolveActiveSpatialNeighbor(direction, stageRect);
             if (!resolved) {
+                return null;
+            }
+            if (
+                typeof focusOptions?.canFocus === "function" &&
+                !focusOptions.canFocus(resolved.workspace.focusedWindowId ?? null, resolved.neighborId)
+            ) {
                 return null;
             }
             touchMru(resolved.workspace, resolved.neighborId);

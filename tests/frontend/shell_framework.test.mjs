@@ -2548,6 +2548,7 @@ test("Shell windows inherit latest Shell drawer toggle state per window type acr
         await flushMicrotasks();
 
         // Focus docsWin1 (which still has Left open), yet last click on Left was CLOSE and last click on Right was OPEN.
+        await new Promise((resolve) => setTimeout(resolve, 110));
         docsWin1.dispatchEvent({ button: 0, type: "pointerdown" });
         await flushMicrotasks();
         assert.equal(docsWin1.querySelector(".tile-drawer-left").hidden, false);

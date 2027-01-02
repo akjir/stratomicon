@@ -128,7 +128,7 @@ function createMockExternalDescriptor() {
     };
 }
 
-async function createProductionTileShellHarness() {
+async function createProductionTileShellHarness(harnessOptions = {}) {
     const documentObject = createMockDocumentFromIndexHtml();
     const baseGlobal = createMockGlobalObject({
         document: documentObject,
@@ -360,6 +360,7 @@ async function createProductionTileShellHarness() {
             return sandboxBridge.fetchPluginAssetText(assetUrl);
         },
         globalObject,
+        now: harnessOptions.now,
         onSandboxIframeMounted: sandboxBridge.onSandboxIframeMounted,
         pluginModules: {
             "mock-plugin://app-log/ui/app-log.js": appLogPluginModule,
@@ -764,24 +765,36 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             "enabling hover-to-focus checkbox must persist app.window_hover_focus = true"
         );
 
-        // Pointing at firstDocs focuses it after dwell so Alt+[ toggles firstDocs' left drawer.
+        // Pointing at firstDocs with real continuous motion (>= 4px across >= 2 moves) focuses it after dwell so Alt+[ toggles firstDocs' left drawer.
         const waitHoverDwell = async () => {
             await new Promise((resolve) => setTimeout(resolve, 45));
             await flushMicrotasks();
+        };
+        const moveHoverInTile = (target, x, y, dx = 8, dy = 2) => {
+            target.dispatchEvent({
+                bubbles: true,
+                buttons: 0,
+                clientX: x,
+                clientY: y,
+                pointerType: "mouse",
+                type: "pointermove",
+            });
+            target.dispatchEvent({
+                bubbles: true,
+                buttons: 0,
+                clientX: x + dx,
+                clientY: y + dy,
+                pointerType: "mouse",
+                type: "pointermove",
+            });
         };
         const firstLeftToggle = firstDocs.querySelector(".tile-window-left-toggle");
         const secondLeftToggle = secondDocs.querySelector(".tile-window-left-toggle");
         const initialFirstLeftPressed = firstLeftToggle.getAttribute("aria-pressed");
         const initialSecondLeftPressed = secondLeftToggle.getAttribute("aria-pressed");
 
-        firstDocs.dispatchEvent({
-            bubbles: true,
-            buttons: 0,
-            clientX: 200,
-            clientY: 260,
-            pointerType: "mouse",
-            type: "pointermove",
-        });
+        await new Promise((resolve) => setTimeout(resolve, 110));
+        moveHoverInTile(firstDocs, 200, 260);
         await waitHoverDwell();
         assert.equal(firstDocs.dataset.focused, "true");
         assert.equal(iframeWindow.dataset.focused, "false");
@@ -800,6 +813,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
         );
 
         // Redundant pointerover does not flip focus; moving pointer onto iframeWindow focuses it so Alt+Q closes it.
+        await new Promise((resolve) => setTimeout(resolve, 110));
         sandboxIframe.dispatchEvent({
             bubbles: true,
             buttons: 0,
@@ -811,14 +825,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
         await waitHoverDwell();
         assert.equal(firstDocs.dataset.focused, "true");
 
-        sandboxIframe.dispatchEvent({
-            bubbles: true,
-            buttons: 0,
-            clientX: 1050,
-            clientY: 560,
-            pointerType: "mouse",
-            type: "pointermove",
-        });
+        moveHoverInTile(sandboxIframe, 1050, 560);
         await waitHoverDwell();
         assert.equal(iframeWindow.dataset.focused, "true");
 
@@ -832,14 +839,8 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
         );
 
         // Hover secondDocs, verify focus switches after dwell, then verify Alt+M Maximum Mode suppresses hover focus.
-        secondDocs.dispatchEvent({
-            bubbles: true,
-            buttons: 0,
-            clientX: 900,
-            clientY: 260,
-            pointerType: "mouse",
-            type: "pointermove",
-        });
+        await new Promise((resolve) => setTimeout(resolve, 110));
+        moveHoverInTile(secondDocs, 900, 260);
         await waitHoverDwell();
         assert.equal(secondDocs.dataset.focused, "true");
 
@@ -1027,7 +1028,7 @@ test("production Tile Shell opens Fast Switcher anchored from Ribbon top-left tr
     }
 });
 
-test("always-on focus oscillation breaker damps rapid non-explicit A<->B bouncebacks, logs warn, lets explicit pointerdown win immediately, and tiled focus fast path updates top bar title in place", async () => {
+test("always-on focus rate limiter enforces universal 100ms switch limit across all triggers, damps non-explicit A<->B and 3-window cycles, and updates top bar title in place", async () => {
     const { createFocusOscillationBreaker } = await import("../../frontend/shell/host_observers.js");
     /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string }>} */
     const logged = [];
@@ -1045,41 +1046,73 @@ test("always-on focus oscillation breaker damps rapid non-explicit A<->B bounceb
     };
     const breaker = createFocusOscillationBreaker(breakerState);
 
-    // 1. Non-explicit A -> B -> A -> B within 250ms trips breaker on streak >= 2 and damps for 150ms.
+    // 0. Timestamp 0 edge case: first commit at nowMs=0 still enforces the 100ms limit cleanly.
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 0, targetWindowId: "win-b", trigger: "pointerdown" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 0, previousWindowId: "win-a", trigger: "pointerdown" });
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 50, targetWindowId: "win-a", trigger: "pointerdown" }), false);
+    breaker.reset();
+
+    // 1. Universal 100ms focus-switch limit blocks ALL triggers (hover, pointerdown, keyboard, focusin, sandbox, api) within < 100ms.
     assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1000, targetWindowId: "win-b", trigger: "hover-pointermove" }), true);
     breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 1000, previousWindowId: "win-a", trigger: "hover-pointermove" });
 
-    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1050, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
-    breaker.observeCommittedFocusChange({ nextWindowId: "win-a", nowMs: 1050, previousWindowId: "win-b", trigger: "hover-pointermove" });
+    for (const blockedTrigger of [
+        "hover-pointermove",
+        "focusin",
+        "window-blur-iframe",
+        "sandbox",
+        "pointerdown",
+        "window-header",
+        "keyboard-spatial",
+        "keyboard-cycle",
+        "fast-switcher",
+        "file-route",
+        "api",
+    ]) {
+        assert.equal(
+            breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1050, targetWindowId: "win-a", trigger: blockedTrigger }),
+            false,
+            `universal 100ms focus limit must block ${blockedTrigger} at 50ms`
+        );
+        assert.equal(
+            breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1099, targetWindowId: "win-a", trigger: blockedTrigger }),
+            false,
+            `universal 100ms focus limit must block ${blockedTrigger} at 99ms`
+        );
+    }
 
-    // Bounceback #2 triggers 150ms damp + warn diagnostic.
-    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1100, targetWindowId: "win-b", trigger: "hover-pointermove" }), false);
+    // At >= 100ms (1105ms), switch is allowed; a second non-explicit bounceback at 1210ms (< 250ms window) trips 150ms oscillation damp + warn.
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1105, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-a", nowMs: 1105, previousWindowId: "win-b", trigger: "hover-pointermove" });
+
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1210, targetWindowId: "win-b", trigger: "hover-pointermove" }), false);
     assert.equal(
         logged.some((entry) => entry.level === "warn" && entry.event === "shell.window.focus_oscillation_damped"),
         true,
         "oscillation circuit breaker must emit warn shell.window.focus_oscillation_damped"
     );
-    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1200, targetWindowId: "win-b", trigger: "focusin" }), false);
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1320, targetWindowId: "win-b", trigger: "focusin" }), false);
 
-    // Explicit pointerdown wins immediately and resets breaker.
-    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1205, targetWindowId: "win-b", trigger: "pointerdown" }), true);
-    breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 1205, previousWindowId: "win-a", trigger: "pointerdown" });
-    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1220, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
+    // Explicit pointerdown (>= 100ms after last commit at 1105ms) breaks out of the 150ms non-explicit damp and resets breaker.
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1215, targetWindowId: "win-b", trigger: "pointerdown" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 1215, previousWindowId: "win-a", trigger: "pointerdown" });
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1250, targetWindowId: "win-a", trigger: "keyboard-spatial" }), false);
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1320, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
 
-    // 1b. 3-window non-explicit cycle (A -> B -> C -> A -> B) also trips damper and attaches pointer_info.
+    // 1b. 3-window non-explicit cycle (A -> B -> C -> A -> B spaced >= 100ms, < 250ms) also trips damper and attaches pointer_info.
     breaker.reset();
     logged.length = 0;
     assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 2000, targetWindowId: "win-b", trigger: "hover-pointermove" }), true);
     breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 2000, previousWindowId: "win-a", trigger: "hover-pointermove" });
-    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 2060, targetWindowId: "win-c", trigger: "hover-pointermove" }), true);
-    breaker.observeCommittedFocusChange({ nextWindowId: "win-c", nowMs: 2060, previousWindowId: "win-b", trigger: "hover-pointermove" });
-    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-c", nowMs: 2120, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
-    breaker.observeCommittedFocusChange({ nextWindowId: "win-a", nowMs: 2120, previousWindowId: "win-c", trigger: "hover-pointermove" });
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 2105, targetWindowId: "win-c", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-c", nowMs: 2105, previousWindowId: "win-b", trigger: "hover-pointermove" });
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-c", nowMs: 2210, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-a", nowMs: 2210, previousWindowId: "win-c", trigger: "hover-pointermove" });
     assert.equal(
         breaker.shouldAllowFocusSwitch({
             currentWindowId: "win-a",
-            getPointerInfo: () => "x=400,200 prev=100,200 mv=0,0 pid=1 tr=1 pri=1 hit=win-b",
-            nowMs: 2180,
+            getPointerInfo: () => "x=400,200 prev=380,200 mv=20,0 pid=1 tr=1 pri=1 hit=win-b",
+            nowMs: 2315,
             targetWindowId: "win-b",
             trigger: "hover-pointermove",
         }),
@@ -1092,11 +1125,12 @@ test("always-on focus oscillation breaker damps rapid non-explicit A<->B bounceb
     assert.ok(cycleWarn, "3-window cycle damp must emit warn diagnostic");
     assert.equal(
         cycleWarn.fields.pointer_info,
-        "x=400,200 prev=100,200 mv=0,0 pid=1 tr=1 pri=1 hit=win-b"
+        "x=400,200 prev=380,200 mv=20,0 pid=1 tr=1 pri=1 hit=win-b"
     );
 
-    // 2. Tiled focus fast path preserves #tile-active-window-pill title span node in place.
-    const { app, documentObject, stage } = await createProductionTileShellHarness();
+    // 2. Tiled focus fast path preserves #tile-active-window-pill title span node in place and respects 100ms shortcut limit.
+    let fakeNowMs = 50_000;
+    const { app, documentObject, stage } = await createProductionTileShellHarness({ now: () => fakeNowMs });
     try {
         documentObject.querySelector('.tile-ribbon-btn[data-type-id="mock-external:mock-panel"]').click();
         await settleSandboxMessages();
@@ -1109,19 +1143,41 @@ test("always-on focus oscillation breaker damps rapid non-explicit A<->B bounceb
         const titleSpanBefore = documentObject.querySelector("#tile-active-window-pill .tile-active-window-title");
         assert.ok(titleSpanBefore);
 
+        // Within 100ms of spawning extTile, pointerdown and Alt+ArrowLeft must both be rate-limited.
+        fakeNowMs += 40;
+        docsTile.dispatchEvent({ bubbles: true, button: 0, clientX: 120, clientY: 120, type: "pointerdown" });
+        documentObject.dispatchEvent({ altKey: true, code: "ArrowLeft", key: "ArrowLeft", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(extTile.dataset.focused, "true", "focus switches within 100ms must be blocked");
+
+        // After >= 100ms, pointerdown switches focus and updates active title span in place.
+        fakeNowMs += 70;
         docsTile.dispatchEvent({ bubbles: true, button: 0, clientX: 120, clientY: 120, type: "pointerdown" });
         await flushMicrotasks();
         const titleSpanAfter = documentObject.querySelector("#tile-active-window-pill .tile-active-window-title");
         assert.equal(titleSpanAfter === titleSpanBefore, true, "tiled focus fast path must update active title span in place");
         assert.equal(docsTile.dataset.focused, "true");
         assert.equal(extTile.dataset.focused, "false");
+
+        // Within 100ms of pointerdown, Alt+ArrowRight is blocked; after >= 100ms, Alt+ArrowRight switches focus to extTile.
+        fakeNowMs += 50;
+        documentObject.dispatchEvent({ altKey: true, code: "ArrowRight", key: "ArrowRight", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(docsTile.dataset.focused, "true", "Alt+ArrowRight within 100ms must be blocked");
+        fakeNowMs += 60;
+        documentObject.dispatchEvent({ altKey: true, code: "ArrowRight", key: "ArrowRight", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(extTile.dataset.focused, "true", "Alt+ArrowRight after >= 100ms must focus extTile");
     } finally {
         app.dispose();
     }
 });
 
-test("desktop hover-to-focus works inside external sandboxed plugin iframes via sandbox:hover while enforcing trusted mouse movement, bounds, and modal guards", async () => {
-    const { app, documentObject, sandboxBridge, stage } = await createProductionTileShellHarness();
+test("desktop hover-to-focus works inside external sandboxed plugin iframes via sandbox:hover while blocking stationary mouse, shortcuts steal-back, and modal/bounds violations", async () => {
+    let fakeNowMs = 80_000;
+    const { app, documentObject, sandboxBridge, stage } = await createProductionTileShellHarness({
+        now: () => fakeNowMs,
+    });
     try {
         documentObject.querySelector('.tile-ribbon-btn[data-type-id="mock-external:mock-panel"]').click();
         await settleSandboxMessages();
@@ -1150,7 +1206,8 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
             await flushMicrotasks();
         };
 
-        // Focus docsTile first while hover-to-focus is OFF.
+        // Focus docsTile first while hover-to-focus is OFF (advance past 100ms cooldown from spawn).
+        fakeNowMs += 110;
         docsTile.dispatchEvent({ bubbles: true, button: 0, clientX: 200, clientY: 200, type: "pointerdown" });
         await settleSandboxMessages();
         await flushMicrotasks();
@@ -1158,6 +1215,7 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
         assert.equal(extTile.dataset.focused, "false");
 
         // 1. With hover-to-focus OFF, trusted mouse movement inside the external iframe must NOT focus it.
+        fakeNowMs += 150;
         extFrame.frameDocument.body.dispatchEvent({
             bubbles: true,
             buttons: 0,
@@ -1166,6 +1224,19 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
             isPrimary: true,
             isTrusted: true,
             movementX: 12,
+            movementY: 0,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 140,
+            clientY: 160,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 20,
             movementY: 0,
             pointerId: 1,
             pointerType: "mouse",
@@ -1186,13 +1257,13 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
         await settleSandboxMessages();
         await flushMicrotasks();
 
-        // 3. Untrusted, non-primary, touch, held-button, or out-of-bounds moves inside external iframe must NOT focus it.
+        // 3. Untrusted, non-primary, touch, held-button, out-of-bounds, or single-point stationary moves inside external iframe must NOT focus it.
         for (const badEvent of [
-            { buttons: 0, clientX: 140, clientY: 160, isPrimary: true, isTrusted: false, pointerType: "mouse" },
-            { buttons: 0, clientX: 160, clientY: 160, isPrimary: false, isTrusted: true, pointerType: "mouse" },
-            { buttons: 0, clientX: 180, clientY: 160, isPrimary: true, isTrusted: true, pointerType: "touch" },
-            { buttons: 1, clientX: 200, clientY: 160, isPrimary: true, isTrusted: true, pointerType: "mouse" },
-            { buttons: 0, clientX: 9999, clientY: 160, isPrimary: true, isTrusted: true, pointerType: "mouse" },
+            { buttons: 0, clientX: 140, clientY: 160, isPrimary: true, isTrusted: false, movementX: 10, movementY: 0, pointerType: "mouse" },
+            { buttons: 0, clientX: 160, clientY: 160, isPrimary: false, isTrusted: true, movementX: 10, movementY: 0, pointerType: "mouse" },
+            { buttons: 0, clientX: 180, clientY: 160, isPrimary: true, isTrusted: true, movementX: 10, movementY: 0, pointerType: "touch" },
+            { buttons: 1, clientX: 200, clientY: 160, isPrimary: true, isTrusted: true, movementX: 10, movementY: 0, pointerType: "mouse" },
+            { buttons: 0, clientX: 9999, clientY: 160, isPrimary: true, isTrusted: true, movementX: 10, movementY: 0, pointerType: "mouse" },
         ]) {
             extFrame.frameDocument.body.dispatchEvent({
                 bubbles: true,
@@ -1200,38 +1271,29 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
                 ...badEvent,
             });
         }
-        await waitHoverDwell();
-        assert.equal(
-            extTile.dataset.focused,
-            "false",
-            "untrusted, non-primary, touch, held-button, and out-of-bounds moves inside iframe must not focus external tile"
-        );
-
-        // 4. Real trusted mouse movement inside the external iframe body focuses extTile after dwell
-        // (including trailing-edge flush when the first move lands within the host deadband right across a gutter).
-        documentObject.dispatchEvent({
-            bubbles: true,
-            buttons: 0,
-            clientX: 726,
-            clientY: 273,
-            isPrimary: true,
-            isTrusted: true,
-            pointerType: "mouse",
-            type: "pointermove",
-        });
+        // Single isolated trusted move in iframe only seeds origin without focusing.
         extFrame.frameDocument.body.dispatchEvent({
             bubbles: true,
             buttons: 0,
-            clientX: 0.5,
+            clientX: 100,
             clientY: 200,
             isPrimary: true,
             isTrusted: true,
-            movementX: 1.5,
+            movementX: 8,
             movementY: 0,
             pointerId: 1,
             pointerType: "mouse",
             type: "pointermove",
         });
+        await waitHoverDwell();
+        assert.equal(
+            extTile.dataset.focused,
+            "false",
+            "bad events and single isolated pointermove inside iframe must not focus external tile"
+        );
+
+        // 4. Real continuous trusted mouse movement (>= 4px across >= 2 moves) inside the external iframe body focuses extTile after dwell.
+        fakeNowMs += 150;
         extFrame.frameDocument.body.dispatchEvent({
             bubbles: true,
             buttons: 0,
@@ -1245,17 +1307,102 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
             pointerType: "mouse",
             type: "pointermove",
         });
-        await new Promise((resolve) => setTimeout(resolve, 60));
         await waitHoverDwell();
         assert.equal(
             extTile.dataset.focused,
             "true",
-            "trusted mouse movement inside external plugin iframe must focus its tile when hover-to-focus is on"
+            "trusted continuous mouse movement inside external plugin iframe must focus its tile when hover-to-focus is on"
         );
         assert.equal(docsTile.dataset.focused, "false");
 
-        // 5. Moving back to docsTile after the oscillation window focuses docsTile, then re-entering external iframe focuses extTile again.
-        await new Promise((resolve) => setTimeout(resolve, 260));
+        // 4b. Switching focus via keyboard shortcut (Alt+ArrowLeft) while mouse stays parked in external iframe must NOT bounce back on stationary/fake moves.
+        fakeNowMs += 300;
+        documentObject.dispatchEvent({ altKey: true, code: "ArrowLeft", key: "ArrowLeft", type: "keydown" });
+        await settleSandboxMessages();
+        await flushMicrotasks();
+        assert.equal(docsTile.dataset.focused, "true", "Alt+ArrowLeft shortcut must switch focus away from external iframe");
+        assert.equal(extTile.dataset.focused, "false");
+
+        // Stationary repeated coordinates and zero-movement fake moves inside extFrame must NOT steal focus back.
+        fakeNowMs += 300;
+        for (let i = 0; i < 4; i += 1) {
+            extFrame.frameDocument.body.dispatchEvent({
+                bubbles: true,
+                buttons: 0,
+                clientX: 240,
+                clientY: 200,
+                isPrimary: true,
+                isTrusted: true,
+                movementX: 0,
+                movementY: 0,
+                pointerId: 1,
+                pointerType: "mouse",
+                type: "pointermove",
+            });
+            extFrame.frameDocument.body.dispatchEvent({
+                bubbles: true,
+                buttons: 0,
+                clientX: 280 + i * 10,
+                clientY: 200,
+                isPrimary: true,
+                isTrusted: true,
+                movementX: 0,
+                movementY: 0,
+                pointerId: 1,
+                pointerType: "mouse",
+                type: "pointermove",
+            });
+        }
+        await waitHoverDwell();
+        assert.equal(
+            docsTile.dataset.focused,
+            "true",
+            "stationary and movementX=0,movementY=0 synthetic iframe pointermove must never steal focus back after Alt+ArrowLeft"
+        );
+
+        // 5. Re-entering external iframe with real mouse motion (>= 4px across >= 2 moves) focuses extTile again,
+        // then moving back to docsTile with real mouse motion focuses docsTile.
+        fakeNowMs += 300;
+        extFrame.frameDocument.documentElement.dispatchEvent({
+            bubbles: false,
+            relatedTarget: null,
+            type: "pointerleave",
+        });
+        await settleSandboxMessages();
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 260,
+            clientY: 220,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 10,
+            movementY: 2,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 280,
+            clientY: 224,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 20,
+            movementY: 4,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await waitHoverDwell();
+        assert.equal(
+            extTile.dataset.focused,
+            "true",
+            "re-entering external plugin iframe with real movement must hover-focus external tile again"
+        );
+
+        fakeNowMs += 300;
         extFrame.frameDocument.documentElement.dispatchEvent({
             bubbles: false,
             relatedTarget: null,
@@ -1265,10 +1412,24 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
         docsTile.dispatchEvent({
             bubbles: true,
             buttons: 0,
+            clientX: 240,
+            clientY: 240,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: -12,
+            movementY: 0,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        docsTile.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
             clientX: 260,
             clientY: 240,
             isPrimary: true,
             isTrusted: true,
+            movementX: 20,
+            movementY: 0,
             pointerType: "mouse",
             type: "pointermove",
         });
@@ -1276,42 +1437,31 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
         assert.equal(docsTile.dataset.focused, "true");
         assert.equal(extTile.dataset.focused, "false");
 
-        // Wait past oscillation window before re-entering external iframe.
-        await new Promise((resolve) => setTimeout(resolve, 260));
-        extFrame.frameDocument.body.dispatchEvent({
-            bubbles: true,
-            buttons: 0,
-            clientX: 280,
-            clientY: 220,
-            isPrimary: true,
-            isTrusted: true,
-            movementX: 14,
-            movementY: 2,
-            pointerId: 1,
-            pointerType: "mouse",
-            type: "pointermove",
-        });
-        await waitHoverDwell();
-        assert.equal(
-            extTile.dataset.focused,
-            "true",
-            "re-entering external plugin iframe after focusing Core tile must hover-focus external tile again"
-        );
-
         // 6. When a modal is open (Alt+P), moving inside external iframe must NOT steal focus.
-        docsTile.dispatchEvent({ bubbles: true, button: 0, clientX: 200, clientY: 200, type: "pointerdown" });
-        await settleSandboxMessages();
-        await flushMicrotasks();
-        assert.equal(docsTile.dataset.focused, "true");
+        fakeNowMs += 300;
         documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
         await settleSandboxMessages();
         extFrame.frameDocument.body.dispatchEvent({
             bubbles: true,
             buttons: 0,
-            clientX: 320,
+            clientX: 300,
             clientY: 260,
             isPrimary: true,
             isTrusted: true,
+            movementX: 12,
+            movementY: 2,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 320,
+            clientY: 264,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 20,
+            movementY: 4,
             pointerType: "mouse",
             type: "pointermove",
         });

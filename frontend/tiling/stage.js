@@ -35,8 +35,9 @@ const DROP_PREVIEW_LABELS = Object.freeze({
     top: "Split top",
 });
 
-const HOVER_FOCUS_DEADBAND_PX = 2;
 const HOVER_FOCUS_DWELL_MS = 28;
+const HOVER_MOTION_CONFIRM_PX = 4;
+const HOVER_MOTION_CONFIRM_SQ = HOVER_MOTION_CONFIRM_PX * HOVER_MOTION_CONFIRM_PX;
 const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
@@ -84,8 +85,14 @@ export function createTilingStage(options) {
     let latestEffectiveMode = "tiled";
     let latestHoverFocusEnabled = false;
     let lastFocusedWindowId = /** @type {string | null} */ (null);
-    let lastPointerX = Number.NaN;
-    let lastPointerY = Number.NaN;
+    let hasObservedHostNonZeroMovement = false;
+    /** @type {string | null} */
+    let hoverMotionWindowId = null;
+    let hoverMotionOriginX = Number.NaN;
+    let hoverMotionOriginY = Number.NaN;
+    let hoverMotionLastX = Number.NaN;
+    let hoverMotionLastY = Number.NaN;
+    let hoverMotionConfirmed = false;
     let programmaticFocusDepth = 0;
     /** @type {{ pointerSnapshot: HoverPointerSnapshot | null, target: EventTarget | null, trigger: string, windowId: string } | null} */
     let pendingHoverCandidate = null;
@@ -165,6 +172,64 @@ export function createTilingStage(options) {
         }
     };
 
+    const resetHoverMotionState = () => {
+        hoverMotionWindowId = null;
+        hoverMotionOriginX = Number.NaN;
+        hoverMotionOriginY = Number.NaN;
+        hoverMotionLastX = Number.NaN;
+        hoverMotionLastY = Number.NaN;
+        hoverMotionConfirmed = false;
+    };
+
+    const acceptsHostPointerMovementDelta = (movementX, movementY) => {
+        if (
+            typeof movementX === "number" &&
+            Number.isFinite(movementX) &&
+            typeof movementY === "number" &&
+            Number.isFinite(movementY)
+        ) {
+            if (movementX !== 0 || movementY !== 0) {
+                hasObservedHostNonZeroMovement = true;
+                return true;
+            }
+            if (hasObservedHostNonZeroMovement) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const recordTileHoverMotion = (windowId, hostX, hostY) => {
+        if (
+            hoverMotionWindowId !== windowId ||
+            !Number.isFinite(hoverMotionOriginX) ||
+            !Number.isFinite(hoverMotionOriginY)
+        ) {
+            cancelPendingHoverFocus();
+            hoverMotionWindowId = windowId;
+            hoverMotionOriginX = hostX;
+            hoverMotionOriginY = hostY;
+            hoverMotionLastX = hostX;
+            hoverMotionLastY = hostY;
+            hoverMotionConfirmed = false;
+            return { confirmed: false, prevX: Number.NaN, prevY: Number.NaN };
+        }
+        const prevX = hoverMotionLastX;
+        const prevY = hoverMotionLastY;
+        if (hostX === prevX && hostY === prevY) {
+            return { confirmed: false, prevX, prevY };
+        }
+        hoverMotionLastX = hostX;
+        hoverMotionLastY = hostY;
+        const originDeltaX = hostX - hoverMotionOriginX;
+        const originDeltaY = hostY - hoverMotionOriginY;
+        if (originDeltaX * originDeltaX + originDeltaY * originDeltaY < HOVER_MOTION_CONFIRM_SQ) {
+            return { confirmed: false, prevX, prevY };
+        }
+        hoverMotionConfirmed = true;
+        return { confirmed: true, prevX, prevY };
+    };
+
     const isHoverFocusSuppressed = () =>
         programmaticFocusDepth > 0 ||
         (typeof documentObject.hasFocus === "function" && !documentObject.hasFocus()) ||
@@ -233,16 +298,22 @@ export function createTilingStage(options) {
         ) {
             return;
         }
-        if (Number.isFinite(lastPointerX) && Number.isFinite(lastPointerY)) {
-            const { hitWindowId, measurable } = resolveMeasurableHitWindow(
-                lastPointerX,
-                lastPointerY,
-                windowId,
-                shell
-            );
-            if (measurable && hitWindowId !== windowId) {
-                return;
-            }
+        if (
+            !hoverMotionConfirmed ||
+            hoverMotionWindowId !== windowId ||
+            !Number.isFinite(hoverMotionLastX) ||
+            !Number.isFinite(hoverMotionLastY)
+        ) {
+            return;
+        }
+        const { hitWindowId, measurable } = resolveMeasurableHitWindow(
+            hoverMotionLastX,
+            hoverMotionLastY,
+            windowId,
+            shell
+        );
+        if (measurable && hitWindowId !== windowId) {
+            return;
         }
         if (activeWorkspace.focusedWindowId === windowId) {
             const activeElement = /** @type {HTMLElement | null} */ (
@@ -262,6 +333,7 @@ export function createTilingStage(options) {
         if (isHoverFocusSuppressed()) {
             return;
         }
+        resetHoverMotionState();
         onFocusWindow(windowId, { pointerSnapshot, target, trigger });
     };
 
@@ -316,23 +388,27 @@ export function createTilingStage(options) {
         )?.unref?.();
     };
 
-    const scheduleHoverFocus = (event, trigger, prevX = Number.NaN, prevY = Number.NaN) => {
+    const scheduleHoverFocus = (event, trigger) => {
         if (disposed || !latestHoverFocusEnabled || activeActionMenu !== null) {
             cancelPendingHoverFocus();
+            resetHoverMotionState();
             return;
         }
         if (typeof event.buttons === "number" && event.buttons !== 0) {
             cancelPendingHoverFocus();
+            resetHoverMotionState();
             return;
         }
         const tileElement = resolveHoveredTileElement(windowsLayer, event.target);
         if (tileElement === null) {
             cancelPendingHoverFocus();
+            resetHoverMotionState();
             return;
         }
         const windowId = tileElement.dataset?.windowId ?? "";
         if (windowId.length === 0) {
             cancelPendingHoverFocus();
+            resetHoverMotionState();
             return;
         }
         const shell = mountedShells.get(windowId);
@@ -349,7 +425,20 @@ export function createTilingStage(options) {
             shell.root.classList?.contains?.("is-hidden-tile")
         ) {
             cancelPendingHoverFocus();
+            resetHoverMotionState();
             return;
+        }
+        if (activeWorkspace.focusedWindowId === windowId) {
+            const activeElement = /** @type {HTMLElement | null} */ (
+                documentObject.activeElement ?? null
+            );
+            if (activeElement !== null && shell.root.contains(activeElement)) {
+                cancelPendingHoverFocus();
+                if (hoverMotionWindowId !== null && hoverMotionWindowId !== windowId) {
+                    resetHoverMotionState();
+                }
+                return;
+            }
         }
         const { hitWindowId, measurable } = resolveMeasurableHitWindow(
             event.clientX,
@@ -361,14 +450,9 @@ export function createTilingStage(options) {
             cancelPendingHoverFocus();
             return;
         }
-        if (activeWorkspace.focusedWindowId === windowId) {
-            const activeElement = /** @type {HTMLElement | null} */ (
-                documentObject.activeElement ?? null
-            );
-            if (activeElement !== null && shell.root.contains(activeElement)) {
-                cancelPendingHoverFocus();
-                return;
-            }
+        const motion = recordTileHoverMotion(windowId, event.clientX, event.clientY);
+        if (!motion.confirmed) {
+            return;
         }
         if (isHoverFocusSuppressed()) {
             cancelPendingHoverFocus();
@@ -376,8 +460,8 @@ export function createTilingStage(options) {
         }
         const pointerSnapshot = captureHoverPointerSnapshot(
             event,
-            prevX,
-            prevY,
+            motion.prevX,
+            motion.prevY,
             measurable ? hitWindowId : null
         );
         armHoverDwell(windowId, event?.target ?? null, trigger, pointerSnapshot);
@@ -441,21 +525,14 @@ export function createTilingStage(options) {
                 hostY = stageClientRect.top + leafRect.y + Math.min(Math.max(0, rawY), leafRect.height);
             }
         }
-        const prevX = lastPointerX;
-        const prevY = lastPointerY;
-        if (Number.isFinite(prevX) && Number.isFinite(prevY)) {
-            const deltaX = hostX - prevX;
-            const deltaY = hostY - prevY;
-            if (deltaX * deltaX + deltaY * deltaY < HOVER_FOCUS_DEADBAND_PX * HOVER_FOCUS_DEADBAND_PX) {
-                return;
-            }
-        }
         const { hitWindowId, measurable } = resolveMeasurableHitWindow(hostX, hostY, windowId, shell);
         if (measurable && hitWindowId !== windowId) {
             return;
         }
-        lastPointerX = hostX;
-        lastPointerY = hostY;
+        const motion = recordTileHoverMotion(windowId, hostX, hostY);
+        if (!motion.confirmed) {
+            return;
+        }
         if (activeWorkspace.focusedWindowId === windowId) {
             cancelPendingHoverFocus();
             return;
@@ -472,8 +549,8 @@ export function createTilingStage(options) {
                 screenX: pointerDetail?.screenX,
                 screenY: pointerDetail?.screenY,
             },
-            prevX,
-            prevY,
+            motion.prevX,
+            motion.prevY,
             measurable ? hitWindowId : null
         );
         armHoverDwell(
@@ -488,14 +565,14 @@ export function createTilingStage(options) {
         if (pendingHoverCandidate !== null && pendingHoverCandidate.windowId === windowId) {
             cancelPendingHoverFocus();
         }
+        if (hoverMotionWindowId === windowId) {
+            resetHoverMotionState();
+        }
     };
 
     const handleGlobalDismissMenu = (event) => {
         cancelPendingHoverFocus();
-        if (isMousePointerEventWithCoords(event)) {
-            lastPointerX = event.clientX;
-            lastPointerY = event.clientY;
-        }
+        resetHoverMotionState();
         if (activeActionMenu && !activeActionMenu.contains(event.target)) {
             closeActionMenu(false);
         }
@@ -510,38 +587,50 @@ export function createTilingStage(options) {
         }
         if (typeof event.buttons === "number" && event.buttons !== 0) {
             cancelPendingHoverFocus();
-            lastPointerX = event.clientX;
-            lastPointerY = event.clientY;
+            resetHoverMotionState();
             return;
         }
-        const prevX = lastPointerX;
-        const prevY = lastPointerY;
-        if (Number.isFinite(prevX) && Number.isFinite(prevY)) {
-            const deltaX = event.clientX - prevX;
-            const deltaY = event.clientY - prevY;
-            if (deltaX * deltaX + deltaY * deltaY < HOVER_FOCUS_DEADBAND_PX * HOVER_FOCUS_DEADBAND_PX) {
-                return;
-            }
+        if (!acceptsHostPointerMovementDelta(event.movementX, event.movementY)) {
+            return;
         }
-        lastPointerX = event.clientX;
-        lastPointerY = event.clientY;
-        scheduleHoverFocus(event, "hover-pointermove", prevX, prevY);
+        scheduleHoverFocus(event, "hover-pointermove");
     };
 
     const handleDocumentPointerOut = (event) => {
-        if (pendingHoverCandidate === null) {
+        if (pendingHoverCandidate === null && hoverMotionWindowId === null) {
             return;
         }
         const relatedTarget = event?.relatedTarget ?? null;
         const fromTile = resolveHoveredTileElement(windowsLayer, event?.target);
         const toTile = resolveHoveredTileElement(windowsLayer, relatedTarget);
+        const leavingViewport =
+            event?.target === documentObject.documentElement && relatedTarget === null;
         if (
+            leavingViewport ||
             (fromTile !== null &&
+                pendingHoverCandidate !== null &&
                 fromTile.dataset?.windowId === pendingHoverCandidate.windowId &&
-                toTile !== fromTile) ||
-            (event?.target === documentObject.documentElement && relatedTarget === null)
+                toTile !== fromTile)
         ) {
             cancelPendingHoverFocus();
+        }
+        if (
+            leavingViewport ||
+            (fromTile !== null &&
+                hoverMotionWindowId !== null &&
+                fromTile.dataset?.windowId === hoverMotionWindowId &&
+                toTile !== fromTile)
+        ) {
+            resetHoverMotionState();
+        }
+    };
+
+    const handleDocumentScroll = () => {
+        if (pendingHoverCandidate !== null) {
+            cancelPendingHoverFocus();
+        }
+        if (hoverMotionWindowId !== null) {
+            resetHoverMotionState();
         }
     };
 
@@ -622,6 +711,8 @@ export function createTilingStage(options) {
     };
 
     const handleWindowResize = () => {
+        cancelPendingHoverFocus();
+        resetHoverMotionState();
         if (activeActionMenu !== null) {
             closeActionMenu(false);
         }
@@ -633,6 +724,10 @@ export function createTilingStage(options) {
         passive: true,
     });
     documentObject.addEventListener("pointerout", handleDocumentPointerOut, {
+        capture: true,
+        passive: true,
+    });
+    documentObject.addEventListener("scroll", handleDocumentScroll, {
         capture: true,
         passive: true,
     });
@@ -1030,8 +1125,13 @@ export function createTilingStage(options) {
         latestHoverFocusEnabled = policy.hoverFocusEnabled === true;
         if (!latestHoverFocusEnabled || latestEffectiveMode !== "tiled") {
             cancelPendingHoverFocus();
+            resetHoverMotionState();
         }
+        const prevLeafRects = latestLayout.leafRects;
+        const prevFocusedWindowId = lastFocusedWindowId;
         if (liveSplitOverride !== null && policy.effectiveMode === "tiled") {
+            cancelPendingHoverFocus();
+            resetHoverMotionState();
             const tiledLayout = computeStageLayout(liveSplitOverride, stageRect, {
                 gapPx: policy.gapPx,
                 minSizeByWindowId: store.getMinSizeMap(),
@@ -1075,6 +1175,8 @@ export function createTilingStage(options) {
         const activeTree = liveSplitOverride ?? activeWorkspace?.root ?? null;
 
         if (!activeTree) {
+            cancelPendingHoverFocus();
+            resetHoverMotionState();
             latestLayout = createEmptyStageLayout();
             clearGutters();
             if (activeActionMenu !== null) {
@@ -1102,6 +1204,8 @@ export function createTilingStage(options) {
         const focusedWindowId = activeFullscreenId ?? activeWorkspace?.focusedWindowId ?? null;
 
         if (isMaximized) {
+            cancelPendingHoverFocus();
+            resetHoverMotionState();
             const maxRect = {
                 height: Math.max(0, Math.round(stageRect.height)),
                 width: Math.max(0, Math.round(stageRect.width)),
@@ -1172,10 +1276,18 @@ export function createTilingStage(options) {
             });
         }
 
-        lastFocusedWindowId =
+        const nextFocusedWindowId =
             focusedWindowId !== null && tiledLayout.leafRects.has(focusedWindowId)
                 ? focusedWindowId
                 : null;
+        if (
+            nextFocusedWindowId !== prevFocusedWindowId ||
+            haveLeafRectsChanged(prevLeafRects, tiledLayout.leafRects)
+        ) {
+            cancelPendingHoverFocus();
+            resetHoverMotionState();
+        }
+        lastFocusedWindowId = nextFocusedWindowId;
         if (activeActionMenuWindowId !== null) {
             const menuRecord = aliveById.get(activeActionMenuWindowId) ?? null;
             const menuWindowVisible =
@@ -1324,8 +1436,9 @@ export function createTilingStage(options) {
         if ((getActiveFullscreenSession?.() ?? null) !== null) {
             return false;
         }
-        if (pendingHoverCandidate !== null && pendingHoverCandidate.windowId !== nextWindowId) {
-            cancelPendingHoverFocus();
+        cancelPendingHoverFocus();
+        if (nextWindowId !== previousWindowId) {
+            resetHoverMotionState();
         }
         const nextShell = nextWindowId ? (mountedShells.get(nextWindowId) ?? null) : null;
         if (nextWindowId !== null && (!nextShell || !latestLayout.leafRects.has(nextWindowId))) {
@@ -1403,11 +1516,13 @@ export function createTilingStage(options) {
             }
             disposed = true;
             cancelPendingHoverFocus();
+            resetHoverMotionState();
             closeActionMenu(false);
             clearGutters();
             documentObject.removeEventListener("pointerdown", handleGlobalDismissMenu, true);
             documentObject.removeEventListener("pointermove", handleDocumentPointerMove, true);
             documentObject.removeEventListener("pointerout", handleDocumentPointerOut, true);
+            documentObject.removeEventListener("scroll", handleDocumentScroll, true);
             documentObject.removeEventListener("keydown", handleActionMenuKeyDown, true);
             globalObject.removeEventListener?.("blur", handleWindowBlur);
             globalObject.removeEventListener?.("resize", handleWindowResize);
@@ -1426,6 +1541,7 @@ export function createTilingStage(options) {
         focusFromSandbox(windowId) {
             if (mountedShells.has(windowId)) {
                 cancelPendingHoverFocus();
+                resetHoverMotionState();
                 closeActionMenu(false);
                 onFocusWindow(windowId, {
                     target: windowIdToIframe.get(windowId) ?? null,
@@ -1448,6 +1564,31 @@ export function createTilingStage(options) {
         resolveWindowAtPoint,
         setDropPreview,
     };
+}
+
+/**
+ * Returns `true` when two `leafRects` maps differ in window membership or rounded geometry.
+ * @param {Map<string, TileRect>} previousRects Prior stage layout leaf rectangles.
+ * @param {Map<string, TileRect>} nextRects Newly computed stage layout leaf rectangles.
+ * @returns {boolean}
+ */
+function haveLeafRectsChanged(previousRects, nextRects) {
+    if (previousRects.size !== nextRects.size) {
+        return true;
+    }
+    for (const [windowId, nextRect] of nextRects.entries()) {
+        const previousRect = previousRects.get(windowId);
+        if (
+            !previousRect ||
+            Math.round(previousRect.x) !== Math.round(nextRect.x) ||
+            Math.round(previousRect.y) !== Math.round(nextRect.y) ||
+            Math.round(previousRect.width) !== Math.round(nextRect.width) ||
+            Math.round(previousRect.height) !== Math.round(nextRect.height)
+        ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**

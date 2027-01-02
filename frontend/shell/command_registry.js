@@ -17,7 +17,7 @@ export { MAX_COMMANDS_PER_EXTERNAL_PLUGIN };
 
 /**
  * Builds the keyboard shortcut handler map bound to the Tile App Shell via `bindTileShortcuts`.
- * @param {{ balanceSplits: (workspaceId?: number) => void, closeShortcutsModal: () => void, closeWindowById: (windowId: string) => Promise<boolean>, duplicateFocused: () => TileWindowRecord | null, getFastSwitcher: () => any, getStageRect: () => TileRect, getTilingStage: () => any, handlePresentationEscape?: () => boolean, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openCommandPalette: () => void, openShortcutsModal: () => void, redoLayout: () => void, resizeFocused: (direction: "down" | "left" | "right" | "up") => boolean, splitFocusedWindow: (placement: "bottom" | "right") => boolean, state: ShellHostState, toggleAppFullscreenMode?: () => void, toggleHeaderVisibility: () => void, toggleOsFullscreenMode?: () => void, togglePaneFullMode?: () => void, translateMovedWindow: (workspaceId: number) => string, undoLayout: () => void, workspaceStore: TileWorkspaceStore }} deps Shortcut handler dependencies.
+ * @param {{ balanceSplits: (workspaceId?: number) => void, closeShortcutsModal: () => void, closeWindowById: (windowId: string) => Promise<boolean>, duplicateFocused: () => TileWindowRecord | null, focusBreaker?: { shouldAllowFocusSwitch: (detail: { currentWindowId: string | null, targetWindowId: string | null, trigger: string }) => boolean } | null, getFastSwitcher: () => any, getStageRect: () => TileRect, getTilingStage: () => any, handlePresentationEscape?: () => boolean, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openCommandPalette: () => void, openShortcutsModal: () => void, redoLayout: () => void, resizeFocused: (direction: "down" | "left" | "right" | "up") => boolean, splitFocusedWindow: (placement: "bottom" | "right") => boolean, state: ShellHostState, toggleAppFullscreenMode?: () => void, toggleHeaderVisibility: () => void, toggleOsFullscreenMode?: () => void, togglePaneFullMode?: () => void, translateMovedWindow: (workspaceId: number) => string, undoLayout: () => void, workspaceStore: TileWorkspaceStore }} deps Shortcut handler dependencies.
  * @returns {Record<string, (...args: any[]) => any>}
  */
 export function buildShellShortcutActions(deps) {
@@ -26,6 +26,7 @@ export function buildShellShortcutActions(deps) {
         closeShortcutsModal,
         closeWindowById,
         duplicateFocused,
+        focusBreaker = null,
         getFastSwitcher,
         getStageRect,
         getTilingStage,
@@ -57,10 +58,23 @@ export function buildShellShortcutActions(deps) {
             }
         },
         duplicateFocused,
-        focusNeighbor: (direction) => {
-            recordPendingFocusTrace(state, "keyboard-spatial");
-            return workspaceStore.focusSpatialNeighbor(direction, getStageRect());
-        },
+        focusNeighbor: (direction) =>
+            workspaceStore.focusSpatialNeighbor(direction, getStageRect(), {
+                canFocus: (currentWindowId, targetWindowId) => {
+                    if (
+                        focusBreaker &&
+                        !focusBreaker.shouldAllowFocusSwitch({
+                            currentWindowId,
+                            targetWindowId,
+                            trigger: "keyboard-spatial",
+                        })
+                    ) {
+                        return false;
+                    }
+                    recordPendingFocusTrace(state, "keyboard-spatial");
+                    return true;
+                },
+            }),
         handleEscape: () => {
             const fastSwitcher = getFastSwitcher();
             if (fastSwitcher?.isOpen()) {

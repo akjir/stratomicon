@@ -30,7 +30,7 @@ import { createShellLinkRouter } from "./link_routing.js";
 
 /**
  * Creates the Tile App Shell action, routing, appearance, command, shortcut, and config handlers.
- * @param {{ clipboardController?: ShellClipboardController | null, closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, elements?: Record<string, any> | null, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getPresentationController?: () => any, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
+ * @param {{ clipboardController?: ShellClipboardController | null, closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, elements?: Record<string, any> | null, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, focusBreaker?: { shouldAllowFocusSwitch: (detail: { currentWindowId: string | null, targetWindowId: string | null, trigger: string }) => boolean } | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getPresentationController?: () => any, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
  */
 export function createShellHostActions(context) {
     const {
@@ -42,6 +42,7 @@ export function createShellHostActions(context) {
         elements = null,
         emit,
         ensureColorSchemeObserver = null,
+        focusBreaker = null,
         getFastSwitcher,
         getLatestPolicy,
         getPluginManager,
@@ -267,6 +268,17 @@ export function createShellHostActions(context) {
     };
 
     const focusWindowById = (windowId, trigger = "api") => {
+        const currentWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (
+            focusBreaker &&
+            !focusBreaker.shouldAllowFocusSwitch({
+                currentWindowId,
+                targetWindowId: windowId,
+                trigger,
+            })
+        ) {
+            return false;
+        }
         recordPendingFocusTrace(state, trigger);
         const focused = workspaceStore.focusWindow(windowId, { switchWorkspace: true });
         if (focused && !isModalOpen()) {
@@ -305,7 +317,7 @@ export function createShellHostActions(context) {
         const targetRecord = resolveOrSpawnHostWindow(
             workspaceStore,
             hostType,
-            { ...openOptions, state },
+            { ...openOptions, focusBreaker, state },
             spawnWindowByType
         );
         if (!targetRecord) {
@@ -330,6 +342,7 @@ export function createShellHostActions(context) {
 
     const fileRouter = createShellFileRouter({
         emit,
+        focusBreaker,
         notify,
         openEntity,
         spawnWindowByType,
@@ -386,8 +399,7 @@ export function createShellHostActions(context) {
             return;
         }
         if (action === "toggle-maximize") {
-            recordPendingFocusTrace(state, "window-action");
-            workspaceStore.focusWindow(windowId);
+            focusWindowById(windowId, "window-action");
             workspaceStore.toggleMaximizeMode();
             return;
         }
@@ -976,6 +988,7 @@ export function createShellHostActions(context) {
             closeShortcutsModal,
             closeWindowById,
             duplicateFocused,
+            focusBreaker,
             getFastSwitcher,
             getStageRect,
             getTilingStage,

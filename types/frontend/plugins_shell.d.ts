@@ -1538,7 +1538,13 @@ interface TileWorkspaceStore {
     expandWorkspaces: () => number;
     findEntityHostWindowType: () => TileWindowTypeRegistration | null;
     findVaultFileHostWindowType: () => TileWindowTypeRegistration | null;
-    focusSpatialNeighbor: (direction: string, stageRect: TileRect) => string | null;
+    focusSpatialNeighbor: (
+        direction: string,
+        stageRect: TileRect,
+        focusOptions?: {
+            canFocus?: (currentWindowId: string | null, nextWindowId: string) => boolean;
+        } | null
+    ) => string | null;
     focusWindow: (windowId: string, focusOptions?: { switchWorkspace?: boolean }) => boolean;
     getActiveWorkspace: () => TileWorkspaceRecord;
     getActiveWorkspaceId: () => number;

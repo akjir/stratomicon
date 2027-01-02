@@ -22,6 +22,7 @@ import { formatShellError } from "./dom.js";
  * handoffs (`shell.openFileHandlerWindow`).
  * @param {{
  *   emit: (eventName: string, payload?: unknown) => void,
+ *   focusBreaker?: { shouldAllowFocusSwitch: (detail: { currentWindowId: string | null, targetWindowId: string | null, trigger: string }) => boolean } | null,
  *   notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
  *   openEntity: (entityId: string, blockId?: string | null, openOptions?: ShellOpenVaultFileOptions | Record<string, unknown>) => boolean,
  *   spawnWindowByType: (typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null,
@@ -30,7 +31,15 @@ import { formatShellError } from "./dom.js";
  * }} context Shell routing dependencies.
  */
 export function createShellFileRouter(context) {
-    const { emit, notify, openEntity, spawnWindowByType, state, workspaceStore } = context;
+    const {
+        emit,
+        focusBreaker = null,
+        notify,
+        openEntity,
+        spawnWindowByType,
+        state,
+        workspaceStore,
+    } = context;
 
     /**
      * Routes an already-classified `plugin_handled` vault file to the owning plugin's declared
@@ -81,6 +90,7 @@ export function createShellFileRouter(context) {
             targetType,
             relativePath,
             {
+                focusBreaker,
                 launchParams: {
                     mode,
                     opened,
@@ -133,7 +143,7 @@ export function createShellFileRouter(context) {
         const targetRecord = resolveOrSpawnHostWindow(
             workspaceStore,
             hostType,
-            { ...openOptions, state },
+            { ...openOptions, focusBreaker, state },
             spawnWindowByType
         );
         if (!targetRecord) {
@@ -505,7 +515,7 @@ export function createShellFileRouter(context) {
  * Resolves an existing window matching `hostType` (focusing it when found) or spawns a new one.
  * @param {TileWorkspaceStore} workspaceStore Active workspace store.
  * @param {{ typeId: string }} hostType Target host window type specification.
- * @param {{ launchParams?: Record<string, unknown>, newWindow?: boolean, placement?: string, state?: ShellHostState | null, targetWindowId?: string } | null | undefined} openOptions Routing options.
+ * @param {{ focusBreaker?: { shouldAllowFocusSwitch: (detail: { currentWindowId: string | null, targetWindowId: string | null, trigger: string }) => boolean } | null, launchParams?: Record<string, unknown>, newWindow?: boolean, placement?: string, state?: ShellHostState | null, targetWindowId?: string } | null | undefined} openOptions Routing options.
  * @param {(typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null} spawnWindowByType Window spawner callback.
  * @returns {TileWindowRecord | null}
  */
@@ -513,8 +523,19 @@ export function resolveOrSpawnHostWindow(workspaceStore, hostType, openOptions, 
     if (!openOptions?.newWindow) {
         const targetRecord = resolveExistingWindowForType(workspaceStore, hostType.typeId);
         if (targetRecord) {
-            recordPendingFocusTrace(openOptions?.state ?? null, "file-route");
-            workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
+            const currentWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            const focusBreaker = openOptions?.focusBreaker ?? null;
+            if (
+                !focusBreaker ||
+                focusBreaker.shouldAllowFocusSwitch({
+                    currentWindowId,
+                    targetWindowId: targetRecord.windowId,
+                    trigger: "file-route",
+                })
+            ) {
+                recordPendingFocusTrace(openOptions?.state ?? null, "file-route");
+                workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
+            }
             return targetRecord;
         }
     }
@@ -774,7 +795,7 @@ function normalizeSiblingPaths(rawSiblings) {
  * @param {TileWorkspaceStore} workspaceStore Active workspace store.
  * @param {TileWindowTypeRegistration} targetType Target file-handler window type.
  * @param {string} relativePath Target vault-relative file path.
- * @param {{ launchParams: Record<string, unknown>, newWindow: boolean, placement: string, state?: ShellHostState | null, targetWindowId?: string }} options Spawn options.
+ * @param {{ focusBreaker?: { shouldAllowFocusSwitch: (detail: { currentWindowId: string | null, targetWindowId: string | null, trigger: string }) => boolean } | null, launchParams: Record<string, unknown>, newWindow: boolean, placement: string, state?: ShellHostState | null, targetWindowId?: string }} options Spawn options.
  * @param {(typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null} spawnWindowByType Window spawner callback.
  * @returns {TileWindowRecord | null}
  */
@@ -790,8 +811,19 @@ function resolveOrSpawnFileHandlerWindow(
         if (typeof matchedId === "string" && matchedId.length > 0) {
             const matchedRecord = workspaceStore.getWindow(matchedId);
             if (matchedRecord && matchedRecord.typeId === targetType.typeId) {
-                recordPendingFocusTrace(options?.state ?? null, "file-route");
-                workspaceStore.focusWindow(matchedRecord.windowId, { switchWorkspace: true });
+                const currentWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+                const focusBreaker = options?.focusBreaker ?? null;
+                if (
+                    !focusBreaker ||
+                    focusBreaker.shouldAllowFocusSwitch({
+                        currentWindowId,
+                        targetWindowId: matchedRecord.windowId,
+                        trigger: "file-route",
+                    })
+                ) {
+                    recordPendingFocusTrace(options?.state ?? null, "file-route");
+                    workspaceStore.focusWindow(matchedRecord.windowId, { switchWorkspace: true });
+                }
                 return matchedRecord;
             }
         }

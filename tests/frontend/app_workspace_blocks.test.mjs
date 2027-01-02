@@ -433,6 +433,7 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
         );
         assert.ok(rawFileItem && binaryFileItem, "Expected raw text and binary files in vault tree");
 
+        await new Promise((resolve) => setTimeout(resolve, 110));
         rawFileItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(

@@ -38,6 +38,7 @@ const FALLBACK_STAGE_WIDTH_PX = 1280;
 const FOCUS_OSCILLATION_DAMP_MS = 150;
 const FOCUS_OSCILLATION_STREAK_THRESHOLD = 2;
 const FOCUS_OSCILLATION_WINDOW_MS = 250;
+const FOCUS_SWITCH_MIN_INTERVAL_MS = 100;
 const KNOWN_WINDOWS_SKIP_REASONS = new Set(["chrome", "focus", "window-meta"]);
 const MAX_DEFERRED_TRANSPORT_DIAGNOSTICS = 8;
 const MAX_UI_ERRORS_PER_SECOND = 10;
@@ -343,20 +344,29 @@ export function bindViewportObservers(context) {
 }
 
 /**
- * Creates the always-on focus-oscillation circuit breaker shared between `stage` focus inputs
- * and `subscribeWorkspaceStore`. Damps rapid non-explicit (`hover`/`focusin`/`window-blur-iframe`)
- * 2-window bouncebacks and 3-window revisit cycles for `150ms` after `oscillationStreak >= 2`,
- * while explicit user actions (`pointerdown`, `keyboard`, `programmatic`) always win immediately
- * and reset the breaker.
+ * Creates the always-on Shell focus-switch rate limiter and oscillation circuit breaker shared
+ * across `stage` focus inputs, keyboard/API focus actions, and `subscribeWorkspaceStore`.
+ * Enforces a universal `100 ms` minimum interval between any two window focus switches across all
+ * triggers, and damps repeated non-explicit (`hover`/`focusin`/`window-blur-iframe`) 2-window
+ * bouncebacks and 3-window revisit cycles within `250 ms` for `150 ms` after `oscillationStreak >= 2`.
  * @param {ShellHostState | null | undefined} state Shared shell host state.
+ * @param {{ minSwitchIntervalMs?: number, now?: () => number } | null} [breakerOptions] Optional timing overrides.
  * @returns {{ observeCommittedFocusChange: (detail: { getPointerInfo?: (() => string) | null, nextWindowId: string | null, nowMs?: number, previousWindowId: string | null, trigger: string }) => { deltaMs: number, oscillationStreak: number }, reset: () => void, shouldAllowFocusSwitch: (detail: { currentWindowId: string | null, getPointerInfo?: (() => string) | null, nowMs?: number, targetWindowId: string | null, trigger: string }) => boolean }}
  */
-export function createFocusOscillationBreaker(state) {
+export function createFocusOscillationBreaker(state, breakerOptions = null) {
+    const minSwitchIntervalMs =
+        typeof breakerOptions?.minSwitchIntervalMs === "number" &&
+        Number.isFinite(breakerOptions.minSwitchIntervalMs) &&
+        breakerOptions.minSwitchIntervalMs >= 0
+            ? breakerOptions.minSwitchIntervalMs
+            : FOCUS_SWITCH_MIN_INTERVAL_MS;
+    const readNowMs =
+        typeof breakerOptions?.now === "function" ? breakerOptions.now : () => Date.now();
     /** @type {string | null} */
     let priorFocusedWindowId = null;
     /** @type {string | null} */
     let priorPriorFocusedWindowId = null;
-    let lastFocusChangeAtMs = 0;
+    let lastFocusChangeAtMs = Number.NEGATIVE_INFINITY;
     let nonExplicitOscillationStreak = 0;
     let traceOscillationStreak = 0;
     let dampUntilMs = 0;
@@ -370,7 +380,7 @@ export function createFocusOscillationBreaker(state) {
     const reset = () => {
         resetNonExplicitBreaker();
         priorFocusedWindowId = null;
-        lastFocusChangeAtMs = 0;
+        lastFocusChangeAtMs = Number.NEGATIVE_INFINITY;
         traceOscillationStreak = 0;
     };
 
@@ -414,14 +424,29 @@ export function createFocusOscillationBreaker(state) {
         if (targetWindowId === null || targetWindowId === currentWindowId) {
             return true;
         }
+        const nowMs =
+            typeof detail?.nowMs === "number" && Number.isFinite(detail.nowMs)
+                ? detail.nowMs
+                : readNowMs();
+        const deltaMs = Number.isFinite(lastFocusChangeAtMs)
+            ? Math.max(0, nowMs - lastFocusChangeAtMs)
+            : -1;
+        if (minSwitchIntervalMs > 0 && deltaMs >= 0 && deltaMs < minSwitchIntervalMs) {
+            if (state) {
+                logShellDiagnosticLazy(state, "trace", "ui", "shell.window.focus_rate_limited", () => ({
+                    delta_ms: deltaMs,
+                    min_interval_ms: minSwitchIntervalMs,
+                    previous_window_id: currentWindowId ?? "none",
+                    target_window_id: targetWindowId,
+                    trigger,
+                }));
+            }
+            return false;
+        }
         if (!NON_EXPLICIT_FOCUS_TRIGGERS.has(trigger)) {
             resetNonExplicitBreaker();
             return true;
         }
-        const nowMs =
-            typeof detail?.nowMs === "number" && Number.isFinite(detail.nowMs)
-                ? detail.nowMs
-                : Date.now();
         if (dampUntilMs > 0) {
             if (nowMs < dampUntilMs) {
                 return false;
@@ -429,7 +454,6 @@ export function createFocusOscillationBreaker(state) {
             dampUntilMs = 0;
             nonExplicitOscillationStreak = 0;
         }
-        const deltaMs = lastFocusChangeAtMs > 0 ? Math.max(0, nowMs - lastFocusChangeAtMs) : -1;
         if (currentWindowId !== null && isRapidRevisit(targetWindowId, deltaMs)) {
             const candidateStreak = nonExplicitOscillationStreak + 1;
             if (candidateStreak >= FOCUS_OSCILLATION_STREAK_THRESHOLD) {
@@ -462,8 +486,10 @@ export function createFocusOscillationBreaker(state) {
         const nowMs =
             typeof detail?.nowMs === "number" && Number.isFinite(detail.nowMs)
                 ? detail.nowMs
-                : Date.now();
-        const deltaMs = lastFocusChangeAtMs > 0 ? Math.max(0, nowMs - lastFocusChangeAtMs) : -1;
+                : readNowMs();
+        const deltaMs = Number.isFinite(lastFocusChangeAtMs)
+            ? Math.max(0, nowMs - lastFocusChangeAtMs)
+            : -1;
         const isRevisit = previousWindowId !== null && isRapidRevisit(nextWindowId, deltaMs);
         traceOscillationStreak = isRevisit ? traceOscillationStreak + 1 : 0;
         if (!NON_EXPLICIT_FOCUS_TRIGGERS.has(trigger)) {
@@ -499,7 +525,9 @@ export function createFocusOscillationBreaker(state) {
             priorPriorFocusedWindowId = null;
         }
         priorFocusedWindowId = previousWindowId;
-        lastFocusChangeAtMs = nowMs;
+        if (previousWindowId !== null && nextWindowId !== null && previousWindowId !== nextWindowId) {
+            lastFocusChangeAtMs = nowMs;
+        }
         return { deltaMs, oscillationStreak: traceOscillationStreak };
     };
 

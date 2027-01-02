@@ -2892,6 +2892,7 @@ test("logShellDiagnosticLazy gates debug/trace with zero RPCs, isolates 64/s tra
         ],
     ]);
 
+    let nowMs = 10_000;
     const app = mountApp({
         documentObject: shellDoc,
         globalObject: {
@@ -2901,6 +2902,7 @@ test("logShellDiagnosticLazy gates debug/trace with zero RPCs, isolates 64/s tra
             removeEventListener() {},
         },
         importPluginModule: async (url) => pluginModules.get(url),
+        now: () => nowMs,
         transport,
     });
     t.after(() => app.dispose());
@@ -2931,10 +2933,22 @@ test("logShellDiagnosticLazy gates debug/trace with zero RPCs, isolates 64/s tra
     assert.equal(docsBtn !== null, true, "docs slot button must mount");
     assert.equal(mediaVideo !== null, true, "media slot video element must mount");
 
-    // Trigger rapid ping-pong between docs window and video viewer window.
+    // Trigger ping-pong between docs window and video viewer window spaced past the 100ms focus limit
+    // (still inside the 250ms trace oscillation window) and verify < 100ms switches are blocked.
+    nowMs += 110;
     docsTile.dispatchEvent({ altKey: false, button: 0, target: docsBtn, type: "pointerdown" });
+    nowMs += 20;
     mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaVideo, type: "pointerdown" });
+    assert.equal(
+        shellLogs.filter((entry) => entry.event === "shell.window.focus_changed").length,
+        1,
+        "universal 100ms focus limit must block pointerdown switch within 100ms"
+    );
+    nowMs += 90;
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaVideo, type: "pointerdown" });
+    nowMs += 110;
     docsTile.dispatchEvent({ altKey: false, button: 0, target: docsBtn, type: "pointerdown" });
+    nowMs += 110;
     mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaVideo, type: "pointerdown" });
 
     const focusChanges = shellLogs.filter((entry) => entry.event === "shell.window.focus_changed");
@@ -3199,6 +3213,7 @@ test("hover focus oscillation damping logs compact pointer_info telemetry withou
         ],
     ]);
 
+    let nowMs = 20_000;
     const app = mountApp({
         documentObject: shellDoc,
         globalObject: {
@@ -3208,6 +3223,7 @@ test("hover focus oscillation damping logs compact pointer_info telemetry withou
             removeEventListener() {},
         },
         importPluginModule: async (url) => pluginModules.get(url),
+        now: () => nowMs,
         transport,
     });
     t.after(() => app.dispose());
@@ -3226,8 +3242,10 @@ test("hover focus oscillation damping logs compact pointer_info telemetry withou
     shellDoc.hasFocus = () => true;
     shellLogs.length = 0;
 
-    // Rapid explicit pointerdown switches must NOT emit any rapid_title_change error.
+    // Explicit pointerdown switches must NOT emit any rapid_title_change error.
+    nowMs += 110;
     docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
+    nowMs += 110;
     mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
     assert.equal(
         shellLogs.some((entry) => entry.event === "shell.topbar.rapid_title_change"),
@@ -3235,41 +3253,48 @@ test("hover focus oscillation damping logs compact pointer_info telemetry withou
         "100ms rapid titlebar check must be removed"
     );
 
-    // Rapid hover-pointermove bounceback trips oscillation damper and attaches pointer_info.
-    shellDoc.elementFromPoint = () => docsTile;
-    docsTile.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 120,
-        clientY: 160,
-        isPrimary: true,
-        isTrusted: true,
-        movementX: 0,
-        movementY: 0,
-        pointerId: 1,
-        pointerType: "mouse",
-        screenX: 120,
-        screenY: 196,
-        type: "pointermove",
-    });
-    await new Promise((resolve) => setTimeout(resolve, 45));
-    shellDoc.elementFromPoint = () => mediaTile;
-    mediaTile.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 900,
-        clientY: 160,
-        isPrimary: true,
-        isTrusted: true,
-        movementX: 0,
-        movementY: 0,
-        pointerId: 1,
-        pointerType: "mouse",
-        screenX: 900,
-        screenY: 196,
-        type: "pointermove",
-    });
-    await new Promise((resolve) => setTimeout(resolve, 45));
+    // Moving hover bounceback (>= 100ms apart, < 250ms revisit window) trips oscillation damper and attaches pointer_info.
+    const moveHoverIn = async (tile, x, y, dx, dy) => {
+        shellDoc.elementFromPoint = () => tile;
+        tile.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: x,
+            clientY: y,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: dx,
+            movementY: dy,
+            pointerId: 1,
+            pointerType: "mouse",
+            screenX: x,
+            screenY: y + 36,
+            type: "pointermove",
+        });
+        tile.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: x + dx,
+            clientY: y + dy,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: dx,
+            movementY: dy,
+            pointerId: 1,
+            pointerType: "mouse",
+            screenX: x + dx,
+            screenY: y + dy + 36,
+            type: "pointermove",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 45));
+    };
+
+    // Bounceback #1 (media -> docs at +110ms): commits and increments non-explicit oscillation streak to 1.
+    nowMs += 110;
+    await moveHoverIn(docsTile, 110, 160, 10, 0);
+    // Bounceback #2 (docs -> media at +110ms): hits streak >= 2 within 250ms -> damped with pointer_info.
+    nowMs += 110;
+    await moveHoverIn(mediaTile, 890, 160, 10, 0);
 
     const hoverDampedWarn = shellLogs.find(
         (entry) =>
@@ -3281,8 +3306,8 @@ test("hover focus oscillation damping logs compact pointer_info telemetry withou
     assert.equal(
         typeof hoverDampedWarn.fields.pointer_info === "string" &&
             hoverDampedWarn.fields.pointer_info.includes("x=900,160") &&
-            hoverDampedWarn.fields.pointer_info.includes("prev=120,160") &&
-            hoverDampedWarn.fields.pointer_info.includes("mv=0,0") &&
+            hoverDampedWarn.fields.pointer_info.includes("prev=890,160") &&
+            hoverDampedWarn.fields.pointer_info.includes("mv=10,0") &&
             hoverDampedWarn.fields.pointer_info.includes(`efp=${mediaWindowId}`),
         true,
         `hover focus_oscillation_damped must include pointer_info telemetry (got ${String(hoverDampedWarn.fields.pointer_info)})`
@@ -3299,7 +3324,9 @@ test("hover focus oscillation damping logs compact pointer_info telemetry withou
     settingsState.logging.enabled = false;
     shellBus.emit("logging:changed", { enabled: false, includePlugins: true, level: "info" });
     shellLogs.length = 0;
+    nowMs += 110;
     docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
+    nowMs += 110;
     mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
     assert.equal(shellLogs.length, 0);
 });

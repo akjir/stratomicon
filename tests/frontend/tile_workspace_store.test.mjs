@@ -5789,15 +5789,27 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         origShell1Focus();
     };
 
-    // Moving mouse over win1 schedules dwell focus and focuses win1 after dwell (~28ms).
-    shell1.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 120,
-        clientY: 220,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    const moveMouseInTile = (target, x, y, dx = 8, dy = 2) => {
+        target.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: x,
+            clientY: y,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        target.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: x + dx,
+            clientY: y + dy,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+    };
+
+    // Moving mouse over win1 (>= 4px across >= 2 moves) schedules dwell focus and focuses win1 after dwell (~28ms).
+    moveMouseInTile(shell1.root, 120, 220);
     assert.deepEqual(focusCalls, [], "hover focus must coalesce behind dwell timer instead of flipping synchronously");
     await waitHoverDwell();
     assert.deepEqual(focusCalls, [win1.windowId]);
@@ -5816,7 +5828,23 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
     shell2.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
+        clientX: 652,
+        clientY: 220,
+        pointerType: "touch",
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
         clientX: 645,
+        clientY: 220,
+        pointerType: "pen",
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 655,
         clientY: 220,
         pointerType: "pen",
         type: "pointermove",
@@ -5833,23 +5861,24 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         pointerType: "mouse",
         type: "pointermove",
     });
-    await waitHoverDwell();
-    assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
-
-    // Real mouse move with buttons=0 onto win2 focuses win2 after dwell.
     shell2.root.dispatchEvent({
         bubbles: true,
-        buttons: 0,
+        buttons: 1,
         clientX: 660,
         clientY: 220,
         pointerType: "mouse",
         type: "pointermove",
     });
     await waitHoverDwell();
+    assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
+
+    // Real mouse move with buttons=0 onto win2 focuses win2 after dwell.
+    moveMouseInTile(shell2.root, 660, 220);
+    await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, win2.windowId);
     stage.reconcile(stageRect, tiledPolicy);
 
-    // Stationary or sub-deadband (< 2px) pointer events must not steal focus.
+    // Stationary or sub-4px pointer events must not steal focus.
     store.focusWindow(win1.windowId, { switchWorkspace: false });
     stage.reconcile(stageRect, tiledPolicy);
     shell2.root.dispatchEvent({
@@ -5863,7 +5892,15 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
     shell2.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
-        clientX: 661,
+        clientX: 660,
+        clientY: 220,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 662,
         clientY: 221,
         pointerType: "mouse",
         type: "pointermove",
@@ -5875,7 +5912,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         "stationary or sub-deadband pointer events must not steal focus"
     );
 
-    // Redundant capture pointerover must not flip focus; pointermove over iframe tile focuses after dwell.
+    // Redundant capture pointerover must not flip focus; continuous pointermove over iframe tile focuses after dwell.
     iframeElement.dispatchEvent({
         bubbles: true,
         buttons: 0,
@@ -5890,14 +5927,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         win1.windowId,
         "capture pointerover must not trigger redundant hover focus flips"
     );
-    iframeElement.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 980,
-        clientY: 420,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(iframeElement, 980, 420);
     await waitHoverDwell();
     assert.equal(
         store.getActiveWorkspace().focusedWindowId,
@@ -5908,14 +5938,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
 
     // Blocked overlay/modal/drag state, unfocused OS window, and body drag classes must suppress hover focus.
     hoverBlocked = true;
-    shell1.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 140,
-        clientY: 260,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(shell1.root, 140, 260);
     await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     hoverBlocked = false;
@@ -5938,42 +5961,21 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
 
     // Open tile action menu must suppress hover focus.
     shellIframe.root.querySelector(".tile-window-menu-btn").click();
-    shell1.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 145,
-        clientY: 260,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(shell1.root, 145, 260);
     await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     stage.closeActionMenu();
 
     // Unfocused OS window must suppress hover focus.
     osWindowFocused = false;
-    shell1.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 150,
-        clientY: 260,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(shell1.root, 150, 260);
     await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     osWindowFocused = true;
 
     // Body drag class suppresses hover focus.
     documentObject.body.classList.add("tile-is-dragging");
-    shell1.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 155,
-        clientY: 260,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(shell1.root, 155, 260);
     await waitHoverDwell();
     assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
     documentObject.body.classList.remove("tile-is-dragging");
@@ -6025,45 +6027,43 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
     // Moving mouse onto already-focused win1 while outer non-editable chrome button holds focus reclaims focus with preventScroll.
     shell1FocusOptions.length = 0;
     outerButton.focus();
-    shell1.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 160,
-        clientY: 260,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(shell1.root, 160, 260);
     await waitHoverDwell();
     assert.equal(documentObject.activeElement === shell1.root, true);
     assert.deepEqual(shell1FocusOptions, [{ preventScroll: true }]);
 
-    // Hot-path fast exit: moving inside already-focused win1 skips isHoverFocusBlocked entirely.
+    // Hot-path fast exit: moving inside already-focused win1 skips isHoverFocusBlocked and getBoundingClientRect entirely.
+    let rectReadsDuringFocusedMove = 0;
+    const origStageRect = stageContainer.getBoundingClientRect;
+    stageContainer.getBoundingClientRect = () => {
+        rectReadsDuringFocusedMove += 1;
+        return { bottom: 700, height: 700, left: 0, right: 1200, top: 0, width: 1200 };
+    };
     const checksBeforeInWindowMove = hoverBlockedChecks;
     shell1.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
-        clientX: 165,
+        clientX: 175,
         clientY: 265,
         pointerType: "mouse",
         type: "pointermove",
     });
     await waitHoverDwell();
+    stageContainer.getBoundingClientRect = origStageRect;
     assert.equal(
         hoverBlockedChecks,
         checksBeforeInWindowMove,
         "moving pointer inside already-focused tile with DOM focus inside must skip suppression checks"
     );
+    assert.equal(
+        rectReadsDuringFocusedMove,
+        0,
+        "moving pointer inside already-focused tile with DOM focus inside must skip getBoundingClientRect layout reads"
+    );
 
     // Outer editable input keeps focus when moving inside the already-focused tile.
     outerInput.focus();
-    shell1.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 175,
-        clientY: 260,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(shell1.root, 185, 260);
     await waitHoverDwell();
     assert.equal(documentObject.activeElement === outerInput, true);
 
@@ -6076,14 +6076,7 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
         outerGapPx: 6,
     });
     store.focusWindow(win1.windowId, { switchWorkspace: false });
-    shell2.root.dispatchEvent({
-        bubbles: true,
-        buttons: 0,
-        clientX: 710,
-        clientY: 305,
-        pointerType: "mouse",
-        type: "pointermove",
-    });
+    moveMouseInTile(shell2.root, 710, 305);
     await waitHoverDwell();
     assert.equal(
         store.getActiveWorkspace().focusedWindowId,
@@ -7082,7 +7075,7 @@ test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect 
         "pointermove whose coordinates lie outside target tile bounds must be rejected"
     );
 
-    // 3. pointerout leaving win2 into null (e.g. cross-origin iframe / viewport exit) cancels dwell.
+    // 3. pointerout leaving win2 into null (e.g. cross-origin iframe / viewport exit) cancels dwell and resets motion streak.
     shell2.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
@@ -7100,6 +7093,21 @@ test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect 
     });
     shell2.root.dispatchEvent({
         bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 62,
+        clientY: rect2.y + 50,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 12,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        screenX: rect2.x + 62,
+        screenY: rect2.y + 86,
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
         relatedTarget: null,
         type: "pointerout",
     });
@@ -7110,7 +7118,161 @@ test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect 
         "pointerout leaving candidate tile before dwell completes must cancel pending hover focus"
     );
 
-    // 4. Valid trusted primary pointermove inside win2 commits and forwards pointerSnapshot telemetry.
+    // 3b. Stationary cursor defenses: single isolated event, oscillating +-2px jitter, cross-tile stale ping-pong,
+    // scroll reset, and synthetic zero-movement (movementX=0, movementY=0) events must NEVER switch focus.
+    // Single isolated event in win2 only seeds entry anchor.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 70,
+        clientY: rect2.y + 55,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 10,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    await waitHoverDwell();
+    assert.equal(focusEvents.length, 0, "single isolated pointermove must never trigger hover focus");
+
+    // Oscillating +-2px jitter around entry anchor never reaches 4px confirmation threshold.
+    for (const [dx, dy] of [[2, 0], [0, 2], [-2, 0], [1, -1], [2, 1]]) {
+        shell2.root.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: rect2.x + 70 + dx,
+            clientY: rect2.y + 55 + dy,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: dx || 1,
+            movementY: dy,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+    }
+    await waitHoverDwell();
+    assert.equal(focusEvents.length, 0, "sub-4px oscillating jitter must never trigger hover focus");
+
+    // Cross-tile stale-coordinate ping-pong between win1 and win2 never confirms motion in either tile.
+    for (let i = 0; i < 6; i += 1) {
+        shell1.root.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: rect1.x + 30,
+            clientY: rect1.y + 30,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 5,
+            movementY: 0,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        shell2.root.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: rect2.x + 120,
+            clientY: rect2.y + 120,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 5,
+            movementY: 0,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+    }
+    await waitHoverDwell();
+    assert.equal(
+        focusEvents.length,
+        0,
+        "alternating stale-coordinate ping-pong across tiles must never trigger hover focus"
+    );
+
+    // Zero-movement synthetic events (movementX=0, movementY=0) are rejected once non-zero movement was observed.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 200,
+        clientY: rect2.y + 200,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 0,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 260,
+        clientY: rect2.y + 200,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 0,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    await waitHoverDwell();
+    assert.equal(
+        focusEvents.length,
+        0,
+        "synthetic movementX=0, movementY=0 pointermove events must be rejected once real pointer motion was observed"
+    );
+
+    // Scroll resets hover motion streak so a single post-scroll move cannot confirm motion.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 80,
+        clientY: rect2.y + 60,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 8,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    documentObject.dispatchEvent({ bubbles: false, type: "scroll" });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 110,
+        clientY: rect2.y + 60,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 30,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    await waitHoverDwell();
+    assert.equal(focusEvents.length, 0, "scroll must reset hover motion streak");
+
+    // 4. Valid trusted primary continuous pointermove (>= 4px across >= 2 moves inside win2) commits and forwards pointerSnapshot telemetry.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 50,
+        clientY: rect2.y + 50,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 10,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        screenX: rect2.x + 50,
+        screenY: rect2.y + 86,
+        type: "pointermove",
+    });
     shell2.root.dispatchEvent({
         bubbles: true,
         buttons: 0,
@@ -7138,8 +7300,8 @@ test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect 
     assert.equal(focusEvents[0].pointerSnapshot?.trusted, 1);
     assert.equal(focusEvents[0].pointerSnapshot?.primary, 1);
 
-    // 5. hoverFromSandbox focuses target tile when coordinates match bounds, rejects out-of-bounds
-    // or stationary/sub-deadband moves, and respects cancelHoverFromSandbox.
+    // 5. hoverFromSandbox requires >= 2 moving samples (>= 4px inside win2), rejects out-of-bounds
+    // or cross-realm host<->sandbox ping-pong, and respects cancelHoverFromSandbox.
     focusEvents.length = 0;
     store.focusWindow(win1.windowId, { switchWorkspace: false });
     stage.reconcile(stageRect, tiledPolicy);
@@ -7148,22 +7310,74 @@ test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect 
     stage.hoverFromSandbox(win2.windowId, {
         clientX: rect1.x + 25,
         clientY: rect1.y + 25,
+        movementX: 5,
+        movementY: 0,
+        translatedToHost: true,
+    });
+    stage.hoverFromSandbox(win2.windowId, {
+        clientX: rect1.x + 35,
+        clientY: rect1.y + 25,
+        movementX: 10,
+        movementY: 0,
         translatedToHost: true,
     });
     await waitHoverDwell();
     assert.equal(focusEvents.length, 0, "mismatched sandbox hover bounds must be rejected");
 
+    // Cross-realm stale ping-pong (host win1 <-> sandbox win2) must never confirm motion.
+    for (let i = 0; i < 4; i += 1) {
+        shell1.root.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: rect1.x + 40,
+            clientY: rect1.y + 40,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 4,
+            movementY: 0,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        stage.hoverFromSandbox(win2.windowId, {
+            clientX: rect2.x + 120,
+            clientY: rect2.y + 120,
+            movementX: 4,
+            movementY: 0,
+            translatedToHost: true,
+        });
+    }
+    await waitHoverDwell();
+    assert.equal(focusEvents.length, 0, "host<->sandbox stale coordinate ping-pong must not focus");
+
     // cancelHoverFromSandbox aborts pending dwell before commit.
     stage.hoverFromSandbox(win2.windowId, {
         clientX: rect2.x + 120,
         clientY: rect2.y + 120,
+        movementX: 6,
+        movementY: 0,
+        translatedToHost: true,
+    });
+    stage.hoverFromSandbox(win2.windowId, {
+        clientX: rect2.x + 132,
+        clientY: rect2.y + 120,
+        movementX: 12,
+        movementY: 0,
         translatedToHost: true,
     });
     stage.cancelHoverFromSandbox(win2.windowId);
     await waitHoverDwell();
     assert.equal(focusEvents.length, 0, "cancelHoverFromSandbox must cancel pending dwell");
 
-    // Valid sandbox hover inside win2 focuses win2 after dwell.
+    // Valid continuous sandbox hover inside win2 focuses win2 after dwell.
+    stage.hoverFromSandbox(win2.windowId, {
+        clientX: rect2.x + 145,
+        clientY: rect2.y + 135,
+        movementX: 8,
+        movementY: 2,
+        pointerId: 1,
+        translatedToHost: true,
+    });
     stage.hoverFromSandbox(win2.windowId, {
         clientX: rect2.x + 160,
         clientY: rect2.y + 140,
@@ -7177,15 +7391,24 @@ test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect 
     assert.equal(focusEvents[0].windowId, win2.windowId);
     assert.equal(focusEvents[0].trigger, "hover-pointermove");
 
-    // Stationary/sub-deadband sandbox hover after explicit focus switch back to win1 must not steal focus.
+    // Stationary/sub-4px sandbox hover after explicit focus switch back to win1 must not steal focus.
     focusEvents.length = 0;
     store.focusWindow(win1.windowId, { switchWorkspace: false });
     stage.reconcile(stageRect, tiledPolicy);
     stage.hoverFromSandbox(win2.windowId, {
-        clientX: rect2.x + 161,
+        clientX: rect2.x + 160,
         clientY: rect2.y + 140,
+        movementX: 2,
+        movementY: 0,
+        translatedToHost: true,
+    });
+    stage.hoverFromSandbox(win2.windowId, {
+        clientX: rect2.x + 162,
+        clientY: rect2.y + 141,
+        movementX: 2,
+        movementY: 1,
         translatedToHost: true,
     });
     await waitHoverDwell();
-    assert.equal(focusEvents.length, 0, "sub-deadband sandbox hover must not steal focus");
+    assert.equal(focusEvents.length, 0, "sub-4px sandbox hover must not steal focus");
 });

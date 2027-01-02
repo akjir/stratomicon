@@ -90,7 +90,7 @@ const TRANSPORT_UNSUBSCRIBE_KEYS = Object.freeze([
 
 /**
  * Creates the 3-Region Tile App Shell skeleton and Plugin GUI Framework runtime.
- * @param {{ autoSaveDebounceMs?: number, documentObject: Document, dropCommitTimeoutMs?: number, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, hoverProbeTimeoutMs?: number, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, unfocusedMemoryTrimDelayMs?: number, workspaceHoverSwitchDelayMs?: number }} options Shell host options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject: Document, dropCommitTimeoutMs?: number, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], focusSwitchMinIntervalMs?: number, globalObject: StratomiconGlobalObject, hoverProbeTimeoutMs?: number, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, now?: () => number, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, unfocusedMemoryTrimDelayMs?: number, workspaceHoverSwitchDelayMs?: number }} options Shell host options.
  * @returns {ShellHost}
  */
 export function createShellHost(options) {
@@ -209,7 +209,10 @@ export function createShellHost(options) {
     const openShortcutsModal = () => shortcutsModal.open();
     const closeShortcutsModal = () => shortcutsModal.close();
     const workspaceStore = createWorkspaceStore();
-    const focusBreaker = createFocusOscillationBreaker(state);
+    const focusBreaker = createFocusOscillationBreaker(state, {
+        minSwitchIntervalMs: options.focusSwitchMinIntervalMs,
+        now: options.now,
+    });
     const bridgeDiagnostics = createPluginBridgeDiagnosticsCollector();
     /**
      * @param {string} message
@@ -295,6 +298,7 @@ export function createShellHost(options) {
         elements,
         emit,
         ensureColorSchemeObserver: () => viewportObservers?.ensureColorSchemeObserver?.() ?? null,
+        focusBreaker,
         getFastSwitcher: () => fastSwitcher,
         getLatestPolicy: viewport.getLatestPolicy,
         getPluginManager: () => pluginManager,

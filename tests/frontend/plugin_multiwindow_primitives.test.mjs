@@ -1823,6 +1823,7 @@ test("Part C: multi-window external registerCommand/registerAction is idempotent
     // Executing spawn_or_focus while search window IS open focuses it without spawning a duplicate!
     host.workspaceStore.focusWindow(docsWinId);
     await settleSandboxMessages(10);
+    await new Promise((resolve) => setTimeout(resolve, 110));
     doc.dispatchEvent({ altKey: true, key: "P", shiftKey: true, type: "keydown" });
     doc.querySelector('.tile-switcher-row[data-command-id="ext-cmd-multi:open-search"]').click();
     await waitForSandboxCondition(() => runsByWindow.length === 6);
