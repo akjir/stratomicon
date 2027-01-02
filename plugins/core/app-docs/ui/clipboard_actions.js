@@ -75,7 +75,7 @@ const NON_MEDIA_EDITOR_PASTE_ACTION_IDS = new Set([
     "app-docs:paste-blocks",
     "app-docs:paste-interlink",
 ]);
-const VIDEO_CLIPBOARD_EXTENSIONS = new Set([".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm"]);
+const VIDEO_CLIPBOARD_EXTENSIONS = new Set([".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm", ".wmv"]);
 
 /**
  * Clears tracked active cut dimming state and removes `.is-clipboard-cut` across owned containers.

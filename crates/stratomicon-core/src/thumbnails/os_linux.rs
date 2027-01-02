@@ -617,6 +617,8 @@ const fn mime_type_freedesktop_aliases(normalized_mime: &str) -> &'static [&'sta
         b"video/vnd.avi" => &["video/x-msvideo"],
         b"video/x-m4v" => &["video/mp4"],
         b"video/x-matroska" => &["video/matroska"],
+        b"video/x-ms-asf" => &["video/x-ms-wmv", "application/vnd.ms-asf"],
+        b"video/x-ms-wmv" => &["video/x-ms-asf", "application/vnd.ms-asf"],
         b"video/x-msvideo" => &["video/vnd.avi"],
         _ => &[],
     }
@@ -1122,7 +1124,7 @@ MimeType=image/png;image/jpeg;image/webp;
                 "[Thumbnailer Entry]\n",
                 "TryExec=/bin/cp\n",
                 "Exec=/bin/cp -- %i %o\n",
-                "MimeType=image/heif;video/vnd.avi;video/mp4;image/vnd.microsoft.icon;audio/x-opus+ogg;application/postscript;\n",
+                "MimeType=image/heif;video/vnd.avi;video/mp4;image/vnd.microsoft.icon;audio/x-opus+ogg;application/postscript;application/vnd.ms-asf;\n",
             ),
         )
         .expect("write alias descriptor");
@@ -1137,6 +1139,7 @@ MimeType=image/png;image/jpeg;image/webp;
             ("sample.heic", "image/heic"),
             ("clip.avi", "video/x-msvideo"),
             ("apple.m4v", "video/x-m4v"),
+            ("windows.wmv", "video/x-ms-wmv"),
             ("favicon.ico", "image/x-icon"),
             ("voice.opus", "audio/opus"),
             ("vector.eps", "image/x-eps"),

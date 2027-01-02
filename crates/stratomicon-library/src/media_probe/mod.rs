@@ -8,6 +8,7 @@
 //! (ISO BMFF `moov`, large EBML `Tracks`, or large `ID3v2` tag skip), and produce a privacy-safe
 //! [`MediaProbeReport`] without ever reading full media payloads or user metadata tags.
 
+mod asf;
 mod ebml;
 mod flac;
 mod image;
@@ -18,6 +19,7 @@ mod ogg;
 mod riff;
 mod types;
 
+pub use self::asf::ASF_HEADER_OBJECT_GUID;
 pub use self::types::{
     compute_bitrate_kbps, MediaProbeAudioTrack, MediaProbeFollowUp, MediaProbeImageInfo,
     MediaProbeKind, MediaProbeReport, MediaProbeVideoTrack, MAX_MEDIA_PROBE_AUDIO_TRACKS,
@@ -26,6 +28,9 @@ pub use self::types::{
     MAX_MEDIA_PROBE_VIDEO_TRACKS,
 };
 
+pub(crate) use self::asf::inspect_asf_header_summary;
+
+use self::asf::{inspect_asf_header_size, probe_asf_bytes};
 use self::ebml::{probe_ebml_bytes, EBML_MAGIC};
 use self::flac::{probe_flac_bytes, FLAC_MAGIC};
 use self::image::try_probe_image_bytes;
@@ -88,6 +93,19 @@ pub fn inspect_media_header_follow_up(sample: &[u8], size_bytes: u64) -> MediaPr
         }
         return MediaProbeFollowUp::None;
     }
+    if let Some(asf_header_size) = inspect_asf_header_size(sample) {
+        let sample_len_u64 = u64::try_from(sample.len()).unwrap_or(u64::MAX);
+        if asf_header_size > sample_len_u64 {
+            let max_bytes = usize::try_from(asf_header_size)
+                .unwrap_or(MAX_MEDIA_PROBE_EBML_BYTES)
+                .min(MAX_MEDIA_PROBE_EBML_BYTES);
+            return MediaProbeFollowUp::ReadRange {
+                max_bytes,
+                offset: 0,
+            };
+        }
+        return MediaProbeFollowUp::None;
+    }
     if let Some(id3_end) = parse_id3v2_end_offset(sample) {
         if id3_end >= sample.len() {
             let offset = u64::try_from(id3_end).unwrap_or(u64::MAX);
@@ -139,6 +157,8 @@ pub fn probe_media_bytes_at_offset(
 
     if bytes.starts_with(&EBML_MAGIC) {
         probe_ebml_bytes(bytes, &mut report);
+    } else if bytes.starts_with(&ASF_HEADER_OBJECT_GUID) {
+        probe_asf_bytes(bytes, &mut report);
     } else if bytes.starts_with(&FLAC_MAGIC) {
         probe_flac_bytes(bytes, &mut report);
     } else if bytes.starts_with(&OGG_MAGIC) {
@@ -176,6 +196,7 @@ fn apply_extension_mismatch_check(report: &mut MediaProbeReport) {
         ".flac" => container == "flac" || container == "ogg",
         ".wav" => container == "wav",
         ".avi" => container == "avi",
+        ".wmv" => container == "asf",
         ".mp3" => container == "mp3",
         ".aac" => matches!(container, "adts_aac" | "m4a" | "mp4"),
         ".png" => container == "png",
@@ -979,6 +1000,232 @@ mod tests {
         assert_eq!(
             ac4_report.audio_tracks[0].codec_rfc6381.as_deref(),
             Some("ac-4")
+        );
+    }
+
+    fn asf_object(guid: [u8; 16], payload: &[u8]) -> Vec<u8> {
+        let total_size = u64::try_from(24 + payload.len()).expect("asf object size");
+        let mut out = Vec::with_capacity(24 + payload.len());
+        out.extend_from_slice(&guid);
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_asf_header_object(children: &[Vec<u8>]) -> Vec<u8> {
+        let header_guid: [u8; 16] = [
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ];
+        let children_len: usize = children.iter().map(Vec::len).sum();
+        let total_size = u64::try_from(30 + children_len).expect("asf header size");
+        let child_count = u32::try_from(children.len()).expect("asf child count");
+        let mut out = Vec::with_capacity(30 + children_len);
+        out.extend_from_slice(&header_guid);
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&child_count.to_le_bytes());
+        out.push(0x01);
+        out.push(0x02);
+        for child in children {
+            out.extend_from_slice(child);
+        }
+        out
+    }
+
+    fn build_asf_file_properties(
+        play_duration_100ns: u64,
+        preroll_ms: u64,
+        flags: u32,
+        max_bitrate_bps: u32,
+    ) -> Vec<u8> {
+        let file_props_guid: [u8; 16] = [
+            0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11, 0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20,
+            0x53, 0x65,
+        ];
+        let mut payload = vec![0_u8; 80];
+        payload[40..48].copy_from_slice(&play_duration_100ns.to_le_bytes());
+        payload[56..64].copy_from_slice(&preroll_ms.to_le_bytes());
+        payload[64..68].copy_from_slice(&flags.to_le_bytes());
+        payload[76..80].copy_from_slice(&max_bitrate_bps.to_le_bytes());
+        asf_object(file_props_guid, &payload)
+    }
+
+    fn build_asf_video_stream(
+        stream_number: u16,
+        encrypted: bool,
+        width: u32,
+        height: u32,
+        fourcc: [u8; 4],
+    ) -> Vec<u8> {
+        let stream_props_guid: [u8; 16] = [
+            0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20,
+            0x53, 0x65,
+        ];
+        let video_media_guid: [u8; 16] = [
+            0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C,
+            0x44, 0x2B,
+        ];
+        let mut type_specific = vec![0_u8; 51];
+        type_specific[0..4].copy_from_slice(&width.to_le_bytes());
+        type_specific[4..8].copy_from_slice(&height.to_le_bytes());
+        type_specific[8] = 0x02;
+        type_specific[9..11].copy_from_slice(&40_u16.to_le_bytes());
+        type_specific[11..15].copy_from_slice(&40_u32.to_le_bytes());
+        type_specific[15..19].copy_from_slice(&width.to_le_bytes());
+        type_specific[19..23].copy_from_slice(&height.to_le_bytes());
+        type_specific[27..31].copy_from_slice(&fourcc);
+
+        let mut payload = vec![0_u8; 54];
+        payload[0..16].copy_from_slice(&video_media_guid);
+        let ts_len = u32::try_from(type_specific.len()).expect("ts len");
+        payload[40..44].copy_from_slice(&ts_len.to_le_bytes());
+        let flags = (stream_number & 0x007F) | if encrypted { 0x8000 } else { 0 };
+        payload[48..50].copy_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&type_specific);
+        asf_object(stream_props_guid, &payload)
+    }
+
+    fn build_asf_audio_stream(
+        stream_number: u16,
+        format_tag: u16,
+        channels: u16,
+        sample_rate_hz: u32,
+        avg_bytes_per_sec: u32,
+        bits_per_sample: u16,
+    ) -> Vec<u8> {
+        let stream_props_guid: [u8; 16] = [
+            0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20,
+            0x53, 0x65,
+        ];
+        let audio_media_guid: [u8; 16] = [
+            0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C,
+            0x44, 0x2B,
+        ];
+        let mut wavefmt = vec![0_u8; 18];
+        wavefmt[0..2].copy_from_slice(&format_tag.to_le_bytes());
+        wavefmt[2..4].copy_from_slice(&channels.to_le_bytes());
+        wavefmt[4..8].copy_from_slice(&sample_rate_hz.to_le_bytes());
+        wavefmt[8..12].copy_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        wavefmt[14..16].copy_from_slice(&bits_per_sample.to_le_bytes());
+
+        let mut payload = vec![0_u8; 54];
+        payload[0..16].copy_from_slice(&audio_media_guid);
+        let ts_len = u32::try_from(wavefmt.len()).expect("wavefmt len");
+        payload[40..44].copy_from_slice(&ts_len.to_le_bytes());
+        payload[48..50].copy_from_slice(&(stream_number & 0x007F).to_le_bytes());
+        payload.extend_from_slice(&wavefmt);
+        asf_object(stream_props_guid, &payload)
+    }
+
+    fn build_asf_header_ext_fps(stream_number: u16, avg_time_per_frame_100ns: u64) -> Vec<u8> {
+        let header_ext_guid: [u8; 16] = [
+            0xB5, 0x03, 0xBF, 0x5F, 0x2E, 0xA9, 0xCF, 0x11, 0x8E, 0xE3, 0x00, 0xC0, 0x0C, 0x20,
+            0x53, 0x65,
+        ];
+        let ext_stream_guid: [u8; 16] = [
+            0xCB, 0xA5, 0xE6, 0x14, 0x72, 0xC6, 0x32, 0x43, 0x83, 0x99, 0xA9, 0x69, 0x52, 0x06,
+            0x5B, 0x5A,
+        ];
+        let mut ext_stream_payload = vec![0_u8; 64];
+        ext_stream_payload[48..50].copy_from_slice(&stream_number.to_le_bytes());
+        ext_stream_payload[52..60].copy_from_slice(&avg_time_per_frame_100ns.to_le_bytes());
+        let ext_stream_obj = asf_object(ext_stream_guid, &ext_stream_payload);
+
+        let mut ext_payload = vec![0_u8; 22];
+        ext_payload[16..18].copy_from_slice(&6_u16.to_le_bytes());
+        let ext_data_len = u32::try_from(ext_stream_obj.len()).expect("ext data len");
+        ext_payload[18..22].copy_from_slice(&ext_data_len.to_le_bytes());
+        ext_payload.extend_from_slice(&ext_stream_obj);
+        asf_object(header_ext_guid, &ext_payload)
+    }
+
+    #[test]
+    fn probes_asf_wmv_video_audio_fps_drm_mismatch_and_large_header_follow_up() {
+        // Play duration 15_000 ms (150_000_000 * 100ns) minus 3_000 ms preroll = 12_000 ms.
+        let file_props = build_asf_file_properties(150_000_000, 3_000, 0x02, 2_500_000);
+        let video_stream = build_asf_video_stream(1, false, 1920, 1080, *b"WMV3");
+        let audio_stream = build_asf_audio_stream(2, 0x0161, 2, 44_100, 16_000, 16);
+        let header_ext = build_asf_header_ext_fps(1, 333_333); // ~30.00 fps
+        let wmv = build_asf_header_object(&[file_props, header_ext, video_stream, audio_stream]);
+
+        let report = probe_media_bytes(&wmv, 1_500_000, ".wmv", "video/x-ms-wmv");
+        assert_eq!(report.media_kind, MediaProbeKind::Video);
+        assert_eq!(report.container, "asf");
+        assert_eq!(report.detected_mime.as_deref(), Some("video/x-ms-wmv"));
+        assert_eq!(report.duration_ms, Some(12_000));
+        assert_eq!(report.bitrate_kbps, Some(1000));
+        assert!(!report.extension_mismatch);
+        assert!(
+            report.issues.is_empty(),
+            "unexpected WMV issues: {:?}",
+            report.issues
+        );
+        assert_eq!(report.video_tracks.len(), 1);
+        assert_eq!(report.video_tracks[0].codec_id, "WMV3");
+        assert_eq!(report.video_tracks[0].codec_name, "WMV3 (VC-1 Simple/Main)");
+        assert_eq!(report.video_tracks[0].width, Some(1920));
+        assert_eq!(report.video_tracks[0].height, Some(1080));
+        assert_eq!(report.video_tracks[0].fps_x100, Some(3000));
+        assert_eq!(report.audio_tracks.len(), 1);
+        assert_eq!(report.audio_tracks[0].codec_id, "wma2_0x0161");
+        assert_eq!(report.audio_tracks[0].codec_name, "WMA v2");
+        assert_eq!(report.audio_tracks[0].channels, Some(2));
+        assert_eq!(report.audio_tracks[0].sample_rate_hz, Some(44_100));
+        assert_eq!(report.audio_tracks[0].bitrate_kbps, Some(128));
+
+        // Encrypted VC-1 + WMA Pro stream flags drm_encrypted_stream.
+        let drm_wmv = build_asf_header_object(&[
+            build_asf_file_properties(0, 0, 0x01, 4_000_000), // broadcast flag -> fallback bitrate
+            build_asf_video_stream(1, true, 1280, 720, *b"WVC1"),
+            build_asf_audio_stream(2, 0x0162, 6, 48_000, 48_000, 24),
+        ]);
+        let drm_report =
+            probe_media_bytes(&drm_wmv, drm_wmv.len() as u64, ".wmv", "video/x-ms-wmv");
+        assert_eq!(drm_report.duration_ms, None);
+        assert_eq!(drm_report.bitrate_kbps, Some(4000));
+        assert_eq!(drm_report.video_tracks[0].codec_name, "VC-1 Advanced");
+        assert_eq!(drm_report.audio_tracks[0].codec_name, "WMA Pro");
+        assert!(drm_report
+            .issues
+            .iter()
+            .any(|issue| issue == "drm_encrypted_stream"));
+
+        // Container mismatch: ASF bytes named `.mp4`.
+        let mismatched = probe_media_bytes(&wmv, wmv.len() as u64, ".mp4", "video/mp4");
+        assert!(mismatched.extension_mismatch);
+        assert!(mismatched
+            .issues
+            .iter()
+            .any(|issue| issue == "container_extension_mismatch"));
+
+        // Corrupt child object size (< 24) terminates cleanly with corrupt_container_structure.
+        let mut corrupt_child = vec![0_u8; 24];
+        corrupt_child[16..24].copy_from_slice(&8_u64.to_le_bytes());
+        let corrupt_asf = build_asf_header_object(&[corrupt_child]);
+        let corrupt_report = probe_media_bytes(
+            &corrupt_asf,
+            corrupt_asf.len() as u64,
+            ".wmv",
+            "video/x-ms-wmv",
+        );
+        assert!(corrupt_report
+            .issues
+            .iter()
+            .any(|issue| issue == "corrupt_container_structure"));
+
+        // Large ASF header (> 64 KiB sample) requests bounded ReadRange follow-up.
+        let mut large_asf_prefix = vec![0_u8; 64];
+        large_asf_prefix[0..16].copy_from_slice(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ]);
+        large_asf_prefix[16..24].copy_from_slice(&(128 * 1024_u64).to_le_bytes());
+        assert_eq!(
+            inspect_media_header_follow_up(&large_asf_prefix, 500_000),
+            MediaProbeFollowUp::ReadRange {
+                max_bytes: 128 * 1024,
+                offset: 0,
+            }
         );
     }
 }

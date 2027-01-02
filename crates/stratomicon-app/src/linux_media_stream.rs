@@ -1381,6 +1381,7 @@ mod tests {
     #[test]
     fn allowed_stream_media_mime_accepts_only_video_and_audio() {
         assert!(is_allowed_stream_media_mime("video/x-matroska"));
+        assert!(is_allowed_stream_media_mime("video/x-ms-wmv"));
         assert!(is_allowed_stream_media_mime("video/mp4; codecs=avc1"));
         assert!(is_allowed_stream_media_mime("audio/mpeg"));
         assert!(!is_allowed_stream_media_mime("image/png"));

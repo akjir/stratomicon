@@ -11,10 +11,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, inspect_ebml_video_header, inspect_image_header,
-    inspect_moov_video_header, looks_like_isobmff, parse_isobmff_box_header_streaming,
-    sanitize_single_line_label, split_file_name_stem_extension, BlockMember, BlockNode,
-    PathExclusionSet, VideoHeaderMetadata,
+    has_unsafe_relative_path_pattern, inspect_asf_video_header, inspect_ebml_video_header,
+    inspect_image_header, inspect_moov_video_header, looks_like_isobmff,
+    parse_isobmff_box_header_streaming, sanitize_single_line_label, split_file_name_stem_extension,
+    BlockMember, BlockNode, PathExclusionSet, VideoHeaderMetadata, ASF_HEADER_OBJECT_GUID,
 };
 use stratomicon_plugin::is_probably_utf8_text;
 
@@ -595,8 +595,37 @@ fn format_duration_ms(duration_ms: u64) -> String {
     }
 }
 
-/// Inspects bounded streaming ISO BMFF (`MP4`/`M4V`/`MOV`) or EBML (`WebM`/`MKV`) video headers
-/// to extract natural dimensions and playback duration without decoding media frames.
+/// Inspects a leading container header (`EBML` or `ASF`) from `sample`, performing at most one
+/// bounded read up to [`MAX_VIDEO_EBML_READ_BYTES`] when metadata spans past the initial `64 KiB`.
+fn inspect_bounded_leading_video_header(
+    file: &mut File,
+    size_bytes: u64,
+    sample: &[u8],
+    inspect: fn(&[u8]) -> Option<VideoHeaderMetadata>,
+) -> Option<VideoHeaderMetadata> {
+    let initial = inspect(sample);
+    if initial.is_some_and(|meta| {
+        meta.duration_ms.is_some() && meta.width.is_some() && meta.height.is_some()
+    }) || size_bytes <= u64::try_from(sample.len()).unwrap_or(u64::MAX)
+    {
+        return initial;
+    }
+    let target_len = usize::try_from(size_bytes)
+        .unwrap_or(MAX_VIDEO_EBML_READ_BYTES)
+        .min(MAX_VIDEO_EBML_READ_BYTES);
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return initial;
+    }
+    let mut header_bytes = Vec::with_capacity(target_len);
+    let limit = u64::try_from(target_len).unwrap_or(u64::MAX);
+    if file.take(limit).read_to_end(&mut header_bytes).is_err() {
+        return initial;
+    }
+    inspect(&header_bytes).or(initial)
+}
+
+/// Inspects bounded streaming ISO BMFF (`MP4`/`M4V`/`MOV`), EBML (`WebM`/`MKV`), or ASF (`WMV`)
+/// video headers to extract natural dimensions and playback duration without decoding media frames.
 fn inspect_video_header_streaming(
     file: &mut File,
     size_bytes: u64,
@@ -606,25 +635,20 @@ fn inspect_video_header_streaming(
         return inspect_isobmff_video_header_streaming(file, size_bytes);
     }
     if sample.starts_with(&EBML_MAGIC) {
-        let initial = inspect_ebml_video_header(sample);
-        if initial.is_some_and(|meta| {
-            meta.duration_ms.is_some() && meta.width.is_some() && meta.height.is_some()
-        }) || size_bytes <= u64::try_from(sample.len()).unwrap_or(u64::MAX)
-        {
-            return initial;
-        }
-        let target_len = usize::try_from(size_bytes)
-            .unwrap_or(MAX_VIDEO_EBML_READ_BYTES)
-            .min(MAX_VIDEO_EBML_READ_BYTES);
-        if file.seek(SeekFrom::Start(0)).is_err() {
-            return initial;
-        }
-        let mut ebml_bytes = Vec::with_capacity(target_len);
-        let limit = u64::try_from(target_len).unwrap_or(u64::MAX);
-        if file.take(limit).read_to_end(&mut ebml_bytes).is_err() {
-            return initial;
-        }
-        return inspect_ebml_video_header(&ebml_bytes).or(initial);
+        return inspect_bounded_leading_video_header(
+            file,
+            size_bytes,
+            sample,
+            inspect_ebml_video_header,
+        );
+    }
+    if sample.starts_with(&ASF_HEADER_OBJECT_GUID) {
+        return inspect_bounded_leading_video_header(
+            file,
+            size_bytes,
+            sample,
+            inspect_asf_video_header,
+        );
     }
     None
 }
@@ -990,6 +1014,93 @@ mod tests {
                 .metadata
                 .iter()
                 .any(|chip| chip.key == "duration" && chip.value == "2:05"),
+            "expected Duration chip in {:?}",
+            preview.metadata
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn regular_file_preview_extracts_wmv_asf_dimensions_and_duration() {
+        let dir = unique_preview_dir("wmv");
+        let path = dir.join("clip.wmv");
+
+        // ASF File Properties: 95_000 ms play duration minus 5_000 ms preroll = 90_000 ms (1:30).
+        let mut file_props_payload = vec![0_u8; 80];
+        file_props_payload[40..48].copy_from_slice(&950_000_000_u64.to_le_bytes());
+        file_props_payload[56..64].copy_from_slice(&5_000_u64.to_le_bytes());
+        let mut file_props = Vec::new();
+        file_props.extend_from_slice(&[
+            0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11, 0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20,
+            0x53, 0x65,
+        ]);
+        let file_props_len =
+            u64::try_from(24 + file_props_payload.len()).expect("file props object len");
+        file_props.extend_from_slice(&file_props_len.to_le_bytes());
+        file_props.extend_from_slice(&file_props_payload);
+
+        // ASF Video Stream Properties: 1280x720 WMV3.
+        let mut video_ts = vec![0_u8; 51];
+        video_ts[0..4].copy_from_slice(&1280_u32.to_le_bytes());
+        video_ts[4..8].copy_from_slice(&720_u32.to_le_bytes());
+        video_ts[8] = 0x02;
+        video_ts[9..11].copy_from_slice(&40_u16.to_le_bytes());
+        video_ts[11..15].copy_from_slice(&40_u32.to_le_bytes());
+        video_ts[15..19].copy_from_slice(&1280_u32.to_le_bytes());
+        video_ts[19..23].copy_from_slice(&720_u32.to_le_bytes());
+        video_ts[27..31].copy_from_slice(b"WMV3");
+        let mut stream_payload = vec![0_u8; 54];
+        stream_payload[0..16].copy_from_slice(&[
+            0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C,
+            0x44, 0x2B,
+        ]);
+        let ts_len = u32::try_from(video_ts.len()).expect("video type-specific length");
+        stream_payload[40..44].copy_from_slice(&ts_len.to_le_bytes());
+        stream_payload[48..50].copy_from_slice(&1_u16.to_le_bytes());
+        stream_payload.extend_from_slice(&video_ts);
+        let mut video_stream = Vec::new();
+        video_stream.extend_from_slice(&[
+            0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20,
+            0x53, 0x65,
+        ]);
+        let stream_obj_len = u64::try_from(24 + stream_payload.len()).expect("stream object len");
+        video_stream.extend_from_slice(&stream_obj_len.to_le_bytes());
+        video_stream.extend_from_slice(&stream_payload);
+
+        let header_size = 30 + file_props.len() + video_stream.len();
+        let header_size_u64 = u64::try_from(header_size).expect("header size");
+        let mut wmv = Vec::with_capacity(header_size);
+        wmv.extend_from_slice(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ]);
+        wmv.extend_from_slice(&header_size_u64.to_le_bytes());
+        wmv.extend_from_slice(&2_u32.to_le_bytes());
+        wmv.push(0x01);
+        wmv.push(0x02);
+        wmv.extend_from_slice(&file_props);
+        wmv.extend_from_slice(&video_stream);
+        fs::write(&path, &wmv).expect("write minimal wmv");
+
+        let preview = build_regular_file_preview(&path, "clip.wmv", "video/x-ms-wmv")
+            .expect("build wmv preview");
+        assert_eq!(preview.kind, PreviewKind::Video);
+        assert_eq!(preview.width, Some(1280));
+        assert_eq!(preview.height, Some(720));
+        assert!(
+            preview
+                .metadata
+                .iter()
+                .any(|chip| chip.key == "dimensions" && chip.value == "1280 × 720"),
+            "expected Dimensions chip in {:?}",
+            preview.metadata
+        );
+        assert!(
+            preview
+                .metadata
+                .iter()
+                .any(|chip| chip.key == "duration" && chip.value == "1:30"),
             "expected Duration chip in {:?}",
             preview.metadata
         );

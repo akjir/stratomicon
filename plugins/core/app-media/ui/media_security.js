@@ -56,6 +56,8 @@ const SAFE_VIDEO_MIME_TYPES = Object.freeze(
         "video/webm",
         "video/x-m4v",
         "video/x-matroska",
+        "video/x-ms-asf",
+        "video/x-ms-wmv",
     ])
 );
 const SVG_ROOT_OPEN_PATTERN = /^<svg(?:[\s/>]|$)/i;

@@ -12,6 +12,7 @@
 export const CONTAINER_LABELS = new Map([
     ["3gp", "3GP"],
     ["adts_aac", "ADTS AAC"],
+    ["asf", "ASF (WMV)"],
     ["avi", "AVI"],
     ["avif", "AVIF"],
     ["bmp", "BMP"],
@@ -38,6 +39,7 @@ export const ISSUE_DIAGNOSTIC_LABELS = new Map([
     ["box_limit_exceeded", "Container header box limit exceeded"],
     ["container_extension_mismatch", "Container format does not match file extension"],
     ["corrupt_container_structure", "Container header structure is corrupt"],
+    ["drm_encrypted_stream", "Media stream is DRM-encrypted and cannot be decoded"],
     ["empty_file", "File is empty"],
     ["missing_moov", "Missing MP4 moov metadata atom"],
     ["moov_too_large", "MP4 moov atom exceeds header probe limit"],
@@ -652,6 +654,9 @@ function collectTimedMediaFailureCauses(report, capabilities, extension) {
     if (issues.includes("corrupt_container_structure")) {
         causes.push("container header structure is corrupt");
     }
+    if (issues.includes("drm_encrypted_stream")) {
+        causes.push("media stream is DRM-encrypted and cannot be decoded");
+    }
     if (issues.includes("no_media_tracks")) {
         causes.push("container contains no playable media tracks");
     }
@@ -660,12 +665,14 @@ function collectTimedMediaFailureCauses(report, capabilities, extension) {
         causes.push(`WAV uses unsupported non-PCM audio format ${audioName}`);
     }
 
+    let hasUnsupportedCodecCause = false;
     const primaryVideo = report.videoTracks[0] ?? null;
     if (
         primaryVideo !== null &&
         (capabilities?.videoCodecCanPlay === "unsupported" ||
             capabilities?.videoDecodingSupported === false)
     ) {
+        hasUnsupportedCodecCause = true;
         const videoDesc = formatVideoTrackSummary(primaryVideo, report.videoTracks.length, {
             includeContainerTag: true,
         });
@@ -679,10 +686,36 @@ function collectTimedMediaFailureCauses(report, capabilities, extension) {
         (capabilities?.audioCodecCanPlay === "unsupported" ||
             capabilities?.audioDecodingSupported === false)
     ) {
+        hasUnsupportedCodecCause = true;
         const audioDesc = formatAudioTrackSummary(primaryAudio, report.audioTracks.length, {
             includeContainerTag: true,
         });
         causes.push(`unsupported audio codec ${audioDesc}${containerClause}`);
+    }
+
+    if (
+        !hasUnsupportedCodecCause &&
+        report.container &&
+        report.container !== "unknown" &&
+        capabilities?.containerCanPlay === "unsupported"
+    ) {
+        const trackParts = [];
+        if (primaryVideo !== null) {
+            trackParts.push(
+                `video ${formatVideoTrackSummary(primaryVideo, report.videoTracks.length, {
+                    includeContainerTag: true,
+                })}`
+            );
+        }
+        if (primaryAudio !== null) {
+            trackParts.push(
+                `audio ${formatAudioTrackSummary(primaryAudio, report.audioTracks.length, {
+                    includeContainerTag: true,
+                })}`
+            );
+        }
+        const trackSuffix = trackParts.length > 0 ? ` (${trackParts.join(", ")})` : "";
+        causes.push(`${containerLabel} container is not supported by this WebView engine${trackSuffix}`);
     }
 
     return causes;

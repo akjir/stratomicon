@@ -21,10 +21,12 @@ pub const TAGGABLE_IMAGE_EXTENSIONS: &[&str] = &[
 pub const TAGGABLE_MEDIA_EXTENSIONS: &[&str] = &[
     ".aac", ".avif", ".bmp", ".flac", ".gif", ".ico", ".jpeg", ".jpg", ".m4a", ".m4v", ".mkv",
     ".mov", ".mp3", ".mp4", ".ogg", ".ogv", ".opus", ".png", ".svg", ".wav", ".webm", ".webp",
+    ".wmv",
 ];
 
 /// Canonical lowercase dot-prefixed video extensions supported by Stratomicon's XMP tagging flow.
-pub const TAGGABLE_VIDEO_EXTENSIONS: &[&str] = &[".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm"];
+pub const TAGGABLE_VIDEO_EXTENSIONS: &[&str] =
+    &[".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm", ".wmv"];
 
 /// Returns the fallback Immich-style sidecar path replacing the media extension with `.xmp`
 /// (`"assets/photo.jpg"` -> `Some("assets/photo.xmp")`, `"clips/demo.mp4"` -> `Some("clips/demo.xmp")`),
@@ -207,9 +209,25 @@ mod tests {
         assert!(is_taggable_video_path("clips/demo.m4v"));
         assert!(is_taggable_video_path("clips/demo.ogv"));
         assert!(is_taggable_video_path("clips/demo.mkv"));
+        assert!(is_taggable_video_path("clips/demo.wmv"));
+        assert!(is_taggable_video_path("clips/demo.WMV"));
         assert!(!is_taggable_video_path("assets/photo.png"));
         assert!(is_taggable_media_path("clips/demo.mp4"));
+        assert!(is_taggable_media_path("clips/demo.wmv"));
         assert!(is_taggable_media_path("assets/photo.png"));
+
+        assert_eq!(
+            fallback_xmp_sidecar_path("clips/demo.wmv"),
+            Some("clips/demo.xmp".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("clips/demo.wmv.xmp", |p| p == "clips/demo.wmv"),
+            Some("clips/demo.wmv".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("clips/demo.xmp", |p| p == "clips/demo.wmv"),
+            Some("clips/demo.wmv".to_owned())
+        );
 
         assert_eq!(
             fallback_xmp_sidecar_path("clips/demo.mp4"),

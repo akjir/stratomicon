@@ -41,7 +41,7 @@ pub enum ImageXmpContainer {
     Png,
     /// SVG XML container (lossless `<metadata>` XMP read and write).
     Svg,
-    /// Container without safe lossless embedded XMP support (such as `.bmp`, `.ico`, `.avif`, `.webm`, `.mkv`, `.ogv`).
+    /// Container without safe lossless embedded XMP support (such as `.bmp`, `.ico`, `.avif`, `.webm`, `.mkv`, `.ogv`, `.wmv`).
     Unsupported,
     /// WebP RIFF container (lossless `XMP ` chunk + `VP8X` read and write).
     Webp,

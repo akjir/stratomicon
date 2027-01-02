@@ -1347,6 +1347,8 @@ test("hover preview audit regressions: close-timer switch race, multi-chip title
 test("entity-blind media block hover previews detect safe vault src fields, render bounded thumbnails with video pills, reject unsafe paths, and dispose handles", async (testContext) => {
     assert.equal(classifyVaultMediaPath("assets/hero.png"), "image");
     assert.equal(classifyVaultMediaPath("clips/demo.MP4"), "video");
+    assert.equal(classifyVaultMediaPath("clips/legacy.wmv"), "video");
+    assert.equal(classifyVaultMediaPath("clips/LEGACY.WMV"), "video");
     assert.equal(classifyVaultMediaPath("../escape.png"), null);
     assert.equal(classifyVaultMediaPath("https://evil.example/a.png"), null);
     assert.equal(classifyVaultMediaPath("assets/%2fbad.png"), null);

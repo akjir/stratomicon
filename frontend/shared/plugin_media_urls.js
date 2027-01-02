@@ -36,6 +36,7 @@ const DEFAULT_MIME_BY_EXTENSION = Object.freeze({
     ".tiff": "image/tiff",
     ".webm": "video/webm",
     ".webp": "image/webp",
+    ".wmv": "video/x-ms-wmv",
 });
 const FORBIDDEN_ACTIVE_MIME_TYPES = new Set([
     "application/ecmascript",

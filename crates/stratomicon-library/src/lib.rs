@@ -44,23 +44,23 @@ pub use crate::identifier::{
 };
 pub use crate::image_xmp::{
     detect_image_xmp_container, extract_embedded_xmp, fallback_xmp_sidecar_path,
-    inspect_ebml_video_header, inspect_moov_video_header, is_taggable_audio_path,
-    is_taggable_image_path, is_taggable_media_path, is_taggable_video_path, is_xmp_sidecar_path,
-    looks_like_isobmff, parse_isobmff_box_header_streaming, parse_png_itxt_xmp_chunk,
-    preferred_xmp_sidecar_path, resolve_paired_image_for_xmp, resolve_paired_media_for_xmp,
-    splice_embedded_xmp, ExtractedImageXmp, ImageXmpContainer, ImageXmpError, IsoBmffBoxStep,
-    VideoHeaderMetadata, ISO_BMFF_XMP_UUID, MAX_EMBEDDED_IMAGE_BYTES,
-    MAX_IMAGE_CONTAINER_SCAN_CHUNKS, MAX_JPEG_APP1_XMP_BYTES, PNG_XMP_ITXT_KEYWORD,
-    TAGGABLE_AUDIO_EXTENSIONS, TAGGABLE_IMAGE_EXTENSIONS, TAGGABLE_MEDIA_EXTENSIONS,
-    TAGGABLE_VIDEO_EXTENSIONS,
+    inspect_asf_video_header, inspect_ebml_video_header, inspect_moov_video_header,
+    is_taggable_audio_path, is_taggable_image_path, is_taggable_media_path, is_taggable_video_path,
+    is_xmp_sidecar_path, looks_like_isobmff, parse_isobmff_box_header_streaming,
+    parse_png_itxt_xmp_chunk, preferred_xmp_sidecar_path, resolve_paired_image_for_xmp,
+    resolve_paired_media_for_xmp, splice_embedded_xmp, ExtractedImageXmp, ImageXmpContainer,
+    ImageXmpError, IsoBmffBoxStep, VideoHeaderMetadata, ISO_BMFF_XMP_UUID,
+    MAX_EMBEDDED_IMAGE_BYTES, MAX_IMAGE_CONTAINER_SCAN_CHUNKS, MAX_JPEG_APP1_XMP_BYTES,
+    PNG_XMP_ITXT_KEYWORD, TAGGABLE_AUDIO_EXTENSIONS, TAGGABLE_IMAGE_EXTENSIONS,
+    TAGGABLE_MEDIA_EXTENSIONS, TAGGABLE_VIDEO_EXTENSIONS,
 };
 pub use crate::media_probe::{
     compute_bitrate_kbps, finalize_isobmff_media_probe, inspect_media_header_follow_up,
     probe_media_bytes, probe_media_bytes_at_offset, MediaProbeAudioTrack, MediaProbeFollowUp,
     MediaProbeImageInfo, MediaProbeKind, MediaProbeReport, MediaProbeVideoTrack,
-    MAX_MEDIA_PROBE_AUDIO_TRACKS, MAX_MEDIA_PROBE_BOXES, MAX_MEDIA_PROBE_EBML_BYTES,
-    MAX_MEDIA_PROBE_HEADER_BYTES, MAX_MEDIA_PROBE_ID3V2_SKIP_BYTES, MAX_MEDIA_PROBE_ISSUES,
-    MAX_MEDIA_PROBE_MOOV_BYTES, MAX_MEDIA_PROBE_VIDEO_TRACKS,
+    ASF_HEADER_OBJECT_GUID, MAX_MEDIA_PROBE_AUDIO_TRACKS, MAX_MEDIA_PROBE_BOXES,
+    MAX_MEDIA_PROBE_EBML_BYTES, MAX_MEDIA_PROBE_HEADER_BYTES, MAX_MEDIA_PROBE_ID3V2_SKIP_BYTES,
+    MAX_MEDIA_PROBE_ISSUES, MAX_MEDIA_PROBE_MOOV_BYTES, MAX_MEDIA_PROBE_VIDEO_TRACKS,
 };
 pub use crate::nom_base::{
     format_canonical_entity_fields_block, format_canonical_top_level_block,

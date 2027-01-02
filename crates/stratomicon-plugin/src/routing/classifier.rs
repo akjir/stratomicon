@@ -28,7 +28,7 @@ pub const KNOWN_HANDLED_EXTENSIONS: &[&str] = &[
     ".jpeg", ".jpg", ".json", ".m4a", ".m4v", ".md", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods",
     ".odt", ".ogg", ".ogv", ".opus", ".otf", ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar",
     ".rtf", ".so", ".sqlite", ".sqlite3", ".svg", ".tar", ".ttf", ".txt", ".wasm", ".wav", ".webm",
-    ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xml", ".xz", ".yaml", ".yml", ".zip",
+    ".webp", ".wmv", ".woff", ".woff2", ".xls", ".xlsx", ".xml", ".xz", ".yaml", ".yml", ".zip",
 ];
 
 /// Maximum file size permitted for plain-text raw editing in the UI (2 MiB).
@@ -43,8 +43,8 @@ const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
     ".docx", ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg",
     ".jpg", ".m4a", ".m4v", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".ogv",
     ".opus", ".otf", ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3",
-    ".tar", ".ttf", ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz",
-    ".zip",
+    ".tar", ".ttf", ".wasm", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xls", ".xlsx",
+    ".xz", ".zip",
 ];
 
 /// Maximum byte length retained for caller-supplied MIME hints in binary fallback labels.

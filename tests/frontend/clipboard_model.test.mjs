@@ -74,6 +74,16 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
     assert.equal(videoOnly.toHints().allVideos, true);
     assert.equal(videoOnly.toPreview().icon, "video");
 
+    const wmvVideoOnly = VaultFilesClipboardData.fromRaw([
+        { isDir: false, name: "legacy.wmv", relativePath: "videos/legacy.wmv" },
+    ]);
+    assert.ok(wmvVideoOnly);
+    assert.equal(wmvVideoOnly.allAudio, false);
+    assert.equal(wmvVideoOnly.allImages, false);
+    assert.equal(wmvVideoOnly.allVideos, true);
+    assert.equal(wmvVideoOnly.toHints().allVideos, true);
+    assert.equal(wmvVideoOnly.toPreview().icon, "video");
+
     const audioOnly = VaultFilesClipboardData.fromRaw([
         { isDir: false, mimeType: "audio/mpeg", name: "theme.mp3", relativePath: "audio/theme.mp3" },
     ]);

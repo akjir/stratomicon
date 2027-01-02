@@ -23,6 +23,153 @@ const WAV_SUBFORMAT_PCM_GUID: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
+/// Parses a `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` buffer into `(track, avg_bytes_per_sec, browser_supported)`.
+pub(crate) fn parse_wav_fmt_chunk(payload: &[u8]) -> Option<(MediaProbeAudioTrack, u32, bool)> {
+    if payload.len() < 16 {
+        return None;
+    }
+    let format_tag = u16::from_le_bytes([payload[0], payload[1]]);
+    let channels = u16::from_le_bytes([payload[2], payload[3]]);
+    let sample_rate_hz = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let avg_bytes_per_sec = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+
+    let (codec_id, codec_name, codec_rfc6381, browser_supported) = match format_tag {
+        0x0001 => (
+            "pcm_0x0001".to_owned(),
+            "PCM".to_owned(),
+            Some("1".to_owned()),
+            true,
+        ),
+        0x0002 => (
+            "adpcm_ms_0x0002".to_owned(),
+            "MS ADPCM".to_owned(),
+            None,
+            false,
+        ),
+        0x0003 => (
+            "ieee_float_0x0003".to_owned(),
+            "IEEE Float PCM".to_owned(),
+            Some("3".to_owned()),
+            true,
+        ),
+        0x0006 => (
+            "alaw_0x0006".to_owned(),
+            "A-law PCM".to_owned(),
+            Some("6".to_owned()),
+            true,
+        ),
+        0x0007 => (
+            "mulaw_0x0007".to_owned(),
+            "mu-law PCM".to_owned(),
+            Some("7".to_owned()),
+            true,
+        ),
+        0x000A => (
+            "wma_voice_0x000a".to_owned(),
+            "WMA Voice".to_owned(),
+            None,
+            false,
+        ),
+        0x0011 => (
+            "adpcm_ima_0x0011".to_owned(),
+            "IMA ADPCM".to_owned(),
+            None,
+            false,
+        ),
+        0x0055 => (
+            "mp3_0x0055".to_owned(),
+            "MP3".to_owned(),
+            Some("mp3".to_owned()),
+            false,
+        ),
+        0x00FF | 0x1610 => (
+            "aac".to_owned(),
+            "AAC".to_owned(),
+            Some("mp4a.40.2".to_owned()),
+            false,
+        ),
+        0x0160 => ("wma1_0x0160".to_owned(), "WMA v1".to_owned(), None, false),
+        0x0161 => ("wma2_0x0161".to_owned(), "WMA v2".to_owned(), None, false),
+        0x0162 => (
+            "wmapro_0x0162".to_owned(),
+            "WMA Pro".to_owned(),
+            None,
+            false,
+        ),
+        0x0163 => (
+            "wmalossless_0x0163".to_owned(),
+            "WMA Lossless".to_owned(),
+            None,
+            false,
+        ),
+        0x2000 => (
+            "ac3_0x2000".to_owned(),
+            "AC-3".to_owned(),
+            Some("ac-3".to_owned()),
+            false,
+        ),
+        0x2001 => (
+            "dts_0x2001".to_owned(),
+            "DTS".to_owned(),
+            Some("dtsc".to_owned()),
+            false,
+        ),
+        0xFFFE => {
+            if let Some(subformat) = payload.get(24..40) {
+                if subformat == WAV_SUBFORMAT_PCM_GUID {
+                    (
+                        "pcm_extensible".to_owned(),
+                        "PCM (Extensible)".to_owned(),
+                        Some("1".to_owned()),
+                        true,
+                    )
+                } else if subformat == WAV_SUBFORMAT_IEEE_FLOAT_GUID {
+                    (
+                        "ieee_float_extensible".to_owned(),
+                        "IEEE Float PCM (Extensible)".to_owned(),
+                        Some("3".to_owned()),
+                        true,
+                    )
+                } else {
+                    let sub_tag = u16::from_le_bytes([subformat[0], subformat[1]]);
+                    (
+                        format!("wav_ext_0x{sub_tag:04x}"),
+                        format!("WAV Extensible (0x{sub_tag:04X})"),
+                        None,
+                        false,
+                    )
+                }
+            } else {
+                (
+                    "wav_extensible".to_owned(),
+                    "WAV Extensible".to_owned(),
+                    None,
+                    false,
+                )
+            }
+        }
+        other => (
+            format!("wav_0x{other:04x}"),
+            format!("WAV Format 0x{other:04X}"),
+            None,
+            false,
+        ),
+    };
+
+    let bitrate_kbps = wav_bitrate_kbps(avg_bytes_per_sec);
+    let track = MediaProbeAudioTrack {
+        bit_depth: (bits_per_sample > 0).then_some(bits_per_sample),
+        bitrate_kbps,
+        channels: (channels > 0).then_some(channels),
+        codec_id,
+        codec_name,
+        codec_rfc6381,
+        sample_rate_hz: (sample_rate_hz > 0).then_some(sample_rate_hz),
+    };
+    Some((track, avg_bytes_per_sec, browser_supported))
+}
+
 /// Inspects a leading `RIFF` `AVI ` container buffer for video/audio stream codecs and timing.
 pub(crate) fn probe_avi_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
     report.set_container("avi");
@@ -353,128 +500,6 @@ fn parse_avi_strl_list(
         }
         _ => {}
     }
-}
-
-/// Parses a `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` buffer into `(track, avg_bytes_per_sec, browser_supported)`.
-fn parse_wav_fmt_chunk(payload: &[u8]) -> Option<(MediaProbeAudioTrack, u32, bool)> {
-    if payload.len() < 16 {
-        return None;
-    }
-    let format_tag = u16::from_le_bytes([payload[0], payload[1]]);
-    let channels = u16::from_le_bytes([payload[2], payload[3]]);
-    let sample_rate_hz = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let avg_bytes_per_sec = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-    let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
-
-    let (codec_id, codec_name, codec_rfc6381, browser_supported) = match format_tag {
-        0x0001 => (
-            "pcm_0x0001".to_owned(),
-            "PCM".to_owned(),
-            Some("1".to_owned()),
-            true,
-        ),
-        0x0002 => (
-            "adpcm_ms_0x0002".to_owned(),
-            "MS ADPCM".to_owned(),
-            None,
-            false,
-        ),
-        0x0003 => (
-            "ieee_float_0x0003".to_owned(),
-            "IEEE Float PCM".to_owned(),
-            Some("3".to_owned()),
-            true,
-        ),
-        0x0006 => (
-            "alaw_0x0006".to_owned(),
-            "A-law PCM".to_owned(),
-            Some("6".to_owned()),
-            true,
-        ),
-        0x0007 => (
-            "mulaw_0x0007".to_owned(),
-            "mu-law PCM".to_owned(),
-            Some("7".to_owned()),
-            true,
-        ),
-        0x0011 => (
-            "adpcm_ima_0x0011".to_owned(),
-            "IMA ADPCM".to_owned(),
-            None,
-            false,
-        ),
-        0x0055 => (
-            "mp3_0x0055".to_owned(),
-            "MP3".to_owned(),
-            Some("mp3".to_owned()),
-            false,
-        ),
-        0x0161 | 0x0162 => ("wma".to_owned(), "WMA".to_owned(), None, false),
-        0x2000 => (
-            "ac3_0x2000".to_owned(),
-            "AC-3".to_owned(),
-            Some("ac-3".to_owned()),
-            false,
-        ),
-        0x2001 => (
-            "dts_0x2001".to_owned(),
-            "DTS".to_owned(),
-            Some("dtsc".to_owned()),
-            false,
-        ),
-        0xFFFE => {
-            if let Some(subformat) = payload.get(24..40) {
-                if subformat == WAV_SUBFORMAT_PCM_GUID {
-                    (
-                        "pcm_extensible".to_owned(),
-                        "PCM (Extensible)".to_owned(),
-                        Some("1".to_owned()),
-                        true,
-                    )
-                } else if subformat == WAV_SUBFORMAT_IEEE_FLOAT_GUID {
-                    (
-                        "ieee_float_extensible".to_owned(),
-                        "IEEE Float PCM (Extensible)".to_owned(),
-                        Some("3".to_owned()),
-                        true,
-                    )
-                } else {
-                    let sub_tag = u16::from_le_bytes([subformat[0], subformat[1]]);
-                    (
-                        format!("wav_ext_0x{sub_tag:04x}"),
-                        format!("WAV Extensible (0x{sub_tag:04X})"),
-                        None,
-                        false,
-                    )
-                }
-            } else {
-                (
-                    "wav_extensible".to_owned(),
-                    "WAV Extensible".to_owned(),
-                    None,
-                    false,
-                )
-            }
-        }
-        other => (
-            format!("wav_0x{other:04x}"),
-            format!("WAV Format 0x{other:04X}"),
-            None,
-            false,
-        ),
-    };
-
-    let bitrate_kbps = wav_bitrate_kbps(avg_bytes_per_sec);
-    let track = MediaProbeAudioTrack {
-        bit_depth: (bits_per_sample > 0).then_some(bits_per_sample),
-        bitrate_kbps,
-        channels: (channels > 0).then_some(channels),
-        codec_id,
-        codec_name,
-        codec_rfc6381,
-        sample_rate_hz: (sample_rate_hz > 0).then_some(sample_rate_hz),
-    };
-    Some((track, avg_bytes_per_sec, browser_supported))
 }
 
 /// Converts WAV `nAvgBytesPerSec` into rounded kilobits per second without `u32` overflow.

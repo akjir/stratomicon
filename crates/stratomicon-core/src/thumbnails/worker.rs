@@ -15,7 +15,7 @@ use std::time::Instant;
 use serde_json::{json, Value as JsonValue};
 use stratomicon_library::{
     compute_thumbnail_cache_key, decode_base64_strict, inspect_image_header,
-    sanitize_png_thumbnail, sanitize_single_line_label, ThumbnailBucket,
+    sanitize_png_thumbnail, sanitize_single_line_label, ThumbnailBucket, ASF_HEADER_OBJECT_GUID,
 };
 use stratomicon_plugin::{encode_rgba_to_png, PreparedWasmInvocation, WasmFileInput};
 
@@ -705,6 +705,7 @@ enum SniffedContainerFamily {
     Pdf,
     SvgXml,
     Unknown,
+    VideoAsf,
     VideoAvi,
     VideoEbml,
     VideoOrAudioIsoBmff,
@@ -843,6 +844,9 @@ fn sniff_container_family(sample: &[u8]) -> SniffedContainerFamily {
     if sample.starts_with(b"\x1A\x45\xDF\xA3") {
         return SniffedContainerFamily::VideoEbml;
     }
+    if sample.starts_with(&ASF_HEADER_OBJECT_GUID) {
+        return SniffedContainerFamily::VideoAsf;
+    }
     if sample.starts_with(b"OggS") {
         return SniffedContainerFamily::AudioOrVideoOgg;
     }
@@ -937,6 +941,9 @@ fn is_safe_for_os_thumbnail_dispatch(
             detected == SniffedContainerFamily::VideoEbml
         }
         "video/x-msvideo" | "video/vnd.avi" => detected == SniffedContainerFamily::VideoAvi,
+        "video/x-ms-wmv" | "video/x-ms-asf" | "application/vnd.ms-asf" => {
+            detected == SniffedContainerFamily::VideoAsf
+        }
         "audio/flac" => detected == SniffedContainerFamily::AudioFlac,
         "audio/wav" | "audio/x-wav" | "audio/vnd.wave" => {
             detected == SniffedContainerFamily::AudioWave
@@ -1525,6 +1532,59 @@ mod tests {
             0,
             "OS thumbnailer backend must never be invoked for pixel bombs, SVG, or MIME mismatches"
         );
+
+        // 4. Spoofed non-ASF bytes masquerading as .wmv must be blocked before OS dispatch.
+        let spoof_wmv = workspace.join("spoof.wmv");
+        fs::write(&spoof_wmv, b"<!doctype html><html>spoof</html>").expect("write spoof wmv");
+        let spoof_wmv_res = runtime
+            .execute_job(&PreparedThumbnailJob {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: spoof_wmv,
+                canonical_root: None,
+                canonical_target: "spoof.wmv".to_owned(),
+                config: ThumbnailConfig::default(),
+                domain: ThumbnailDomain::System,
+                file_name: "spoof.wmv".to_owned(),
+                mime_type: "video/x-ms-wmv".to_owned(),
+                plugin_provider: None,
+                vault_epoch: 1,
+            })
+            .expect("spoofed wmv returns Unsupported cleanly");
+        assert!(matches!(
+            spoof_wmv_res,
+            ThumbnailResolution::Unsupported { .. }
+        ));
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            0,
+            "OS thumbnailer backend must not be invoked for non-ASF .wmv payload"
+        );
+
+        // 5. Genuine ASF header passes magic-byte verification for video/x-ms-wmv.
+        let valid_wmv = workspace.join("valid.wmv");
+        let mut asf_stub = vec![0_u8; 32];
+        asf_stub[0..16].copy_from_slice(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ]);
+        fs::write(&valid_wmv, &asf_stub).expect("write valid asf wmv");
+        let stub_png = encode_rgba_to_png(4, 4, &[200_u8; 64]).expect("encode stub png");
+        runtime.set_os_backend(Arc::new(StubVideoBackend { png: stub_png }));
+        let valid_wmv_res = runtime
+            .execute_job(&PreparedThumbnailJob {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: valid_wmv,
+                canonical_root: None,
+                canonical_target: "valid.wmv".to_owned(),
+                config: ThumbnailConfig::default(),
+                domain: ThumbnailDomain::System,
+                file_name: "valid.wmv".to_owned(),
+                mime_type: "video/x-ms-wmv".to_owned(),
+                plugin_provider: None,
+                vault_epoch: 1,
+            })
+            .expect("valid ASF .wmv must reach OS backend and produce thumbnail");
+        assert!(matches!(valid_wmv_res, ThumbnailResolution::Ready(_)));
 
         let _ = fs::remove_dir_all(workspace);
     }

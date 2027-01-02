@@ -44,6 +44,10 @@ import { createManagedAudioLoader } from "../../plugins/core/app-media/ui/audio_
 import { createAudioViewportController } from "../../plugins/core/app-media/ui/audio_viewport.js";
 import { createManagedImageLoader } from "../../plugins/core/app-media/ui/image_source_loader.js";
 import { createImageViewportController } from "../../plugins/core/app-media/ui/image_viewport.js";
+import {
+    formatContainerDisplayLabel,
+    formatStreamLoadErrorMessage,
+} from "../../plugins/core/app-media/ui/media_error_messages.js";
 import { renderMediaInspectorDrawer } from "../../plugins/core/app-media/ui/media_inspector_drawer.js";
 import { createMediaMetaBarController } from "../../plugins/core/app-media/ui/media_meta_bar.js";
 import {
@@ -2088,16 +2092,22 @@ test("video model helpers, clipboard allVideos hint, and device-local video pref
     assert.equal(VIDEO_EXTENSIONS.has(".m4v"), true);
     assert.equal(VIDEO_EXTENSIONS.has(".ogv"), true);
     assert.equal(VIDEO_EXTENSIONS.has(".mkv"), true);
+    assert.equal(VIDEO_EXTENSIONS.has(".wmv"), true);
     assert.equal(MEDIA_EXTENSIONS.has(".mp4"), true);
+    assert.equal(MEDIA_EXTENSIONS.has(".wmv"), true);
     assert.equal(MEDIA_EXTENSIONS.has(".png"), true);
 
     assert.equal(getMediaKind("clips/demo.MP4"), "video");
+    assert.equal(getMediaKind("clips/legacy.WMV"), "video");
     assert.equal(getMediaKind("assets/photo.png"), "image");
     assert.equal(getMediaKind("unknown-grant", "video/webm"), "video");
+    assert.equal(getMediaKind("unknown-grant", "video/x-ms-wmv"), "video");
     assert.equal(mimeTypeForMediaPath("clips/demo.mp4"), "video/mp4");
     assert.equal(mimeTypeForMediaPath("clips/demo.mkv"), "video/x-matroska");
+    assert.equal(mimeTypeForMediaPath("clips/legacy.wmv"), "video/x-ms-wmv");
 
     assert.equal(isSafeVaultVideoPath("clips/demo.mp4"), true);
+    assert.equal(isSafeVaultVideoPath("clips/legacy.wmv"), true);
     assert.equal(isSafeVaultVideoPath("assets/photo.png"), false);
     assert.equal(isSafeVaultVideoPath("../escape.mp4"), false);
     assert.equal(isSafeVaultMediaPath("clips/demo.webm"), true);
@@ -7856,6 +7866,9 @@ test("media_security enforces local URL allowlist, pre-decode Base64 caps, MIME 
     assert.equal(resolveSafeMediaBlobMime("image", "image/svg+xml", "icon.svg", svgBytes), "image/svg+xml");
     assert.equal(resolveSafeMediaBlobMime("image", "text/html", "spoofed.png", PNG_HEADER_BYTES), "image/png");
     assert.equal(resolveSafeMediaBlobMime("video", "text/html", "clip.mp4"), "video/mp4");
+    assert.equal(resolveSafeMediaBlobMime("video", "text/html", "clip.wmv"), "video/x-ms-wmv");
+    assert.equal(resolveSafeMediaBlobMime("video", "video/x-ms-wmv", "clip.wmv"), "video/x-ms-wmv");
+    assert.equal(resolveSafeMediaBlobMime("video", "video/x-ms-asf", "clip.wmv"), "video/x-ms-asf");
     assert.equal(resolveSafeMediaBlobMime("audio", "image/svg+xml", "track.mp3"), "audio/mpeg");
     assert.equal(isSafeRasterArtworkMime("image/png"), true);
     assert.equal(isSafeRasterArtworkMime("image/svg+xml"), false);
@@ -8757,4 +8770,123 @@ test("video_block_element gates data-video-ready until loadedmetadata + rAF, pre
     assert.equal(typeof pendingId, "number");
     audioOnlyBlock.disconnectedCallback();
     assert.equal(cancelledRafIds.includes(pendingId), true);
+});
+
+test("app-media and plugin_media_urls resolve WMV/ASF MIME types, labels, DRM, and unsupported WebView container diagnostics", async (t) => {
+    assert.equal(formatContainerDisplayLabel("asf"), "ASF (WMV)");
+
+    const unsupportedWmvMessage = formatStreamLoadErrorMessage({
+        errorCode: 4,
+        extension: ".wmv",
+        mediaKind: "video",
+        mimeType: "video/x-ms-wmv",
+        probeState: {
+            capabilities: {
+                audioCodecCanPlay: "unavailable",
+                audioDecodingSupported: null,
+                containerCanPlay: "unsupported",
+                videoCodecCanPlay: "unavailable",
+                videoDecodingSupported: null,
+            },
+            diagnostics: [],
+            errorCode: null,
+            report: {
+                audioTracks: [
+                    {
+                        bitDepth: 16,
+                        bitrateKbps: 128,
+                        channels: 2,
+                        codecId: "wma2_0x0161",
+                        codecName: "WMA v2",
+                        codecRfc6381: null,
+                        sampleRateHz: 44_100,
+                    },
+                ],
+                bitrateKbps: 1000,
+                container: "asf",
+                containerBrand: null,
+                declaredMime: "video/x-ms-wmv",
+                detectedMime: "video/x-ms-wmv",
+                durationMs: 12_000,
+                extension: ".wmv",
+                extensionMismatch: false,
+                image: null,
+                issues: [],
+                mediaKind: "video",
+                moovPlacement: null,
+                sizeBytes: 1_500_000,
+                subtitleTrackCount: 0,
+                videoTracks: [
+                    {
+                        codecId: "WMV3",
+                        codecName: "WMV3 (VC-1 Simple/Main)",
+                        codecRfc6381: null,
+                        fpsX100: 3000,
+                        height: 1080,
+                        width: 1920,
+                    },
+                ],
+            },
+        },
+        sourceKind: "vault",
+    });
+    assert.equal(
+        unsupportedWmvMessage.includes("ASF (WMV) container is not supported by this WebView engine"),
+        true,
+        `expected ASF unsupported container cause, got: ${unsupportedWmvMessage}`
+    );
+    assert.equal(
+        unsupportedWmvMessage.includes("WMV3 (VC-1 Simple/Main)"),
+        true,
+        `expected probed video codec detail, got: ${unsupportedWmvMessage}`
+    );
+    assert.equal(
+        unsupportedWmvMessage.includes("Open externally"),
+        true,
+        `expected Open externally hint, got: ${unsupportedWmvMessage}`
+    );
+
+    const drmWmvMessage = formatStreamLoadErrorMessage({
+        errorCode: 4,
+        extension: ".wmv",
+        mediaKind: "video",
+        mimeType: "video/x-ms-wmv",
+        probeState: {
+            capabilities: null,
+            diagnostics: [],
+            errorCode: null,
+            report: {
+                audioTracks: [],
+                bitrateKbps: null,
+                container: "asf",
+                containerBrand: null,
+                declaredMime: "video/x-ms-wmv",
+                detectedMime: "video/x-ms-wmv",
+                durationMs: null,
+                extension: ".wmv",
+                extensionMismatch: false,
+                image: null,
+                issues: ["drm_encrypted_stream"],
+                mediaKind: "video",
+                moovPlacement: null,
+                sizeBytes: 2048,
+                subtitleTrackCount: 0,
+                videoTracks: [],
+            },
+        },
+        sourceKind: "vault",
+    });
+    assert.equal(
+        drmWmvMessage.includes("DRM-encrypted"),
+        true,
+        `expected DRM diagnostic cause, got: ${drmWmvMessage}`
+    );
+
+    const pool = createPluginMediaUrlPool({
+        resolveVaultFileUrl: (relativePath) => `stratomicon-plugin://localhost/vault/${relativePath}`,
+    });
+    t.after(() => pool.dispose());
+    const handle = await pool.acquire({ kind: "vault", relativePath: "clips/legacy.wmv" });
+    assert.equal(handle?.mimeType, "video/x-ms-wmv");
+    handle?.release();
 });

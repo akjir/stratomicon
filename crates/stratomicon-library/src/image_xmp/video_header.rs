@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Header-only video container metadata extraction (playback duration and natural frame dimensions)
-//! for ISO BMFF `moov` boxes (`MP4`/`M4V`/`MOV`) and EBML (`WebM`/`Matroska`) containers.
+//! for ISO BMFF `moov` boxes (`MP4`/`M4V`/`MOV`), EBML (`WebM`/`Matroska`), and ASF (`WMV`) containers.
 
 use crate::image_xmp::isobmff::parse_isobmff_box_header;
 use crate::image_xmp::types::MAX_IMAGE_CONTAINER_SCAN_CHUNKS;
+use crate::media_probe::inspect_asf_header_summary;
 
 /// Default Matroska/WebM `TimestampScale` in nanoseconds (`1 ms`).
 const DEFAULT_EBML_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
@@ -30,6 +31,18 @@ pub struct VideoHeaderMetadata {
 enum EbmlElementSize {
     Known(u64),
     Unknown,
+}
+
+/// Inspects leading `ASF` (`WMV`) container bytes without decoding frames, returning playback
+/// duration (minus preroll) and natural video dimensions from the first video stream header.
+#[must_use]
+pub fn inspect_asf_video_header(bytes: &[u8]) -> Option<VideoHeaderMetadata> {
+    let (duration_ms, width, height) = inspect_asf_header_summary(bytes)?;
+    Some(VideoHeaderMetadata {
+        duration_ms,
+        height,
+        width,
+    })
 }
 
 /// Inspects leading EBML (`WebM` / `Matroska`) container bytes without decoding frames,

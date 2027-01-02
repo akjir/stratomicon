@@ -452,4 +452,73 @@ mod tests {
         assert_eq!(mp3_report.audio_tracks[0].sample_rate_hz, Some(44_100));
         assert_eq!(mp3_report.audio_tracks[0].channels, Some(2));
     }
+
+    #[test]
+    fn probe_opened_media_file_reads_large_asf_wmv_header_beyond_initial_64k_sample() {
+        // Place a 70 KiB padding object inside the ASF Header Object before stream properties
+        // so probing must issue a bounded ReadRange follow-up beyond the initial 64 KiB sample.
+        let mut padding_obj = Vec::with_capacity(24 + 70 * 1024);
+        padding_obj.extend_from_slice(&[
+            0x74, 0xD4, 0x06, 0x18, 0xDF, 0xCA, 0x09, 0x45, 0xA4, 0xBA, 0x9A, 0xAB, 0xCB, 0x96,
+            0xAA, 0xE8,
+        ]);
+        padding_obj.extend_from_slice(&(24_u64 + 70 * 1024).to_le_bytes());
+        padding_obj.resize(24 + 70 * 1024, 0);
+
+        let mut video_ts = vec![0_u8; 51];
+        video_ts[0..4].copy_from_slice(&854_u32.to_le_bytes());
+        video_ts[4..8].copy_from_slice(&480_u32.to_le_bytes());
+        video_ts[8] = 0x02;
+        video_ts[9..11].copy_from_slice(&40_u16.to_le_bytes());
+        video_ts[11..15].copy_from_slice(&40_u32.to_le_bytes());
+        video_ts[15..19].copy_from_slice(&854_u32.to_le_bytes());
+        video_ts[19..23].copy_from_slice(&480_u32.to_le_bytes());
+        video_ts[27..31].copy_from_slice(b"WMV2");
+        let mut stream_payload = vec![0_u8; 54];
+        stream_payload[0..16].copy_from_slice(&[
+            0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C,
+            0x44, 0x2B,
+        ]);
+        let ts_len = u32::try_from(video_ts.len()).expect("video type-specific length");
+        stream_payload[40..44].copy_from_slice(&ts_len.to_le_bytes());
+        stream_payload[48..50].copy_from_slice(&1_u16.to_le_bytes());
+        stream_payload.extend_from_slice(&video_ts);
+        let mut video_stream = Vec::new();
+        video_stream.extend_from_slice(&[
+            0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20,
+            0x53, 0x65,
+        ]);
+        let stream_obj_len = u64::try_from(24 + stream_payload.len()).expect("stream object len");
+        video_stream.extend_from_slice(&stream_obj_len.to_le_bytes());
+        video_stream.extend_from_slice(&stream_payload);
+
+        let header_size = 30 + padding_obj.len() + video_stream.len();
+        let header_size_u64 = u64::try_from(header_size).expect("header size");
+        let mut wmv = Vec::with_capacity(header_size + 64);
+        wmv.extend_from_slice(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ]);
+        wmv.extend_from_slice(&header_size_u64.to_le_bytes());
+        wmv.extend_from_slice(&2_u32.to_le_bytes());
+        wmv.push(0x01);
+        wmv.push(0x02);
+        wmv.extend_from_slice(&padding_obj);
+        wmv.extend_from_slice(&video_stream);
+        wmv.extend_from_slice(&[0_u8; 64]);
+
+        let (path, mut file, size) = temp_probe_file(".wmv", &wmv);
+        let report = probe_opened_media_file(&mut file, size, "legacy.wmv", "video/x-ms-wmv")
+            .expect("probe large-header wmv");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(report.container, "asf");
+        assert_eq!(report.media_kind, MediaProbeKind::Video);
+        assert_eq!(report.detected_mime.as_deref(), Some("video/x-ms-wmv"));
+        assert_eq!(report.video_tracks.len(), 1);
+        assert_eq!(report.video_tracks[0].codec_id, "WMV2");
+        assert_eq!(report.video_tracks[0].codec_name, "WMV2");
+        assert_eq!(report.video_tracks[0].width, Some(854));
+        assert_eq!(report.video_tracks[0].height, Some(480));
+    }
 }

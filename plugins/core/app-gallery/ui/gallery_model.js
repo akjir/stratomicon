@@ -38,7 +38,7 @@ export const IMAGE_EXTENSIONS = new Set([
     ".svg",
 ]);
 
-export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv"]);
+export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv", ".wmv"]);
 
 export const MEDIA_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ...VIDEO_EXTENSIONS]);
 
@@ -61,6 +61,7 @@ export const VIDEO_MIME_BY_EXTENSION = Object.freeze({
     ".mp4": "video/mp4",
     ".ogv": "video/ogg",
     ".webm": "video/webm",
+    ".wmv": "video/x-ms-wmv",
 });
 
 export const MEDIA_MIME_BY_EXTENSION = Object.freeze({
@@ -87,6 +88,8 @@ export const EXTENSION_BY_VIDEO_MIME = Object.freeze({
     "video/webm": ".webm",
     "video/x-m4v": ".m4v",
     "video/x-matroska": ".mkv",
+    "video/x-ms-asf": ".wmv",
+    "video/x-ms-wmv": ".wmv",
 });
 
 export const EXTENSION_BY_MEDIA_MIME = Object.freeze({

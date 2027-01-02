@@ -859,6 +859,34 @@ test("registerAppDocsWindowClipboardTarget dispatches copied vault media in Edit
         ]
     );
 
+    // 2a. Edit mode + copied vault .wmv video -> dispatches insert-video-block without duplicating vault file.
+    capturedPasteMenu = [
+        {
+            actionId: "app-media:insert-video-block",
+            label: "Insert video block",
+            priority: 40,
+            run: async (surfaceContext) => {
+                await surfaceContext.insertBlocks([
+                    {
+                        directive: "app-media::video",
+                        fields: { src: "assets/legacy.wmv" },
+                    },
+                ]);
+                return { accepted: true, consumeCut: false, effect: "copy" };
+            },
+        },
+    ];
+    const wmvPasteResult = await registeredTarget.onPaste({
+        dataByType: {
+            "stratomicon/vault-files": { entries: [{ isDir: false, relativePath: "assets/legacy.wmv" }] },
+        },
+        effect: "copy",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(wmvPasteResult.accepted, true);
+    assert.equal(pastedFiles.length, 0, "Edit-mode .wmv video copy paste must not duplicate vault file");
+    assert.equal(insertedBlocks.at(-1).at(-1).directive, "app-media::video");
+
     // 2b. Edit mode + copied vault audio -> dispatches insert-audio-block without duplicating vault file.
     capturedPasteMenu = [
         {

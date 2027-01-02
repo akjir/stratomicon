@@ -42,11 +42,15 @@ import {
     runBatchMediaMutationAction,
 } from "../../plugins/core/app-gallery/ui/gallery_actions.js";
 import {
+    EXTENSION_BY_VIDEO_MIME,
+    VIDEO_EXTENSIONS,
+    VIDEO_MIME_BY_EXTENSION,
     buildNomImageBlockSnippet,
     buildPastedImageFileName,
     buildUniqueImportTargetPath,
     decodeBase64ToBytes,
     encodeUint8ArrayToBase64,
+    isVideoRelativePath,
     normalizeGalleryPreferences,
     normalizeImportFolder,
 } from "../../plugins/core/app-gallery/ui/gallery_model.js";
@@ -3413,6 +3417,15 @@ test("app-gallery opens file_handling settings, mounts createToggle directly, ca
 
     // trimPluginMemory runs cleanly without throwing.
     trimPluginMemory();
+});
+
+test("app-gallery recognizes .wmv videos across extension, MIME, and reverse-MIME lookup tables", () => {
+    assert.equal(VIDEO_EXTENSIONS.has(".wmv"), true);
+    assert.equal(VIDEO_MIME_BY_EXTENSION[".wmv"], "video/x-ms-wmv");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/x-ms-wmv"], ".wmv");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/x-ms-asf"], ".wmv");
+    assert.equal(isVideoRelativePath("clips/legacy.wmv"), true);
+    assert.equal(isVideoRelativePath("clips/LEGACY.WMV"), true);
 });
 
 
