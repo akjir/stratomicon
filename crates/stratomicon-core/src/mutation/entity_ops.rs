@@ -27,6 +27,9 @@ use crate::nom::{
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::settings::NomFormatOptions;
+use crate::storage::file_tags::{
+    delete_companion_sidecars_if_present, move_companion_sidecars_if_present,
+};
 use crate::storage::files::FileStore;
 use crate::storage::index::IndexService;
 
@@ -35,8 +38,8 @@ use super::helpers::{
     assemble_entity_detail, assemble_entity_detail_degraded,
     assemble_entity_detail_degraded_with_revision, assemble_entity_detail_with_validation,
     canonicalize_target_nom_parent, collect_ruleset_authoring_errors,
-    enforce_structured_ruleset_validation, resolve_effective_physical_path,
-    resolve_live_nom_identity_path, validate_layer1_for_path,
+    enforce_structured_ruleset_validation, log_sidecar_io_failure, resolve_effective_physical_path,
+    resolve_live_nom_identity_path, validate_layer1_for_path, SidecarIoFailure,
 };
 use super::patch_ops::PatchExecutionOptions;
 use super::types::{
@@ -185,8 +188,10 @@ enum PreparedMoveEntity {
 enum PersistedMoveEntity {
     Moved {
         file: FileNode,
+        moved_sidecars: Vec<(String, String)>,
         old_relative: String,
         raw_nom: String,
+        sidecar_failure: Option<SidecarIoFailure>,
         stat: FileStatSignature,
         target_relative: RelativeNomPath,
     },
@@ -200,7 +205,9 @@ enum PersistedMoveEntity {
 /// Completed Stage 4 output for [`MutationCoordinator::move_entity`].
 struct MovedEntityOutput {
     detail: EntityDetail,
+    moved_sidecars: Vec<(String, String)>,
     old_relative_path: String,
+    sidecar_failure: Option<SidecarIoFailure>,
 }
 
 impl WithIndexStatus for MovedEntityOutput {
@@ -215,9 +222,18 @@ struct PreparedDeleteEntity {
     relative_path: RelativeNomPath,
 }
 
+/// Persisted Stage 3 payload for [`MutationCoordinator::delete_entity`].
+struct PersistedDeleteEntity {
+    deleted_sidecars: Vec<String>,
+    relative_path: RelativeNomPath,
+    sidecar_failure: Option<SidecarIoFailure>,
+}
+
 /// Completed Stage 4 output for [`MutationCoordinator::delete_entity`].
 struct DeletedEntityOutput {
+    deleted_sidecars: Vec<String>,
     relative_path: String,
+    sidecar_failure: Option<SidecarIoFailure>,
     stats: IndexStats,
 }
 
@@ -452,31 +468,62 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     false
                 };
                 if committed {
-                    Ok(PersistedStage::committed(prepared.relative_path))
+                    let sidecar_outcome = delete_companion_sidecars_if_present(
+                        files,
+                        prepared.relative_path.as_str(),
+                    );
+                    let sidecar_failure = sidecar_outcome.failure.as_ref().map(|error| {
+                        SidecarIoFailure::from_error(
+                            "delete",
+                            prepared.relative_path.as_str(),
+                            error,
+                        )
+                    });
+                    Ok(PersistedStage::committed(PersistedDeleteEntity {
+                        deleted_sidecars: sidecar_outcome.deleted,
+                        relative_path: prepared.relative_path,
+                        sidecar_failure,
+                    }))
                 } else {
-                    Ok(PersistedStage::no_disk_commit(prepared.relative_path))
+                    Ok(PersistedStage::no_disk_commit(PersistedDeleteEntity {
+                        deleted_sidecars: Vec::new(),
+                        relative_path: prepared.relative_path,
+                        sidecar_failure: None,
+                    }))
                 }
             },
-            |_files, index, _rulesets, relative_path| {
+            |_files, index, _rulesets, persisted| {
+                let PersistedDeleteEntity {
+                    deleted_sidecars,
+                    relative_path,
+                    sidecar_failure,
+                } = persisted;
                 let relative_path_str = relative_path.as_str().to_owned();
                 match index
                     .delete_entity(&entity_id_owned)
                     .and_then(|()| index.get_stats())
                 {
                     Ok(stats) => Stage4Outcome::Synced(DeletedEntityOutput {
+                        deleted_sidecars,
                         relative_path: relative_path_str,
+                        sidecar_failure,
                         stats,
                     }),
                     Err(error) => Stage4Outcome::CommittedWithIndexError {
                         error,
                         output: DeletedEntityOutput {
+                            deleted_sidecars,
                             relative_path: relative_path_str,
+                            sidecar_failure,
                             stats: IndexStats::default(),
                         },
                     },
                 }
             },
             |sink, output| {
+                if let Some(failure) = &output.sidecar_failure {
+                    log_sidecar_io_failure(sink, failure);
+                }
                 sink.record_log_lazy(
                     LogLevel::Info,
                     &LogSource::CoreSubsystem(LogSubsystem::Nom),
@@ -492,6 +539,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     entity_id: entity_id_owned.clone(),
                     relative_path: output.relative_path.clone(),
                 });
+                for sidecar_path in &output.deleted_sidecars {
+                    sink.emit(CoreEvent::VaultFileChanged {
+                        change_kind: VaultFileChangeKind::Deleted,
+                        relative_path: sidecar_path.clone(),
+                        revision: None,
+                    });
+                }
             },
         )?;
         Ok(output.stats)
@@ -1469,10 +1523,20 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         &target_absolute,
                         expected_revision,
                     )?;
+                    let sidecar_outcome = move_companion_sidecars_if_present(
+                        files,
+                        current_relative.as_str(),
+                        target_relative.as_str(),
+                    );
+                    let sidecar_failure = sidecar_outcome.failure.as_ref().map(|error| {
+                        SidecarIoFailure::from_error("move", target_relative.as_str(), error)
+                    });
                     Ok(PersistedStage::committed(PersistedMoveEntity::Moved {
                         file,
+                        moved_sidecars: sidecar_outcome.moved,
                         old_relative: current_relative.as_str().to_owned(),
                         raw_nom,
+                        sidecar_failure,
                         stat,
                         target_relative,
                     }))
@@ -1489,15 +1553,19 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     {
                         Ok(detail) => Stage4Outcome::Synced(MovedEntityOutput {
                             detail,
+                            moved_sidecars: Vec::new(),
                             old_relative_path,
+                            sidecar_failure: None,
                         }),
                         Err(error) => Stage4Outcome::Failed(error),
                     }
                 }
                 PersistedMoveEntity::Moved {
                     file,
+                    moved_sidecars,
                     old_relative,
                     raw_nom,
+                    sidecar_failure,
                     stat,
                     target_relative,
                 } => {
@@ -1524,14 +1592,18 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     ) {
                         Stage4Outcome::Synced(detail) => Stage4Outcome::Synced(MovedEntityOutput {
                             detail,
+                            moved_sidecars,
                             old_relative_path: old_relative,
+                            sidecar_failure,
                         }),
                         Stage4Outcome::CommittedWithIndexError { error, output } => {
                             Stage4Outcome::CommittedWithIndexError {
                                 error,
                                 output: MovedEntityOutput {
                                     detail: output,
+                                    moved_sidecars,
                                     old_relative_path: old_relative,
+                                    sidecar_failure,
                                 },
                             }
                         }
@@ -1540,6 +1612,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |sink, output| {
+                if let Some(failure) = &output.sidecar_failure {
+                    log_sidecar_io_failure(sink, failure);
+                }
                 if output.old_relative_path != output.detail.relative_path {
                     sink.record_log_lazy(
                         LogLevel::Info,
@@ -1559,6 +1634,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         old_relative_path: output.old_relative_path.clone(),
                         title: output.detail.title.clone(),
                     });
+                    for (old_sidecar, new_sidecar) in &output.moved_sidecars {
+                        if old_sidecar != new_sidecar {
+                            sink.emit(CoreEvent::VaultFileMoved {
+                                new_relative_path: new_sidecar.clone(),
+                                old_relative_path: old_sidecar.clone(),
+                            });
+                        }
+                    }
                 }
             },
         )?;

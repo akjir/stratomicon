@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use stratomicon_library::{
     extract_relative_file_name, extract_relative_parent_folder, is_valid_relative_path_segment,
-    is_xmp_sidecar_path, mime_type_for_path, resolve_paired_media_for_xmp, system_time_to_unix_ms,
-    PathExclusionSet,
+    is_xmp_sidecar_path, mime_type_for_path, split_file_name_stem_extension,
+    strip_xmp_sidecar_extension, system_time_to_unix_ms, PathExclusionSet,
 };
 use stratomicon_plugin::{has_nom_extension, TEXT_SNIFF_BYTES};
 
@@ -1040,7 +1040,9 @@ fn scan_directory_with_rel(
     Ok(())
 }
 
-/// Marks `.xmp` entries that pair unambiguously with a discovered sibling vault image as `is_sidecar = true`.
+/// Marks `.xmp` entries that pair unambiguously with any discovered sibling non-`.xmp` vault file
+/// (via preferred `<file>.xmp` or unambiguous fallback `<stem>.xmp`) as `is_sidecar = true` in a
+/// single `O(N)` pass without cloning non-sidecar paths.
 fn mark_paired_xmp_sidecars(entries: &mut [VaultFileEntry]) {
     let has_any_xmp = entries
         .iter()
@@ -1048,19 +1050,61 @@ fn mark_paired_xmp_sidecars(entries: &mut [VaultFileEntry]) {
     if !has_any_xmp {
         return;
     }
-    let known_paths: HashSet<String> = entries
-        .iter()
-        .map(|entry| entry.relative_path.clone())
-        .collect();
-    for entry in entries.iter_mut() {
-        if is_xmp_sidecar_path(&entry.relative_path)
-            && resolve_paired_media_for_xmp(&entry.relative_path, |candidate| {
-                known_paths.contains(candidate)
-            })
-            .is_some()
-        {
-            entry.is_sidecar = true;
+
+    let sidecar_indices: Vec<usize> = {
+        let mut exact_paths: HashSet<&str> = HashSet::with_capacity(entries.len());
+        let mut lower_path_counts: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+        let mut stem_counts: HashMap<(&str, String), usize> = HashMap::new();
+
+        for entry in entries.iter() {
+            if is_xmp_sidecar_path(&entry.relative_path) {
+                continue;
+            }
+            let relative = entry.relative_path.as_str();
+            exact_paths.insert(relative);
+            *lower_path_counts
+                .entry(relative.to_lowercase())
+                .or_insert(0) += 1;
+
+            let parent = extract_relative_parent_folder(relative);
+            let file_name = extract_relative_file_name(relative);
+            let (stem, extension) = split_file_name_stem_extension(file_name);
+            if !stem.is_empty() && !extension.is_empty() {
+                *stem_counts
+                    .entry((parent, stem.to_lowercase()))
+                    .or_insert(0) += 1;
+            }
         }
+
+        let mut matched = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(base) = strip_xmp_sidecar_extension(&entry.relative_path) else {
+                continue;
+            };
+            if exact_paths.contains(base) {
+                matched.push(index);
+                continue;
+            }
+            let base_lower = base.to_lowercase();
+            match lower_path_counts.get(&base_lower).copied().unwrap_or(0) {
+                1 => {
+                    matched.push(index);
+                    continue;
+                }
+                count if count > 1 => continue,
+                _ => {}
+            }
+            let parent = extract_relative_parent_folder(base);
+            let base_name_lower = extract_relative_file_name(base).to_lowercase();
+            if stem_counts.get(&(parent, base_name_lower)) == Some(&1) {
+                matched.push(index);
+            }
+        }
+        matched
+    };
+
+    for index in sidecar_indices {
+        entries[index].is_sidecar = true;
     }
 }
 

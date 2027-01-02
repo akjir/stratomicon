@@ -30,6 +30,7 @@ use stratomicon_core::{
     LogLevel, LogSubsystem, MutationSource, PerfTraceSpan, SettingsBucket, VaultFileChangeKind,
     VaultWatchTarget,
 };
+use stratomicon_library::{fallback_xmp_sidecar_path_for_file, preferred_xmp_sidecar_path};
 use stratomicon_protocol::{CoreBridge, CoreBridgeError};
 
 use crate::fs_open_flags::is_symlink_or_reparse_point;
@@ -448,7 +449,7 @@ impl DesktopVaultWatcher {
     /// Records a self-originated non-`FileWatcher` domain event into the bounded echo inbox
     /// using stack storage so `Mutex<CoreApi>` callbacks avoid heap allocations.
     fn record_non_watcher_echo(&self, event: &CoreEvent, vault_epoch: u64, now: Instant) {
-        let records: [Option<SelfEchoRecord>; 2] = match event {
+        let records: [Option<SelfEchoRecord>; 3] = match event {
             CoreEvent::EntityCreated {
                 relative_path,
                 revision,
@@ -467,6 +468,7 @@ impl DesktopVaultWatcher {
                     now,
                 )),
                 None,
+                None,
             ],
             CoreEvent::EntityDeleted { relative_path, .. } => [
                 Some(SelfEchoRecord::file(
@@ -476,6 +478,7 @@ impl DesktopVaultWatcher {
                     None,
                     now,
                 )),
+                None,
                 None,
             ],
             CoreEvent::EntityMoved {
@@ -501,6 +504,7 @@ impl DesktopVaultWatcher {
                     None,
                     now,
                 )),
+                None,
             ],
             CoreEvent::VaultFileChanged {
                 change_kind,
@@ -515,29 +519,44 @@ impl DesktopVaultWatcher {
                     now,
                 )),
                 None,
+                None,
             ],
             CoreEvent::VaultFileTagsUpdated {
                 relative_path,
                 sidecar_path,
                 ..
             } => {
-                let sidecar_record = if let Some(sidecar) = sidecar_path {
-                    SelfEchoRecord::file(vault_epoch, sidecar, false, None, now)
-                } else {
-                    // Suppress watcher self-echo when clearing the last tag removes `<image>.<ext>.xmp`.
-                    let candidate_sidecar = format!("{relative_path}.xmp");
-                    SelfEchoRecord::file(vault_epoch, &candidate_sidecar, false, None, now)
-                };
-                [
-                    Some(SelfEchoRecord::file(
-                        vault_epoch,
-                        relative_path,
-                        false,
+                let media_record = Some(SelfEchoRecord::file(
+                    vault_epoch,
+                    relative_path,
+                    false,
+                    None,
+                    now,
+                ));
+                if let Some(sidecar) = sidecar_path {
+                    [
+                        media_record,
+                        Some(SelfEchoRecord::file(vault_epoch, sidecar, false, None, now)),
                         None,
-                        now,
-                    )),
-                    Some(sidecar_record),
-                ]
+                    ]
+                } else {
+                    // Suppress watcher self-echo when clearing the last tag removes preferred or
+                    // fallback `.xmp` sidecars from disk.
+                    let preferred_sidecar = preferred_xmp_sidecar_path(relative_path);
+                    let fallback_record = fallback_xmp_sidecar_path_for_file(relative_path)
+                        .map(|path| SelfEchoRecord::file(vault_epoch, &path, true, None, now));
+                    [
+                        media_record,
+                        Some(SelfEchoRecord::file(
+                            vault_epoch,
+                            &preferred_sidecar,
+                            true,
+                            None,
+                            now,
+                        )),
+                        fallback_record,
+                    ]
+                }
             }
             CoreEvent::FolderCreated { relative_path } => [
                 Some(SelfEchoRecord::folder(
@@ -547,6 +566,7 @@ impl DesktopVaultWatcher {
                     now,
                 )),
                 None,
+                None,
             ],
             CoreEvent::FolderDeleted { relative_path } => [
                 Some(SelfEchoRecord::folder(
@@ -555,6 +575,7 @@ impl DesktopVaultWatcher {
                     true,
                     now,
                 )),
+                None,
                 None,
             ],
             CoreEvent::FolderRenamed {
@@ -573,6 +594,7 @@ impl DesktopVaultWatcher {
                     false,
                     now,
                 )),
+                None,
             ],
             _ => return,
         };
@@ -2130,6 +2152,61 @@ mod tests {
             }),
             "expected vault_watcher.flush trace telemetry entry: {:?}",
             logs.lines
+        );
+
+        watcher.shutdown();
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn vault_file_tags_cleared_suppresses_deleted_preferred_and_fallback_sidecar_echoes() {
+        let workspace = unique_desktop_temp_dir("tags-cleared-sidecar-echo");
+        let vault_root = workspace.join("vault");
+        fs::create_dir_all(vault_root.join("clips")).expect("create clips dir");
+        fs::write(vault_root.join("clips/demo.mp4"), b"mp4").expect("write mp4");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let _ = bridge
+            .open_vault(vault_root.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        let target = bridge
+            .vault_watch_target()
+            .expect("watch target")
+            .expect("open vault target");
+
+        let watcher = DesktopVaultWatcher::new_with_debounce(&bridge, Duration::from_millis(25));
+        watcher.shutdown();
+        watcher.inbox.lock().expect("lock inbox").shutdown = false;
+
+        let now = Instant::now();
+        watcher.record_non_watcher_echo(
+            &CoreEvent::VaultFileTagsUpdated {
+                relative_path: "clips/demo.mp4".to_owned(),
+                sidecar_path: None,
+                source: stratomicon_core::FileTagSource::None,
+                tags: Vec::new(),
+            },
+            target.vault_epoch,
+            now,
+        );
+
+        let drained = watcher
+            .inbox
+            .lock()
+            .expect("lock inbox")
+            .drain()
+            .echo_records;
+        let mut worker = WorkerState::new();
+        worker.active_target = Some(target.clone());
+        worker.apply_echo_records(drained, now);
+
+        assert!(
+            worker.is_file_echo_suppressed(&target, "clips/demo.mp4.xmp", now),
+            "deleting preferred .xmp sidecar on tag clear must be echo-suppressed"
+        );
+        assert!(
+            worker.is_file_echo_suppressed(&target, "clips/demo.xmp", now),
+            "deleting fallback .xmp sidecar on tag clear must be echo-suppressed"
         );
 
         watcher.shutdown();

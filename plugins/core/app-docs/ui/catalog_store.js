@@ -20,9 +20,17 @@ import {
     extractVaultFileName,
     isPathInsideFolder,
     normalizeVaultRelativePath,
+    parentFolderPath,
     populateEntityCreateSelect,
     rewriteFolderPrefix,
 } from "./workspace_helpers.js";
+import {
+    collectFolderCompanionSidecarMoves,
+    collectFolderCompanionSidecarPaths,
+    isXmpSidecarPath,
+    refreshFolderSidecarFlags,
+    rewriteMovedSidecarPath,
+} from "./xmp_sidecar_model.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -142,11 +150,15 @@ export function applyEntityDetailCatalogDelta(state, detail) {
         relativePath: normalizedPath,
         sizeBytes,
     }, previousPath);
+    const sidecarVisibilityChanged =
+        existing === null || previousPath !== normalizedPath || hadInvalidMarker
+            ? refreshFolderSidecarFlagsForPaths(state, [previousPath, normalizedPath])
+            : false;
 
     return {
         changed: true,
         changedEntityId: entityId,
-        structureChanged,
+        structureChanged: structureChanged || sidecarVisibilityChanged,
         tagsChanged,
         templateAffected,
     };
@@ -233,11 +245,15 @@ export function applyEntityCreatedCatalogDelta(state, event) {
         },
         previousPath
     );
+    const sidecarVisibilityChanged = refreshFolderSidecarFlagsForPaths(state, [
+        previousPath,
+        normalizedPath,
+    ]);
 
     return {
         changed: true,
         changedEntityId: entityId,
-        structureChanged,
+        structureChanged: structureChanged || sidecarVisibilityChanged,
         tagsChanged: structureChanged,
         templateAffected,
     };
@@ -266,6 +282,11 @@ export function applyEntityDeletedCatalogDelta(state, entityId, relativePath = n
     const targetPath =
         target !== null ? normalizeVaultRelativePath(target.relativePath) : normalizedPath;
 
+    const companionSidecars =
+        targetPath.length > 0
+            ? collectFolderCompanionSidecarPaths(state.vaultFiles, state.allEntities, targetPath)
+            : [];
+
     let removedEntity = false;
     let removedAny = false;
     if (targetId.length > 0 && removeEntitySummaryRecord(state, targetId)) {
@@ -278,10 +299,14 @@ export function applyEntityDeletedCatalogDelta(state, entityId, relativePath = n
     if (removeVaultFileEntriesForEntityOrPath(state, targetId, targetPath)) {
         removedAny = true;
     }
+    for (const sidecarPath of companionSidecars) {
+        removeVaultFileEntriesForEntityOrPath(state, "", sidecarPath);
+    }
+    const sidecarVisibilityChanged = refreshFolderSidecarFlagsForPaths(state, [targetPath]);
 
     return {
-        changed: removedAny,
-        structureChanged: removedAny,
+        changed: removedAny || sidecarVisibilityChanged,
+        structureChanged: removedAny || sidecarVisibilityChanged,
         tagsChanged: removedEntity,
         templateAffected: target?.directive === "template",
     };
@@ -350,6 +375,16 @@ export function applyEntityMovedCatalogDelta(state, payload) {
         titlePlain: nextTitle,
     };
 
+    const companionMoves =
+        previousPath !== null && previousPath !== normalizedNewPath
+            ? collectFolderCompanionSidecarMoves(
+                  state.vaultFiles,
+                  state.allEntities,
+                  previousPath,
+                  normalizedNewPath
+              )
+            : [];
+
     removeInvalidNomPlaceholder(state, normalizedNewPath);
     ensureAncestorFoldersInCatalog(state, normalizedNewPath);
     upsertEntitySummaryRecord(state, nextSummary, previousPath);
@@ -370,6 +405,8 @@ export function applyEntityMovedCatalogDelta(state, payload) {
         },
         previousPath
     );
+    applyCompanionSidecarMovesInPlace(state, companionMoves);
+    refreshFolderSidecarFlagsForPaths(state, [previousPath, normalizedNewPath]);
 
     return {
         changed: true,
@@ -475,11 +512,15 @@ export function applyEntityUpdatedCatalogDelta(state, event) {
             previousPath
         );
     }
+    const sidecarVisibilityChanged =
+        existing === null || previousPath !== effectivePath || hadInvalidMarker
+            ? refreshFolderSidecarFlagsForPaths(state, [previousPath, effectivePath])
+            : false;
 
     return {
         changed: true,
         changedEntityId: entityId,
-        structureChanged,
+        structureChanged: structureChanged || sidecarVisibilityChanged,
         tagsChanged: structureChanged,
         templateAffected,
     };
@@ -704,9 +745,19 @@ export function applyFolderRenamedCatalogDelta(
             if (rewritten === null) {
                 continue;
             }
+            const currentSidecar =
+                typeof entry?.sidecarPath === "string" && entry.sidecarPath.length > 0
+                    ? normalizeVaultRelativePath(entry.sidecarPath)
+                    : null;
+            const rewrittenSidecar =
+                currentSidecar !== null
+                    ? (rewriteFolderPrefix(currentSidecar, normalizedOld, normalizedNew) ??
+                      entry.sidecarPath)
+                    : entry.sidecarPath;
             state.vaultFileTags[index] = {
                 ...entry,
                 relativePath: rewritten,
+                sidecarPath: rewrittenSidecar,
             };
             taggedFilesRenamed = true;
             changed = true;
@@ -773,7 +824,8 @@ export function applyInvalidNomCatalogDelta(state, relativePath, sizeBytes = 0) 
         cache.vaultFileIndexByPath.set(normalizedPath, existingFileIndex);
     }
 
-    const structureChanged = removedEntity || foldersChanged || fileChanged;
+    const sidecarVisibilityChanged = refreshFolderSidecarFlagsForPaths(state, [normalizedPath]);
+    const structureChanged = removedEntity || foldersChanged || fileChanged || sidecarVisibilityChanged;
     return {
         changed: structureChanged,
         structureChanged,
@@ -797,6 +849,17 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
     }
 
     if (changeKind === "deleted") {
+        const existingIndex = findVaultFileIndexByPath(state, normalizedPath);
+        const existingEntry = existingIndex !== -1 ? state.vaultFiles[existingIndex] : null;
+        const wasHiddenSidecar = Boolean(existingEntry?.isSidecar);
+        const companionSidecars = !isXmpSidecarPath(normalizedPath)
+            ? collectFolderCompanionSidecarPaths(
+                  state.vaultFiles,
+                  state.allEntities,
+                  normalizedPath
+              )
+            : [];
+
         let removedAny = false;
         let removedEntity = false;
         let templateAffected = false;
@@ -811,6 +874,9 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         if (removeVaultFileEntriesForEntityOrPath(state, "", normalizedPath)) {
             removedAny = true;
         }
+        for (const sidecarPath of companionSidecars) {
+            removeVaultFileEntriesForEntityOrPath(state, "", sidecarPath);
+        }
         let removedTaggedFile = false;
         if (Array.isArray(state.vaultFileTags) && state.vaultFileTags.length > 0) {
             const nextTagEntries = state.vaultFileTags.filter(
@@ -822,9 +888,11 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
                 removedAny = true;
             }
         }
+        const sidecarVisibilityChanged = refreshFolderSidecarFlagsForPaths(state, [normalizedPath]);
+        const visibleRemoval = removedAny && (!wasHiddenSidecar || removedEntity);
         return {
-            changed: removedAny,
-            structureChanged: removedAny,
+            changed: removedAny || sidecarVisibilityChanged,
+            structureChanged: visibleRemoval || sidecarVisibilityChanged,
             tagsChanged: removedEntity || removedTaggedFile,
             templateAffected,
         };
@@ -837,9 +905,10 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
     const foldersChanged = ensureAncestorFoldersInCatalog(state, normalizedPath);
     const existingIndex = findVaultFileIndexByPath(state, normalizedPath);
     if (existingIndex !== -1) {
+        const sidecarVisibilityChanged = refreshFolderSidecarFlagsForPaths(state, [normalizedPath]);
         return {
-            changed: foldersChanged,
-            structureChanged: foldersChanged,
+            changed: foldersChanged || sidecarVisibilityChanged,
+            structureChanged: foldersChanged || sidecarVisibilityChanged,
             tagsChanged: false,
             templateAffected: false,
         };
@@ -851,17 +920,21 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         entityId: null,
         fileName: extractVaultFileName(normalizedPath),
         isNom: false,
-        isSidecar:
-            Boolean(event?.isSidecar) || isKnownCompanionXmpSidecar(state, normalizedPath),
+        isSidecar: Boolean(event?.isSidecar),
         relativePath: normalizedPath,
         sizeBytes: 0,
     });
     const cache = acquireCatalogDerivedCache(state);
     cache.vaultFileIndexByPath.set(normalizedPath, nextIndex);
     cache.vaultFilesLength = state.vaultFiles.length;
+    const folderPath = parentFolderPath(normalizedPath);
+    refreshFolderSidecarFlags(state.vaultFiles, state.allEntities, folderPath);
+    const createdEntry = state.vaultFiles[nextIndex];
+    const isHiddenSidecar = Boolean(createdEntry?.isSidecar);
+    const structureChanged = isHiddenSidecar ? foldersChanged : true;
     return {
         changed: true,
-        structureChanged: true,
+        structureChanged,
         tagsChanged: false,
         templateAffected: false,
     };
@@ -891,10 +964,37 @@ export function applyVaultFileMovedCatalogDelta(
         return createNoOpOutcome();
     }
 
-    ensureAncestorFoldersInCatalog(state, normalizedNew);
     const oldIndex = findVaultFileIndexByPath(state, normalizedOld);
     const targetIndex = findVaultFileIndexByPath(state, normalizedNew);
+    if (
+        oldIndex === -1 &&
+        targetIndex !== -1 &&
+        isXmpSidecarPath(normalizedOld) &&
+        isXmpSidecarPath(normalizedNew)
+    ) {
+        const sidecarVisibilityChanged = refreshFolderSidecarFlagsForPaths(state, [
+            normalizedOld,
+            normalizedNew,
+        ]);
+        return {
+            changed: sidecarVisibilityChanged,
+            structureChanged: sidecarVisibilityChanged,
+            tagsChanged: false,
+            templateAffected: false,
+        };
+    }
+
+    const companionMoves = !isXmpSidecarPath(normalizedOld)
+        ? collectFolderCompanionSidecarMoves(
+              state.vaultFiles,
+              state.allEntities,
+              normalizedOld,
+              normalizedNew
+          )
+        : [];
+    const foldersChanged = ensureAncestorFoldersInCatalog(state, normalizedNew);
     const baseEntry = oldIndex !== -1 ? state.vaultFiles[oldIndex] : null;
+    const wasHiddenSidecar = Boolean(baseEntry?.isSidecar);
     const isNom =
         typeof metadata?.isNom === "boolean"
             ? metadata.isNom
@@ -943,6 +1043,15 @@ export function applyVaultFileMovedCatalogDelta(
         }
     }
 
+    applyCompanionSidecarMovesInPlace(state, companionMoves);
+    const sidecarVisibilityChanged = refreshFolderSidecarFlagsForPaths(state, [
+        normalizedOld,
+        normalizedNew,
+    ]);
+    const movedEntryIndex = findVaultFileIndexByPath(state, normalizedNew);
+    const isNowHiddenSidecar =
+        movedEntryIndex !== -1 && Boolean(state.vaultFiles[movedEntryIndex]?.isSidecar);
+
     let taggedFileMoved = false;
     if (Array.isArray(state.vaultFileTags) && state.vaultFileTags.length > 0) {
         for (let index = 0; index < state.vaultFileTags.length; index += 1) {
@@ -951,15 +1060,23 @@ export function applyVaultFileMovedCatalogDelta(
                 state.vaultFileTags[index] = {
                     ...entry,
                     relativePath: normalizedNew,
+                    sidecarPath: rewriteMovedSidecarPath(
+                        entry.sidecarPath,
+                        normalizedOld,
+                        normalizedNew,
+                        companionMoves
+                    ),
                 };
                 taggedFileMoved = true;
             }
         }
     }
 
+    const structureChanged =
+        !(wasHiddenSidecar && isNowHiddenSidecar) || foldersChanged || sidecarVisibilityChanged;
     return {
         changed: true,
-        structureChanged: true,
+        structureChanged,
         tagsChanged: taggedFileMoved,
         templateAffected: false,
     };
@@ -1203,28 +1320,60 @@ function ensureCatalogMaps(state) {
 }
 
 /**
- * Returns true when `normalizedPath` is a `.xmp` sidecar paired with a known non-`.nom` vault file.
- * Checks exact-case `O(1)` index first before falling back to case-insensitive scan.
+ * Mirrors planned companion `.xmp` moves in `state.vaultFiles` and updates derived index caches.
  * @param {AppBaseState} state Shared workspace state.
- * @param {string} normalizedPath Normalized vault-relative path.
+ * @param {Array<{ nextPath: string, oldPath: string }>} companionMoves Companion moves to apply.
+ */
+function applyCompanionSidecarMovesInPlace(state, companionMoves) {
+    if (companionMoves.length === 0) {
+        return;
+    }
+    const cache = acquireCatalogDerivedCache(state);
+    for (const move of companionMoves) {
+        const oldIndex = findVaultFileIndexByPath(state, move.oldPath);
+        if (oldIndex === -1 || findVaultFileIndexByPath(state, move.nextPath) !== -1) {
+            continue;
+        }
+        const previous = state.vaultFiles[oldIndex];
+        state.vaultFiles[oldIndex] = {
+            ...previous,
+            fileName: extractVaultFileName(move.nextPath),
+            isSidecar: true,
+            relativePath: move.nextPath,
+        };
+        cache.vaultFileIndexByPath.delete(move.oldPath);
+        cache.vaultFileIndexByPath.set(move.nextPath, oldIndex);
+    }
+}
+
+/**
+ * Reconciles `.xmp` `isSidecar` flags for the unique parent folders of `relativePaths`.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {Array<string | null | undefined>} relativePaths Affected vault-relative paths.
  * @returns {boolean}
  */
-function isKnownCompanionXmpSidecar(state, normalizedPath) {
-    if (!normalizedPath.toLowerCase().endsWith(".xmp")) {
-        return false;
-    }
-    const baseWithoutXmp = normalizedPath.slice(0, -4);
-    if (findVaultFileIndexByPath(state, baseWithoutXmp) !== -1) {
-        return true;
-    }
-    const baseLower = baseWithoutXmp.toLowerCase();
-    for (const entry of state.vaultFiles) {
-        const candidate = normalizeVaultRelativePath(entry?.relativePath).toLowerCase();
-        if (candidate === baseLower) {
-            return true;
+function refreshFolderSidecarFlagsForPaths(state, relativePaths) {
+    /** @type {Set<string>} */
+    const visitedFolders = new Set();
+    let changed = false;
+    for (const rawPath of relativePaths) {
+        if (typeof rawPath !== "string" || rawPath.length === 0) {
+            continue;
+        }
+        const normalized = normalizeVaultRelativePath(rawPath);
+        if (normalized.length === 0) {
+            continue;
+        }
+        const folder = parentFolderPath(normalized);
+        if (visitedFolders.has(folder)) {
+            continue;
+        }
+        visitedFolders.add(folder);
+        if (refreshFolderSidecarFlags(state.vaultFiles, state.allEntities, folder)) {
+            changed = true;
         }
     }
-    return false;
+    return changed;
 }
 
 /**

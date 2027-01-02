@@ -6,6 +6,9 @@ import test from "node:test";
 
 import { renderTagsTree } from "../../plugins/core/app-docs/ui/bookmarks_tags_views.js";
 import {
+    applyEntityCreatedCatalogDelta,
+    applyEntityDeletedCatalogDelta,
+    applyEntityMovedCatalogDelta,
     applyFolderDeletedCatalogDelta,
     applyFolderRenamedCatalogDelta,
     applyVaultFileChangedCatalogDelta,
@@ -21,6 +24,7 @@ import {
     getCachedTagTree,
     normalizeTagString,
 } from "../../plugins/core/app-docs/ui/tags_model.js";
+import { filterQuickSwitcherItems } from "../../plugins/core/app-docs/ui/workspace_helpers.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 function makeEntity(id, titlePlain, tags, relativePath = `${titlePlain}.nom`) {
@@ -577,4 +581,197 @@ test("buildVaultFileTree hides paired XMP sidecars and catalog deltas maintain v
     const deleteFolderDelta = applyFolderDeletedCatalogDelta(state, "Media");
     assert.equal(deleteFolderDelta.tagsChanged, true);
     assert.equal(state.vaultFileTags.length, 0);
+});
+
+test("Documents Quick Switcher and catalog_store hide universal companion XMP sidecars without flicker across moves, deletes, and out-of-order arrivals", () => {
+    const entities = [makeEntity("doc1000001", "Plan", [], "Notes/Plan.nom")];
+    const vaultFiles = [
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "report.pdf",
+            isNom: false,
+            isSidecar: false,
+            relativePath: "Docs/report.pdf",
+            sizeBytes: 4096,
+        },
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "report.pdf.xmp",
+            isNom: false,
+            isSidecar: true,
+            relativePath: "Docs/report.pdf.xmp",
+            sizeBytes: 320,
+        },
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "standalone.xmp",
+            isNom: false,
+            isSidecar: false,
+            relativePath: "Docs/standalone.xmp",
+            sizeBytes: 200,
+        },
+    ];
+
+    const quickItems = filterQuickSwitcherItems(entities, vaultFiles, "xmp", 20);
+    assert.deepEqual(
+        quickItems.map((item) => item.relativePath),
+        ["Docs/standalone.xmp"],
+        "Quick Switcher must exclude paired isSidecar entries while keeping standalone .xmp files"
+    );
+
+    const state = {
+        allEntities: [...entities],
+        entityLookup: new Map([["doc1000001", entities[0]]]),
+        entityPathLookup: new Map([["Notes/Plan.nom", entities[0]]]),
+        entityRevisions: new Map(),
+        expandedFolders: new Set(),
+        vaultFileTags: [
+            {
+                relativePath: "Clips/demo.mp4",
+                sidecarPath: "Clips/demo.mp4.xmp",
+                source: "sidecar",
+                tags: ["Trips/2026"],
+            },
+        ],
+        vaultFiles: [
+            {
+                entityDirective: null,
+                entityId: null,
+                fileName: "demo.mp4",
+                isNom: false,
+                isSidecar: false,
+                relativePath: "Clips/demo.mp4",
+                sizeBytes: 8192,
+            },
+            {
+                entityDirective: null,
+                entityId: null,
+                fileName: "demo.mp4.xmp",
+                isNom: false,
+                isSidecar: true,
+                relativePath: "Clips/demo.mp4.xmp",
+                sizeBytes: 300,
+            },
+        ],
+        vaultFolders: ["Clips", "Docs", "Notes"],
+    };
+
+    // 1. Out-of-order arrival: archive.xmp arrives before archive.zip -> becomes hidden as soon as archive.zip arrives.
+    const xmpFirst = applyVaultFileChangedCatalogDelta(state, {
+        changeKind: "created",
+        relativePath: "Docs/archive.xmp",
+    });
+    assert.equal(xmpFirst.structureChanged, true);
+    assert.equal(
+        state.vaultFiles.find((entry) => entry.relativePath === "Docs/archive.xmp")?.isSidecar,
+        false
+    );
+    const zipSecond = applyVaultFileChangedCatalogDelta(state, {
+        changeKind: "created",
+        relativePath: "Docs/archive.zip",
+    });
+    assert.equal(zipSecond.structureChanged, true);
+    assert.equal(
+        state.vaultFiles.find((entry) => entry.relativePath === "Docs/archive.xmp")?.isSidecar,
+        true,
+        "fallback <stem>.xmp must flip to isSidecar=true once its host file arrives"
+    );
+
+    // 2. Creating a paired .xmp sidecar for an existing file (or .nom entity) marks it hidden without rebuilding tree DOM.
+    const nomSidecarCreated = applyVaultFileChangedCatalogDelta(state, {
+        changeKind: "created",
+        relativePath: "Notes/Plan.nom.xmp",
+    });
+    assert.equal(
+        state.vaultFiles.find((entry) => entry.relativePath === "Notes/Plan.nom.xmp")?.isSidecar,
+        true,
+        "companion .xmp for an indexed .nom entity must be marked isSidecar=true"
+    );
+    assert.equal(
+        nomSidecarCreated.structureChanged,
+        false,
+        "creating an already-paired hidden .xmp sidecar must not force a visible tree rebuild"
+    );
+
+    // 3. Moving demo.mp4 transparently mirrors demo.mp4.xmp to Archive/demo.mp4.xmp (zero flicker)
+    //    and updates vaultFileTags.sidecarPath; subsequent backend sidecar move event is an idempotent no-op.
+    const moveHost = applyVaultFileMovedCatalogDelta(state, "Clips/demo.mp4", "Archive/demo.mp4");
+    assert.equal(moveHost.structureChanged, true);
+    assert.equal(
+        state.vaultFiles.some((entry) => entry.relativePath === "Clips/demo.mp4.xmp"),
+        false,
+        "old companion sidecar path must not linger in state.vaultFiles"
+    );
+    assert.equal(
+        state.vaultFiles.find((entry) => entry.relativePath === "Archive/demo.mp4.xmp")?.isSidecar,
+        true
+    );
+    assert.equal(state.vaultFileTags[0].sidecarPath, "Archive/demo.mp4.xmp");
+
+    const moveSidecarEvent = applyVaultFileMovedCatalogDelta(
+        state,
+        "Clips/demo.mp4.xmp",
+        "Archive/demo.mp4.xmp"
+    );
+    assert.equal(moveSidecarEvent.structureChanged, false);
+
+    // 4. Folder rename rewrites vaultFileTags.sidecarPath too.
+    applyFolderRenamedCatalogDelta(state, "Archive", "MediaArchive");
+    assert.equal(state.vaultFileTags[0].sidecarPath, "MediaArchive/demo.mp4.xmp");
+
+    // 5. Deleting a host file transparently removes its companion sidecar without 1-frame orphan visibility.
+    const deleteHost = applyVaultFileChangedCatalogDelta(state, {
+        changeKind: "deleted",
+        relativePath: "MediaArchive/demo.mp4",
+    });
+    assert.equal(deleteHost.structureChanged, true);
+    assert.equal(
+        state.vaultFiles.some((entry) => entry.relativePath === "MediaArchive/demo.mp4.xmp"),
+        false
+    );
+    const deleteSidecarEvent = applyVaultFileChangedCatalogDelta(state, {
+        changeKind: "deleted",
+        relativePath: "MediaArchive/demo.mp4.xmp",
+    });
+    assert.equal(deleteSidecarEvent.changed, false);
+
+    // 6. Moving and deleting a .nom entity transparently mirrors its companion .xmp sidecar.
+    applyEntityMovedCatalogDelta(state, {
+        entityId: "doc1000001",
+        newRelativePath: "Notes/PlanRenamed.nom",
+        oldRelativePath: "Notes/Plan.nom",
+        title: "PlanRenamed",
+    });
+    assert.equal(
+        state.vaultFiles.some((entry) => entry.relativePath === "Notes/Plan.nom.xmp"),
+        false
+    );
+    assert.equal(
+        state.vaultFiles.find((entry) => entry.relativePath === "Notes/PlanRenamed.nom.xmp")
+            ?.isSidecar,
+        true
+    );
+
+    applyEntityDeletedCatalogDelta(state, "doc1000001", "Notes/PlanRenamed.nom");
+    assert.equal(
+        state.vaultFiles.some((entry) => entry.relativePath === "Notes/PlanRenamed.nom.xmp"),
+        false
+    );
+
+    // 7. Adding a second sibling sharing the fallback stem makes Docs/archive.xmp ambiguous (visible again).
+    const addCompetingEntity = applyEntityCreatedCatalogDelta(state, {
+        entityDirective: "document",
+        entityId: "doc2000002",
+        relativePath: "Docs/archive.nom",
+        title: "archive",
+    });
+    assert.equal(addCompetingEntity.structureChanged, true);
+    assert.equal(
+        state.vaultFiles.find((entry) => entry.relativePath === "Docs/archive.xmp")?.isSidecar,
+        false,
+        "ambiguous fallback <stem>.xmp must flip back to isSidecar=false when a sibling shares the stem"
+    );
 });

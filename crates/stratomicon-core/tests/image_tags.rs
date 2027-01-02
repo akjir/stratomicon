@@ -752,4 +752,179 @@ mod tests {
 
         let _ = fs::remove_dir_all(&vault_dir);
     }
+
+    #[test]
+    fn universal_xmp_sidecars_are_marked_and_follow_arbitrary_files_videos_and_nom_entities() {
+        let (vault_dir, mut core) = open_test_core("universal-xmp-companions");
+        let xmp_bytes = render_canonical_xmp_packet(&["Archive/Important".to_owned()])
+            .expect("render xmp")
+            .expect("xmp packet");
+
+        // Create arbitrary files (PDF, RAW, video with fallback .xmp, .nom entity, standalone .xmp, ambiguous pair).
+        let _ = core
+            .create_binary_vault_file_bytes("docs/report.pdf", b"%PDF-1.7\n")
+            .expect("create pdf");
+        let pdf_sidecar_entry = core
+            .create_binary_vault_file_bytes("docs/report.pdf.xmp", &xmp_bytes)
+            .expect("create pdf xmp");
+        assert!(
+            pdf_sidecar_entry.is_sidecar,
+            "single-file creation of a paired .xmp sidecar must flag is_sidecar"
+        );
+
+        let _ = core
+            .create_binary_vault_file_bytes("raw/IMG_0001.CR2", b"II*\x00RAW")
+            .expect("create raw");
+        let _ = core
+            .create_binary_vault_file_bytes("raw/IMG_0001.xmp", &xmp_bytes)
+            .expect("create raw fallback xmp");
+
+        let _ = core
+            .create_binary_vault_file_bytes("clips/lecture.mkv", b"\x1A\x45\xDF\xA3mkv")
+            .expect("create mkv");
+        let _ = core
+            .create_binary_vault_file_bytes("clips/lecture.xmp", &xmp_bytes)
+            .expect("create mkv fallback xmp");
+
+        let _ = core
+            .create_binary_vault_file_bytes("docs/standalone.xmp", &xmp_bytes)
+            .expect("create standalone xmp");
+
+        let _ = core
+            .create_binary_vault_file_bytes("mixed/shared.pdf", b"%PDF-1.7\n")
+            .expect("create shared pdf");
+        let _ = core
+            .create_binary_vault_file_bytes("mixed/shared.txt", b"text")
+            .expect("create shared txt");
+        let _ = core
+            .create_binary_vault_file_bytes("mixed/shared.xmp", &xmp_bytes)
+            .expect("create ambiguous fallback xmp");
+
+        let created_entity = core
+            .create_entity(&stratomicon_core::CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
+                blocks: vec![],
+                directive: "document".to_owned(),
+                fields: vec![],
+                relative_path: Some("notes/Project.nom".to_owned()),
+                title: "Project".to_owned(),
+            })
+            .expect("create nom entity");
+        let _ = core
+            .create_binary_vault_file_bytes("notes/Project.nom.xmp", &xmp_bytes)
+            .expect("create nom sidecar xmp");
+
+        // 1. list_vault_files marks all paired sidecars (PDF, RAW, MKV fallback, .nom) while leaving
+        //    standalone and ambiguous fallback .xmp files unmarked.
+        let listed = core.list_vault_files().expect("list vault files");
+        let is_sidecar_for = |path: &str| -> bool {
+            listed
+                .iter()
+                .find(|entry| entry.relative_path == path)
+                .expect("listed path must exist")
+                .is_sidecar
+        };
+        assert!(is_sidecar_for("docs/report.pdf.xmp"));
+        assert!(is_sidecar_for("raw/IMG_0001.xmp"));
+        assert!(is_sidecar_for("clips/lecture.xmp"));
+        assert!(is_sidecar_for("notes/Project.nom.xmp"));
+        assert!(!is_sidecar_for("docs/standalone.xmp"));
+        assert!(!is_sidecar_for("mixed/shared.xmp"));
+
+        // 2. Moving an arbitrary PDF transparently moves its .xmp sidecar and emits VaultFileMoved for both.
+        let seq_before_pdf_move = core.current_event_seq();
+        let _ = core
+            .move_vault_file("docs/report.pdf", "archive/final-report.pdf", None)
+            .expect("move pdf");
+        assert!(!vault_dir.join("docs/report.pdf.xmp").exists());
+        assert!(vault_dir.join("archive/final-report.pdf.xmp").is_file());
+        let EventReplay::Events(pdf_events) = core.events_since(seq_before_pdf_move) else {
+            assert_eq!(1, 0, "expected pdf move events");
+            return;
+        };
+        assert!(pdf_events.iter().any(|env| matches!(
+            &env.event,
+            CoreEvent::VaultFileMoved { old_relative_path, new_relative_path }
+                if old_relative_path == "docs/report.pdf.xmp"
+                    && new_relative_path == "archive/final-report.pdf.xmp"
+        )));
+
+        // 3. Moving video with fallback <stem>.xmp into a folder with a competing stem upgrades to <file>.xmp
+        //    and preserves indexed tags.
+        let _ = core
+            .create_binary_vault_file_bytes("archive/lecture.pdf", b"%PDF-1.7\n")
+            .expect("create competing stem in archive");
+        let _ = core
+            .move_vault_file("clips/lecture.mkv", "archive/lecture.mkv", None)
+            .expect("move mkv");
+        assert!(!vault_dir.join("clips/lecture.xmp").exists());
+        assert!(vault_dir.join("archive/lecture.mkv.xmp").is_file());
+        assert_eq!(
+            core.get_vault_file_tags("archive/lecture.mkv")
+                .expect("moved mkv tags")
+                .tags,
+            vec!["Archive/Important".to_owned()]
+        );
+
+        // 4. Copying and deleting arbitrary PDF transparently copies and deletes its .xmp sidecar.
+        let seq_before_copy = core.current_event_seq();
+        let _ = core
+            .copy_vault_file("archive/final-report.pdf", "archive/final-report-copy.pdf")
+            .expect("copy pdf");
+        assert!(vault_dir
+            .join("archive/final-report-copy.pdf.xmp")
+            .is_file());
+        let EventReplay::Events(copy_events) = core.events_since(seq_before_copy) else {
+            assert_eq!(1, 0, "expected copy events");
+            return;
+        };
+        assert!(copy_events.iter().any(|env| matches!(
+            &env.event,
+            CoreEvent::VaultFileChanged { relative_path, change_kind, .. }
+                if relative_path == "archive/final-report-copy.pdf.xmp"
+                    && *change_kind == stratomicon_core::VaultFileChangeKind::Created
+        )));
+
+        let seq_before_delete = core.current_event_seq();
+        let _ = core
+            .delete_vault_file("archive/final-report-copy.pdf", None)
+            .expect("delete copied pdf");
+        assert!(!vault_dir.join("archive/final-report-copy.pdf.xmp").exists());
+        let EventReplay::Events(delete_events) = core.events_since(seq_before_delete) else {
+            assert_eq!(1, 0, "expected delete events");
+            return;
+        };
+        assert!(delete_events.iter().any(|env| matches!(
+            &env.event,
+            CoreEvent::VaultFileChanged { relative_path, change_kind, .. }
+                if relative_path == "archive/final-report-copy.pdf.xmp"
+                    && *change_kind == stratomicon_core::VaultFileChangeKind::Deleted
+        )));
+
+        // 5. Moving and deleting a .nom entity transparently moves and deletes its companion .xmp sidecar.
+        let entity_id = created_entity.file.entity.id.clone();
+        let _ = core
+            .move_entity(&entity_id, "archive/ProjectRenamed.nom", None)
+            .expect("move nom entity");
+        assert!(!vault_dir.join("notes/Project.nom.xmp").exists());
+        assert!(vault_dir.join("archive/ProjectRenamed.nom.xmp").is_file());
+
+        let _ = core
+            .delete_entity(&entity_id, None)
+            .expect("delete nom entity");
+        assert!(!vault_dir.join("archive/ProjectRenamed.nom.xmp").exists());
+
+        // 6. Ambiguous fallback shared.xmp must NOT move when moving mixed/shared.pdf.
+        let _ = core
+            .move_vault_file("mixed/shared.pdf", "archive/shared.pdf", None)
+            .expect("move shared pdf");
+        assert!(
+            vault_dir.join("mixed/shared.xmp").is_file(),
+            "ambiguous fallback sidecar must stay untouched"
+        );
+        assert!(!vault_dir.join("archive/shared.xmp").exists());
+        assert!(!vault_dir.join("archive/shared.pdf.xmp").exists());
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

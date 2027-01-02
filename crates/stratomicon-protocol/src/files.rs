@@ -569,7 +569,7 @@ pub struct VaultFileEntryDto {
     pub is_hidden: bool,
     /// True when the file ends with `.nom`.
     pub is_nom: bool,
-    /// True when this `.xmp` file pairs as a companion metadata sidecar for a sibling vault image.
+    /// True when this `.xmp` file pairs as a companion metadata sidecar for a sibling vault file.
     pub is_sidecar: bool,
     /// Inferred MIME content type.
     pub mime_type: String,

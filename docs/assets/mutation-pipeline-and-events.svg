@@ -135,6 +135,7 @@
   <text x="506" y="340" class="label-muted">• Atomic replace/rename/rm</text>
   <text x="506" y="358" class="label-muted">• Fault-isolated HistoryStore</text>
   <text x="506" y="373" class="label-muted">  snapshot + retention prune</text>
+  <text x="506" y="391" class="label-muted">• Companion .xmp move/cp/rm</text>
   <rect x="506" y="406" width="188" height="46" rx="5" class="sub-card" />
   <text x="516" y="424" class="mono-green">POINT OF NO RETURN</text>
   <text x="516" y="440" class="mono">.nom on disk = Truth</text>

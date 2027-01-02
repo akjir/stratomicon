@@ -14,14 +14,37 @@ use stratomicon_ruleset::{
 
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span,
     format_blocking_validation_detail, EntityDetail, IndexStats, NomDiagnostic,
 };
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::services::telemetry::EventLogSink;
 use crate::storage::files::FileStore;
 use crate::storage::index::IndexService;
+
+/// Sanitized companion `.xmp` sidecar failure recorded during Stage 3 and logged in Stage 5.
+pub(crate) struct SidecarIoFailure {
+    pub(crate) error_code: &'static str,
+    pub(crate) message: String,
+    pub(crate) operation: &'static str,
+    pub(crate) path: String,
+}
+
+impl SidecarIoFailure {
+    /// Constructs a sanitized [`SidecarIoFailure`] from a [`CoreError`].
+    #[must_use]
+    pub(crate) fn from_error(operation: &'static str, path: &str, error: &CoreError) -> Self {
+        Self {
+            error_code: error.code(),
+            message: error.public_message().to_owned(),
+            operation,
+            path: path.to_owned(),
+        }
+    }
+}
 
 /// Builds a complete [`EntityDetail`] from a parsed [`FileNode`] by evaluating Layer 2 rulesets once.
 ///
@@ -373,4 +396,19 @@ pub(crate) fn validate_layer1_for_path(
         Err(error) => return Err(error),
     }
     Ok(Ok(file))
+}
+
+/// Logs a warning when best-effort companion `.xmp` sidecar synchronization fails after commit.
+pub(crate) fn log_sidecar_io_failure(sink: &mut EventLogSink<'_>, failure: &SidecarIoFailure) {
+    sink.record_log_lazy(
+        LogLevel::Warn,
+        &LogSource::CoreSubsystem(LogSubsystem::Core),
+        "file_tags.sidecar_io_failed",
+        Some(failure.message.as_str()),
+        |fields| {
+            fields.insert("error_code".to_owned(), failure.error_code.to_owned());
+            fields.insert("operation".to_owned(), failure.operation.to_owned());
+            fields.insert("path".to_owned(), failure.path.clone());
+        },
+    );
 }

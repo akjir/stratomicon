@@ -23,11 +23,11 @@ pub use crate::image_xmp::isobmff::{
 pub use crate::image_xmp::jpeg::MAX_JPEG_APP1_XMP_BYTES;
 pub use crate::image_xmp::png::{parse_png_itxt_xmp_chunk, PNG_XMP_ITXT_KEYWORD};
 pub use crate::image_xmp::sidecar::{
-    fallback_xmp_sidecar_path, is_taggable_audio_path, is_taggable_image_path,
-    is_taggable_media_path, is_taggable_video_path, is_xmp_sidecar_path,
-    preferred_xmp_sidecar_path, resolve_paired_image_for_xmp, resolve_paired_media_for_xmp,
-    TAGGABLE_AUDIO_EXTENSIONS, TAGGABLE_IMAGE_EXTENSIONS, TAGGABLE_MEDIA_EXTENSIONS,
-    TAGGABLE_VIDEO_EXTENSIONS,
+    fallback_xmp_sidecar_path, fallback_xmp_sidecar_path_for_file, is_taggable_audio_path,
+    is_taggable_image_path, is_taggable_media_path, is_taggable_video_path, is_xmp_sidecar_path,
+    preferred_xmp_sidecar_path, resolve_paired_file_for_xmp, resolve_paired_image_for_xmp,
+    resolve_paired_media_for_xmp, strip_xmp_sidecar_extension, TAGGABLE_AUDIO_EXTENSIONS,
+    TAGGABLE_IMAGE_EXTENSIONS, TAGGABLE_MEDIA_EXTENSIONS, TAGGABLE_VIDEO_EXTENSIONS,
 };
 pub use crate::image_xmp::types::{
     ExtractedImageXmp, ImageXmpContainer, ImageXmpError, MAX_EMBEDDED_IMAGE_BYTES,

@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.28.0
+**Version:** 0.29.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -149,7 +149,7 @@ Authoritative crate/plugin versions live in [`docs/codebase-map.md`](../codebase
 
 | Surface | Tier & Mode | Placement & Slots | Core Responsibilities & Tile Shell Integration |
 | :--- | :--- | :--- | :--- |
-| **`app-docs`** | Mandatory Core (`multi`) | `top` (`default true`), `settings` (`editor`) | Primary `.nom` workspace (`nom_entity_host`, `vault_file_host`). Shared `DocumentStore`/`CatalogStore`; per-window Back/Forward history, L/R drawers (`Files`, `Bookmarks`, `Tags`, `Search` / `Backlinks`, `Outgoing`, `Outline`, `History`), `.is-clipboard-cut` dimming, cross-window `stratomicon/vault-files` drag-and-drop, and `vault_shared` bookmarks. |
+| **`app-docs`** | Mandatory Core (`multi`) | `top` (`default true`), `settings` (`editor`) | Primary `.nom` workspace (`nom_entity_host`, `vault_file_host`). Shared `DocumentStore`/`CatalogStore`; hides paired companion `.xmp` sidecars across Files and Quick Switcher; per-window Back/Forward history, L/R drawers (`Files`, `Bookmarks`, `Tags`, `Search` / `Backlinks`, `Outgoing`, `Outline`, `History`), `.is-clipboard-cut` dimming, cross-window `stratomicon/vault-files` drag-and-drop, and `vault_shared` bookmarks. |
 | **`app-sync`** | Mandatory Core (no window) | `top_bar` (`sync-status`), `settings` (`sync`) | WebDAV settings (`vault_shared` retention + `vault_local` credentials/URL), Top Bar sync/conflict pill, manual sync, and Conflict Center (`shell.showDialog`) synced via `app-sync:*` events. |
 | **`app-log`** | Mandatory Core (`single`) | `bottom` (Core-only), `settings` (`diagnostics-settings`) | Virtualized diagnostic log console with `Filter` (Left), `Event detail` (Bottom), and `Diagnostics` (Right) drawers plus `device` config. |
 | **`app-media`** | Optional Core (`multi`) | `none` (`file_handler.window_slot viewer`), `settings` (`Media`) | Unified image, byte-range HTML5 video, and audio viewports (`media_{viewport_shared,transport_shared,visual_stage}.js`) with full-space Image `Fit` (scaling both down and up across all 4 orientations and resizes with desktop wheel zoom), hover-reveal overlay UI in `pane-full`/`app-fullscreen`/`os-fullscreen`, non-destructive vector markup/crop export (canvas bounds `8192` px max edge / `33,554,432` px max area), Media Link single-playback coordination with background workspace playback (default keep playing; optional `video_pause_on_background`), Right XMP `Inspector`, read-only `onOpenSystemFile`, and `namespace app-media` `.nom` blocks (`app-media::image`, lazy click-to-load `app-media::video` and `app-media::audio`). |

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Taggable media extension classification and Immich-compatible `.xmp` sidecar path resolution.
+//! Taggable media extension classification and universal Immich/digiKam-compatible `.xmp`
+//! companion sidecar path resolution.
 
 use crate::path::{
     extract_relative_file_name, extract_relative_parent_folder, join_relative_path,
@@ -37,12 +38,23 @@ pub fn fallback_xmp_sidecar_path(media_relative_path: &str) -> Option<String> {
     if !is_taggable_media_path(media_relative_path) {
         return None;
     }
-    let file_name = extract_relative_file_name(media_relative_path);
+    fallback_xmp_sidecar_path_for_file(media_relative_path)
+}
+
+/// Returns the fallback `<stem>.xmp` companion sidecar path for any non-`.xmp` file that has both
+/// a non-empty stem and a non-empty extension (`"docs/report.pdf"` -> `Some("docs/report.xmp")`),
+/// returning `None` for `.xmp` files and extensionless files (which use `<file>.xmp` directly).
+#[must_use]
+pub fn fallback_xmp_sidecar_path_for_file(file_relative_path: &str) -> Option<String> {
+    if is_xmp_sidecar_path(file_relative_path) {
+        return None;
+    }
+    let file_name = extract_relative_file_name(file_relative_path);
     let (stem, extension) = split_file_name_stem_extension(file_name);
     if stem.is_empty() || extension.is_empty() {
         return None;
     }
-    let parent = extract_relative_parent_folder(media_relative_path);
+    let parent = extract_relative_parent_folder(file_relative_path);
     let sidecar_name = format!("{stem}.xmp");
     Some(join_relative_path(parent, &sidecar_name))
 }
@@ -87,6 +99,74 @@ pub fn preferred_xmp_sidecar_path(image_relative_path: &str) -> String {
     sidecar.push_str(image_relative_path);
     sidecar.push_str(".xmp");
     sidecar
+}
+
+/// Resolves the vault-relative sibling non-`.xmp` file paired with `xmp_relative_path` from
+/// `sibling_paths`, supporting any file type.
+///
+/// Precedence:
+/// 1. Exact preferred `<file>.xmp` match (including extensionless files such as `README` + `README.xmp`).
+/// 2. Unique case-insensitive preferred `<file>.xmp` match in the same folder.
+/// 3. Unique fallback `<stem>.xmp` match in the same folder across all non-`.xmp` files with an extension.
+///
+/// Chained `.xmp.xmp` paths and ambiguous matches always return `None`.
+#[must_use]
+pub fn resolve_paired_file_for_xmp<'a, I>(
+    xmp_relative_path: &str,
+    sibling_paths: I,
+) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let base = strip_xmp_sidecar_extension(xmp_relative_path)?;
+    let xmp_parent = extract_relative_parent_folder(xmp_relative_path);
+    let base_name = extract_relative_file_name(base);
+    let base_name_lower = base_name.to_lowercase();
+
+    let mut preferred_ci_match: Option<&'a str> = None;
+    let mut preferred_ci_count: usize = 0;
+    let mut fallback_match: Option<&'a str> = None;
+    let mut fallback_count: usize = 0;
+
+    for candidate in sibling_paths {
+        if is_xmp_sidecar_path(candidate) || extract_relative_parent_folder(candidate) != xmp_parent
+        {
+            continue;
+        }
+        if candidate == base {
+            return Some(candidate);
+        }
+        let candidate_name = extract_relative_file_name(candidate);
+        if names_eq_case_insensitive(candidate_name, base_name, &base_name_lower) {
+            preferred_ci_count = preferred_ci_count.saturating_add(1);
+            if preferred_ci_count == 1 {
+                preferred_ci_match = Some(candidate);
+            } else {
+                preferred_ci_match = None;
+            }
+            continue;
+        }
+        let (candidate_stem, candidate_ext) = split_file_name_stem_extension(candidate_name);
+        if !candidate_stem.is_empty()
+            && !candidate_ext.is_empty()
+            && names_eq_case_insensitive(candidate_stem, base_name, &base_name_lower)
+        {
+            fallback_count = fallback_count.saturating_add(1);
+            if fallback_count == 1 {
+                fallback_match = Some(candidate);
+            } else {
+                fallback_match = None;
+            }
+        }
+    }
+
+    if preferred_ci_count > 0 {
+        return preferred_ci_match;
+    }
+    if fallback_count == 1 {
+        return fallback_match;
+    }
+    None
 }
 
 /// Resolves the vault-relative taggable media file (image or video) paired with `xmp_relative_path`
@@ -151,6 +231,22 @@ where
     matched
 }
 
+/// Strips a trailing case-insensitive `.xmp` extension from `xmp_relative_path`, returning `None`
+/// when the path is not an `.xmp` sidecar or when stripping `.xmp` leaves another `.xmp` path
+/// (preventing chained `.xmp.xmp` pairing).
+#[must_use]
+pub fn strip_xmp_sidecar_extension(xmp_relative_path: &str) -> Option<&str> {
+    if !is_xmp_sidecar_path(xmp_relative_path) {
+        return None;
+    }
+    let without_xmp_len = xmp_relative_path.len().saturating_sub(4);
+    let base = xmp_relative_path.get(..without_xmp_len)?;
+    if base.is_empty() || is_xmp_sidecar_path(base) {
+        return None;
+    }
+    Some(base)
+}
+
 /// Returns true when `relative_path` ends with an ASCII case-insensitive extension from `allowed`.
 fn has_ascii_extension_in(relative_path: &str, allowed: &[&str]) -> bool {
     let file_name = extract_relative_file_name(relative_path);
@@ -161,6 +257,18 @@ fn has_ascii_extension_in(relative_path: &str, allowed: &[&str]) -> bool {
     allowed
         .iter()
         .any(|known| known.eq_ignore_ascii_case(extension))
+}
+
+/// Compares `left` against `right` case-insensitively with a zero-allocation ASCII fast path and
+/// full Unicode lowercase comparison using pre-lowercased `right_lower`.
+fn names_eq_case_insensitive(left: &str, right: &str, right_lower: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
+    left.to_lowercase() == right_lower
 }
 
 #[cfg(test)]
@@ -330,6 +438,94 @@ mod tests {
                 p == "audio/song.mp3" || p == "audio/song.mp4"
             }),
             Some("audio/song.mp3".to_owned())
+        );
+    }
+
+    #[test]
+    fn universal_file_sidecar_pairing_handles_arbitrary_files_unicode_and_ambiguity() {
+        assert_eq!(
+            fallback_xmp_sidecar_path_for_file("docs/report.pdf"),
+            Some("docs/report.xmp".to_owned())
+        );
+        assert_eq!(
+            fallback_xmp_sidecar_path_for_file("notes/plan.nom"),
+            Some("notes/plan.xmp".to_owned())
+        );
+        assert_eq!(
+            fallback_xmp_sidecar_path_for_file("docs/README"),
+            None,
+            "extensionless files use preferred README.xmp directly rather than fallback"
+        );
+        assert_eq!(
+            fallback_xmp_sidecar_path_for_file("docs/report.pdf.xmp"),
+            None,
+            "xmp files must never generate chained fallback sidecars"
+        );
+
+        assert_eq!(
+            strip_xmp_sidecar_extension("docs/report.pdf.xmp"),
+            Some("docs/report.pdf")
+        );
+        assert_eq!(
+            strip_xmp_sidecar_extension("raw/IMG_0001.CR2.XMP"),
+            Some("raw/IMG_0001.CR2")
+        );
+        assert_eq!(
+            strip_xmp_sidecar_extension("docs/report.xmp.xmp"),
+            None,
+            "chained .xmp.xmp must never resolve as a companion sidecar"
+        );
+
+        // Preferred pairing works for arbitrary non-media files, RAW, .nom, and extensionless files.
+        assert_eq!(
+            resolve_paired_file_for_xmp(
+                "docs/report.pdf.xmp",
+                ["docs/report.pdf", "docs/report.pdf.xmp"]
+            ),
+            Some("docs/report.pdf")
+        );
+        assert_eq!(
+            resolve_paired_file_for_xmp(
+                "raw/IMG_0001.CR2.XMP",
+                ["raw/IMG_0001.CR2", "raw/IMG_0001.CR2.XMP"]
+            ),
+            Some("raw/IMG_0001.CR2")
+        );
+        assert_eq!(
+            resolve_paired_file_for_xmp("docs/README.xmp", ["docs/README", "docs/README.md"]),
+            Some("docs/README"),
+            "exact extensionless preferred match must beat fallback stem match"
+        );
+
+        // Unambiguous fallback pairing works for PDF, .nom, arbitrary extensions, and Unicode names.
+        assert_eq!(
+            resolve_paired_file_for_xmp("docs/report.xmp", ["docs/report.pdf", "docs/other.txt"]),
+            Some("docs/report.pdf")
+        );
+        assert_eq!(
+            resolve_paired_file_for_xmp("notes/Übung.xmp", ["notes/übung.pdf"]),
+            Some("notes/übung.pdf")
+        );
+
+        // Ambiguous fallback stem across arbitrary file types must fail closed (None).
+        assert_eq!(
+            resolve_paired_file_for_xmp("docs/report.xmp", ["docs/report.pdf", "docs/report.nom"]),
+            None
+        );
+
+        // Preferred sidecar stays unambiguous even when sibling files share the stem.
+        assert_eq!(
+            resolve_paired_file_for_xmp(
+                "docs/report.pdf.xmp",
+                ["docs/report.pdf", "docs/report.nom"]
+            ),
+            Some("docs/report.pdf")
+        );
+
+        // Chained .xmp.xmp never pairs with an .xmp sibling.
+        assert_eq!(
+            resolve_paired_file_for_xmp("docs/standalone.xmp.xmp", ["docs/standalone.xmp"]),
+            None
         );
     }
 }

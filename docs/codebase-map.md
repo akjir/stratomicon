@@ -36,19 +36,19 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 
 | Crate | Version | Scope | Manifest |
 | :--- | :--- | :--- | :--- |
-| `stratomicon-library` | `0.29.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
+| `stratomicon-library` | `0.30.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
 | `stratomicon-plugin` | `0.38.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.15.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
 | `stratomicon-plugin-cli` | `0.8.0` | `workspace` | [`crates/stratomicon-plugin-cli/Cargo.toml`](../crates/stratomicon-plugin-cli/Cargo.toml) |
-| `stratomicon-core` | `0.71.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-core` | `0.72.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.46.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.37.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.104.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.105.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.15.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.58.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-docs` | Documents | `0.59.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
 | `app-gallery` | Gallery | `0.23.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Graph | `0.19.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-infobox` | Infobox | `0.2.0` | `core` | `false` | [`plugins/core/app-infobox/plugin.nom`](../plugins/core/app-infobox/plugin.nom) |
@@ -66,14 +66,14 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |
 | `nom-sync-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-sync-spec.md`](specs/nom-sync-spec.md) |
 | `strat-config-spec` | `category-2` | `0.29.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
-| `strat-core-state-events-spec` | `category-3` | `0.22.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
+| `strat-core-state-events-spec` | `category-3` | `0.23.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.21.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
 | `strat-plugin-spec` | `category-2` | `0.35.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
 | `strat-server-mcp-spec` | `category-2` | `0.23.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.17.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
-| `strat-ui-framework-spec` | `category-3` | `0.28.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
+| `strat-ui-framework-spec` | `category-3` | `0.29.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
 
 ### 1.3 Vertical-Slice Change Checklists
@@ -97,7 +97,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 | Module / Directory | Responsibility |
 | :--- | :--- |
 | `nom_base/{mod,model,lexer,parser,serializer}.rs` | Rule-blind `NOM Base 1.0.0` Layer 1 AST, lexer, single-pass `O(N)` parser, canonical serializer. |
-| `image_xmp/{mod,types,jpeg,png,webp,gif_svg,isobmff,video_header,sidecar}.rs` | Lossless JPEG/PNG/WebP/GIF/SVG and read-only ISO BMFF (`MP4`/`M4V`/`MOV`/`3GP`) XMP extract/splice, video header metadata, and `.xmp` sidecar pairing. |
+| `image_xmp/{mod,types,jpeg,png,webp,gif_svg,isobmff,video_header,sidecar}.rs` | Lossless JPEG/PNG/WebP/GIF/SVG and read-only ISO BMFF (`MP4`/`M4V`/`MOV`/`3GP`) XMP extract/splice, video header metadata, and universal `.xmp` companion sidecar pairing. |
 | `media_probe/{mod,types,asf,isobmff,isobmff_codecs,ebml,ogg,flac,riff,mpeg,mpeg_adts,realmedia,sniff,image}.rs` | Pure `std`-only bounded container sniffer, video/audio codec, and image header prober with streaming follow-up directives. |
 | `time/{mod,calendar,nom_timestamp,utc_timestamp}.rs` | Calendar math, `NOM-TYPE-001` `NomUtcTimestamp`, UTC ISO-8601 parsing/formatting. |
 | `base64.rs`, `http.rs`, `identifier.rs`, `nom_id.rs`, `path.rs`, `path_exclusion.rs`, `semver.rs`, `sha256.rs`, `tags.rs`, `thumbnail.rs`, `uri.rs`, `xmp.rs` | Strict Base64, RFC 9110 `If-None-Match`/byte `Range`/media-type helpers, identifiers, Base62 IDs/addresses, vault paths/MIME, `PathExclusionSet`, SemVer 2.0.0, SHA-256/`CanonicalDigestHasher`, hierarchical `#tag/subtag` normalization, thumbnail/animation header inspection, percent-decoding/sanitization, and XXE-safe XMP packet codec. |
@@ -127,7 +127,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 | Public facade & primitives | `lib.rs`, `api/{cache,change_groups,vault,entities,files,file_handlers,file_tags,history,settings,plugins,plugin_secrets,plugin_wasm,ruleset,logging,events,thumbnails,webdav_sync,workspace_state}.rs`, `api/sync/*`, `cache/{mod,types,store}.rs`, `change_group.rs`, `clock.rs`, `error.rs`, `events.rs`, `fs_util.rs`, `index_health.rs`, `revision.rs`, `runtime.rs`, `secret_store.rs`. |
 | Write pipeline & services | `mutation/{coordinator,entity_ops,patch_ops,history_ops,sync_ops,reconcile,file_ops/*}` (5-stage OCC/history/index/event pipeline); `services/{change_group,document,logging,plugin,plugin_secrets,plugin_wasm,query,read_service,telemetry,vault_session,workspace}` + parallel WAL `CoreReadHandle`. |
 | `.nom`, queries & index | `nom/{model,patch,inline,diagnostic,sync}`; `query_engine/{model,validate,compiler,view_compiler}`; `storage/index/{store,schema,extract,file_tags_index,fingerprint,graph,ledger,query,query_engine_exec,read_pool,rebuild,service,sync}` (`SQLite` v9 in `db/index.sqlite3`, 31 secondary indexes + `trg_entities_after_delete`, `FTS5`, XMP media tags, chunked `rayon` rebuild). |
-| Storage layout, files & vault | `storage/layout.rs` (5 OS-native roots, `STORAGE-PATH-001`), `storage/files/*` (prefix-guarded atomic `FileStore`, ETag/Range), `storage/file_tags/*` (embedded + `.xmp` sidecar tags), `storage/vault/{open_vault,registry}`, `history/{store,types}` (compact manifest + content-addressed blobs), `workspace_state/*` (`state/workspace.json`). |
+| Storage layout, files & vault | `storage/layout.rs` (5 OS-native roots, `STORAGE-PATH-001`), `storage/files/*` (prefix-guarded atomic `FileStore`, ETag/Range, universal `is_sidecar` marking), `storage/file_tags/*` (embedded + `.xmp` tags, universal companion `.xmp` move/copy/delete), `storage/vault/{open_vault,registry}`, `history/{store,types}` (compact manifest + content-addressed blobs), `workspace_state/*` (`state/workspace.json`). |
 | Settings, logging & thumbnails | `settings/{types,registry,domains,json_codec,nom_codec,merge,store,service}` (`device`/`vault_local` JSON + split synced `vault_shared` `settings.nom` & `settings/plugins/<id>.nom`, `McpEnabledGate`); `logging/{types,sanitize,format,parse,store,files,trace}` (`LogFilterGate`, zero-alloc `PerfTraceSpan`); `thumbnails/{os_backend,os_linux,os_windows,cache,worker,preview}` (`LOCAL_THUMBNAILS/{vaults/<id>,system}/` LRU cache, header-only `HEAD`, Tier B previews). |
 | WebDAV & `NOM Sync 1.0.0` | `sync/{engine/*,credentials/*,webdav_remote,webdav_xml,webdav_config,nom_reconcile,handlers_builtin,xmp_merge,conflict,resolution,store,store_json,orchestrator,simulator,verify}`: Phase 0 shared settings sync, zero-DOM compact baseline/conflict codec (`store_json`), RFC 4918 `WebDavRemote`, OS keyring + RAM fallback, `XmpTagMergeHandler`, multi-device simulator. |
 
@@ -172,7 +172,7 @@ Authoritative versions live in Section 1.2; `plugins/examples/` ships unwhitelis
 
 | Plugin (`plugins/core/`) | Mode / Slot / Assets | Key Architecture and Subsystems |
 | :--- | :--- | :--- |
-| `app-docs/` (`required true`) | `multi`, `nom_entity_host` + `vault_file_host`, `rulesets/document.nom`, `assets/starter/*.nom` | Entry/runtime (`app-docs`, `app_docs_runtime`, `app_docs_registrations`, `editor_settings_view`); models (`workspace_*`, `file_tree_model`, `fixed_blocks_model`, `bookmarks_model`, `tags_model`, `catalog_store`, `conflict_model`, `document_*`, `entity_patch_diff`, `editor_model`, `nom_*`, `template_*`, `inline`, `wiki_aids_model`, `hover_preview_model`); controllers (`save_*`, `undo_history`, `navigation`, `pane_*`, `window`, `inline_*`, `block_mutation_actions`, `clipboard_actions`, `explorer_*`, `bookmarks_tags`, `search_inspector`, `unlinked_mentions`, `file_actions`, `reactive_sync`, `external_conflict_sync`, `conflict`, `core_event_handlers`); views & 7 core block components (`display_*`, `raw_editor*`, `autocomplete`, `hover_preview*`, `block_drag`, `block_insert_picker`, `file_tree_drag`, `context_menu_*`, `*_block_component*`, `schema_*`). |
+| `app-docs/` (`required true`) | `multi`, `nom_entity_host` + `vault_file_host`, `rulesets/document.nom`, `assets/starter/*.nom` | Entry/runtime (`app-docs`, `app_docs_runtime`, `app_docs_registrations`, `editor_settings_view`); models (`workspace_*`, `file_tree_model`, `fixed_blocks_model`, `bookmarks_model`, `tags_model`, `xmp_sidecar_model`, `catalog_store`, `conflict_model`, `document_*`, `entity_patch_diff`, `editor_model`, `nom_*`, `template_*`, `inline`, `wiki_aids_model`, `hover_preview_model`); controllers (`save_*`, `undo_history`, `navigation`, `pane_*`, `window`, `inline_*`, `block_mutation_actions`, `clipboard_actions`, `explorer_*`, `bookmarks_tags`, `search_inspector`, `unlinked_mentions`, `file_actions`, `reactive_sync`, `external_conflict_sync`, `conflict`, `core_event_handlers`); views & 7 core block components (`display_*`, `raw_editor*`, `autocomplete`, `hover_preview*`, `block_drag`, `block_insert_picker`, `file_tree_drag`, `context_menu_*`, `*_block_component*`, `schema_*`). |
 | `app-media/` (`required false`) | `multi` (`placement none`), `rulesets/media.nom` (`app-media::{image,video,audio}`) | Entry/models (`app-media`, `media_model`, `media_security`, `media_icons`, `media_meta_bar`, `media_block_shared`, `media_error_messages`, `media_playback_diagnostics`, `media_stream_loader`, `media_viewport_shared`, `media_transport_shared`, `media_visual_stage`, `image_export_diagnostics`, `image_source_loader`, `srt_converter`, `video_source_loader`, `video_subtitles`, `audio_source_loader`, `audio_artwork`); views/components (`media_viewer_workspace`, `media_inspector_drawer`, `image_viewport`, `image_annotator_{model,renderer,toolbar,controller}`, `video_hud`, `video_viewport`, `audio_hud`, `audio_viewport`, `media_viewer_element`, `image_block_element`, lazy click-to-load `video_block_element` & `audio_block_element`, `media_settings_view`). |
 | `app-gallery/` (`required false`) | `single` (`placement top`), `requires app-media` | Unified Images + Videos gallery: `app-gallery`, `gallery_model`, `gallery_tags_model`, `gallery_source_loader` (`context.thumbnails`), `gallery_grid_surface` (`createVirtualGrid`), `gallery_context_menu`, `gallery_view`, `gallery_actions`, `gallery_tag_editor`, `gallery_drawers`, `gallery_settings_view`. |
 | `app-graph/` (`required false`) | `multi` (`placement top`), zero WASM | Global/local link graph: `app-graph`, `graph_theme` (Tier 2 tokens), `graph_query`, `graph_path` (BFS), `graph_history`, `graph_state`, `graph_presets` (`vault_shared`), `graph_model`, `graph_spatial` (Barnes-Hut + spatial hash), `graph_layout_modes`, `graph_physics`, `graph_layout`, `graph_export` (SVG/PNG), `graph_data_loader`, `graph_canvas*`, `graph_drawer_{groups,filters,physics,inspector}`, `graph_toolbar`, `graph_shell_interactions`, `graph_view`, `graph_settings_view`. |

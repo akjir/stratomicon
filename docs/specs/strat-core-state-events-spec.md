@@ -1,6 +1,6 @@
 # Stratomicon Core State Machine and Reactive Event Specification
 
-**Version:** 0.22.0
+**Version:** 0.23.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -66,6 +66,8 @@ Mutations carry `MutationKind` (`StructuredNom`, `RawNomEdit`, `RawTextEdit`, `S
 | `MustNotExist` | `create_entity`, `copy_vault_file`, `plugin_copy_vault_file`, `create_folder` | Fails with `TargetPathExists` / `FolderAlreadyExists` if occupied. |
 | `OptionalExact(Option<Revision>)` | `move_entity`, `delete_entity`, `move_vault_file`, `delete_vault_file`, `plugin_{move,delete}_vault_file` | Strictly enforced when `Some`; omitted (`None`) allowed for explorer mutations. |
 | `FolderMutation` / `ExternalReconciliation` | Folder rename/move/delete; external disk reconciliation | Explicit non-bypass variants. |
+
+- **Universal companion `.xmp` sidecar lifecycle:** Any non-`.xmp` vault file (video, image, audio, PDF, RAW, `.nom`, or arbitrary file) pairs with preferred `<file>.xmp` and unambiguous fallback `<stem>.xmp` sidecars (sole non-`.xmp` sibling with that stem and no extensionless `<stem>` file; never chaining `.xmp.xmp`), flagged `is_sidecar: true` on discovery (`mark_paired_xmp_sidecars`) and single-file creation. `move_vault_file`, `move_entity`, `copy_vault_file`, `delete_vault_file`, and `delete_entity` transparently carry companion `.xmp` sidecars in Stage 3 (upgrading fallback `<stem>.xmp` to `<new_file>.xmp` on destination stem clashes or extensionless targets, rejecting symlinks/excluded paths, never clobbering existing files, logging `file_tags.sidecar_io_failed` on failure) and emit `VaultFileMoved` / `VaultFileChanged` events for carried sidecars in Stage 5.
 
 ### 1.2 `SQLite` Index Consistency State Machine and Crash Recovery
 
@@ -177,7 +179,7 @@ Every committed event carries `MutationSource`: `"core"`, `"ui"`, `"api"`, `"mcp
 - **Batch & rescan (`reconcile_external_changes`, `reconcile_external_vault_rescan`):** Deduplicates paths, escalates `> 64` paths (`MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS`) or `rescan_vault` to incremental rescan (emitting `IndexRebuilt` only on change), reconciles existing before missing files (`mv` -> `entity_moved`), and returns `retry_paths`.
 - **Epoch & sync guards:** `vault_watch_target()` exposes active root/epoch/exclusions/flags; `CoreBridge::reconcile_external_*_for_epoch` enforces `expected_vault_epoch`, skips when `app.vault_watch_enabled == false`, and returns `SyncInProgress` while WebDAV sync runs.
 - **Desktop watcher coverage (`stratomicon-app/src/vault_watcher/`):** Windows (`Recursive`) and Linux (selective `NonRecursive`, skipping `.git/`, `.stratomicon/` except `.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom`, dot-dirs, symlinks, `excluded_paths`; cap `8_192` dirs with `ENOSPC` fallback); compiled out on Android (`vaultWatcherSupported == false`).
-- **Desktop watcher lifecycle:** Single `Mutex`+`Condvar` worker drops OS handle synchronously on `VaultClosing`/`VaultClosed`, suppresses combined-SHA-256 self-echoes (`1.5 s` / `256` ring, incl. `.stratomicon/settings.nom` and `settings/plugins/*.nom` reloads), uses `300 ms` debounce + one `250 ms` retry, pauses on `SyncStarted`, and catches up on focus or re-enable.
+- **Desktop watcher lifecycle:** Single `Mutex`+`Condvar` worker drops OS handle synchronously on `VaultClosing`/`VaultClosed`, suppresses combined-SHA-256 self-echoes (`1.5 s` / `256` ring, incl. `.stratomicon/settings.nom` and `settings/plugins/*.nom` reloads plus companion `.xmp` sidecar moves/copies/deletes and cleared-tag preferred/fallback sidecar removals), uses `300 ms` debounce + one `250 ms` retry, pauses on `SyncStarted`, and catches up on focus or re-enable.
 
 ## 3. Bounded Core Event Bus (`stratomicon-core`)
 
@@ -235,7 +237,7 @@ Both transports deliver identical `CoreEventEnvelope` payloads through `transpor
   - **`resync_required`:** Coalesces into one refresh pass. Same open vault keeps open tiles and unsaved drafts and emits `core:resync`; changed vault hydrates `vault:opened` and sets `catalogAlreadyHydrated: true`.
   - **Shell bus forwarding:** Maps every `CoreEvent` to `core:event` plus `core:change_group:updated`, `core:vault:*`, `core:entity:*`, `core:folder:*`, `core:file:*`, `core:file-tags:updated`, `core:fs:changed`, `core:devices:changed`, `core:index:*`, `core:settings:changed`, `core:plugins:changed`, `core:logs:*`, `core:resync`, and `core:sync:*`.
 - **Core Plugins:**
-  - **`app-docs` (catalog & pagination):** Applies `CoreEvent` deltas incrementally in `catalog_store.js` without full reloads (pure text edits set `structureChanged: false`); keeps the Files tree collapsed by default (`expandedFolders` session v4 with cascading subfolder collapse, surgical in-place DOM patching, and visibility deferral); paginates search (`SEARCH_PAGE_SIZE = 50`) and incremental tree leaves (`DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE = 100`).
+  - **`app-docs` (catalog & pagination):** Applies `CoreEvent` deltas incrementally in `catalog_store.js` without full reloads (pure text edits and hidden sidecar updates set `structureChanged: false`); hides paired `.xmp` sidecars (`isSidecar: true`) across the Files tree and Quick Switcher (`Go to file`), mirroring host moves/deletes and reconciling folder-local `isSidecar` flags via `xmp_sidecar_model.js` without flicker; keeps the Files tree collapsed by default (`expandedFolders` session v4 with cascading subfolder collapse, surgical in-place DOM patching, and visibility deferral); paginates search (`SEARCH_PAGE_SIZE = 50`) and incremental tree leaves (`DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE = 100`).
   - **`app-docs` (draft safety):** Protects dirty drafts with a non-destructive external-change banner; updates paths on move; removes deleted entities/subtrees cleanly; resets state on `core:vault:closed`.
   - **`app-sync`:** Reacts to `core:sync:*`, `core:settings:changed`, `core:vault:{opened,closed}`, and `app-sync:open-conflicts` to drive Top Bar status pill, Settings, and Conflict Center.
   - **`app-log`:** Reacts to `core:logs:{updated,cleared}`, `core:settings:changed`, and `core:plugins:changed` for live console refresh.

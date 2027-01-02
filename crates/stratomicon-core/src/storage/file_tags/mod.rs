@@ -17,8 +17,8 @@ pub use self::types::{
 
 pub(crate) use self::persist::persist_vault_image_tags;
 pub(crate) use self::sidecar_ops::{
-    copy_companion_sidecar_if_present, delete_companion_sidecar_if_present,
+    copy_companion_sidecars_if_present, delete_companion_sidecars_if_present,
     extract_vault_image_tags_from_paths, inspect_vault_image_tags_on_disk,
-    move_companion_sidecar_if_present,
+    is_paired_xmp_sidecar_on_disk, move_companion_sidecars_if_present,
 };
 pub(crate) use self::types::PreparedVaultFileTags;

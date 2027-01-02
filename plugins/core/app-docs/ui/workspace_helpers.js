@@ -398,7 +398,10 @@ export function filterQuickSwitcherItems(entities, vaultFiles, rawQuery, limit) 
     }
 
     for (const file of vaultFiles ?? []) {
-        const normalizedPath = normalizeVaultRelativePath(file?.relativePath);
+        if (!file || file.isSidecar) {
+            continue;
+        }
+        const normalizedPath = normalizeVaultRelativePath(file.relativePath);
         if (normalizedPath.length === 0 || indexedPaths.has(normalizedPath.toLowerCase())) {
             continue;
         }
