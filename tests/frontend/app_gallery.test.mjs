@@ -50,6 +50,8 @@ import {
     buildUniqueImportTargetPath,
     decodeBase64ToBytes,
     encodeUint8ArrayToBase64,
+    getMediaFormatBadge,
+    getMediaKind,
     isVideoRelativePath,
     normalizeGalleryPreferences,
     normalizeImportFolder,
@@ -3426,6 +3428,33 @@ test("app-gallery recognizes .wmv videos across extension, MIME, and reverse-MIM
     assert.equal(EXTENSION_BY_VIDEO_MIME["video/x-ms-asf"], ".wmv");
     assert.equal(isVideoRelativePath("clips/legacy.wmv"), true);
     assert.equal(isVideoRelativePath("clips/LEGACY.WMV"), true);
+});
+
+test("app-gallery recognizes .mpg, .mpeg, .avi, .mov, .3gp, and .rm videos and keeps MPG and MPEG badges split", () => {
+    const cases = [
+        [".mpg", "video/mpeg", "MPG"],
+        [".mpeg", "video/mpeg", "MPEG"],
+        [".avi", "video/x-msvideo", "AVI"],
+        [".mov", "video/quicktime", "MOV"],
+        [".3gp", "video/3gpp", "3GP"],
+        [".rm", "application/vnd.rn-realmedia", "RM"],
+    ];
+    for (const [ext, mime, badge] of cases) {
+        assert.equal(VIDEO_EXTENSIONS.has(ext), true, `expected ${ext} in VIDEO_EXTENSIONS`);
+        assert.equal(VIDEO_MIME_BY_EXTENSION[ext], mime, `expected MIME for ${ext}`);
+        assert.equal(isVideoRelativePath(`clips/sample${ext}`), true);
+        assert.equal(isVideoRelativePath(`clips/SAMPLE${ext.toUpperCase()}`), true);
+        assert.equal(getMediaFormatBadge(`clips/sample${ext}`), badge);
+        assert.equal(getMediaKind(`clips/sample${ext}`, mime), "video");
+    }
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/mpeg"], ".mpg");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/x-msvideo"], ".avi");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/vnd.avi"], ".avi");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/3gpp"], ".3gp");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/3gp"], ".3gp");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["application/vnd.rn-realmedia"], ".rm");
+    assert.equal(EXTENSION_BY_VIDEO_MIME["video/vnd.rn-realvideo"], ".rm");
+    assert.equal(getMediaKind("clips/unknown", "application/vnd.rn-realmedia"), "video");
 });
 
 

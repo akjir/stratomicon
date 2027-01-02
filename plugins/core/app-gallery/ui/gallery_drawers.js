@@ -39,6 +39,12 @@ const FORMAT_FILTER_ORDER = Object.freeze([
     "M4V",
     "OGV",
     "MKV",
+    "WMV",
+    "AVI",
+    "MPG",
+    "MPEG",
+    "3GP",
+    "RM",
 ]);
 
 /**

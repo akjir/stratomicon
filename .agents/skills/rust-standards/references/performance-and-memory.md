@@ -16,6 +16,7 @@ Details for Section 3 of [SKILL.md](../SKILL.md).
 ## 3. Scans, Output & Dispatch (`P-UNIFIED-PARSER`, `P-NO-QUADRATIC`, `P-O1-DISPATCH`, `P-MASK-SAFE`)
 - **Single-pass parsing:** Use one `O(N)` quote/comment-aware pass; forbid chained `.replace()` and backtracking regexes; unify duplicate scans.
 - **No quadratic patterns:** Avoid `Vec::remove(0)`, linear `.contains()` in loops, repeated re-scans, and uncached `fs::metadata`/`canonicalize` in loops.
+- **Binary container parsers & sniffers:** Keep header sniffers zero-allocation (stack `[u8; 4]` transforms instead of heap `String` uppercase allocations, lightweight structural follow-ups instead of allocating full probe reports). Enforce a bounded total scan budget with strictly monotonic cursor advancement past scanned bytes on variable or zero-length packet formats (such as zero-length MPEG-PS PES packets) so worst-case parsing stays `O(N)` rather than `O(MAX_BOXES * N)`.
 - **Output & dispatch:** Use math sizing + `1`-`2` pass loops, `out.write_str("...")`, static `[&'static dyn Trait; N]` / index / bitmask routing (+ length tripwire test), and width-asserted `SEEN_*` bitflags.
 - **SQLite WAL caches:** Key read-only aggregate caches by `PRAGMA data_version` (invalidate on local writes) to stay coherent across writer and pooled `query_only` connections.
 

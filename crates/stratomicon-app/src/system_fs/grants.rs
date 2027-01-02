@@ -35,7 +35,9 @@ use stratomicon_core::{
     CoreApi, CoreError, PluginPermission, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
 };
 #[cfg(not(target_os = "android"))]
-use stratomicon_library::{encode_base64, generate_base62_id, split_file_name_stem_extension};
+use stratomicon_library::{
+    encode_base64, generate_base62_id, is_video_container_mime, split_file_name_stem_extension,
+};
 use stratomicon_protocol::ConditionalBinaryResponse;
 #[cfg(not(target_os = "android"))]
 use stratomicon_protocol::MediaProbeReportDto;
@@ -904,7 +906,7 @@ pub(crate) fn read_grant_base64(grant: &SystemFileGrant) -> Result<SystemFileBin
 pub(crate) fn read_grant_companion_subtitle(
     grant: &SystemFileGrant,
 ) -> Result<Option<SystemFileBinaryDto>, IpcError> {
-    if !grant.content_type.starts_with("video/") {
+    if !is_video_container_mime(grant.content_type) {
         return Ok(None);
     }
     let _verified_video = open_verified_grant_file(grant)?;
@@ -1781,6 +1783,15 @@ mod tests {
             loaded.bytes_base64,
             encode_base64(exact_srt_text.as_bytes())
         );
+
+        // 1b. RealMedia video container grants also load exact-stem companion .srt files.
+        let rm_path = temp_root.join("Episode 01.rm");
+        fs::write(&rm_path, b".RMF\x00\x00\x00\x12").expect("write rm video");
+        let rm_grant = make_video_grant(&rm_path, "application/vnd.rn-realmedia");
+        let rm_loaded = read_grant_companion_subtitle(&rm_grant)
+            .expect("read exact companion srt for realmedia")
+            .expect("exact companion srt present for realmedia");
+        assert_eq!(rm_loaded.file_name, "Episode 01.srt");
 
         // 2. Non-video grants never read companion .srt files.
         let image_path = temp_root.join("Episode 01.png");

@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
     if_none_match_matches, parse_single_byte_range, ByteRangeResult, ConditionalFileRead, CoreApi,
-    CoreReadSession, ResolvedSyncRules, ResolvedVaultFileHandle, SystemFileDispatch,
-    VaultContainmentCheck, VaultFileFilter, VaultFileTagFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
+    CoreReadSession, LogLevel, LogSubsystem, MediaProbeReport, PerfTraceSpan, ResolvedSyncRules,
+    ResolvedVaultFileHandle, SystemFileDispatch, VaultContainmentCheck, VaultFileFilter,
+    VaultFileTagFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -501,10 +502,13 @@ impl CoreBridge {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<MediaProbeReportDto, CoreBridgeError> {
+        let trace_span = PerfTraceSpan::start_if(self.is_trace_enabled());
         let handle = self.read_core("plugin_resolve_vault_file_handle", |core| {
             core.plugin_resolve_vault_file_handle(plugin_id, relative_path)
         })?;
-        Ok(MediaProbeReportDto::from(handle.probe_media()?))
+        let outcome = handle.probe_media().map_err(CoreBridgeError::from);
+        self.record_media_probe_diagnostics("vault", &outcome, trace_span);
+        outcome.map(MediaProbeReportDto::from)
     }
 
     /// Reads a bounded vault file as base64 on behalf of `plugin_id` (`file:read`) off-lock.
@@ -554,12 +558,96 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<MediaProbeReportDto, CoreBridgeError> {
-        let handle = self.read_parallel(
+        let trace_span = PerfTraceSpan::start_if(self.is_trace_enabled());
+        let handle = match self.read_parallel(
             "resolve_vault_file_handle",
             |read| read.resolve_vault_file_handle(relative_path),
             |core| core.resolve_vault_file_handle(relative_path),
-        )?;
-        Ok(MediaProbeReportDto::from(handle.probe_media()?))
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.record_media_probe_error("vault", &error);
+                return Err(error);
+            }
+        };
+        let outcome = handle.probe_media().map_err(CoreBridgeError::from);
+        self.record_media_probe_diagnostics("vault", &outcome, trace_span);
+        outcome.map(MediaProbeReportDto::from)
+    }
+
+    /// Emits privacy-safe `Trace` timing and `Warn` integrity/failure diagnostics for off-lock
+    /// media probes without logging file paths, filenames, or user content.
+    fn record_media_probe_diagnostics(
+        &self,
+        source_kind: &str,
+        outcome: &Result<MediaProbeReport, CoreBridgeError>,
+        trace_span: PerfTraceSpan,
+    ) {
+        match outcome {
+            Ok(report) => {
+                trace_span.finish_with(|_, duration_ms| {
+                    let _ = self.log_event_lazy(
+                        LogLevel::Trace,
+                        LogSubsystem::Core,
+                        "media.probe",
+                        None,
+                        |fields| {
+                            fields.insert(
+                                "audio_tracks".to_owned(),
+                                report.audio_tracks.len().to_string(),
+                            );
+                            fields.insert("container".to_owned(), report.container.clone());
+                            fields.insert("duration_ms".to_owned(), duration_ms);
+                            fields.insert("extension".to_owned(), report.extension.clone());
+                            fields
+                                .insert("issue_count".to_owned(), report.issues.len().to_string());
+                            fields.insert(
+                                "media_kind".to_owned(),
+                                report.media_kind.as_str().to_owned(),
+                            );
+                            fields.insert("source_kind".to_owned(), source_kind.to_owned());
+                            fields.insert(
+                                "video_tracks".to_owned(),
+                                report.video_tracks.len().to_string(),
+                            );
+                        },
+                    );
+                });
+                if report.has_security_or_integrity_issue() {
+                    let _ = self.log_event_lazy(
+                        LogLevel::Warn,
+                        LogSubsystem::Core,
+                        "media.probe_issue",
+                        Some("Media header probe detected container mismatch or integrity issue."),
+                        |fields| {
+                            fields.insert("container".to_owned(), report.container.clone());
+                            fields.insert("extension".to_owned(), report.extension.clone());
+                            fields.insert(
+                                "extension_mismatch".to_owned(),
+                                report.extension_mismatch.to_string(),
+                            );
+                            fields.insert("issues".to_owned(), report.issues.join(","));
+                            fields.insert("source_kind".to_owned(), source_kind.to_owned());
+                        },
+                    );
+                }
+            }
+            Err(error) => self.record_media_probe_error(source_kind, error),
+        }
+    }
+
+    /// Emits a privacy-safe `Warn` diagnostic when an off-lock media probe fails.
+    fn record_media_probe_error(&self, source_kind: &str, error: &CoreBridgeError) {
+        let _ = self.log_event_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Core,
+            "media.probe_failed",
+            Some(error.public_message()),
+            |fields| {
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+                fields.insert("source_kind".to_owned(), source_kind.to_owned());
+            },
+        );
     }
 
     /// Reads a bounded vault file encoded as base64 off-lock for plugin previews.

@@ -74,7 +74,20 @@ const TARGET_BLOCK_TEXT_BUDGET_CHARS = 900;
 const UNSAFE_MEDIA_PATH_CHARS_PATTERN = /[\u0000-\u001f\u007f\\]/;
 const UNSAFE_MEDIA_URL_SCHEME_PATTERN = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/;
 const VALID_LIST_ITEM_KINDS = new Set(["bullet", "checked", "ordered", "unchecked"]);
-const VIDEO_PREVIEW_EXTENSIONS = new Set([".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm", ".wmv"]);
+const VIDEO_PREVIEW_EXTENSIONS = new Set([
+    ".3gp",
+    ".avi",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".ogv",
+    ".rm",
+    ".webm",
+    ".wmv",
+]);
 
 /**
  * @typedef {{ key: string, value: string }} HoverPreviewKeyValue

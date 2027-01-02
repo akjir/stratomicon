@@ -858,7 +858,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.56.0");
+    assert_eq!(app_docs.version, "0.57.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -962,7 +962,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-media")
         .expect("bundled optional core app-media plugin must be discovered");
     assert_eq!(app_media.name, "Media");
-    assert_eq!(app_media.version, "0.48.0");
+    assert_eq!(app_media.version, "0.49.0");
     assert_eq!(app_media.origin, PluginOrigin::Core);
     assert!(!app_media.required, "app-media must be optional Core");
     assert!(!app_media.wasm_declared, "app-media must have zero WASM");
@@ -984,6 +984,12 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         handler.window_slot.as_deref() == Some("viewer")
             && handler.extensions.iter().any(|ext| ext == ".jpg")
             && handler.extensions.iter().any(|ext| ext == ".mp4")
+            && handler.extensions.iter().any(|ext| ext == ".avi")
+            && handler.extensions.iter().any(|ext| ext == ".mov")
+            && handler.extensions.iter().any(|ext| ext == ".mpg")
+            && handler.extensions.iter().any(|ext| ext == ".mpeg")
+            && handler.extensions.iter().any(|ext| ext == ".3gp")
+            && handler.extensions.iter().any(|ext| ext == ".rm")
             && handler.extensions.iter().any(|ext| ext == ".mp3")
             && handler.extensions.iter().any(|ext| ext == ".wav")
             && handler.extensions.iter().any(|ext| ext == ".ogg")
@@ -1016,6 +1022,21 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     assert!(registry
         .resolve_file_handler("clip.mp4", Some("video/mp4"))
         .is_some_and(|handler| handler.plugin_id == "app-media"));
+    for (file_name, mime) in [
+        ("legacy.avi", "video/x-msvideo"),
+        ("camera.mov", "video/quicktime"),
+        ("disc.mpg", "video/mpeg"),
+        ("disc.mpeg", "video/mpeg"),
+        ("mobile.3gp", "video/3gpp"),
+        ("stream.rm", "application/vnd.rn-realmedia"),
+    ] {
+        assert!(
+            registry
+                .resolve_file_handler(file_name, Some(mime))
+                .is_some_and(|handler| handler.plugin_id == "app-media"),
+            "app-media must handle {file_name} ({mime})"
+        );
+    }
     assert!(registry
         .resolve_file_handler("track.mp3", Some("audio/mpeg"))
         .is_some_and(|handler| {
@@ -1040,7 +1061,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.22.0");
+    assert_eq!(app_gallery.version, "0.23.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-media".to_owned()]);

@@ -44,7 +44,8 @@ pub use crate::identifier::{
 };
 pub use crate::image_xmp::{
     detect_image_xmp_container, extract_embedded_xmp, fallback_xmp_sidecar_path,
-    inspect_asf_video_header, inspect_ebml_video_header, inspect_moov_video_header,
+    inspect_asf_video_header, inspect_avi_video_header, inspect_ebml_video_header,
+    inspect_moov_video_header, inspect_mpeg_video_header, inspect_realmedia_video_header,
     is_taggable_audio_path, is_taggable_image_path, is_taggable_media_path, is_taggable_video_path,
     is_xmp_sidecar_path, looks_like_isobmff, parse_isobmff_box_header_streaming,
     parse_png_itxt_xmp_chunk, preferred_xmp_sidecar_path, resolve_paired_image_for_xmp,
@@ -56,11 +57,14 @@ pub use crate::image_xmp::{
 };
 pub use crate::media_probe::{
     compute_bitrate_kbps, finalize_isobmff_media_probe, inspect_media_header_follow_up,
-    probe_media_bytes, probe_media_bytes_at_offset, MediaProbeAudioTrack, MediaProbeFollowUp,
-    MediaProbeImageInfo, MediaProbeKind, MediaProbeReport, MediaProbeVideoTrack,
-    ASF_HEADER_OBJECT_GUID, MAX_MEDIA_PROBE_AUDIO_TRACKS, MAX_MEDIA_PROBE_BOXES,
-    MAX_MEDIA_PROBE_EBML_BYTES, MAX_MEDIA_PROBE_HEADER_BYTES, MAX_MEDIA_PROBE_ID3V2_SKIP_BYTES,
-    MAX_MEDIA_PROBE_ISSUES, MAX_MEDIA_PROBE_MOOV_BYTES, MAX_MEDIA_PROBE_VIDEO_TRACKS,
+    is_security_or_integrity_probe_issue, looks_like_mpeg_video, mime_matches_media_container,
+    probe_media_bytes, probe_media_bytes_at_offset, sniff_media_container_family,
+    MediaContainerFamily, MediaProbeAudioTrack, MediaProbeFollowUp, MediaProbeImageInfo,
+    MediaProbeKind, MediaProbeReport, MediaProbeVideoTrack, ASF_HEADER_OBJECT_GUID,
+    MAX_MEDIA_PROBE_AUDIO_TRACKS, MAX_MEDIA_PROBE_BOXES, MAX_MEDIA_PROBE_EBML_BYTES,
+    MAX_MEDIA_PROBE_HEADER_BYTES, MAX_MEDIA_PROBE_ID3V2_SKIP_BYTES, MAX_MEDIA_PROBE_ISSUES,
+    MAX_MEDIA_PROBE_MOOV_BYTES, MAX_MEDIA_PROBE_VIDEO_TRACKS, MPEG_PS_PACK_START_CODE,
+    MPEG_VIDEO_SEQ_START_CODE, REALMEDIA_MAGIC,
 };
 pub use crate::nom_base::{
     format_canonical_entity_fields_block, format_canonical_top_level_block,
@@ -81,8 +85,9 @@ pub use crate::path::{
     compose_moved_relative_path, compose_renamed_folder_relative_path,
     compose_renamed_relative_path, extract_relative_file_name, extract_relative_parent_folder,
     has_unsafe_relative_path_pattern, is_forbidden_control_or_bidi, is_valid_folder_name,
-    is_valid_relative_path_segment, join_relative_path, mime_type_for_path,
-    rewrite_relative_path_prefix, split_file_name_stem_extension, MAX_FOLDER_NAME_BYTES,
+    is_valid_relative_path_segment, is_video_container_mime, join_relative_path,
+    mime_type_for_path, rewrite_relative_path_prefix, split_file_name_stem_extension,
+    MAX_FOLDER_NAME_BYTES,
 };
 pub use crate::path_exclusion::{
     default_path_case_insensitive, is_path_excluded_by_patterns, is_valid_path_exclusion_pattern,

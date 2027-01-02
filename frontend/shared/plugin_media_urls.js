@@ -18,7 +18,9 @@ const ALLOWED_DIRECT_URL_PREFIXES = Object.freeze([
 const BASE64_LOOKUP = buildBase64LookupTable();
 const DEFAULT_MAX_ACTIVE_BLOB_URLS = 64;
 const DEFAULT_MIME_BY_EXTENSION = Object.freeze({
+    ".3gp": "video/3gpp",
     ".apng": "image/apng",
+    ".avi": "video/x-msvideo",
     ".avif": "image/avif",
     ".bmp": "image/bmp",
     ".gif": "image/gif",
@@ -29,9 +31,12 @@ const DEFAULT_MIME_BY_EXTENSION = Object.freeze({
     ".mkv": "video/x-matroska",
     ".mov": "video/quicktime",
     ".mp4": "video/mp4",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
     ".ogv": "video/ogg",
     ".pdf": "application/pdf",
     ".png": "image/png",
+    ".rm": "application/vnd.rn-realmedia",
     ".tif": "image/tiff",
     ".tiff": "image/tiff",
     ".webm": "video/webm",

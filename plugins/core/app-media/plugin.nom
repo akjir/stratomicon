@@ -4,14 +4,14 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.5.0
     id app-media
     name "Media"
-    version 0.48.0
+    version 0.49.0
     description "Optional core multi-window image, video, and audio viewer, standalone fallback, and .nom app-media::image / app-media::video / app-media::audio embed blocks."
     origin core
     permissions clipboard:read clipboard:write file:read file:write settings:read settings:write
 
     file_handler fh-media 2026-12-27T00:00:00Z {
-        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".ico" ".svg" ".mp4" ".webm" ".mov" ".m4v" ".ogv" ".mkv" ".wmv" ".mp3" ".wav" ".ogg" ".opus" ".flac" ".m4a" ".aac"
-        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/x-icon" "image/svg+xml" "video/mp4" "video/webm" "video/quicktime" "video/x-m4v" "video/ogg" "video/x-matroska" "video/x-ms-wmv" "audio/mpeg" "audio/wav" "audio/ogg" "audio/opus" "audio/flac" "audio/mp4" "audio/aac"
+        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".ico" ".svg" ".mp4" ".webm" ".mov" ".m4v" ".ogv" ".mkv" ".wmv" ".avi" ".mpg" ".mpeg" ".3gp" ".rm" ".mp3" ".wav" ".ogg" ".opus" ".flac" ".m4a" ".aac"
+        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/x-icon" "image/svg+xml" "video/mp4" "video/webm" "video/quicktime" "video/x-m4v" "video/ogg" "video/x-matroska" "video/x-ms-wmv" "video/x-msvideo" "video/mpeg" "video/3gpp" "application/vnd.rn-realmedia" "audio/mpeg" "audio/wav" "audio/ogg" "audio/opus" "audio/flac" "audio/mp4" "audio/aac"
         priority 100
         mode view
         window_slot viewer

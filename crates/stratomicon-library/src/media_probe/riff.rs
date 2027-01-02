@@ -170,6 +170,74 @@ pub(crate) fn parse_wav_fmt_chunk(payload: &[u8]) -> Option<(MediaProbeAudioTrac
     Some((track, avg_bytes_per_sec, browser_supported))
 }
 
+/// Inspects a leading `RIFF` `AVI ` sample and returns the byte span required to cover its
+/// `LIST hdrl` header when `hdrl` (or preceding `JUNK` chunks) extends past `sample`.
+pub(crate) fn inspect_avi_header_size(sample: &[u8]) -> Option<u64> {
+    if sample.len() < 12 || !sample.starts_with(&RIFF_MAGIC) || &sample[8..12] != b"AVI " {
+        return None;
+    }
+    let mut offset: usize = 12;
+    let mut chunks_scanned: usize = 0;
+
+    while offset.saturating_add(8) <= sample.len() && chunks_scanned < MAX_MEDIA_PROBE_BOXES {
+        chunks_scanned += 1;
+        let chunk_id = &sample[offset..offset + 4];
+        let chunk_size = u64::from(u32::from_le_bytes([
+            sample[offset + 4],
+            sample[offset + 5],
+            sample[offset + 6],
+            sample[offset + 7],
+        ]));
+        let padded_size = chunk_size.saturating_add(chunk_size & 1);
+        let chunk_end = u64::try_from(offset)
+            .ok()?
+            .checked_add(8)?
+            .checked_add(padded_size)?;
+        let sample_len_u64 = u64::try_from(sample.len()).ok()?;
+
+        if chunk_id == b"LIST" && offset + 12 <= sample.len() {
+            let list_type = &sample[offset + 8..offset + 12];
+            if list_type == b"hdrl" {
+                return (chunk_end > sample_len_u64).then_some(chunk_end);
+            }
+            if list_type == b"movi" {
+                return None;
+            }
+        }
+        if chunk_end > sample_len_u64 {
+            return Some(chunk_end.saturating_add(64 * 1024));
+        }
+        let next = usize::try_from(chunk_end).ok()?;
+        if next <= offset {
+            return None;
+        }
+        offset = next;
+    }
+    None
+}
+
+/// Inspects leading `RIFF` `AVI ` header bytes and returns `(duration_ms, width, height)` when
+/// timing or natural video dimensions are declared by `hdrl`.
+pub(crate) fn inspect_avi_header_summary(
+    bytes: &[u8],
+) -> Option<(Option<u64>, Option<u32>, Option<u32>)> {
+    if bytes.len() < 12 || !bytes.starts_with(&RIFF_MAGIC) || &bytes[8..12] != b"AVI " {
+        return None;
+    }
+    let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let mut report = MediaProbeReport::new(size_bytes, ".avi", "video/x-msvideo");
+    probe_avi_bytes(bytes, &mut report);
+    let first_video = report.video_tracks.first();
+    let duration_ms = report.duration_ms;
+    let width = first_video.and_then(|track| track.width);
+    let height = first_video.and_then(|track| track.height);
+    (duration_ms.is_some() || width.is_some() || height.is_some()).then_some((
+        duration_ms,
+        width,
+        height,
+    ))
+}
+
 /// Inspects a leading `RIFF` `AVI ` container buffer for video/audio stream codecs and timing.
 pub(crate) fn probe_avi_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
     report.set_container("avi");
@@ -205,6 +273,12 @@ pub(crate) fn probe_avi_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
         if chunk_id == b"LIST" && payload_end >= payload_start + 4 {
             let list_type = &bytes[payload_start..payload_start + 4];
             if list_type == b"hdrl" {
+                if payload_start
+                    .checked_add(chunk_size)
+                    .is_none_or(|end| end > bytes.len())
+                {
+                    report.push_issue("truncated_header");
+                }
                 parse_avi_hdrl_list(
                     &bytes[payload_start + 4..payload_end],
                     &mut chunks_scanned,
@@ -315,17 +389,40 @@ pub(crate) fn probe_wav_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
     }
 }
 
-/// Maps an AVI video `FourCC` string to a concise human-readable codec name.
+/// Maps an AVI video `FourCC` string to a concise human-readable codec name without heap allocation.
 fn map_avi_video_fourcc_name(fourcc: &str) -> &'static str {
-    let upper = fourcc.to_ascii_uppercase();
-    match upper.as_str() {
-        "H264" | "X264" | "AVC1" => "H.264",
-        "HEVC" | "H265" | "HVC1" => "HEVC",
-        "XVID" | "DIVX" | "DX50" | "FMP4" | "MP4V" => "MPEG-4",
-        "MJPG" | "JPEG" => "MJPEG",
-        "VP80" => "VP8",
-        "VP90" => "VP9",
-        "AV01" => "AV1",
+    let raw = fourcc.as_bytes();
+    if raw.len() != 4 {
+        return "Unknown video";
+    }
+    let upper = [
+        raw[0].to_ascii_uppercase(),
+        raw[1].to_ascii_uppercase(),
+        raw[2].to_ascii_uppercase(),
+        raw[3].to_ascii_uppercase(),
+    ];
+    match &upper {
+        b"H264" | b"X264" | b"AVC1" => "H.264",
+        b"HEVC" | b"H265" | b"HVC1" => "HEVC",
+        b"XVID" | b"DIVX" | b"DX50" | b"FMP4" | b"MP4V" => "MPEG-4",
+        b"MP42" | b"MP43" | b"MPG4" => "MS MPEG-4",
+        b"WMV1" => "WMV1",
+        b"WMV2" => "WMV2",
+        b"WMV3" => "WMV3 (VC-1 Simple/Main)",
+        b"WVC1" => "VC-1 Advanced",
+        b"MPEG" | b"MPG1" => "MPEG-1",
+        b"MPG2" => "MPEG-2",
+        b"MJPG" | b"JPEG" => "MJPEG",
+        b"DVSD" | b"DV25" | b"DV50" => "DV",
+        b"CVID" => "Cinepak",
+        b"IV31" | b"IV32" | b"IV41" | b"IV50" => "Indeo",
+        b"HFYU" => "HuffYUV",
+        b"FFV1" => "FFV1",
+        b"LAGS" => "Lagarith",
+        b"RV40" => "RealVideo 4",
+        b"VP80" => "VP8",
+        b"VP90" => "VP9",
+        b"AV01" => "AV1",
         _ => "Unknown video",
     }
 }
@@ -455,15 +552,16 @@ fn parse_avi_strl_list(
         Some(b"vids") => {
             let (width, height, compression_fourcc) = if let Some(bitmap) = strf_slice {
                 if bitmap.len() >= 20 {
-                    let bmp_width =
-                        u32::from_le_bytes([bitmap[4], bitmap[5], bitmap[6], bitmap[7]]);
-                    let bmp_height =
-                        i32::from_le_bytes([bitmap[8], bitmap[9], bitmap[10], bitmap[11]])
-                            .unsigned_abs();
+                    let raw_bmp_width =
+                        i32::from_le_bytes([bitmap[4], bitmap[5], bitmap[6], bitmap[7]]);
+                    let bmp_width = u32::try_from(raw_bmp_width).ok().filter(|&value| value > 0);
+                    let raw_bmp_height =
+                        i32::from_le_bytes([bitmap[8], bitmap[9], bitmap[10], bitmap[11]]);
+                    let bmp_height = (raw_bmp_height != 0).then(|| raw_bmp_height.unsigned_abs());
                     let comp = sanitize_ascii_token(&bitmap[16..20], 8);
                     (
-                        (bmp_width > 0).then_some(bmp_width).or(default_width),
-                        (bmp_height > 0).then_some(bmp_height).or(default_height),
+                        bmp_width.or(default_width),
+                        bmp_height.or(default_height),
                         comp,
                     )
                 } else {
@@ -562,5 +660,55 @@ mod tests {
         let expected_max = Some(34_359_738);
         assert_eq!(max_report.bitrate_kbps, expected_max);
         assert_eq!(max_report.audio_tracks[0].bitrate_kbps, expected_max);
+    }
+
+    #[test]
+    fn avi_rejects_negative_bitmap_width_and_flags_truncated_hdrl() {
+        let mut stream_header = vec![0_u8; 28];
+        stream_header[0..4].copy_from_slice(b"vids");
+        stream_header[4..8].copy_from_slice(b"XVID");
+        let mut stream_format = vec![0_u8; 40];
+        stream_format[0..4].copy_from_slice(&40_u32.to_le_bytes());
+        stream_format[4..8].copy_from_slice(&(-1_i32).to_le_bytes()); // negative width must be ignored
+        stream_format[8..12].copy_from_slice(&(-480_i32).to_le_bytes()); // top-down DIB height -> 480
+        stream_format[16..20].copy_from_slice(b"XVID");
+
+        let mut stream_list = Vec::from(&b"strlstrh"[..]);
+        stream_list.extend_from_slice(&28_u32.to_le_bytes());
+        stream_list.extend_from_slice(&stream_header);
+        stream_list.extend_from_slice(b"strf");
+        stream_list.extend_from_slice(&40_u32.to_le_bytes());
+        stream_list.extend_from_slice(&stream_format);
+
+        let mut hdrl = Vec::from(&b"hdrlLIST"[..]);
+        hdrl.extend_from_slice(
+            &u32::try_from(stream_list.len())
+                .expect("stream_list")
+                .to_le_bytes(),
+        );
+        hdrl.extend_from_slice(&stream_list);
+
+        let mut avi = Vec::from(&b"RIFF\x00\x04\x00\x00AVI LIST"[..]);
+        // Declare hdrl length larger than available bytes to test truncated_header flag.
+        avi.extend_from_slice(
+            &u32::try_from(hdrl.len() + 64)
+                .expect("oversized hdrl")
+                .to_le_bytes(),
+        );
+        avi.extend_from_slice(&hdrl);
+
+        let report = probe_media_bytes(
+            &avi,
+            u64::try_from(avi.len()).expect("avi len"),
+            ".avi",
+            "video/x-msvideo",
+        );
+        assert_eq!(report.video_tracks.len(), 1);
+        assert_eq!(report.video_tracks[0].width, None);
+        assert_eq!(report.video_tracks[0].height, Some(480));
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue == "truncated_header"));
     }
 }

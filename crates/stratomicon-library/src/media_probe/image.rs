@@ -18,15 +18,51 @@ const MAX_SVG_PREFIX_SCAN_BYTES: usize = 8 * 1024;
 /// Canonical 8-byte PNG signature.
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// Outcome of sniffing a bounded UTF-8 XML/HTML prefix (`<= 8 KiB`) for SVG or active HTML.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SvgSniffKind {
+    /// Input is an SVG containing a forbidden `<!DOCTYPE` or `<!ENTITY` declaration.
+    ForbiddenXmlConstruct,
+    /// Input begins with active HTML (`<!DOCTYPE html`, `<html`, `<script`).
+    HtmlOrScript,
+    /// Input does not represent an SVG or active HTML document.
+    NotSvg,
+    /// Input begins with a clean `<svg` root opening tag.
+    Svg,
+}
+
 /// Outcome of scanning an XML prolog for a root `<svg` opening element.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SvgPrologOutcome {
     /// Input is an SVG containing a forbidden `<!DOCTYPE` or `<!ENTITY` declaration.
     ForbiddenXmlConstruct,
+    /// Input begins with active HTML (`<!DOCTYPE html`, `<html`, `<script`).
+    HtmlOrScript,
     /// Input does not represent an SVG root document.
     NotSvg,
     /// Found a safe `<svg` opening tag at this UTF-8 byte offset within the trimmed prefix.
     SvgStart(usize),
+}
+
+/// Classifies a bounded UTF-8 leading prefix (`<= 8 KiB`, skipping BOM, XML PIs, and comments)
+/// as clean `<svg`, forbidden-XML SVG, active HTML/script, or non-markup.
+#[must_use]
+pub(crate) fn sniff_svg_or_html_prefix(bytes: &[u8]) -> SvgSniffKind {
+    let Some(trimmed) = decode_bounded_xml_prefix(bytes) else {
+        return SvgSniffKind::NotSvg;
+    };
+    match find_svg_opening_tag(trimmed) {
+        SvgPrologOutcome::SvgStart(start) => {
+            if contains_forbidden_xml_construct_ascii(&trimmed.as_bytes()[start..]) {
+                SvgSniffKind::ForbiddenXmlConstruct
+            } else {
+                SvgSniffKind::Svg
+            }
+        }
+        SvgPrologOutcome::ForbiddenXmlConstruct => SvgSniffKind::ForbiddenXmlConstruct,
+        SvgPrologOutcome::HtmlOrScript => SvgSniffKind::HtmlOrScript,
+        SvgPrologOutcome::NotSvg => SvgSniffKind::NotSvg,
+    }
 }
 
 /// Attempts to recognize and probe a non-ISOBMFF raster or vector image container.
@@ -52,8 +88,7 @@ pub(crate) fn try_probe_image_bytes(bytes: &[u8], report: &mut MediaProbeReport)
     if bytes.len() >= 26 && &bytes[0..2] == b"BM" && probe_bmp(bytes, report) {
         return true;
     }
-    if bytes.len() >= 6 && bytes[0..4] == [0x00, 0x00, 0x01, 0x00] {
-        probe_ico(bytes, report);
+    if bytes.len() >= 6 && bytes[0..4] == [0x00, 0x00, 0x01, 0x00] && probe_ico(bytes, report) {
         return true;
     }
     try_probe_svg(bytes, report)
@@ -216,16 +251,16 @@ fn probe_gif(bytes: &[u8], report: &mut MediaProbeReport) {
 }
 
 /// Inspects a Windows ICO (`00 00 01 00`) directory for entry count and largest dimensions.
-fn probe_ico(bytes: &[u8], report: &mut MediaProbeReport) {
+fn probe_ico(bytes: &[u8], report: &mut MediaProbeReport) -> bool {
+    let entry_count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    if entry_count == 0 || entry_count > 256 || bytes.get(9).is_some_and(|&reserved| reserved != 0)
+    {
+        return false;
+    }
     report.set_container("ico");
     report.detected_mime = Some("image/x-icon".to_owned());
     report.media_kind = MediaProbeKind::Image;
 
-    let entry_count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
-    if entry_count == 0 {
-        report.push_issue("corrupt_container_structure");
-        return;
-    }
     let mut best_area: u64 = 0;
     let mut best_width: Option<u32> = None;
     let mut best_height: Option<u32> = None;
@@ -268,6 +303,7 @@ fn probe_ico(bytes: &[u8], report: &mut MediaProbeReport) {
         height: best_height,
         width: best_width,
     });
+    true
 }
 
 /// Inspects a JPEG stream for its first Start-Of-Frame marker (`SOF0`/`SOF2`/etc.).
@@ -371,6 +407,10 @@ fn probe_png(bytes: &[u8], report: &mut MediaProbeReport) {
     }
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        report.push_issue("corrupt_container_structure");
+        return;
+    }
     let bit_depth = bytes[24];
     let color_type = bytes[25];
     let (color_space, mut has_alpha) = match color_type {
@@ -503,33 +543,34 @@ fn probe_webp(bytes: &[u8], report: &mut MediaProbeReport) {
     report.image = Some(info);
 }
 
-/// Attempts bounded text inspection for an `<svg ...>` root tag without expanding XML entities.
-fn try_probe_svg(bytes: &[u8], report: &mut MediaProbeReport) -> bool {
+/// Decodes a bounded UTF-8 prefix (`<= MAX_SVG_PREFIX_SCAN_BYTES`), stripping an optional UTF-8 BOM
+/// and leading whitespace, returning `None` for NUL bytes, invalid UTF-8, or non-tag text.
+fn decode_bounded_xml_prefix(bytes: &[u8]) -> Option<&str> {
     let prefix_len = bytes.len().min(MAX_SVG_PREFIX_SCAN_BYTES);
     let prefix = &bytes[..prefix_len];
     if prefix.contains(&0) {
-        return false;
+        return None;
     }
     let text = match std::str::from_utf8(prefix) {
         Ok(valid) => valid,
         Err(error) if error.error_len().is_none() && prefix_len < bytes.len() => {
-            let Some(valid_prefix) = prefix.get(..error.valid_up_to()) else {
-                return false;
-            };
-            let Ok(valid) = std::str::from_utf8(valid_prefix) else {
-                return false;
-            };
-            valid
+            let valid_prefix = prefix.get(..error.valid_up_to())?;
+            std::str::from_utf8(valid_prefix).ok()?
         }
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text).trim_start();
-    if !trimmed.starts_with('<') {
+    trimmed.starts_with('<').then_some(trimmed)
+}
+
+/// Attempts bounded text inspection for an `<svg ...>` root tag without expanding XML entities.
+fn try_probe_svg(bytes: &[u8], report: &mut MediaProbeReport) -> bool {
+    let Some(trimmed) = decode_bounded_xml_prefix(bytes) else {
         return false;
-    }
+    };
 
     let svg_start = match find_svg_opening_tag(trimmed) {
-        SvgPrologOutcome::NotSvg => return false,
+        SvgPrologOutcome::NotSvg | SvgPrologOutcome::HtmlOrScript => return false,
         SvgPrologOutcome::ForbiddenXmlConstruct => {
             report.set_container("svg");
             report.detected_mime = Some("image/svg+xml".to_owned());
@@ -594,6 +635,7 @@ fn find_svg_opening_tag(text: &str) -> SvgPrologOutcome {
     let mut skipped_blocks: usize = 0;
     let mut saw_forbidden_xml = false;
     let mut doctype_targets_svg = false;
+    let mut saw_html = false;
     while cursor < text.len() && skipped_blocks < 32 {
         skipped_blocks += 1;
         let Some(slice) = text.get(cursor..) else {
@@ -617,11 +659,14 @@ fn find_svg_opening_tag(text: &str) -> SvgPrologOutcome {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
         {
             saw_forbidden_xml = true;
-            let (close_offset, targets_svg) = skip_xml_doctype(trimmed);
+            let (close_offset, targets_svg, targets_html) = skip_xml_doctype(trimmed);
             doctype_targets_svg |= targets_svg;
+            saw_html |= targets_html;
             let Some(end) = close_offset else {
                 return if doctype_targets_svg {
                     SvgPrologOutcome::ForbiddenXmlConstruct
+                } else if saw_html {
+                    SvgPrologOutcome::HtmlOrScript
                 } else {
                     SvgPrologOutcome::NotSvg
                 };
@@ -649,9 +694,13 @@ fn find_svg_opening_tag(text: &str) -> SvgPrologOutcome {
                 };
             }
             return SvgPrologOutcome::NotSvg;
+        } else if is_html_or_script_opening_tag(trimmed_bytes) {
+            return SvgPrologOutcome::HtmlOrScript;
         } else {
             return if doctype_targets_svg {
                 SvgPrologOutcome::ForbiddenXmlConstruct
+            } else if saw_html {
+                SvgPrologOutcome::HtmlOrScript
             } else {
                 SvgPrologOutcome::NotSvg
             };
@@ -659,9 +708,25 @@ fn find_svg_opening_tag(text: &str) -> SvgPrologOutcome {
     }
     if doctype_targets_svg {
         SvgPrologOutcome::ForbiddenXmlConstruct
+    } else if saw_html {
+        SvgPrologOutcome::HtmlOrScript
     } else {
         SvgPrologOutcome::NotSvg
     }
+}
+
+/// Returns true when `trimmed_bytes` begins with an active `<html` or `<script` opening tag.
+fn is_html_or_script_opening_tag(trimmed_bytes: &[u8]) -> bool {
+    let matches_tag = |tag: &[u8]| {
+        trimmed_bytes
+            .get(..tag.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))
+            && matches!(
+                trimmed_bytes.get(tag.len()).copied(),
+                Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+            )
+    };
+    matches_tag(b"<html") || matches_tag(b"<script")
 }
 
 /// Finds the byte offset of the closing `>` of an XML tag while ignoring `>` inside quotes.
@@ -682,8 +747,8 @@ fn find_xml_tag_end(slice: &str) -> Option<usize> {
 }
 
 /// Scans past a `<!DOCTYPE ...>` declaration (including any `[...]` internal subset), returning
-/// `(byte_len_including_close, targets_svg_root)`.
-fn skip_xml_doctype(trimmed: &str) -> (Option<usize>, bool) {
+/// `(byte_len_including_close, targets_svg_root, targets_html_root)`.
+fn skip_xml_doctype(trimmed: &str) -> (Option<usize>, bool, bool) {
     let bytes = trimmed.as_bytes();
     let after_keyword = bytes.get(9..).unwrap_or_default();
     let mut name_start = 0;
@@ -695,6 +760,13 @@ fn skip_xml_doctype(trimmed: &str) -> (Option<usize>, bool) {
         prefix.eq_ignore_ascii_case(b"svg")
             && matches!(
                 name_tail.get(3).copied(),
+                None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'>')
+            )
+    });
+    let targets_html = name_tail.get(..4).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case(b"html")
+            && matches!(
+                name_tail.get(4).copied(),
                 None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'>')
             )
     });
@@ -713,10 +785,10 @@ fn skip_xml_doctype(trimmed: &str) -> (Option<usize>, bool) {
         } else if byte == b']' {
             bracket_depth = bracket_depth.saturating_sub(1);
         } else if byte == b'>' && bracket_depth == 0 {
-            return (Some(index + 1), targets_svg);
+            return (Some(index + 1), targets_svg, targets_html);
         }
     }
-    (None, targets_svg)
+    (None, targets_svg, targets_html)
 }
 
 /// Extracts an integer pixel dimension from an attribute like `width="1200"` or `width="1200px"`.

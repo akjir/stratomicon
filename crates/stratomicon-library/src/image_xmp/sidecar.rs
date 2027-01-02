@@ -19,14 +19,15 @@ pub const TAGGABLE_IMAGE_EXTENSIONS: &[&str] = &[
 
 /// Canonical lowercase dot-prefixed media (image, video, and audio) extensions supported by Stratomicon's XMP tagging flow.
 pub const TAGGABLE_MEDIA_EXTENSIONS: &[&str] = &[
-    ".aac", ".avif", ".bmp", ".flac", ".gif", ".ico", ".jpeg", ".jpg", ".m4a", ".m4v", ".mkv",
-    ".mov", ".mp3", ".mp4", ".ogg", ".ogv", ".opus", ".png", ".svg", ".wav", ".webm", ".webp",
-    ".wmv",
+    ".3gp", ".aac", ".avi", ".avif", ".bmp", ".flac", ".gif", ".ico", ".jpeg", ".jpg", ".m4a",
+    ".m4v", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".ogg", ".ogv", ".opus", ".png",
+    ".rm", ".svg", ".wav", ".webm", ".webp", ".wmv",
 ];
 
 /// Canonical lowercase dot-prefixed video extensions supported by Stratomicon's XMP tagging flow.
-pub const TAGGABLE_VIDEO_EXTENSIONS: &[&str] =
-    &[".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm", ".wmv"];
+pub const TAGGABLE_VIDEO_EXTENSIONS: &[&str] = &[
+    ".3gp", ".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".ogv", ".rm", ".webm", ".wmv",
+];
 
 /// Returns the fallback Immich-style sidecar path replacing the media extension with `.xmp`
 /// (`"assets/photo.jpg"` -> `Some("assets/photo.xmp")`, `"clips/demo.mp4"` -> `Some("clips/demo.xmp")`),
@@ -211,9 +212,19 @@ mod tests {
         assert!(is_taggable_video_path("clips/demo.mkv"));
         assert!(is_taggable_video_path("clips/demo.wmv"));
         assert!(is_taggable_video_path("clips/demo.WMV"));
+        assert!(is_taggable_video_path("clips/demo.avi"));
+        assert!(is_taggable_video_path("clips/demo.mpg"));
+        assert!(is_taggable_video_path("clips/demo.MPEG"));
+        assert!(is_taggable_video_path("clips/demo.3gp"));
+        assert!(is_taggable_video_path("clips/demo.rm"));
         assert!(!is_taggable_video_path("assets/photo.png"));
         assert!(is_taggable_media_path("clips/demo.mp4"));
         assert!(is_taggable_media_path("clips/demo.wmv"));
+        assert!(is_taggable_media_path("clips/demo.avi"));
+        assert!(is_taggable_media_path("clips/demo.mpg"));
+        assert!(is_taggable_media_path("clips/demo.mpeg"));
+        assert!(is_taggable_media_path("clips/demo.3gp"));
+        assert!(is_taggable_media_path("clips/demo.rm"));
         assert!(is_taggable_media_path("assets/photo.png"));
 
         assert_eq!(

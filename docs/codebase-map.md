@@ -36,24 +36,24 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 
 | Crate | Version | Scope | Manifest |
 | :--- | :--- | :--- | :--- |
-| `stratomicon-library` | `0.28.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
-| `stratomicon-plugin` | `0.37.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
+| `stratomicon-library` | `0.29.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
+| `stratomicon-plugin` | `0.38.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.15.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
 | `stratomicon-plugin-cli` | `0.8.0` | `workspace` | [`crates/stratomicon-plugin-cli/Cargo.toml`](../crates/stratomicon-plugin-cli/Cargo.toml) |
-| `stratomicon-core` | `0.70.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
-| `stratomicon-protocol` | `0.45.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
+| `stratomicon-core` | `0.71.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-protocol` | `0.46.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.37.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.103.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.104.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.15.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.56.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
-| `app-gallery` | Gallery | `0.22.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
+| `app-docs` | Documents | `0.57.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-gallery` | Gallery | `0.23.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Graph | `0.19.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-infobox` | Infobox | `0.2.0` | `core` | `false` | [`plugins/core/app-infobox/plugin.nom`](../plugins/core/app-infobox/plugin.nom) |
 | `app-log` | Diagnostic logs | `0.24.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
-| `app-media` | Media | `0.48.0` | `core` | `false` | [`plugins/core/app-media/plugin.nom`](../plugins/core/app-media/plugin.nom) |
+| `app-media` | Media | `0.49.0` | `core` | `false` | [`plugins/core/app-media/plugin.nom`](../plugins/core/app-media/plugin.nom) |
 | `app-pdf` | PDF viewer | `0.23.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
 | `app-screenshot` | Screenshot | `0.2.0` | `core` | `false` | [`plugins/core/app-screenshot/plugin.nom`](../plugins/core/app-screenshot/plugin.nom) |
 | `app-sync` | Sync | `0.11.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
@@ -67,11 +67,11 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `nom-sync-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-sync-spec.md`](specs/nom-sync-spec.md) |
 | `strat-config-spec` | `category-2` | `0.28.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
 | `strat-core-state-events-spec` | `category-3` | `0.21.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
-| `strat-document-spec` | `category-2` | `0.20.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
+| `strat-document-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.21.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
 | `strat-plugin-spec` | `category-2` | `0.35.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
-| `strat-server-mcp-spec` | `category-2` | `0.22.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
+| `strat-server-mcp-spec` | `category-2` | `0.23.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.17.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
 | `strat-ui-framework-spec` | `category-3` | `0.28.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
@@ -97,8 +97,8 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 | Module / Directory | Responsibility |
 | :--- | :--- |
 | `nom_base/{mod,model,lexer,parser,serializer}.rs` | Rule-blind `NOM Base 1.0.0` Layer 1 AST, lexer, single-pass `O(N)` parser, canonical serializer. |
-| `image_xmp/{mod,types,jpeg,png,webp,gif_svg,isobmff,video_header,sidecar}.rs` | Lossless JPEG/PNG/WebP/GIF/SVG and read-only ISO BMFF (`MP4`/`M4V`/`MOV`) XMP extract/splice, video header metadata, and `.xmp` sidecar pairing. |
-| `media_probe/{mod,types,asf,isobmff,isobmff_codecs,ebml,ogg,flac,riff,mpeg_adts,image}.rs` | Pure `std`-only bounded container, video/audio codec, and image header prober with streaming follow-up directives. |
+| `image_xmp/{mod,types,jpeg,png,webp,gif_svg,isobmff,video_header,sidecar}.rs` | Lossless JPEG/PNG/WebP/GIF/SVG and read-only ISO BMFF (`MP4`/`M4V`/`MOV`/`3GP`) XMP extract/splice, video header metadata, and `.xmp` sidecar pairing. |
+| `media_probe/{mod,types,asf,isobmff,isobmff_codecs,ebml,ogg,flac,riff,mpeg,mpeg_adts,realmedia,sniff,image}.rs` | Pure `std`-only bounded container sniffer, video/audio codec, and image header prober with streaming follow-up directives. |
 | `time/{mod,calendar,nom_timestamp,utc_timestamp}.rs` | Calendar math, `NOM-TYPE-001` `NomUtcTimestamp`, UTC ISO-8601 parsing/formatting. |
 | `base64.rs`, `http.rs`, `identifier.rs`, `nom_id.rs`, `path.rs`, `path_exclusion.rs`, `semver.rs`, `sha256.rs`, `tags.rs`, `thumbnail.rs`, `uri.rs`, `xmp.rs` | Strict Base64, RFC 9110 `If-None-Match`/byte `Range`/media-type helpers, identifiers, Base62 IDs/addresses, vault paths/MIME, `PathExclusionSet`, SemVer 2.0.0, SHA-256/`CanonicalDigestHasher`, hierarchical `#tag/subtag` normalization, thumbnail/animation header inspection, percent-decoding/sanitization, and XXE-safe XMP packet codec. |
 

@@ -50,14 +50,21 @@ const SAFE_RASTER_IMAGE_MIME_TYPES = Object.freeze(
 );
 const SAFE_VIDEO_MIME_TYPES = Object.freeze(
     new Set([
+        "application/vnd.rn-realmedia",
+        "video/3gp",
+        "video/3gpp",
         "video/mp4",
+        "video/mpeg",
         "video/ogg",
         "video/quicktime",
+        "video/vnd.avi",
+        "video/vnd.rn-realvideo",
         "video/webm",
         "video/x-m4v",
         "video/x-matroska",
         "video/x-ms-asf",
         "video/x-ms-wmv",
+        "video/x-msvideo",
     ])
 );
 const SVG_ROOT_OPEN_PATTERN = /^<svg(?:[\s/>]|$)/i;

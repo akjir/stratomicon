@@ -15,8 +15,8 @@ use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::logging::{
     DeferredLogQueue, LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary,
-    LogFilterGate, LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem, PluginLogBatchEntry,
-    SessionStartContext, MAX_PLUGIN_LOG_BATCH_SIZE,
+    LogFilterGate, LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem, PerfTraceSpan,
+    PluginLogBatchEntry, SessionStartContext, MAX_PLUGIN_LOG_BATCH_SIZE,
 };
 use crate::runtime::RuntimeMode;
 use crate::settings::SettingsDocument;
@@ -414,6 +414,12 @@ impl LogService {
             &fields,
             message,
         )
+    }
+
+    /// Starts a zero-allocation-when-disabled [`PerfTraceSpan`] gated on [`LogLevel::Trace`].
+    #[must_use]
+    pub(crate) fn start_trace_span(&self) -> PerfTraceSpan {
+        self.deferred.start_trace_span()
     }
 
     /// Registers a sensitive secret value to redact from all future diagnostic log lines.

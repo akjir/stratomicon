@@ -41,6 +41,7 @@ const CHILD_REAPER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Common desktop file extensions mapped to bare XDG MIME types beyond web asset types.
 const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
+    (".3gp", "video/3gpp"),
     (".7z", "application/x-7z-compressed"),
     (".aac", "audio/aac"),
     (".avi", "video/x-msvideo"),
@@ -70,6 +71,8 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".mov", "video/quicktime"),
     (".mp3", "audio/mpeg"),
     (".mp4", "video/mp4"),
+    (".mpeg", "video/mpeg"),
+    (".mpg", "video/mpeg"),
     (".odt", "application/vnd.oasis.opendocument.text"),
     (".ogg", "audio/ogg"),
     (".ogv", "video/ogg"),
@@ -77,6 +80,7 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".py", "text/plain"),
     (".qml", "text/plain"),
     (".rar", "application/vnd.rar"),
+    (".rm", "application/vnd.rn-realmedia"),
     (".rs", "text/plain"),
     (".rtf", "application/rtf"),
     (".sh", "text/plain"),
@@ -496,6 +500,11 @@ mod tests {
         assert!(DESKTOP_MIME_TABLE.contains(&(".ogv", "video/ogg")));
         assert!(DESKTOP_MIME_TABLE.contains(&(".srt", "application/x-subrip")));
         assert!(DESKTOP_MIME_TABLE.contains(&(".wmv", "video/x-ms-wmv")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".avi", "video/x-msvideo")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".mpg", "video/mpeg")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".mpeg", "video/mpeg")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".3gp", "video/3gpp")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".rm", "application/vnd.rn-realmedia")));
         assert!(DESKTOP_MIME_TABLE.contains(&(".vtt", "text/vtt")));
 
         assert_eq!(resolve_desktop_mime_essence("clip.m4v"), "video/x-m4v");
@@ -515,6 +524,21 @@ mod tests {
         assert_eq!(
             resolve_desktop_mime_essence("WINDOWS.WMV"),
             "video/x-ms-wmv"
+        );
+        assert_eq!(
+            resolve_desktop_mime_essence("legacy.avi"),
+            "video/x-msvideo"
+        );
+        assert_eq!(resolve_desktop_mime_essence("disc.mpg"), "video/mpeg");
+        assert_eq!(resolve_desktop_mime_essence("DISC.MPEG"), "video/mpeg");
+        assert_eq!(resolve_desktop_mime_essence("mobile.3gp"), "video/3gpp");
+        assert_eq!(
+            resolve_desktop_mime_essence("real.rm"),
+            "application/vnd.rn-realmedia"
+        );
+        assert_eq!(
+            resolve_desktop_mime_essence("REAL.RM"),
+            "application/vnd.rn-realmedia"
         );
         assert_eq!(resolve_desktop_mime_essence("captions.vtt"), "text/vtt");
         assert_eq!(resolve_desktop_mime_essence("SUBTITLES.VTT"), "text/vtt");

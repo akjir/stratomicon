@@ -178,6 +178,18 @@ impl MediaProbeReport {
         }
     }
 
+    /// Returns true when the probe detected an extension mismatch or a security/integrity issue
+    /// (`box_limit_exceeded`, `corrupt_container_structure`, `drm_encrypted_stream`, or
+    /// `forbidden_xml_construct`).
+    #[must_use]
+    pub fn has_security_or_integrity_issue(&self) -> bool {
+        self.extension_mismatch
+            || self
+                .issues
+                .iter()
+                .any(|code| is_security_or_integrity_probe_issue(code))
+    }
+
     /// Appends one audio track while respecting [`MAX_MEDIA_PROBE_AUDIO_TRACKS`].
     pub fn push_audio_track(&mut self, track: MediaProbeAudioTrack) {
         if self.audio_tracks.len() < MAX_MEDIA_PROBE_AUDIO_TRACKS {
@@ -224,6 +236,19 @@ pub struct MediaProbeVideoTrack {
     pub height: Option<u32>,
     /// Natural video frame width in pixels, when declared.
     pub width: Option<u32>,
+}
+
+/// Returns true when a static [`MediaProbeReport`] issue code represents a security or
+/// structural-integrity anomaly that warrants a `Warn` diagnostic log entry.
+#[must_use]
+pub fn is_security_or_integrity_probe_issue(code: &str) -> bool {
+    matches!(
+        code,
+        "box_limit_exceeded"
+            | "corrupt_container_structure"
+            | "drm_encrypted_stream"
+            | "forbidden_xml_construct"
+    )
 }
 
 /// Computes overall average bitrate in kilobits per second (`size_bytes * 8 / duration_ms`)

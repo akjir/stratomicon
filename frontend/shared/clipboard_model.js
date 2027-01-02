@@ -40,7 +40,20 @@ const IMAGE_EXTENSION_SET = new Set([
     ".svg",
     ".webp",
 ]);
-const VIDEO_EXTENSION_SET = new Set([".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm", ".wmv"]);
+const VIDEO_EXTENSION_SET = new Set([
+    ".3gp",
+    ".avi",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".ogv",
+    ".rm",
+    ".webm",
+    ".wmv",
+]);
 
 /**
  * Base class for all typed representations attached to a `ClipboardItem`.
@@ -1249,7 +1262,12 @@ function isImagePathOrMime(pathText, mimeType) {
 }
 
 function isVideoPathOrMime(pathText, mimeType) {
-    if (typeof mimeType === "string" && mimeType.toLowerCase().startsWith("video/")) {
+    const lowerMime = typeof mimeType === "string" ? mimeType.trim().toLowerCase() : "";
+    if (
+        lowerMime.startsWith("video/") ||
+        lowerMime === "application/vnd.rn-realmedia" ||
+        lowerMime === "application/vnd.rn-realmedia-vbr"
+    ) {
         return true;
     }
     const lower = String(pathText ?? "").toLowerCase();

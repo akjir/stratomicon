@@ -62,7 +62,20 @@ export const IMAGE_EXTENSIONS = new Set([
 
 export const SUBTITLE_EXTENSIONS = new Set([".vtt", ".srt"]);
 
-export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv", ".wmv"]);
+export const VIDEO_EXTENSIONS = new Set([
+    ".3gp",
+    ".avi",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".ogv",
+    ".rm",
+    ".webm",
+    ".wmv",
+]);
 
 export const MEDIA_EXTENSIONS = new Set([
     ...IMAGE_EXTENSIONS,
@@ -93,11 +106,16 @@ export const IMAGE_MIME_BY_EXTENSION = Object.freeze({
 });
 
 export const VIDEO_MIME_BY_EXTENSION = Object.freeze({
+    ".3gp": "video/3gpp",
+    ".avi": "video/x-msvideo",
     ".m4v": "video/x-m4v",
     ".mkv": "video/x-matroska",
     ".mov": "video/quicktime",
     ".mp4": "video/mp4",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
     ".ogv": "video/ogg",
+    ".rm": "application/vnd.rn-realmedia",
     ".webm": "video/webm",
     ".wmv": "video/x-ms-wmv",
 });
@@ -842,7 +860,11 @@ export function getMediaKind(relativePath, mimeType = "") {
     if (lowerMime.startsWith("audio/")) {
         return "audio";
     }
-    if (lowerMime.startsWith("video/")) {
+    if (
+        lowerMime.startsWith("video/") ||
+        lowerMime === "application/vnd.rn-realmedia" ||
+        lowerMime === "application/vnd.rn-realmedia-vbr"
+    ) {
         return "video";
     }
     return "image";

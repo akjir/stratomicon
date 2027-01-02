@@ -9391,3 +9391,103 @@ test("media_viewer_workspace and embedded stratomicon-media-viewer reload live v
     assert.equal(embedViewer.querySelectorAll("track").length, 1);
     assert.equal((await createdBlobs[3].blob.text()).includes("Second Clip"), true);
 });
+
+test("app-media supports .mpg, .mpeg, .avi, .mov, .3gp, and .rm across model, security, diagnostics, and URL pool", async (t) => {
+    const cases = [
+        [".mpg", "video/mpeg", "mpeg", "MPEG"],
+        [".mpeg", "video/mpeg", "mpeg", "MPEG"],
+        [".avi", "video/x-msvideo", "avi", "AVI"],
+        [".mov", "video/quicktime", "mov", "QuickTime (MOV)"],
+        [".3gp", "video/3gpp", "3gp", "3GP"],
+        [".rm", "application/vnd.rn-realmedia", "realmedia", "RealMedia (RM)"],
+    ];
+    for (const [ext, mime, container, label] of cases) {
+        assert.equal(VIDEO_EXTENSIONS.has(ext), true, `VIDEO_EXTENSIONS missing ${ext}`);
+        assert.equal(isSafeVaultVideoPath(`clips/sample${ext}`), true);
+        assert.equal(isSafeVaultMediaPath(`clips/sample${ext}`), true);
+        assert.equal(mimeTypeForMediaPath(`clips/sample${ext}`), mime);
+        assert.equal(getMediaKind(`clips/sample${ext}`, mime), "video");
+        assert.equal(resolveSafeMediaBlobMime("video", mime, `clips/sample${ext}`), mime);
+        assert.equal(formatContainerDisplayLabel(container), label);
+    }
+    assert.equal(getMediaKind("clips/untyped", "application/vnd.rn-realmedia"), "video");
+    assert.equal(resolveSafeMediaBlobMime("video", "video/vnd.avi", "clips/sample.avi"), "video/vnd.avi");
+    assert.equal(
+        resolveSafeMediaBlobMime("video", "video/vnd.rn-realvideo", "clips/sample.rm"),
+        "video/vnd.rn-realvideo"
+    );
+
+    const unsupportedRmMessage = formatStreamLoadErrorMessage({
+        errorCode: 4,
+        extension: ".rm",
+        mediaKind: "video",
+        mimeType: "application/vnd.rn-realmedia",
+        probeState: {
+            capabilities: {
+                audioCodecCanPlay: "none",
+                audioDecodingSupported: null,
+                audioProbedMime: "",
+                containerCanPlay: "unsupported",
+                videoCodecCanPlay: "unavailable",
+                videoDecodingSupported: null,
+                videoProbedMime: "",
+            },
+            diagnostics: [],
+            errorCode: null,
+            report: {
+                audioTracks: [],
+                bitrateKbps: 800,
+                container: "realmedia",
+                containerBrand: null,
+                declaredMime: "application/vnd.rn-realmedia",
+                detectedMime: "application/vnd.rn-realmedia",
+                durationMs: 45_000,
+                extension: ".rm",
+                extensionMismatch: false,
+                image: null,
+                issues: [],
+                mediaKind: "video",
+                moovPlacement: null,
+                sizeBytes: 4_500_000,
+                subtitleTrackCount: 0,
+                videoTracks: [
+                    {
+                        codecId: "RV40",
+                        codecName: "RealVideo 4",
+                        codecRfc6381: null,
+                        fpsX100: 2400,
+                        height: 360,
+                        width: 640,
+                    },
+                ],
+            },
+        },
+        sourceKind: "vault",
+    });
+    assert.equal(
+        unsupportedRmMessage.includes("RealMedia (RM) container is not supported by this WebView engine"),
+        true,
+        `expected RealMedia unsupported container cause, got: ${unsupportedRmMessage}`
+    );
+    assert.equal(
+        unsupportedRmMessage.includes("RealVideo 4"),
+        true,
+        `expected RealVideo 4 codec detail, got: ${unsupportedRmMessage}`
+    );
+
+    const pool = createPluginMediaUrlPool({
+        resolveVaultFileUrl: (relativePath) => `stratomicon-plugin://localhost/vault/${relativePath}`,
+    });
+    t.after(() => pool.dispose());
+    for (const [ext, mime] of [
+        [".mpg", "video/mpeg"],
+        [".mpeg", "video/mpeg"],
+        [".avi", "video/x-msvideo"],
+        [".3gp", "video/3gpp"],
+        [".rm", "application/vnd.rn-realmedia"],
+    ]) {
+        const mediaHandle = await pool.acquire({ kind: "vault", relativePath: `clips/demo${ext}` });
+        assert.equal(mediaHandle?.mimeType, mime);
+        mediaHandle?.release();
+    }
+});

@@ -5,11 +5,11 @@
 //! (`.mp4`, `.m4v`, `.mov`, `.m4a`, `.3gp`) and still/animated images (`.avif`, `.heic`, `.heif`).
 
 use crate::media_probe::isobmff_codecs::{
-    decode_audio_sample_entry, decode_video_sample_entry, parse_isobmff_slice_box_header,
+    decode_audio_sample_entry, decode_video_sample_entry, parse_isobmff_box_header,
 };
 use crate::media_probe::types::{
     compute_bitrate_kbps, sanitize_ascii_token, MediaProbeImageInfo, MediaProbeKind,
-    MediaProbeReport, MAX_MEDIA_PROBE_BOXES,
+    MediaProbeReport, MediaProbeVideoTrack, MAX_MEDIA_PROBE_BOXES,
 };
 
 /// Maximum recursion depth for AVIF/HEIF `meta -> iprp -> ipco` property container scanning.
@@ -62,6 +62,28 @@ pub(crate) fn finalize_isobmff_report(
     finalize_isobmff_classification(ftyp, report);
 }
 
+/// Inspects an ISO BMFF `moov` box payload without decoding media samples and returns
+/// `(duration_ms, width, height)` from `mvhd` and the first video track (`stsd` or `tkhd`).
+pub(crate) fn inspect_moov_header_summary(
+    moov_payload: &[u8],
+) -> Option<(Option<u64>, Option<u32>, Option<u32>)> {
+    let mut report = MediaProbeReport::new(
+        u64::try_from(moov_payload.len()).unwrap_or(u64::MAX),
+        ".mp4",
+        "video/mp4",
+    );
+    parse_moov_box(moov_payload, &mut report);
+    let first_video = report.video_tracks.first();
+    let duration_ms = report.duration_ms;
+    let width = first_video.and_then(|track| track.width);
+    let height = first_video.and_then(|track| track.height);
+    (duration_ms.is_some() || width.is_some() || height.is_some()).then_some((
+        duration_ms,
+        width,
+        height,
+    ))
+}
+
 /// Returns true when `ftyp` identifies an AVIF or HEIF image container rather than timed media.
 #[must_use]
 pub(crate) fn is_isobmff_image_ftyp(ftyp: &FtypInfo) -> bool {
@@ -76,6 +98,52 @@ pub(crate) fn is_isobmff_image_ftyp(ftyp: &FtypInfo) -> bool {
             .compatible_brands
             .iter()
             .any(|brand| is_image_brand(brand))
+}
+
+/// Returns true when leading bytes begin with a structurally valid ISO BMFF / `QuickTime` video
+/// box header (`ftyp`, `wide`, `moov`, `mdat`, `free`, `skip`, or `uuid`), explicitly excluding
+/// AVIF / HEIF still-image brands (`avif`, `avis`, `heic`, `heif`, `heix`, `hevc`, `hevx`, `mif1`, `msf1`).
+#[must_use]
+pub fn looks_like_isobmff(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let box_type = &bytes[4..8];
+    if box_type == b"ftyp" {
+        if bytes.len() < 12 || !(raw_size == 0 || (16..=1024).contains(&raw_size)) {
+            return false;
+        }
+        if is_isobmff_image_brand_bytes(&bytes[8..12]) {
+            return false;
+        }
+        let ftyp_end = if raw_size == 0 {
+            bytes.len().min(1024)
+        } else {
+            usize::try_from(raw_size).unwrap_or(1024).min(bytes.len())
+        };
+        if ftyp_end >= 20 {
+            let (brands, _) = bytes[16..ftyp_end].as_chunks::<4>();
+            for brand in brands {
+                if is_isobmff_image_brand_bytes(brand) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    matches!(
+        box_type,
+        b"free" | b"mdat" | b"moov" | b"skip" | b"uuid" | b"wide"
+    ) && (raw_size == 0 || raw_size == 1 || raw_size >= 8)
+}
+
+/// Returns true when a 4-byte ISO BMFF brand identifies an AVIF or HEIF still-image container.
+fn is_isobmff_image_brand_bytes(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"avif" | b"avis" | b"heic" | b"heif" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+    )
 }
 
 /// Returns true when leading bytes begin with any ISO BMFF box (including `avif`/`heic` brands).
@@ -98,7 +166,7 @@ pub(crate) fn looks_like_any_isobmff(bytes: &[u8]) -> bool {
 /// Extracts `ftyp` major and compatible brands from leading ISO BMFF bytes.
 #[must_use]
 pub(crate) fn parse_ftyp_info(bytes: &[u8]) -> Option<FtypInfo> {
-    let (box_type, payload_start, box_end) = parse_isobmff_slice_box_header(bytes, 0, bytes.len())?;
+    let (box_type, payload_start, box_end) = parse_isobmff_box_header(bytes, 0, bytes.len())?;
     if &box_type != b"ftyp" || box_end < payload_start + 8 {
         return None;
     }
@@ -120,7 +188,7 @@ pub(crate) fn parse_ftyp_info(bytes: &[u8]) -> Option<FtypInfo> {
 
 /// Probes an in-memory ISO BMFF container (timed video/audio or AVIF/HEIF image).
 pub(crate) fn probe_isobmff_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
-    let ftyp = parse_ftyp_info(bytes);
+    let mut ftyp = parse_ftyp_info(bytes);
     if let Some(ref info) = ftyp {
         if is_isobmff_image_ftyp(info) {
             probe_isobmff_image_bytes(bytes, info, report);
@@ -137,11 +205,19 @@ pub(crate) fn probe_isobmff_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
     while offset < bytes.len() && boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         boxes_scanned += 1;
         let Some((box_type, payload_start, box_end)) =
-            parse_isobmff_slice_box_header(bytes, offset, bytes.len())
+            parse_isobmff_box_header(bytes, offset, bytes.len())
         else {
             break;
         };
-        if &box_type == b"mdat" {
+        if &box_type == b"ftyp" && ftyp.is_none() {
+            ftyp = parse_ftyp_info(&bytes[offset..box_end]);
+            if let Some(ref info) = ftyp {
+                if is_isobmff_image_ftyp(info) {
+                    probe_isobmff_image_bytes(bytes, info, report);
+                    return;
+                }
+            }
+        } else if &box_type == b"mdat" {
             saw_mdat = true;
         } else if &box_type == b"moov" {
             moov_slice = Some(&bytes[payload_start..box_end]);
@@ -225,7 +301,7 @@ pub(crate) fn probe_isobmff_image_bytes(
     while offset < bytes.len() && boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         boxes_scanned += 1;
         let Some((box_type, payload_start, box_end)) =
-            parse_isobmff_slice_box_header(bytes, offset, bytes.len())
+            parse_isobmff_box_header(bytes, offset, bytes.len())
         else {
             break;
         };
@@ -272,6 +348,8 @@ fn apply_ftyp_container_metadata(ftyp: Option<&FtypInfo>, report: &mut MediaProb
         report.set_container(container_name);
     } else if report.extension == ".mov" {
         report.set_container("mov");
+    } else if report.extension == ".3gp" {
+        report.set_container("3gp");
     } else {
         report.set_container("mp4");
     }
@@ -321,6 +399,10 @@ fn finalize_isobmff_classification(ftyp: Option<&FtypInfo>, report: &mut MediaPr
             "audio/mp4".to_owned()
         } else if is_quicktime {
             "video/quicktime".to_owned()
+        } else if report.container == "m4v" || report.extension == ".m4v" {
+            "video/x-m4v".to_owned()
+        } else if report.container == "3gp" || report.extension == ".3gp" {
+            "video/3gpp".to_owned()
         } else {
             "video/mp4".to_owned()
         });
@@ -362,7 +444,7 @@ fn parse_mdia_box(mdia_bytes: &[u8], boxes_scanned: &mut usize) -> MdiaParsed {
     while offset < mdia_bytes.len() && *boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         *boxes_scanned += 1;
         let Some((box_type, payload_start, box_end)) =
-            parse_isobmff_slice_box_header(mdia_bytes, offset, mdia_bytes.len())
+            parse_isobmff_box_header(mdia_bytes, offset, mdia_bytes.len())
         else {
             break;
         };
@@ -397,7 +479,7 @@ fn parse_minf_box(
     while offset < end && *boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         *boxes_scanned += 1;
         let Some((box_type, payload_start, box_end)) =
-            parse_isobmff_slice_box_header(mdia_bytes, offset, end)
+            parse_isobmff_box_header(mdia_bytes, offset, end)
         else {
             break;
         };
@@ -406,7 +488,7 @@ fn parse_minf_box(
             while stbl_offset < box_end && *boxes_scanned < MAX_MEDIA_PROBE_BOXES {
                 *boxes_scanned += 1;
                 let Some((stbl_type, stbl_payload_start, stbl_box_end)) =
-                    parse_isobmff_slice_box_header(mdia_bytes, stbl_offset, box_end)
+                    parse_isobmff_box_header(mdia_bytes, stbl_offset, box_end)
                 else {
                     break;
                 };
@@ -424,15 +506,17 @@ fn parse_minf_box(
     }
 }
 
-/// Parses an ISO BMFF `moov` payload for `mvhd` duration and `trak` codecs.
+/// Parses an ISO BMFF `moov` payload for `mvhd` duration and `trak` codecs (falling back to
+/// `tkhd` video dimensions when a minimal video `trak` omits `mdia`/`stsd`).
 fn parse_moov_box(moov_payload: &[u8], report: &mut MediaProbeReport) {
     let mut boxes_scanned: usize = 0;
     let mut offset: usize = 0;
+    let mut fallback_tkhd_dims: Option<(u32, u32)> = None;
 
     while offset < moov_payload.len() && boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         boxes_scanned += 1;
         let Some((box_type, payload_start, box_end)) =
-            parse_isobmff_slice_box_header(moov_payload, offset, moov_payload.len())
+            parse_isobmff_box_header(moov_payload, offset, moov_payload.len())
         else {
             report.push_issue("corrupt_container_structure");
             break;
@@ -441,9 +525,25 @@ fn parse_moov_box(moov_payload: &[u8], report: &mut MediaProbeReport) {
         if &box_type == b"mvhd" && report.duration_ms.is_none() {
             report.duration_ms = parse_mvhd_duration_ms(payload);
         } else if &box_type == b"trak" {
-            parse_trak_box(payload, &mut boxes_scanned, report);
+            let tkhd_dims = parse_trak_box(payload, &mut boxes_scanned, report);
+            if fallback_tkhd_dims.is_none() {
+                fallback_tkhd_dims = tkhd_dims;
+            }
         }
         offset = box_end;
+    }
+
+    if report.video_tracks.is_empty() {
+        if let Some((width, height)) = fallback_tkhd_dims {
+            report.push_video_track(MediaProbeVideoTrack {
+                codec_id: "unknown".to_owned(),
+                codec_name: "Unknown video".to_owned(),
+                codec_rfc6381: None,
+                fps_x100: None,
+                height: Some(height),
+                width: Some(width),
+            });
+        }
     }
 }
 
@@ -516,8 +616,12 @@ fn parse_tkhd_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// Parses one ISO BMFF `trak` box (`tkhd` + `mdia`).
-fn parse_trak_box(trak_payload: &[u8], boxes_scanned: &mut usize, report: &mut MediaProbeReport) {
+/// Parses one ISO BMFF `trak` box (`tkhd` + `mdia`) and returns non-zero `tkhd` dimensions when present.
+fn parse_trak_box(
+    trak_payload: &[u8],
+    boxes_scanned: &mut usize,
+    report: &mut MediaProbeReport,
+) -> Option<(u32, u32)> {
     let mut tkhd_dims: Option<(u32, u32)> = None;
     let mut mdia_range: Option<(usize, usize)> = None;
     let mut offset: usize = 0;
@@ -525,7 +629,7 @@ fn parse_trak_box(trak_payload: &[u8], boxes_scanned: &mut usize, report: &mut M
     while offset < trak_payload.len() && *boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         *boxes_scanned += 1;
         let Some((box_type, payload_start, box_end)) =
-            parse_isobmff_slice_box_header(trak_payload, offset, trak_payload.len())
+            parse_isobmff_box_header(trak_payload, offset, trak_payload.len())
         else {
             break;
         };
@@ -538,7 +642,7 @@ fn parse_trak_box(trak_payload: &[u8], boxes_scanned: &mut usize, report: &mut M
     }
 
     let Some((mdia_start, mdia_end)) = mdia_range else {
-        return;
+        return tkhd_dims;
     };
     let mdia_bytes = &trak_payload[mdia_start..mdia_end];
     let mdia = parse_mdia_box(mdia_bytes, boxes_scanned);
@@ -546,18 +650,21 @@ fn parse_trak_box(trak_payload: &[u8], boxes_scanned: &mut usize, report: &mut M
     match mdia.handler_type.as_ref() {
         Some(b"subt" | b"sbtl" | b"text" | b"clcp") => {
             report.subtitle_track_count = report.subtitle_track_count.saturating_add(1);
-            return;
+            return None;
         }
         Some(b"vide" | b"soun") => {}
-        _ => return,
+        _ => return None,
     }
 
+    let video_fallback_dims = (mdia.handler_type == Some(*b"vide"))
+        .then_some(tkhd_dims)
+        .flatten();
     let Some((stsd_start, stsd_end)) = mdia.stsd_payload else {
-        return;
+        return video_fallback_dims;
     };
     let stsd_bytes = &mdia_bytes[stsd_start..stsd_end];
     if stsd_bytes.len() < 8 {
-        return;
+        return video_fallback_dims;
     }
     let entry_count =
         u32::from_be_bytes([stsd_bytes[4], stsd_bytes[5], stsd_bytes[6], stsd_bytes[7]]);
@@ -570,7 +677,7 @@ fn parse_trak_box(trak_payload: &[u8], boxes_scanned: &mut usize, report: &mut M
         }
         *boxes_scanned += 1;
         let Some((fourcc, entry_payload_start, entry_end)) =
-            parse_isobmff_slice_box_header(stsd_bytes, entry_offset, stsd_bytes.len())
+            parse_isobmff_box_header(stsd_bytes, entry_offset, stsd_bytes.len())
         else {
             break;
         };
@@ -591,6 +698,7 @@ fn parse_trak_box(trak_payload: &[u8], boxes_scanned: &mut usize, report: &mut M
         }
         entry_offset = entry_end;
     }
+    video_fallback_dims
 }
 
 /// Scans an AVIF/HEIF `meta` container payload for `iprp -> ipco` image properties with an
@@ -609,8 +717,7 @@ fn scan_meta_for_image_props(
     let mut offset = start;
     while offset < end && *boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         *boxes_scanned += 1;
-        let Some((box_type, payload_start, box_end)) =
-            parse_isobmff_slice_box_header(bytes, offset, end)
+        let Some((box_type, payload_start, box_end)) = parse_isobmff_box_header(bytes, offset, end)
         else {
             break;
         };

@@ -887,6 +887,40 @@ test("registerAppDocsWindowClipboardTarget dispatches copied vault media in Edit
     assert.equal(pastedFiles.length, 0, "Edit-mode .wmv video copy paste must not duplicate vault file");
     assert.equal(insertedBlocks.at(-1).at(-1).directive, "app-media::video");
 
+    for (const legacyPath of [
+        "assets/legacy.avi",
+        "assets/disc.mpg",
+        "assets/disc.mpeg",
+        "assets/mobile.3gp",
+        "assets/stream.rm",
+    ]) {
+        capturedPasteMenu = [
+            {
+                actionId: "app-media:insert-video-block",
+                label: "Insert video block",
+                priority: 40,
+                run: async (surfaceContext) => {
+                    await surfaceContext.insertBlocks([
+                        {
+                            directive: "app-media::video",
+                            fields: { src: legacyPath },
+                        },
+                    ]);
+                    return { accepted: true, consumeCut: false, effect: "copy" };
+                },
+            },
+        ];
+        const legacyPasteResult = await registeredTarget.onPaste({
+            dataByType: {
+                "stratomicon/vault-files": { entries: [{ isDir: false, relativePath: legacyPath }] },
+            },
+            effect: "copy",
+            types: ["stratomicon/vault-files"],
+        });
+        assert.equal(legacyPasteResult.accepted, true, `expected paste acceptance for ${legacyPath}`);
+        assert.equal(pastedFiles.length, 0, `Edit-mode ${legacyPath} copy paste must not duplicate vault file`);
+    }
+
     // 2b. Edit mode + copied vault audio -> dispatches insert-audio-block without duplicating vault file.
     capturedPasteMenu = [
         {

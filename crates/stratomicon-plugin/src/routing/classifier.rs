@@ -23,12 +23,13 @@ pub use crate::routing::file::{
 
 /// Sorted lowercase dot-prefixed non-`.nom` extensions configurable in File handling by default.
 pub const KNOWN_HANDLED_EXTENSIONS: &[&str] = &[
-    ".7z", ".aac", ".avi", ".avif", ".bin", ".bmp", ".class", ".csv", ".dat", ".db", ".dll",
-    ".doc", ".docx", ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar",
-    ".jpeg", ".jpg", ".json", ".m4a", ".m4v", ".md", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods",
-    ".odt", ".ogg", ".ogv", ".opus", ".otf", ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar",
-    ".rtf", ".so", ".sqlite", ".sqlite3", ".svg", ".tar", ".ttf", ".txt", ".wasm", ".wav", ".webm",
-    ".webp", ".wmv", ".woff", ".woff2", ".xls", ".xlsx", ".xml", ".xz", ".yaml", ".yml", ".zip",
+    ".3gp", ".7z", ".aac", ".avi", ".avif", ".bin", ".bmp", ".class", ".csv", ".dat", ".db",
+    ".dll", ".doc", ".docx", ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico",
+    ".jar", ".jpeg", ".jpg", ".json", ".m4a", ".m4v", ".md", ".mkv", ".mov", ".mp3", ".mp4",
+    ".mpeg", ".mpg", ".o", ".ods", ".odt", ".ogg", ".ogv", ".opus", ".otf", ".pdf", ".png", ".ppt",
+    ".pptx", ".pyc", ".rar", ".rm", ".rtf", ".so", ".sqlite", ".sqlite3", ".svg", ".tar", ".ttf",
+    ".txt", ".wasm", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xls", ".xlsx", ".xml",
+    ".xz", ".yaml", ".yml", ".zip",
 ];
 
 /// Maximum file size permitted for plain-text raw editing in the UI (2 MiB).
@@ -39,12 +40,12 @@ pub const TEXT_SNIFF_BYTES: usize = 8_192;
 
 /// File extensions treated as binary even when empty or when a prefix sample happens to be UTF-8.
 const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
-    ".7z", ".aac", ".avi", ".avif", ".bin", ".bmp", ".class", ".dat", ".db", ".dll", ".doc",
-    ".docx", ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg",
-    ".jpg", ".m4a", ".m4v", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".ogv",
-    ".opus", ".otf", ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3",
-    ".tar", ".ttf", ".wasm", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xls", ".xlsx",
-    ".xz", ".zip",
+    ".3gp", ".7z", ".aac", ".avi", ".avif", ".bin", ".bmp", ".class", ".dat", ".db", ".dll",
+    ".doc", ".docx", ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar",
+    ".jpeg", ".jpg", ".m4a", ".m4v", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".o", ".ods",
+    ".odt", ".ogg", ".ogv", ".opus", ".otf", ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar",
+    ".rm", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webm", ".webp", ".wmv",
+    ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
 ];
 
 /// Maximum byte length retained for caller-supplied MIME hints in binary fallback labels.

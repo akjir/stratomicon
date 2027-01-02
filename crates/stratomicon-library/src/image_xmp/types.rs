@@ -33,7 +33,7 @@ pub enum ExtractedImageXmp {
 pub enum ImageXmpContainer {
     /// GIF container (read-only embedded XMP extraction; writes use `.xmp` sidecar).
     Gif,
-    /// ISO BMFF / `QuickTime` container (`MP4`, `M4V`, `MOV`; read-only `uuid`/`moov.udta.XMP_` extraction; writes use `.xmp` sidecar).
+    /// ISO BMFF / `QuickTime` container (`MP4`, `M4V`, `MOV`, `3GP`; read-only `uuid`/`moov.udta.XMP_` extraction; writes use `.xmp` sidecar).
     IsoBmff,
     /// JPEG container (lossless `APP1` XMP read and write).
     Jpeg,
@@ -41,7 +41,7 @@ pub enum ImageXmpContainer {
     Png,
     /// SVG XML container (lossless `<metadata>` XMP read and write).
     Svg,
-    /// Container without safe lossless embedded XMP support (such as `.bmp`, `.ico`, `.avif`, `.webm`, `.mkv`, `.ogv`, `.wmv`).
+    /// Container without safe lossless embedded XMP support (such as `.bmp`, `.ico`, `.avif`, `.webm`, `.mkv`, `.ogv`, `.wmv`, `.avi`, `.mpg`, `.mpeg`, `.rm`).
     Unsupported,
     /// WebP RIFF container (lossless `XMP ` chunk + `VP8X` read and write).
     Webp,

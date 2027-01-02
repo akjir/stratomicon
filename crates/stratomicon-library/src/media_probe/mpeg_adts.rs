@@ -46,23 +46,23 @@ const MPEG2_L23_BITRATES: [u32; 15] =
 
 /// Parsed ADTS AAC frame header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct AdtsFrameHeader {
-    channels: Option<u16>,
-    frame_length: usize,
-    profile_code: u8,
-    sample_rate_hz: u32,
+pub(crate) struct AdtsFrameHeader {
+    pub(crate) channels: Option<u16>,
+    pub(crate) frame_length: usize,
+    pub(crate) profile_code: u8,
+    pub(crate) sample_rate_hz: u32,
 }
 
 /// Parsed MPEG Layer I/II/III frame header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MpegAudioFrameHeader {
-    bitrate_kbps: u32,
-    channels: u16,
-    frame_length: usize,
-    layer: u8,
-    sample_rate_hz: u32,
-    samples_per_frame: u32,
-    version_id: u8,
+pub(crate) struct MpegAudioFrameHeader {
+    pub(crate) bitrate_kbps: u32,
+    pub(crate) channels: u16,
+    pub(crate) frame_length: usize,
+    pub(crate) layer: u8,
+    pub(crate) sample_rate_hz: u32,
+    pub(crate) samples_per_frame: u32,
+    pub(crate) version_id: u8,
 }
 
 /// Detects an optional leading `ID3v2` tag and returns the byte offset immediately following it.
@@ -196,7 +196,7 @@ pub(crate) fn try_probe_mpeg_or_adts(
 }
 
 /// Parses a 7-byte ADTS AAC frame header (`0xFFFx`).
-fn parse_adts_frame_header(slice: &[u8]) -> Option<AdtsFrameHeader> {
+pub(crate) fn parse_adts_frame_header(slice: &[u8]) -> Option<AdtsFrameHeader> {
     if slice.len() < 7 {
         return None;
     }
@@ -226,7 +226,7 @@ fn parse_adts_frame_header(slice: &[u8]) -> Option<AdtsFrameHeader> {
 }
 
 /// Parses a 4-byte MPEG Layer I/II/III audio frame header.
-fn parse_mpeg_audio_frame_header(slice: &[u8]) -> Option<MpegAudioFrameHeader> {
+pub(crate) fn parse_mpeg_audio_frame_header(slice: &[u8]) -> Option<MpegAudioFrameHeader> {
     if slice.len() < 4 {
         return None;
     }

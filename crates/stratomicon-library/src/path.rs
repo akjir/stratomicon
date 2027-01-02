@@ -164,6 +164,19 @@ pub fn join_relative_path(folder_path: &str, file_name: &str) -> String {
     joined
 }
 
+/// Returns true when `raw_mime` identifies a video container MIME type (`video/*` or
+/// `RealMedia` container MIME `application/vnd.rn-realmedia` / `application/vnd.rn-realmedia-vbr`).
+#[must_use]
+pub fn is_video_container_mime(raw_mime: &str) -> bool {
+    let essence = raw_mime.split(';').next().map_or("", str::trim);
+    let prefix = essence.as_bytes().get(..6);
+    if prefix.is_some_and(|head| head.eq_ignore_ascii_case(b"video/")) {
+        return true;
+    }
+    essence.eq_ignore_ascii_case("application/vnd.rn-realmedia")
+        || essence.eq_ignore_ascii_case("application/vnd.rn-realmedia-vbr")
+}
+
 /// Maps a relative file path's ASCII extension to a safe static `Content-Type` header value.
 #[must_use]
 pub fn mime_type_for_path(relative_path: &str) -> &'static str {
@@ -221,6 +234,7 @@ pub fn mime_type_for_path(relative_path: &str) -> &'static str {
         b".mp4" => "video/mp4",
         b".mpeg" | b".mpg" => "video/mpeg",
         b".ogv" => "video/ogg",
+        b".rm" => "application/vnd.rn-realmedia",
         b".webm" => "video/webm",
         b".wmv" => "video/x-ms-wmv",
         b".aac" => "audio/aac",
@@ -712,6 +726,8 @@ mod tests {
             ("media/disc.MPEG", "video/mpeg"),
             ("media/open.ogv", "video/ogg"),
             ("media/mobile.3gp", "video/3gpp"),
+            ("media/real.rm", "application/vnd.rn-realmedia"),
+            ("media/REAL.RM", "application/vnd.rn-realmedia"),
             // Audio
             ("audio/song.mp3", "audio/mpeg"),
             ("audio/lossless.flac", "audio/flac"),
@@ -790,6 +806,13 @@ mod tests {
                 "unexpected MIME mapping for `{path}`"
             );
         }
+        assert!(is_video_container_mime("video/mp4"));
+        assert!(is_video_container_mime("VIDEO/MPEG; codecs=mp2v"));
+        assert!(is_video_container_mime("application/vnd.rn-realmedia"));
+        assert!(is_video_container_mime("APPLICATION/VND.RN-REALMEDIA-VBR"));
+        assert!(!is_video_container_mime("audio/mpeg"));
+        assert!(!is_video_container_mime("image/png"));
+        assert!(!is_video_container_mime("application/octet-stream"));
     }
 
     #[test]

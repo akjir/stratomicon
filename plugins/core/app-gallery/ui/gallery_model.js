@@ -38,7 +38,20 @@ export const IMAGE_EXTENSIONS = new Set([
     ".svg",
 ]);
 
-export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv", ".wmv"]);
+export const VIDEO_EXTENSIONS = new Set([
+    ".3gp",
+    ".avi",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".ogv",
+    ".rm",
+    ".webm",
+    ".wmv",
+]);
 
 export const MEDIA_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ...VIDEO_EXTENSIONS]);
 
@@ -55,11 +68,16 @@ export const IMAGE_MIME_BY_EXTENSION = Object.freeze({
 });
 
 export const VIDEO_MIME_BY_EXTENSION = Object.freeze({
+    ".3gp": "video/3gpp",
+    ".avi": "video/x-msvideo",
     ".m4v": "video/x-m4v",
     ".mkv": "video/x-matroska",
     ".mov": "video/quicktime",
     ".mp4": "video/mp4",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
     ".ogv": "video/ogg",
+    ".rm": "application/vnd.rn-realmedia",
     ".webm": "video/webm",
     ".wmv": "video/x-ms-wmv",
 });
@@ -82,14 +100,21 @@ export const EXTENSION_BY_IMAGE_MIME = Object.freeze({
 });
 
 export const EXTENSION_BY_VIDEO_MIME = Object.freeze({
+    "application/vnd.rn-realmedia": ".rm",
+    "video/3gp": ".3gp",
+    "video/3gpp": ".3gp",
     "video/mp4": ".mp4",
+    "video/mpeg": ".mpg",
     "video/ogg": ".ogv",
     "video/quicktime": ".mov",
+    "video/vnd.avi": ".avi",
+    "video/vnd.rn-realvideo": ".rm",
     "video/webm": ".webm",
     "video/x-m4v": ".m4v",
     "video/x-matroska": ".mkv",
     "video/x-ms-asf": ".wmv",
     "video/x-ms-wmv": ".wmv",
+    "video/x-msvideo": ".avi",
 });
 
 export const EXTENSION_BY_MEDIA_MIME = Object.freeze({
@@ -658,7 +683,12 @@ export function getMediaKind(relativePath, mimeType = "") {
     if (isVideoRelativePath(relativePath)) {
         return "video";
     }
-    if (typeof mimeType === "string" && mimeType.trim().toLowerCase().startsWith("video/")) {
+    const lowerMime = typeof mimeType === "string" ? mimeType.trim().toLowerCase() : "";
+    if (
+        lowerMime.startsWith("video/") ||
+        lowerMime === "application/vnd.rn-realmedia" ||
+        lowerMime === "application/vnd.rn-realmedia-vbr"
+    ) {
         return "video";
     }
     return "image";

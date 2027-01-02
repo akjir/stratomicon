@@ -11,34 +11,22 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, inspect_asf_video_header, inspect_ebml_video_header,
-    inspect_image_header, inspect_moov_video_header, looks_like_isobmff,
-    parse_isobmff_box_header_streaming, sanitize_single_line_label, split_file_name_stem_extension,
-    BlockMember, BlockNode, PathExclusionSet, VideoHeaderMetadata, ASF_HEADER_OBJECT_GUID,
+    has_unsafe_relative_path_pattern, inspect_image_header, is_video_container_mime,
+    sanitize_single_line_label, split_file_name_stem_extension, BlockMember, BlockNode,
+    PathExclusionSet,
 };
 use stratomicon_plugin::is_probably_utf8_text;
 
 use crate::error::CoreError;
 use crate::fs_util::{is_symlink_or_reparse_point, open_regular_file_nofollow};
 use crate::nom::EntityDetail;
+use crate::storage::files::probe_opened_media_file_with_sample;
 
 use super::types::{
     FilePreview, PreviewKind, PreviewMetadataItem, MAX_PREVIEW_EXCERPT_LINES,
     MAX_PREVIEW_FOLDER_SCAN_ENTRIES, MAX_PREVIEW_METADATA_ITEMS, MAX_PREVIEW_SAMPLE_ITEMS,
     MAX_PREVIEW_TEXT_BYTES,
 };
-
-/// Leading 4-byte EBML container magic (`WebM` / `Matroska`).
-const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
-
-/// Maximum leading EBML bytes read when inspecting `WebM`/`MKV` video headers (`256 KiB`).
-const MAX_VIDEO_EBML_READ_BYTES: usize = 256 * 1024;
-
-/// Maximum top-level ISO BMFF boxes stepped while searching for a video `moov` atom.
-const MAX_VIDEO_ISOBMFF_BOXES: usize = 256;
-
-/// Maximum `moov` atom payload bytes read into memory when inspecting MP4/M4V/MOV headers (`4 MiB`).
-const MAX_VIDEO_MOOV_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum trailing bytes scanned to locate a `.zip` End of Central Directory record (`66 KiB`).
 const MAX_ZIP_EOCD_SCAN_BYTES: u64 = 66 * 1024;
@@ -152,39 +140,41 @@ pub fn build_regular_file_preview(
         });
     }
 
-    if bare_mime.starts_with("video/") {
-        let video_meta = inspect_video_header_streaming(&mut file, size_bytes, &sample);
-        if let Some(meta) = video_meta {
-            if let (Some(width), Some(height)) = (meta.width, meta.height) {
-                push_chip(
-                    &mut chips,
-                    "dimensions",
-                    "Dimensions",
-                    &format!("{width} × {height}"),
-                );
-            }
-            if let Some(duration_ms) = meta.duration_ms {
-                push_chip(
-                    &mut chips,
-                    "duration",
-                    "Duration",
-                    &format_duration_ms(duration_ms),
-                );
-            }
+    if is_video_container_mime(&bare_mime) {
+        let probed = probe_opened_media_file_with_sample(
+            &mut file, &sample, size_bytes, file_name, &bare_mime,
+        )
+        .ok();
+        let first_video = probed
+            .as_ref()
+            .and_then(|report| report.video_tracks.first());
+        let width = first_video.and_then(|track| track.width);
+        let height = first_video.and_then(|track| track.height);
+        let duration_ms = probed.as_ref().and_then(|report| report.duration_ms);
+        if let (Some(video_width), Some(video_height)) = (width, height) {
+            push_chip(
+                &mut chips,
+                "dimensions",
+                "Dimensions",
+                &format!("{video_width} × {video_height}"),
+            );
+        }
+        if let Some(ms) = duration_ms {
+            push_chip(&mut chips, "duration", "Duration", &format_duration_ms(ms));
         }
         return Ok(FilePreview {
             animated: false,
             cover_relative_path: None,
             excerpt_lines: Vec::new(),
             file_name: file_name.to_owned(),
-            height: video_meta.and_then(|meta| meta.height),
+            height,
             kind: PreviewKind::Video,
             metadata: chips,
             mime_type: bare_mime,
             size_bytes,
             thumbnail_supported: true,
             title,
-            width: video_meta.and_then(|meta| meta.width),
+            width,
         });
     }
 
@@ -595,107 +585,6 @@ fn format_duration_ms(duration_ms: u64) -> String {
     }
 }
 
-/// Inspects a leading container header (`EBML` or `ASF`) from `sample`, performing at most one
-/// bounded read up to [`MAX_VIDEO_EBML_READ_BYTES`] when metadata spans past the initial `64 KiB`.
-fn inspect_bounded_leading_video_header(
-    file: &mut File,
-    size_bytes: u64,
-    sample: &[u8],
-    inspect: fn(&[u8]) -> Option<VideoHeaderMetadata>,
-) -> Option<VideoHeaderMetadata> {
-    let initial = inspect(sample);
-    if initial.is_some_and(|meta| {
-        meta.duration_ms.is_some() && meta.width.is_some() && meta.height.is_some()
-    }) || size_bytes <= u64::try_from(sample.len()).unwrap_or(u64::MAX)
-    {
-        return initial;
-    }
-    let target_len = usize::try_from(size_bytes)
-        .unwrap_or(MAX_VIDEO_EBML_READ_BYTES)
-        .min(MAX_VIDEO_EBML_READ_BYTES);
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        return initial;
-    }
-    let mut header_bytes = Vec::with_capacity(target_len);
-    let limit = u64::try_from(target_len).unwrap_or(u64::MAX);
-    if file.take(limit).read_to_end(&mut header_bytes).is_err() {
-        return initial;
-    }
-    inspect(&header_bytes).or(initial)
-}
-
-/// Inspects bounded streaming ISO BMFF (`MP4`/`M4V`/`MOV`), EBML (`WebM`/`MKV`), or ASF (`WMV`)
-/// video headers to extract natural dimensions and playback duration without decoding media frames.
-fn inspect_video_header_streaming(
-    file: &mut File,
-    size_bytes: u64,
-    sample: &[u8],
-) -> Option<VideoHeaderMetadata> {
-    if looks_like_isobmff(sample) {
-        return inspect_isobmff_video_header_streaming(file, size_bytes);
-    }
-    if sample.starts_with(&EBML_MAGIC) {
-        return inspect_bounded_leading_video_header(
-            file,
-            size_bytes,
-            sample,
-            inspect_ebml_video_header,
-        );
-    }
-    if sample.starts_with(&ASF_HEADER_OBJECT_GUID) {
-        return inspect_bounded_leading_video_header(
-            file,
-            size_bytes,
-            sample,
-            inspect_asf_video_header,
-        );
-    }
-    None
-}
-
-/// Seeks across top-level ISO BMFF boxes skipping `mdat` media payloads until locating a bounded
-/// `moov` atom (`<= 4 MiB`), then inspects its header tracks and timescale metadata.
-fn inspect_isobmff_video_header_streaming(
-    file: &mut File,
-    size_bytes: u64,
-) -> Option<VideoHeaderMetadata> {
-    let max_moov_u64 = u64::try_from(MAX_VIDEO_MOOV_READ_BYTES).unwrap_or(u64::MAX);
-    let mut offset: u64 = 0;
-    let mut header_buf = [0_u8; 16];
-    let mut boxes_scanned: usize = 0;
-
-    while offset.saturating_add(8) <= size_bytes && boxes_scanned < MAX_VIDEO_ISOBMFF_BOXES {
-        boxes_scanned += 1;
-        let remaining = size_bytes.saturating_sub(offset);
-        let header_read_len = usize::try_from(remaining).unwrap_or(16).min(16);
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        file.read_exact(&mut header_buf[..header_read_len]).ok()?;
-
-        let step = parse_isobmff_box_header_streaming(&header_buf[..header_read_len], remaining)?;
-        let header_len_u64 = u64::try_from(step.header_len).ok()?;
-        let payload_start = offset.checked_add(header_len_u64)?;
-        let next_offset = payload_start.checked_add(step.payload_len)?;
-        if next_offset <= offset || next_offset > size_bytes {
-            break;
-        }
-
-        if &step.box_type == b"moov" {
-            if step.payload_len == 0 || step.payload_len > max_moov_u64 {
-                return None;
-            }
-            let moov_len = usize::try_from(step.payload_len).ok()?;
-            file.seek(SeekFrom::Start(payload_start)).ok()?;
-            let mut moov_payload = vec![0_u8; moov_len];
-            file.read_exact(&mut moov_payload).ok()?;
-            return inspect_moov_video_header(&moov_payload);
-        }
-
-        offset = next_offset;
-    }
-
-    None
-}
-
 /// Formats byte sizes concisely (`B`, `KiB`, `MiB`, `GiB`).
 fn format_human_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
@@ -1104,6 +993,127 @@ mod tests {
             "expected Duration chip in {:?}",
             preview.metadata
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn build_regular_file_preview_extracts_avi_mpeg_and_realmedia_video_headers() {
+        let dir = unique_preview_dir("legacy-videos");
+
+        // 1. AVI (640x480, 25 fps, 100 frames -> 4s = 0:04).
+        let mut avih = vec![0_u8; 40];
+        avih[0..4].copy_from_slice(&40_000_u32.to_le_bytes()); // 25 fps
+        avih[16..20].copy_from_slice(&100_u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&640_u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&480_u32.to_le_bytes());
+        let mut strh = vec![0_u8; 28];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"XVID");
+        let mut strl_body = Vec::from(&b"strlstrh"[..]);
+        strl_body.extend_from_slice(&28_u32.to_le_bytes());
+        strl_body.extend_from_slice(&strh);
+        let mut hdrl_body = Vec::from(&b"hdrlavih"[..]);
+        hdrl_body.extend_from_slice(&40_u32.to_le_bytes());
+        hdrl_body.extend_from_slice(&avih);
+        hdrl_body.extend_from_slice(b"LIST");
+        hdrl_body.extend_from_slice(&u32::try_from(strl_body.len()).expect("strl").to_le_bytes());
+        hdrl_body.extend_from_slice(&strl_body);
+        let mut avi = Vec::from(&b"RIFF\x00\x01\x00\x00AVI LIST"[..]);
+        avi.extend_from_slice(&u32::try_from(hdrl_body.len()).expect("hdrl").to_le_bytes());
+        avi.extend_from_slice(&hdrl_body);
+        let avi_path = dir.join("clip.avi");
+        fs::write(&avi_path, &avi).expect("write avi");
+        let avi_preview = build_regular_file_preview(&avi_path, "clip.avi", "video/x-msvideo")
+            .expect("build avi preview");
+        assert_eq!(avi_preview.kind, PreviewKind::Video);
+        assert_eq!(avi_preview.width, Some(640));
+        assert_eq!(avi_preview.height, Some(480));
+        assert!(avi_preview
+            .metadata
+            .iter()
+            .any(|chip| chip.key == "duration" && chip.value == "0:04"));
+
+        // 2. MPEG-1 elementary video (352x240, 29.97 fps).
+        let mpeg = [
+            0x00, 0x00, 0x01, 0xB3, 0x16, 0x00, 0xF0, 0x24, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mpg_path = dir.join("disc.mpg");
+        fs::write(&mpg_path, mpeg).expect("write mpg");
+        let mpg_preview = build_regular_file_preview(&mpg_path, "disc.mpg", "video/mpeg")
+            .expect("build mpg preview");
+        assert_eq!(mpg_preview.kind, PreviewKind::Video);
+        assert_eq!(mpg_preview.width, Some(352));
+        assert_eq!(mpg_preview.height, Some(240));
+
+        // 3. RealMedia (.rm) with PROP (65_000 ms -> 1:05) + MDPR RV40 640x360.
+        let mut rm = Vec::new();
+        rm.extend_from_slice(&[
+            b'.', b'R', b'M', b'F', 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+        ]);
+        let mut prop = vec![0_u8; 40];
+        prop[24..28].copy_from_slice(&65_000_u32.to_be_bytes());
+        rm.extend_from_slice(b"PROP");
+        rm.extend_from_slice(&50_u32.to_be_bytes());
+        rm.extend_from_slice(&0_u16.to_be_bytes());
+        rm.extend_from_slice(&prop);
+        let mut vido = vec![0_u8; 26];
+        vido[0..4].copy_from_slice(&26_u32.to_be_bytes());
+        vido[4..8].copy_from_slice(b"VIDO");
+        vido[8..12].copy_from_slice(b"RV40");
+        vido[12..14].copy_from_slice(&640_u16.to_be_bytes());
+        vido[14..16].copy_from_slice(&360_u16.to_be_bytes());
+        let mut mdpr = vec![0_u8; 30];
+        mdpr.push(0); // stream_name_size
+        let mime_bytes = b"video/x-pn-realvideo";
+        mdpr.push(u8::try_from(mime_bytes.len()).expect("mime len"));
+        mdpr.extend_from_slice(mime_bytes);
+        mdpr.extend_from_slice(&u32::try_from(vido.len()).expect("vido len").to_be_bytes());
+        mdpr.extend_from_slice(&vido);
+        rm.extend_from_slice(b"MDPR");
+        rm.extend_from_slice(
+            &u32::try_from(10 + mdpr.len())
+                .expect("mdpr len")
+                .to_be_bytes(),
+        );
+        rm.extend_from_slice(&0_u16.to_be_bytes());
+        rm.extend_from_slice(&mdpr);
+        let rm_path = dir.join("stream.rm");
+        fs::write(&rm_path, &rm).expect("write rm");
+        let rm_preview =
+            build_regular_file_preview(&rm_path, "stream.rm", "application/vnd.rn-realmedia")
+                .expect("build rm preview");
+        assert_eq!(rm_preview.kind, PreviewKind::Video);
+        assert!(rm_preview.thumbnail_supported);
+        assert_eq!(rm_preview.width, Some(640));
+        assert_eq!(rm_preview.height, Some(360));
+        assert!(rm_preview
+            .metadata
+            .iter()
+            .any(|chip| chip.key == "duration" && chip.value == "1:05"));
+
+        // 4. Ogg Theora (.ogv) now automatically extracts video dimensions via unified media probe.
+        let mut theora = vec![0_u8; 32];
+        theora[0..7].copy_from_slice(b"\x80theora");
+        theora[14..17].copy_from_slice(&[0x00, 0x05, 0x00]); // 1280
+        theora[17..20].copy_from_slice(&[0x00, 0x02, 0xD0]); // 720
+        theora[22..26].copy_from_slice(&30_u32.to_be_bytes());
+        theora[26..30].copy_from_slice(&1_u32.to_be_bytes());
+        let mut ogg = Vec::new();
+        ogg.extend_from_slice(b"OggS");
+        ogg.push(0); // version
+        ogg.push(0x02); // BOS
+        ogg.extend_from_slice(&[0_u8; 20]); // granule, serial, seq, crc
+        ogg.push(1); // 1 segment
+        ogg.push(u8::try_from(theora.len()).expect("theora len"));
+        ogg.extend_from_slice(&theora);
+        let ogv_path = dir.join("open.ogv");
+        fs::write(&ogv_path, &ogg).expect("write ogv");
+        let ogv_preview = build_regular_file_preview(&ogv_path, "open.ogv", "video/ogg")
+            .expect("build ogv preview");
+        assert_eq!(ogv_preview.kind, PreviewKind::Video);
+        assert_eq!(ogv_preview.width, Some(1280));
+        assert_eq!(ogv_preview.height, Some(720));
 
         let _ = fs::remove_dir_all(dir);
     }

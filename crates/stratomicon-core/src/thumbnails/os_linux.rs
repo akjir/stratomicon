@@ -22,8 +22,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use stratomicon_library::{
-    encode_posix_file_uri_bytes, is_forbidden_control_or_bidi, md5_hex_lower,
-    read_png_freedesktop_metadata, sanitize_single_line_label, ThumbnailBucket,
+    encode_posix_file_uri_bytes, is_forbidden_control_or_bidi, is_video_container_mime,
+    md5_hex_lower, read_png_freedesktop_metadata, sanitize_single_line_label, ThumbnailBucket,
 };
 
 use crate::error::CoreError;
@@ -240,12 +240,13 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
             None => encode_path_to_file_uri(&request.canonical_path)?,
         };
 
-        let effective_timeout =
-            if self.explicit_thumbnailer_dirs.is_none() && normalized_mime.starts_with("video/") {
-                Duration::from_secs(VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS)
-            } else {
-                self.timeout
-            };
+        let effective_timeout = if self.explicit_thumbnailer_dirs.is_none()
+            && is_video_container_mime(&normalized_mime)
+        {
+            Duration::from_secs(VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS)
+        } else {
+            self.timeout
+        };
 
         let mut last_error: Option<CoreError> = None;
         for candidate in candidates {
@@ -607,14 +608,18 @@ fn is_posix_absolute_path(path: &Path) -> bool {
 const fn mime_type_freedesktop_aliases(normalized_mime: &str) -> &'static [&'static str] {
     match normalized_mime.as_bytes() {
         b"application/postscript" => &["image/x-eps"],
+        b"application/vnd.rn-realmedia" => &["video/vnd.rn-realvideo"],
         b"audio/opus" => &["audio/x-opus+ogg"],
         b"audio/wav" => &["audio/x-wav", "audio/vnd.wave"],
         b"image/heic" => &["image/heif"],
         b"image/heif" => &["image/heic"],
         b"image/x-eps" => &["application/postscript"],
         b"image/x-icon" => &["image/vnd.microsoft.icon"],
+        b"video/3gp" => &["video/3gpp"],
+        b"video/3gpp" => &["video/3gp"],
         b"video/matroska" => &["video/x-matroska"],
         b"video/vnd.avi" => &["video/x-msvideo"],
+        b"video/vnd.rn-realvideo" => &["application/vnd.rn-realmedia"],
         b"video/x-m4v" => &["video/mp4"],
         b"video/x-matroska" => &["video/matroska"],
         b"video/x-ms-asf" => &["video/x-ms-wmv", "application/vnd.ms-asf"],
@@ -1124,7 +1129,7 @@ MimeType=image/png;image/jpeg;image/webp;
                 "[Thumbnailer Entry]\n",
                 "TryExec=/bin/cp\n",
                 "Exec=/bin/cp -- %i %o\n",
-                "MimeType=image/heif;video/vnd.avi;video/mp4;image/vnd.microsoft.icon;audio/x-opus+ogg;application/postscript;application/vnd.ms-asf;\n",
+                "MimeType=image/heif;video/vnd.avi;video/mp4;image/vnd.microsoft.icon;audio/x-opus+ogg;application/postscript;application/vnd.ms-asf;video/vnd.rn-realvideo;video/3gp;\n",
             ),
         )
         .expect("write alias descriptor");
@@ -1140,6 +1145,8 @@ MimeType=image/png;image/jpeg;image/webp;
             ("clip.avi", "video/x-msvideo"),
             ("apple.m4v", "video/x-m4v"),
             ("windows.wmv", "video/x-ms-wmv"),
+            ("mobile.3gp", "video/3gpp"),
+            ("real.rm", "application/vnd.rn-realmedia"),
             ("favicon.ico", "image/x-icon"),
             ("voice.opus", "audio/opus"),
             ("vector.eps", "image/x-eps"),

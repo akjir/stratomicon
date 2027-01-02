@@ -22,6 +22,105 @@ enum EbmlSize {
     Unknown,
 }
 
+/// Returns true when a leading EBML sample does not contain a complete `Segment -> Tracks`
+/// element (`0x1654_AE6B`), signaling that a bounded extended read (`<= 2 MiB`) is required.
+///
+/// Performs zero heap allocations by scanning only top-level EBML and `Segment` child headers.
+#[must_use]
+pub(crate) fn ebml_sample_needs_extended_read(sample: &[u8]) -> bool {
+    if !sample.starts_with(&EBML_MAGIC) {
+        return false;
+    }
+    let mut elements_scanned: usize = 0;
+    let mut offset: usize = 0;
+    let mut segment_range: Option<(usize, usize)> = None;
+
+    while offset < sample.len() && elements_scanned < MAX_MEDIA_PROBE_BOXES {
+        elements_scanned += 1;
+        let Some((element_id, payload_size, payload_start)) =
+            read_ebml_element_header(sample, offset, sample.len())
+        else {
+            return true;
+        };
+        if element_id == 0x1853_8067 {
+            let segment_end = resolve_element_end(payload_start, payload_size, sample.len());
+            segment_range = Some((payload_start, segment_end));
+            break;
+        }
+        let EbmlSize::Known(size) = payload_size else {
+            return true;
+        };
+        let Some(next) = usize::try_from(size)
+            .ok()
+            .and_then(|length| payload_start.checked_add(length))
+        else {
+            return true;
+        };
+        if next <= offset || next > sample.len() {
+            return true;
+        }
+        offset = next;
+    }
+
+    let Some((seg_start, seg_end)) = segment_range else {
+        return true;
+    };
+    let mut seg_offset = seg_start;
+    while seg_offset < seg_end && elements_scanned < MAX_MEDIA_PROBE_BOXES {
+        elements_scanned += 1;
+        let Some((element_id, payload_size, payload_start)) =
+            read_ebml_element_header(sample, seg_offset, seg_end)
+        else {
+            return true;
+        };
+        if element_id == 0x1654_AE6B {
+            return match payload_size {
+                EbmlSize::Known(size) => usize::try_from(size)
+                    .ok()
+                    .and_then(|length| payload_start.checked_add(length))
+                    .is_none_or(|end| end > seg_end),
+                EbmlSize::Unknown => false,
+            };
+        }
+        let EbmlSize::Known(size) = payload_size else {
+            return false;
+        };
+        let Some(next) = usize::try_from(size)
+            .ok()
+            .and_then(|length| payload_start.checked_add(length))
+        else {
+            return true;
+        };
+        if next <= seg_offset || next > seg_end {
+            return true;
+        }
+        seg_offset = next;
+    }
+    true
+}
+
+/// Inspects leading EBML (`WebM`/`Matroska`) bytes and returns `(duration_ms, width, height)`
+/// without decoding media frames.
+pub(crate) fn inspect_ebml_header_summary(
+    bytes: &[u8],
+) -> Option<(Option<u64>, Option<u32>, Option<u32>)> {
+    if !bytes.starts_with(&EBML_MAGIC) {
+        return None;
+    }
+    let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let mut report = MediaProbeReport::new(size_bytes, ".webm", "video/webm");
+    probe_ebml_bytes(bytes, &mut report);
+    let first_video = report.video_tracks.first();
+    let duration_ms = report.duration_ms;
+    let width = first_video.and_then(|track| track.width);
+    let height = first_video.and_then(|track| track.height);
+    (duration_ms.is_some() || width.is_some() || height.is_some()).then_some((
+        duration_ms,
+        width,
+        height,
+    ))
+}
+
 /// Inspects a leading EBML (`WebM` / `Matroska`) buffer and populates `report`.
 pub(crate) fn probe_ebml_bytes(bytes: &[u8], report: &mut MediaProbeReport) {
     let mut elements_scanned: usize = 0;
@@ -192,7 +291,7 @@ fn ebml_scaled_float_to_u64(raw_value: f64, scale_num: u64, scale_den: u64) -> O
         }
         let quotient = (numerator_u128 / divisor).checked_shl(shift)?;
         let remainder = numerator_u128 % divisor;
-        let extra = (remainder << shift).checked_add(divisor / 2)? / divisor;
+        let extra = remainder.checked_shl(shift)?.checked_add(divisor / 2)? / divisor;
         quotient.checked_add(extra)?
     } else {
         let neg_shift = u32::try_from(exp2.checked_neg()?).ok()?;

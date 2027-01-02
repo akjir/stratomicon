@@ -45,20 +45,37 @@ pub fn probe_opened_media_file(
         .min(MAX_MEDIA_PROBE_HEADER_BYTES);
     file.seek(SeekFrom::Start(0)).map_err(CoreError::Io)?;
     let sample = read_up_to_bytes(file, sample_limit).map_err(CoreError::Io)?;
-    if sample.is_empty() {
+    probe_opened_media_file_with_sample(file, &sample, size_bytes, file_name, declared_mime)
+}
+
+/// Inspects an already-opened verified regular media or image file descriptor reusing an
+/// already-read leading header `sample` (`<= 64 KiB`) to avoid redundant disk reads.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] when any bounded follow-up seek or read fails.
+pub(crate) fn probe_opened_media_file_with_sample(
+    file: &mut File,
+    sample: &[u8],
+    size_bytes: u64,
+    file_name: &str,
+    declared_mime: &str,
+) -> Result<MediaProbeReport, CoreError> {
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    if size_bytes == 0 || sample.is_empty() {
         return Ok(probe_media_bytes(&[], size_bytes, extension, declared_mime));
     }
 
-    match inspect_media_header_follow_up(&sample, size_bytes) {
+    match inspect_media_header_follow_up(sample, size_bytes) {
         MediaProbeFollowUp::None => Ok(probe_media_bytes(
-            &sample,
+            sample,
             size_bytes,
             extension,
             declared_mime,
         )),
         MediaProbeFollowUp::ReadRange { max_bytes, offset } => probe_follow_up_range(
             file,
-            &sample,
+            sample,
             offset,
             max_bytes,
             size_bytes,
@@ -66,7 +83,7 @@ pub fn probe_opened_media_file(
             declared_mime,
         ),
         MediaProbeFollowUp::ScanIsoBmffMoov => {
-            probe_isobmff_opened_file(file, &sample, size_bytes, extension, declared_mime)
+            probe_isobmff_opened_file(file, sample, size_bytes, extension, declared_mime)
         }
     }
 }
@@ -520,5 +537,125 @@ mod tests {
         assert_eq!(report.video_tracks[0].codec_name, "WMV2");
         assert_eq!(report.video_tracks[0].width, Some(854));
         assert_eq!(report.video_tracks[0].height, Some(480));
+    }
+
+    #[test]
+    fn probe_opened_media_file_handles_large_avi_realmedia_and_mpeg_headers() {
+        // 1. AVI with > 64 KiB JUNK chunk before LIST hdrl requires bounded ReadRange follow-up.
+        let mut avih = vec![0_u8; 40];
+        avih[0..4].copy_from_slice(&40_000_u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&50_u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&640_u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&480_u32.to_le_bytes());
+        let mut stream_header = vec![0_u8; 28];
+        stream_header[0..4].copy_from_slice(b"vids");
+        stream_header[4..8].copy_from_slice(b"DIVX");
+        let mut stream_list = Vec::from(&b"strlstrh"[..]);
+        stream_list.extend_from_slice(&28_u32.to_le_bytes());
+        stream_list.extend_from_slice(&stream_header);
+        let mut hdrl = Vec::from(&b"hdrlavih"[..]);
+        hdrl.extend_from_slice(&40_u32.to_le_bytes());
+        hdrl.extend_from_slice(&avih);
+        hdrl.extend_from_slice(b"LIST");
+        hdrl.extend_from_slice(
+            &u32::try_from(stream_list.len())
+                .expect("stream_list len")
+                .to_le_bytes(),
+        );
+        hdrl.extend_from_slice(&stream_list);
+
+        let junk_len: usize = 72 * 1024;
+        let mut avi = Vec::with_capacity(12 + 8 + junk_len + 8 + hdrl.len());
+        avi.extend_from_slice(b"RIFF");
+        avi.extend_from_slice(
+            &u32::try_from(4 + 8 + junk_len + 8 + hdrl.len())
+                .expect("riff len")
+                .to_le_bytes(),
+        );
+        avi.extend_from_slice(b"AVI ");
+        avi.extend_from_slice(b"JUNK");
+        avi.extend_from_slice(&u32::try_from(junk_len).expect("junk len").to_le_bytes());
+        avi.resize(avi.len() + junk_len, 0);
+        avi.extend_from_slice(b"LIST");
+        avi.extend_from_slice(&u32::try_from(hdrl.len()).expect("hdrl len").to_le_bytes());
+        avi.extend_from_slice(&hdrl);
+        let (avi_path, mut avi_file, avi_size) = temp_probe_file(".avi", &avi);
+        let avi_report =
+            probe_opened_media_file(&mut avi_file, avi_size, "legacy.avi", "video/x-msvideo")
+                .expect("probe large-junk avi");
+        let _ = fs::remove_file(&avi_path);
+        assert_eq!(avi_report.container, "avi");
+        assert_eq!(avi_report.video_tracks.len(), 1);
+        assert_eq!(avi_report.video_tracks[0].codec_name, "MPEG-4");
+        assert_eq!(avi_report.video_tracks[0].width, Some(640));
+
+        // 2. RealMedia (.rm) with > 64 KiB CONT chunk before MDPR requires bounded ReadRange follow-up.
+        let cont_payload_len: usize = 70 * 1024;
+        let mut vido = vec![0_u8; 26];
+        vido[0..4].copy_from_slice(&26_u32.to_be_bytes());
+        vido[4..8].copy_from_slice(b"VIDO");
+        vido[8..12].copy_from_slice(b"RV40");
+        vido[12..14].copy_from_slice(&320_u16.to_be_bytes());
+        vido[14..16].copy_from_slice(&240_u16.to_be_bytes());
+        let mut mdpr = vec![0_u8; 30];
+        mdpr.push(0);
+        let mime_bytes = b"video/x-pn-realvideo";
+        mdpr.push(u8::try_from(mime_bytes.len()).expect("mime len"));
+        mdpr.extend_from_slice(mime_bytes);
+        mdpr.extend_from_slice(&u32::try_from(vido.len()).expect("vido len").to_be_bytes());
+        mdpr.extend_from_slice(&vido);
+        let mdpr_chunk_len = 10 + mdpr.len();
+        let data_offset = 18 + 50 + (10 + cont_payload_len) + mdpr_chunk_len;
+        let mut prop = vec![0_u8; 40];
+        prop[24..28].copy_from_slice(&12_000_u32.to_be_bytes());
+        prop[36..40].copy_from_slice(
+            &u32::try_from(data_offset)
+                .expect("data offset")
+                .to_be_bytes(),
+        );
+
+        let mut rm = Vec::with_capacity(data_offset + 32);
+        rm.extend_from_slice(&[
+            b'.', b'R', b'M', b'F', 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+        ]);
+        rm.extend_from_slice(b"PROP");
+        rm.extend_from_slice(&50_u32.to_be_bytes());
+        rm.extend_from_slice(&0_u16.to_be_bytes());
+        rm.extend_from_slice(&prop);
+        rm.extend_from_slice(b"CONT");
+        rm.extend_from_slice(
+            &u32::try_from(10 + cont_payload_len)
+                .expect("cont len")
+                .to_be_bytes(),
+        );
+        rm.extend_from_slice(&0_u16.to_be_bytes());
+        rm.resize(rm.len() + cont_payload_len, 0);
+        rm.extend_from_slice(b"MDPR");
+        rm.extend_from_slice(
+            &u32::try_from(mdpr_chunk_len)
+                .expect("mdpr len")
+                .to_be_bytes(),
+        );
+        rm.extend_from_slice(&0_u16.to_be_bytes());
+        rm.extend_from_slice(&mdpr);
+        rm.extend_from_slice(b"DATA");
+        rm.extend_from_slice(&18_u32.to_be_bytes());
+        rm.extend_from_slice(&[0_u8; 10]);
+
+        let (rm_path, mut rm_file, rm_size) = temp_probe_file(".rm", &rm);
+        let rm_report = probe_opened_media_file(
+            &mut rm_file,
+            rm_size,
+            "legacy.rm",
+            "application/vnd.rn-realmedia",
+        )
+        .expect("probe large-header rm");
+        let _ = fs::remove_file(&rm_path);
+        assert_eq!(rm_report.container, "realmedia");
+        assert_eq!(rm_report.duration_ms, Some(12_000));
+        assert_eq!(rm_report.video_tracks.len(), 1);
+        assert_eq!(rm_report.video_tracks[0].codec_name, "RealVideo 4");
+        assert_eq!(rm_report.video_tracks[0].width, Some(320));
+        assert_eq!(rm_report.video_tracks[0].height, Some(240));
     }
 }

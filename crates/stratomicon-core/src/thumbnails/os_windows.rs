@@ -24,6 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as JsonValue};
+#[cfg(target_os = "windows")]
+use stratomicon_library::is_video_container_mime;
 use stratomicon_library::sanitize_single_line_label;
 
 use crate::error::CoreError;
@@ -331,12 +333,7 @@ impl OsThumbnailBackend for WindowsOsThumbnailBackend {
             });
         }
 
-        let job_timeout_secs = if request
-            .mime_type
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("video/")
-        {
+        let job_timeout_secs = if is_video_container_mime(&request.mime_type) {
             VIDEO_THUMBNAIL_JOB_TIMEOUT_SECS
         } else {
             THUMBNAIL_JOB_TIMEOUT_SECS

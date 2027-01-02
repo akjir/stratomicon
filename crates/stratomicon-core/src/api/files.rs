@@ -15,6 +15,7 @@ use stratomicon_plugin::{
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
+use crate::logging::{LogLevel, LogSubsystem, PerfTraceSpan};
 use crate::mutation::MutationOrigin;
 use crate::nom::IndexStats;
 use crate::revision::Revision;
@@ -625,8 +626,11 @@ impl CoreApi {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<MediaProbeReport, CoreError> {
+        let trace_span = self.logging.start_trace_span();
         let handle = self.plugin_resolve_vault_file_handle(plugin_id, relative_path)?;
-        handle.probe_media()
+        let outcome = handle.probe_media();
+        self.record_media_probe_diagnostics("vault", &outcome, trace_span);
+        outcome
     }
 
     /// Reads a bounded vault file as base64 on behalf of `plugin_id` after enforcing `file:read`.
@@ -716,8 +720,92 @@ impl CoreApi {
     /// Returns [`CoreError`] when no vault is open, the path is invalid, excluded, missing,
     /// symlinked, or reading header bytes fails.
     pub fn probe_vault_media(&self, relative_path: &str) -> Result<MediaProbeReport, CoreError> {
-        let handle = self.resolve_vault_file_handle(relative_path)?;
-        handle.probe_media()
+        let trace_span = self.logging.start_trace_span();
+        let handle = match self.resolve_vault_file_handle(relative_path) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.record_media_probe_error("vault", &error);
+                return Err(error);
+            }
+        };
+        let outcome = handle.probe_media();
+        self.record_media_probe_diagnostics("vault", &outcome, trace_span);
+        outcome
+    }
+
+    /// Emits zero-alloc-when-disabled `Trace` timing and privacy-safe `Warn` diagnostics for
+    /// container integrity/security issues or probe I/O failures without logging paths or content.
+    fn record_media_probe_diagnostics(
+        &self,
+        source_kind: &str,
+        outcome: &Result<MediaProbeReport, CoreError>,
+        trace_span: PerfTraceSpan,
+    ) {
+        match outcome {
+            Ok(report) => {
+                trace_span.finish_with(|_, duration_ms| {
+                    let _ = self.logging.record_readonly_lazy(
+                        LogLevel::Trace,
+                        LogSubsystem::Core,
+                        "media.probe",
+                        None,
+                        |fields| {
+                            fields.insert(
+                                "audio_tracks".to_owned(),
+                                report.audio_tracks.len().to_string(),
+                            );
+                            fields.insert("container".to_owned(), report.container.clone());
+                            fields.insert("duration_ms".to_owned(), duration_ms);
+                            fields.insert("extension".to_owned(), report.extension.clone());
+                            fields
+                                .insert("issue_count".to_owned(), report.issues.len().to_string());
+                            fields.insert(
+                                "media_kind".to_owned(),
+                                report.media_kind.as_str().to_owned(),
+                            );
+                            fields.insert("source_kind".to_owned(), source_kind.to_owned());
+                            fields.insert(
+                                "video_tracks".to_owned(),
+                                report.video_tracks.len().to_string(),
+                            );
+                        },
+                    );
+                });
+                if report.has_security_or_integrity_issue() {
+                    let _ = self.logging.record_readonly_lazy(
+                        LogLevel::Warn,
+                        LogSubsystem::Core,
+                        "media.probe_issue",
+                        Some("Media header probe detected container mismatch or integrity issue."),
+                        |fields| {
+                            fields.insert("container".to_owned(), report.container.clone());
+                            fields.insert("extension".to_owned(), report.extension.clone());
+                            fields.insert(
+                                "extension_mismatch".to_owned(),
+                                report.extension_mismatch.to_string(),
+                            );
+                            fields.insert("issues".to_owned(), report.issues.join(","));
+                            fields.insert("source_kind".to_owned(), source_kind.to_owned());
+                        },
+                    );
+                }
+            }
+            Err(error) => self.record_media_probe_error(source_kind, error),
+        }
+    }
+
+    /// Emits a privacy-safe `Warn` diagnostic when a media header probe fails.
+    fn record_media_probe_error(&self, source_kind: &str, error: &CoreError) {
+        let _ = self.logging.record_readonly_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Core,
+            "media.probe_failed",
+            Some(error.public_message()),
+            |fields| {
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+                fields.insert("source_kind".to_owned(), source_kind.to_owned());
+            },
+        );
     }
 
     /// Reads a bounded vault file as base64 for transport-agnostic plugin previews.

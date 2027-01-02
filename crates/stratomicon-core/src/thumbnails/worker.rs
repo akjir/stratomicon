@@ -15,7 +15,9 @@ use std::time::Instant;
 use serde_json::{json, Value as JsonValue};
 use stratomicon_library::{
     compute_thumbnail_cache_key, decode_base64_strict, inspect_image_header,
-    sanitize_png_thumbnail, sanitize_single_line_label, ThumbnailBucket, ASF_HEADER_OBJECT_GUID,
+    is_video_container_mime, mime_matches_media_container, sanitize_png_thumbnail,
+    sanitize_single_line_label, sniff_media_container_family, MediaContainerFamily,
+    ThumbnailBucket,
 };
 use stratomicon_plugin::{encode_rgba_to_png, PreparedWasmInvocation, WasmFileInput};
 
@@ -590,7 +592,7 @@ impl ThumbnailRuntime {
         let source_meta =
             inspect_source_regular_file(&job.canonical_path, job.canonical_root.as_deref())?;
         let max_source_bytes =
-            if job.plugin_provider.is_none() && job.mime_type.starts_with("video/") {
+            if job.plugin_provider.is_none() && is_video_container_mime(&job.mime_type) {
                 job.config
                     .max_source_bytes
                     .max(DEFAULT_VIDEO_THUMBNAIL_MAX_SOURCE_MB.saturating_mul(1024 * 1024))
@@ -687,34 +689,10 @@ struct PreparedJobExecutionContext {
     source_meta: SourceFileHeaderMeta,
 }
 
-/// Leading magic-byte container family detected from the source header sample.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SniffedContainerFamily {
-    AudioFlac,
-    AudioMpeg,
-    AudioOrVideoOgg,
-    AudioWave,
-    HostileOrNonMedia,
-    ImageBmp,
-    ImageGif,
-    ImageIsoBmff,
-    ImageJpeg,
-    ImagePng,
-    ImageTiff,
-    ImageWebp,
-    Pdf,
-    SvgXml,
-    Unknown,
-    VideoAsf,
-    VideoAvi,
-    VideoEbml,
-    VideoOrAudioIsoBmff,
-}
-
 /// Verified source file metadata and leading raster header inspection results.
 struct SourceFileHeaderMeta {
     animated: bool,
-    container_family: SniffedContainerFamily,
+    container_family: MediaContainerFamily,
     height: Option<u32>,
     mtime_ns: u128,
     mtime_secs: u64,
@@ -790,7 +768,7 @@ fn inspect_source_regular_file(
     file.take(read_limit).read_to_end(&mut header_sample)?;
 
     let header_info = inspect_image_header(&header_sample);
-    let container_family = sniff_container_family(&header_sample);
+    let container_family = sniff_media_container_family(&header_sample);
     Ok(SourceFileHeaderMeta {
         animated: header_info.is_some_and(|info| info.animated),
         container_family,
@@ -802,98 +780,15 @@ fn inspect_source_regular_file(
     })
 }
 
-/// Classifies the leading magic bytes of `sample` into a coarse container family for pre-dispatch
-/// MIME spoofing and hostile-file checks before invoking unsandboxed OS thumbnailers.
-fn sniff_container_family(sample: &[u8]) -> SniffedContainerFamily {
-    if sample.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return SniffedContainerFamily::ImagePng;
-    }
-    if sample.len() >= 3 && sample[0] == 0xFF && sample[1] == 0xD8 && sample[2] == 0xFF {
-        return SniffedContainerFamily::ImageJpeg;
-    }
-    if sample.starts_with(b"GIF87a") || sample.starts_with(b"GIF89a") {
-        return SniffedContainerFamily::ImageGif;
-    }
-    if sample.len() >= 12 && &sample[0..4] == b"RIFF" {
-        return match &sample[8..12] {
-            b"WEBP" => SniffedContainerFamily::ImageWebp,
-            b"AVI " => SniffedContainerFamily::VideoAvi,
-            b"WAVE" => SniffedContainerFamily::AudioWave,
-            _ => SniffedContainerFamily::Unknown,
-        };
-    }
-    if sample.len() >= 14 && sample.starts_with(b"BM") {
-        return SniffedContainerFamily::ImageBmp;
-    }
-    if sample.starts_with(b"II*\0") || sample.starts_with(b"MM\0*") {
-        return SniffedContainerFamily::ImageTiff;
-    }
-    if sample.starts_with(b"%PDF-") {
-        return SniffedContainerFamily::Pdf;
-    }
-    if sample.len() >= 12 && &sample[4..8] == b"ftyp" {
-        let brand = &sample[8..12];
-        if matches!(
-            brand,
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heif" | b"avif" | b"avis"
-        ) {
-            return SniffedContainerFamily::ImageIsoBmff;
-        }
-        return SniffedContainerFamily::VideoOrAudioIsoBmff;
-    }
-    if sample.starts_with(b"\x1A\x45\xDF\xA3") {
-        return SniffedContainerFamily::VideoEbml;
-    }
-    if sample.starts_with(&ASF_HEADER_OBJECT_GUID) {
-        return SniffedContainerFamily::VideoAsf;
-    }
-    if sample.starts_with(b"OggS") {
-        return SniffedContainerFamily::AudioOrVideoOgg;
-    }
-    if sample.starts_with(b"fLaC") {
-        return SniffedContainerFamily::AudioFlac;
-    }
-    if sample.starts_with(b"ID3")
-        || (sample.len() >= 2 && sample[0] == 0xFF && (sample[1] & 0xE0) == 0xE0)
-    {
-        return SniffedContainerFamily::AudioMpeg;
-    }
-    if sample.starts_with(b"\x7FELF") || sample.starts_with(b"MZ") || sample.starts_with(b"#!") {
-        return SniffedContainerFamily::HostileOrNonMedia;
-    }
-    let without_bom = sample.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(sample);
-    let trimmed = without_bom
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .map_or(&[][..], |idx| &without_bom[idx..]);
-    let prefix_len = trimmed.len().min(512);
-    if let Ok(head_text) = std::str::from_utf8(&trimmed[..prefix_len]) {
-        let lower = head_text.to_ascii_lowercase();
-        if lower.starts_with("<svg")
-            || ((lower.starts_with("<?xml") || lower.starts_with("<!doctype svg"))
-                && lower.contains("<svg"))
-        {
-            return SniffedContainerFamily::SvgXml;
-        }
-        if lower.starts_with("<!doctype html")
-            || lower.starts_with("<html")
-            || lower.starts_with("<script")
-        {
-            return SniffedContainerFamily::HostileOrNonMedia;
-        }
-    }
-    SniffedContainerFamily::Unknown
-}
-
 /// Verifies that `mime_type` and `detected` magic-byte family are safe to hand to an unsandboxed
 /// OS thumbnailer, blocking `image/svg+xml`, sniffed SVG/HTML/executables, and magic-byte mismatches.
 fn is_safe_for_os_thumbnail_dispatch(
     mime_type: &str,
-    detected: SniffedContainerFamily,
+    detected: MediaContainerFamily,
     log_queue: Option<&DeferredLogQueue>,
 ) -> bool {
     let normalized = mime_type.trim().to_ascii_lowercase();
-    if normalized == "image/svg+xml" || detected == SniffedContainerFamily::SvgXml {
+    if normalized == "image/svg+xml" || detected == MediaContainerFamily::ImageSvgXml {
         if let Some(queue) = log_queue {
             let _ = queue.record_lazy(
                 LogLevel::Warn,
@@ -901,13 +796,14 @@ fn is_safe_for_os_thumbnail_dispatch(
                 "thumbnail.svg_blocked_os",
                 Some("Blocked SVG source from unsandboxed OS thumbnailer dispatch."),
                 |fields| {
+                    fields.insert("detected_family".to_owned(), detected.as_str().to_owned());
                     fields.insert("mime_type".to_owned(), normalized.clone());
                 },
             );
         }
         return false;
     }
-    if detected == SniffedContainerFamily::HostileOrNonMedia {
+    if detected == MediaContainerFamily::HostileOrNonMedia {
         if let Some(queue) = log_queue {
             let _ = queue.record_lazy(
                 LogLevel::Warn,
@@ -915,6 +811,7 @@ fn is_safe_for_os_thumbnail_dispatch(
                 "thumbnail.mime_mismatch",
                 Some("Blocked non-media or executable payload from OS thumbnailer dispatch."),
                 |fields| {
+                    fields.insert("detected_family".to_owned(), detected.as_str().to_owned());
                     fields.insert("mime_type".to_owned(), normalized.clone());
                 },
             );
@@ -922,40 +819,7 @@ fn is_safe_for_os_thumbnail_dispatch(
         return false;
     }
 
-    let matches_declared = match normalized.as_str() {
-        "image/png" => detected == SniffedContainerFamily::ImagePng,
-        "image/jpeg" => detected == SniffedContainerFamily::ImageJpeg,
-        "image/gif" => detected == SniffedContainerFamily::ImageGif,
-        "image/webp" => detected == SniffedContainerFamily::ImageWebp,
-        "image/bmp" => detected == SniffedContainerFamily::ImageBmp,
-        "image/tiff" => detected == SniffedContainerFamily::ImageTiff,
-        "image/heic" | "image/heif" | "image/avif" => matches!(
-            detected,
-            SniffedContainerFamily::ImageIsoBmff | SniffedContainerFamily::VideoOrAudioIsoBmff
-        ),
-        "application/pdf" => detected == SniffedContainerFamily::Pdf,
-        "video/mp4" | "video/quicktime" | "video/x-m4v" => {
-            detected == SniffedContainerFamily::VideoOrAudioIsoBmff
-        }
-        "video/webm" | "video/x-matroska" | "video/matroska" | "audio/webm" => {
-            detected == SniffedContainerFamily::VideoEbml
-        }
-        "video/x-msvideo" | "video/vnd.avi" => detected == SniffedContainerFamily::VideoAvi,
-        "video/x-ms-wmv" | "video/x-ms-asf" | "application/vnd.ms-asf" => {
-            detected == SniffedContainerFamily::VideoAsf
-        }
-        "audio/flac" => detected == SniffedContainerFamily::AudioFlac,
-        "audio/wav" | "audio/x-wav" | "audio/vnd.wave" => {
-            detected == SniffedContainerFamily::AudioWave
-        }
-        "audio/ogg" | "audio/opus" | "video/ogg" => {
-            detected == SniffedContainerFamily::AudioOrVideoOgg
-        }
-        "audio/mpeg" => detected == SniffedContainerFamily::AudioMpeg,
-        _ => true,
-    };
-
-    if !matches_declared {
+    if !mime_matches_media_container(&normalized, detected) {
         if let Some(queue) = log_queue {
             let _ = queue.record_lazy(
                 LogLevel::Warn,
@@ -965,6 +829,7 @@ fn is_safe_for_os_thumbnail_dispatch(
                     "Blocked thumbnail source whose magic bytes did not match declared MIME type.",
                 ),
                 |fields| {
+                    fields.insert("detected_family".to_owned(), detected.as_str().to_owned());
                     fields.insert("mime_type".to_owned(), normalized);
                 },
             );
@@ -1585,6 +1450,118 @@ mod tests {
             })
             .expect("valid ASF .wmv must reach OS backend and produce thumbnail");
         assert!(matches!(valid_wmv_res, ThumbnailResolution::Ready(_)));
+
+        // 6. Spoofed payloads masquerading as .3gp / .mpg / .rm must be blocked before OS dispatch.
+        let spoof_backend = Arc::new(FailingCountingBackend {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(1),
+        });
+        runtime.set_os_backend(spoof_backend.clone());
+        for (name, mime) in [
+            ("spoof.3gp", "video/3gpp"),
+            ("spoof.mpg", "video/mpeg"),
+            ("spoof.rm", "application/vnd.rn-realmedia"),
+            ("spoof.ico", "image/x-icon"),
+            ("spoof.aac", "audio/aac"),
+            ("spoof.flv", "video/x-flv"),
+            ("spoof.wma", "audio/x-ms-wma"),
+        ] {
+            let spoof_path = workspace.join(name);
+            fs::write(&spoof_path, b"not-a-valid-container-payload").expect("write spoof");
+            let res = runtime
+                .execute_job(&PreparedThumbnailJob {
+                    bucket: ThumbnailBucket::Sm,
+                    canonical_path: spoof_path,
+                    canonical_root: None,
+                    canonical_target: name.to_owned(),
+                    config: ThumbnailConfig::default(),
+                    domain: ThumbnailDomain::System,
+                    file_name: name.to_owned(),
+                    mime_type: mime.to_owned(),
+                    plugin_provider: None,
+                    vault_epoch: 1,
+                })
+                .expect("spoofed video returns Unsupported");
+            assert!(
+                matches!(res, ThumbnailResolution::Unsupported { .. }),
+                "expected Unsupported for spoofed {name}"
+            );
+        }
+
+        // 6b. Comment-padded (> 512 bytes) SVG disguised as unknown MIME must still be blocked.
+        let mut padded_svg = b"<!-- ".to_vec();
+        padded_svg.resize(padded_svg.len() + 700, b'X');
+        padded_svg.extend_from_slice(b" --><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
+        let padded_svg_path = workspace.join("padded-svg.bin");
+        fs::write(&padded_svg_path, &padded_svg).expect("write padded svg");
+        let padded_svg_res = runtime
+            .execute_job(&PreparedThumbnailJob {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: padded_svg_path,
+                canonical_root: None,
+                canonical_target: "padded-svg.bin".to_owned(),
+                config: ThumbnailConfig::default(),
+                domain: ThumbnailDomain::System,
+                file_name: "padded-svg.bin".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                plugin_provider: None,
+                vault_epoch: 1,
+            })
+            .expect("comment-padded SVG returns Unsupported cleanly");
+        assert!(matches!(
+            padded_svg_res,
+            ThumbnailResolution::Unsupported { .. }
+        ));
+        assert_eq!(
+            spoof_backend.calls.load(Ordering::SeqCst),
+            0,
+            "OS thumbnailer must not be invoked for spoofed media or comment-padded SVG"
+        );
+
+        // 7. Classic QuickTime .mov starting with `wide` (no leading `ftyp`), valid .3gp, .mpg,
+        // and .rm headers must pass magic-byte verification and reach OS thumbnailer.
+        let stub_png_two = encode_rgba_to_png(4, 4, &[180_u8; 64]).expect("encode stub png");
+        runtime.set_os_backend(Arc::new(StubVideoBackend { png: stub_png_two }));
+        let classic_mov: &[u8] = &[
+            0, 0, 0, 8, b'w', b'i', b'd', b'e', 0, 0, 0, 8, b'm', b'd', b'a', b't',
+        ];
+        let valid_3gp: &[u8] = &[
+            0, 0, 0, 20, b'f', b't', b'y', b'p', b'3', b'g', b'p', b'4', 0, 0, 2, 0, b'3', b'g',
+            b'p', b'4',
+        ];
+        let valid_mpg: &[u8] = &[
+            0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x00, 0x9C, 0x43, 0xF8,
+        ];
+        let valid_rm: &[u8] = &[
+            b'.', b'R', b'M', b'F', 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        for (name, mime, bytes) in [
+            ("classic.mov", "video/quicktime", classic_mov),
+            ("mobile.3gp", "video/3gpp", valid_3gp),
+            ("disc.mpg", "video/mpeg", valid_mpg),
+            ("real.rm", "application/vnd.rn-realmedia", valid_rm),
+        ] {
+            let valid_path = workspace.join(name);
+            fs::write(&valid_path, bytes).expect("write valid media");
+            let res = runtime
+                .execute_job(&PreparedThumbnailJob {
+                    bucket: ThumbnailBucket::Sm,
+                    canonical_path: valid_path,
+                    canonical_root: None,
+                    canonical_target: name.to_owned(),
+                    config: ThumbnailConfig::default(),
+                    domain: ThumbnailDomain::System,
+                    file_name: name.to_owned(),
+                    mime_type: mime.to_owned(),
+                    plugin_provider: None,
+                    vault_epoch: 1,
+                })
+                .expect("valid media reaches OS backend");
+            assert!(
+                matches!(res, ThumbnailResolution::Ready(_)),
+                "expected Ready thumbnail for valid {name}"
+            );
+        }
 
         let _ = fs::remove_dir_all(workspace);
     }

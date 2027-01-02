@@ -14,33 +14,51 @@ mod flac;
 mod image;
 mod isobmff;
 mod isobmff_codecs;
+mod mpeg;
 mod mpeg_adts;
 mod ogg;
+mod realmedia;
 mod riff;
+mod sniff;
 mod types;
 
 pub use self::asf::ASF_HEADER_OBJECT_GUID;
+pub use self::isobmff::looks_like_isobmff;
+pub use self::isobmff_codecs::{parse_isobmff_box_header_streaming, IsoBmffBoxStep};
+pub use self::mpeg::{looks_like_mpeg_video, MPEG_PS_PACK_START_CODE, MPEG_VIDEO_SEQ_START_CODE};
+pub use self::realmedia::REALMEDIA_MAGIC;
+pub use self::sniff::{
+    mime_matches_media_container, sniff_media_container_family, MediaContainerFamily,
+};
 pub use self::types::{
-    compute_bitrate_kbps, MediaProbeAudioTrack, MediaProbeFollowUp, MediaProbeImageInfo,
-    MediaProbeKind, MediaProbeReport, MediaProbeVideoTrack, MAX_MEDIA_PROBE_AUDIO_TRACKS,
-    MAX_MEDIA_PROBE_BOXES, MAX_MEDIA_PROBE_EBML_BYTES, MAX_MEDIA_PROBE_HEADER_BYTES,
-    MAX_MEDIA_PROBE_ID3V2_SKIP_BYTES, MAX_MEDIA_PROBE_ISSUES, MAX_MEDIA_PROBE_MOOV_BYTES,
-    MAX_MEDIA_PROBE_VIDEO_TRACKS,
+    compute_bitrate_kbps, is_security_or_integrity_probe_issue, MediaProbeAudioTrack,
+    MediaProbeFollowUp, MediaProbeImageInfo, MediaProbeKind, MediaProbeReport,
+    MediaProbeVideoTrack, MAX_MEDIA_PROBE_AUDIO_TRACKS, MAX_MEDIA_PROBE_BOXES,
+    MAX_MEDIA_PROBE_EBML_BYTES, MAX_MEDIA_PROBE_HEADER_BYTES, MAX_MEDIA_PROBE_ID3V2_SKIP_BYTES,
+    MAX_MEDIA_PROBE_ISSUES, MAX_MEDIA_PROBE_MOOV_BYTES, MAX_MEDIA_PROBE_VIDEO_TRACKS,
 };
 
 pub(crate) use self::asf::inspect_asf_header_summary;
+pub(crate) use self::ebml::inspect_ebml_header_summary;
+pub(crate) use self::isobmff::inspect_moov_header_summary;
+pub(crate) use self::isobmff_codecs::parse_isobmff_box_header;
+pub(crate) use self::mpeg::inspect_mpeg_header_summary;
+pub(crate) use self::realmedia::inspect_realmedia_header_summary;
+pub(crate) use self::riff::inspect_avi_header_summary;
 
 use self::asf::{inspect_asf_header_size, probe_asf_bytes};
-use self::ebml::{probe_ebml_bytes, EBML_MAGIC};
+use self::ebml::{ebml_sample_needs_extended_read, probe_ebml_bytes, EBML_MAGIC};
 use self::flac::{probe_flac_bytes, FLAC_MAGIC};
 use self::image::try_probe_image_bytes;
 use self::isobmff::{
     finalize_isobmff_report, is_isobmff_image_ftyp, looks_like_any_isobmff, parse_ftyp_info,
     probe_isobmff_bytes,
 };
+use self::mpeg::probe_mpeg_bytes;
 use self::mpeg_adts::{parse_id3v2_end_offset, try_probe_mpeg_or_adts};
 use self::ogg::{probe_ogg_bytes, OGG_MAGIC};
-use self::riff::{probe_avi_bytes, probe_wav_bytes, RIFF_MAGIC};
+use self::realmedia::{inspect_realmedia_header_size, probe_realmedia_bytes};
+use self::riff::{inspect_avi_header_size, probe_avi_bytes, probe_wav_bytes, RIFF_MAGIC};
 
 /// Finalizes a streaming ISO BMFF (`MP4`/`M4V`/`MOV`/`M4A`/`3GP`) probe from separately read
 /// `ftyp` and bounded `moov` buffers without requiring `mdat` bytes in memory.
@@ -83,9 +101,7 @@ pub fn inspect_media_header_follow_up(sample: &[u8], size_bytes: u64) -> MediaPr
         return MediaProbeFollowUp::ScanIsoBmffMoov;
     }
     if sample.starts_with(&EBML_MAGIC) {
-        let mut preliminary = MediaProbeReport::new(size_bytes, "", "");
-        probe_ebml_bytes(sample, &mut preliminary);
-        if preliminary.video_tracks.is_empty() && preliminary.audio_tracks.is_empty() {
+        if ebml_sample_needs_extended_read(sample) {
             return MediaProbeFollowUp::ReadRange {
                 max_bytes: MAX_MEDIA_PROBE_EBML_BYTES,
                 offset: 0,
@@ -97,6 +113,32 @@ pub fn inspect_media_header_follow_up(sample: &[u8], size_bytes: u64) -> MediaPr
         let sample_len_u64 = u64::try_from(sample.len()).unwrap_or(u64::MAX);
         if asf_header_size > sample_len_u64 {
             let max_bytes = usize::try_from(asf_header_size)
+                .unwrap_or(MAX_MEDIA_PROBE_EBML_BYTES)
+                .min(MAX_MEDIA_PROBE_EBML_BYTES);
+            return MediaProbeFollowUp::ReadRange {
+                max_bytes,
+                offset: 0,
+            };
+        }
+        return MediaProbeFollowUp::None;
+    }
+    if let Some(rm_header_size) = inspect_realmedia_header_size(sample) {
+        let sample_len_u64 = u64::try_from(sample.len()).unwrap_or(u64::MAX);
+        if rm_header_size > sample_len_u64 {
+            let max_bytes = usize::try_from(rm_header_size)
+                .unwrap_or(MAX_MEDIA_PROBE_EBML_BYTES)
+                .min(MAX_MEDIA_PROBE_EBML_BYTES);
+            return MediaProbeFollowUp::ReadRange {
+                max_bytes,
+                offset: 0,
+            };
+        }
+        return MediaProbeFollowUp::None;
+    }
+    if let Some(avi_header_size) = inspect_avi_header_size(sample) {
+        let sample_len_u64 = u64::try_from(sample.len()).unwrap_or(u64::MAX);
+        if avi_header_size > sample_len_u64 {
+            let max_bytes = usize::try_from(avi_header_size)
                 .unwrap_or(MAX_MEDIA_PROBE_EBML_BYTES)
                 .min(MAX_MEDIA_PROBE_EBML_BYTES);
             return MediaProbeFollowUp::ReadRange {
@@ -159,6 +201,8 @@ pub fn probe_media_bytes_at_offset(
         probe_ebml_bytes(bytes, &mut report);
     } else if bytes.starts_with(&ASF_HEADER_OBJECT_GUID) {
         probe_asf_bytes(bytes, &mut report);
+    } else if bytes.starts_with(&REALMEDIA_MAGIC) {
+        probe_realmedia_bytes(bytes, &mut report);
     } else if bytes.starts_with(&FLAC_MAGIC) {
         probe_flac_bytes(bytes, &mut report);
     } else if bytes.starts_with(&OGG_MAGIC) {
@@ -169,6 +213,8 @@ pub fn probe_media_bytes_at_offset(
         probe_avi_bytes(bytes, &mut report);
     } else if looks_like_any_isobmff(bytes) {
         probe_isobmff_bytes(bytes, &mut report);
+    } else if looks_like_mpeg_video(bytes) {
+        probe_mpeg_bytes(bytes, &mut report);
     } else if try_probe_image_bytes(bytes, &mut report) {
         // Populated by image prober.
     } else if try_probe_mpeg_or_adts(bytes, 0, &mut report) {
@@ -196,6 +242,8 @@ fn apply_extension_mismatch_check(report: &mut MediaProbeReport) {
         ".flac" => container == "flac" || container == "ogg",
         ".wav" => container == "wav",
         ".avi" => container == "avi",
+        ".mpeg" | ".mpg" => container == "mpeg",
+        ".rm" => container == "realmedia",
         ".wmv" => container == "asf",
         ".mp3" => container == "mp3",
         ".aac" => matches!(container, "adts_aac" | "m4a" | "mp4"),
@@ -1224,6 +1272,90 @@ mod tests {
             inspect_media_header_follow_up(&large_asf_prefix, 500_000),
             MediaProbeFollowUp::ReadRange {
                 max_bytes: 128 * 1024,
+                offset: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn probes_3gp_h263_amr_and_detects_extension_mismatches_for_legacy_video_formats() {
+        let ftyp_3gp = isobmff_box(*b"ftyp", b"3gp4\x00\x00\x02\x003gp4isom");
+        let mut mvhd = vec![0_u8; 20];
+        mvhd[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&8000_u32.to_be_bytes());
+
+        let mut h263_entry = vec![0_u8; 32];
+        h263_entry[24..26].copy_from_slice(&176_u16.to_be_bytes());
+        h263_entry[26..28].copy_from_slice(&144_u16.to_be_bytes());
+        let mut video_stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        video_stsd.extend_from_slice(&isobmff_box(*b"s263", &h263_entry));
+        let mut video_hdlr = vec![0_u8; 8];
+        video_hdlr.extend_from_slice(b"vide");
+        let mut video_mdia = Vec::new();
+        video_mdia.extend_from_slice(&isobmff_box(*b"hdlr", &video_hdlr));
+        video_mdia.extend_from_slice(&isobmff_box(
+            *b"minf",
+            &isobmff_box(*b"stbl", &isobmff_box(*b"stsd", &video_stsd)),
+        ));
+        let video_trak = isobmff_box(*b"trak", &isobmff_box(*b"mdia", &video_mdia));
+
+        let mut amr_entry = vec![0_u8; 28];
+        amr_entry[16..18].copy_from_slice(&1_u16.to_be_bytes());
+        amr_entry[24..26].copy_from_slice(&8_000_u16.to_be_bytes());
+        let mut audio_stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        audio_stsd.extend_from_slice(&isobmff_box(*b"samr", &amr_entry));
+        let mut audio_hdlr = vec![0_u8; 8];
+        audio_hdlr.extend_from_slice(b"soun");
+        let mut audio_mdia = Vec::new();
+        audio_mdia.extend_from_slice(&isobmff_box(*b"hdlr", &audio_hdlr));
+        audio_mdia.extend_from_slice(&isobmff_box(
+            *b"minf",
+            &isobmff_box(*b"stbl", &isobmff_box(*b"stsd", &audio_stsd)),
+        ));
+        let audio_trak = isobmff_box(*b"trak", &isobmff_box(*b"mdia", &audio_mdia));
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&isobmff_box(*b"mvhd", &mvhd));
+        moov_body.extend_from_slice(&video_trak);
+        moov_body.extend_from_slice(&audio_trak);
+        let mut sample_3gp = Vec::new();
+        sample_3gp.extend_from_slice(&ftyp_3gp);
+        sample_3gp.extend_from_slice(&isobmff_box(*b"moov", &moov_body));
+
+        let report = probe_media_bytes(&sample_3gp, 160_000, ".3gp", "video/3gpp");
+        assert_eq!(report.container, "3gp");
+        assert_eq!(report.container_brand.as_deref(), Some("3gp4"));
+        assert_eq!(report.detected_mime.as_deref(), Some("video/3gpp"));
+        assert_eq!(report.media_kind, MediaProbeKind::Video);
+        assert!(!report.extension_mismatch);
+        assert_eq!(report.video_tracks[0].codec_id, "s263");
+        assert_eq!(report.video_tracks[0].codec_name, "H.263");
+        assert_eq!(report.video_tracks[0].width, Some(176));
+        assert_eq!(report.video_tracks[0].height, Some(144));
+        assert_eq!(report.audio_tracks[0].codec_name, "AMR-NB");
+
+        // Extension mismatch checks for renamed ISO BMFF files pretending to be .mpg / .mpeg / .rm.
+        for (ext, mime) in [
+            (".mpg", "video/mpeg"),
+            (".mpeg", "video/mpeg"),
+            (".rm", "application/vnd.rn-realmedia"),
+        ] {
+            let mismatched = probe_media_bytes(&sample_3gp, 160_000, ext, mime);
+            assert!(mismatched.extension_mismatch, "expected mismatch for {ext}");
+            assert!(mismatched
+                .issues
+                .iter()
+                .any(|issue| issue == "container_extension_mismatch"));
+        }
+
+        // AVI with large JUNK chunk (> 64 KiB) before hdrl requests bounded ReadRange follow-up.
+        let mut avi_large_junk = Vec::from(&b"RIFF\x00\x00\x04\x00AVI JUNK"[..]);
+        avi_large_junk.extend_from_slice(&(80 * 1024_u32).to_le_bytes());
+        avi_large_junk.resize(64, 0);
+        assert_eq!(
+            inspect_media_header_follow_up(&avi_large_junk, 300_000),
+            MediaProbeFollowUp::ReadRange {
+                max_bytes: 12 + 8 + 80 * 1024 + 64 * 1024,
                 offset: 0,
             }
         );

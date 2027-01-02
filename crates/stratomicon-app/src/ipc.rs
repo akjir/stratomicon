@@ -508,8 +508,78 @@ impl AppState {
         }
         #[cfg(not(target_os = "android"))]
         {
+            let trace_span =
+                stratomicon_core::PerfTraceSpan::start_if(self.bridge.is_trace_enabled());
             let grant = self.resolve_verified_grant(token)?;
             let outcome = system_fs::grants::probe_grant_media(&grant);
+            match &outcome {
+                Ok(report) => {
+                    trace_span.finish_with(|_, duration_ms| {
+                        let _ = self.bridge.log_event_lazy(
+                            LogLevel::Trace,
+                            LogSubsystem::Core,
+                            "media.probe",
+                            None,
+                            |fields| {
+                                fields.insert(
+                                    "audio_tracks".to_owned(),
+                                    report.audio_tracks.len().to_string(),
+                                );
+                                fields.insert("container".to_owned(), report.container.clone());
+                                fields.insert("duration_ms".to_owned(), duration_ms);
+                                fields.insert("extension".to_owned(), report.extension.clone());
+                                fields.insert(
+                                    "issue_count".to_owned(),
+                                    report.issues.len().to_string(),
+                                );
+                                fields
+                                    .insert("media_kind".to_owned(), report.media_kind.to_owned());
+                                fields.insert("source_kind".to_owned(), "system".to_owned());
+                                fields.insert(
+                                    "video_tracks".to_owned(),
+                                    report.video_tracks.len().to_string(),
+                                );
+                            },
+                        );
+                    });
+                    let has_security_or_integrity_issue = report.extension_mismatch
+                        || report.issues.iter().any(|code| {
+                            stratomicon_library::is_security_or_integrity_probe_issue(code)
+                        });
+                    if has_security_or_integrity_issue {
+                        let _ = self.bridge.log_event_lazy(
+                            LogLevel::Warn,
+                            LogSubsystem::Core,
+                            "media.probe_issue",
+                            Some(
+                                "System media header probe detected container mismatch or integrity issue.",
+                            ),
+                            |fields| {
+                                fields.insert("container".to_owned(), report.container.clone());
+                                fields.insert("extension".to_owned(), report.extension.clone());
+                                fields.insert(
+                                    "extension_mismatch".to_owned(),
+                                    report.extension_mismatch.to_string(),
+                                );
+                                fields.insert("issues".to_owned(), report.issues.join(","));
+                                fields.insert("source_kind".to_owned(), "system".to_owned());
+                            },
+                        );
+                    }
+                }
+                Err(error) => {
+                    let _ = self.bridge.log_event_lazy(
+                        LogLevel::Warn,
+                        LogSubsystem::Core,
+                        "media.probe_failed",
+                        Some("System media header probe failed."),
+                        |fields| {
+                            fields.insert("error_code".to_owned(), error.code().to_owned());
+                            fields.insert("source_kind".to_owned(), "system".to_owned());
+                        },
+                    );
+                }
+            }
             if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
                 let _ = self.system_fs.revoke_grant_token(token);
             }

@@ -275,7 +275,7 @@ impl CoreBridge {
     /// Returns true when core subsystem diagnostic logging currently accepts `Trace` events,
     /// reading the lazily cached atomic filter gate without blocking on [`CoreApi`].
     #[must_use]
-    pub(super) fn is_trace_enabled(&self) -> bool {
+    pub fn is_trace_enabled(&self) -> bool {
         if self.core.is_poisoned() {
             return false;
         }

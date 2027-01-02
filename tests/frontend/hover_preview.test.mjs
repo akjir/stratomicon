@@ -1349,6 +1349,11 @@ test("entity-blind media block hover previews detect safe vault src fields, rend
     assert.equal(classifyVaultMediaPath("clips/demo.MP4"), "video");
     assert.equal(classifyVaultMediaPath("clips/legacy.wmv"), "video");
     assert.equal(classifyVaultMediaPath("clips/LEGACY.WMV"), "video");
+    assert.equal(classifyVaultMediaPath("clips/legacy.avi"), "video");
+    assert.equal(classifyVaultMediaPath("clips/disc.mpg"), "video");
+    assert.equal(classifyVaultMediaPath("clips/DISC.MPEG"), "video");
+    assert.equal(classifyVaultMediaPath("clips/mobile.3gp"), "video");
+    assert.equal(classifyVaultMediaPath("clips/stream.rm"), "video");
     assert.equal(classifyVaultMediaPath("../escape.png"), null);
     assert.equal(classifyVaultMediaPath("https://evil.example/a.png"), null);
     assert.equal(classifyVaultMediaPath("assets/%2fbad.png"), null);

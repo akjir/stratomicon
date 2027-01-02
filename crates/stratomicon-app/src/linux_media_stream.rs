@@ -34,7 +34,8 @@ use stratomicon_core::{
 use stratomicon_library::http::ACTIVE_DOCUMENT_SANDBOX_CSP;
 use stratomicon_library::{
     constant_time_eq_bytes, generate_base62_id, has_unsafe_relative_path_pattern,
-    is_valid_http_field_value, percent_decode_utf8, trim_http_ows, PercentDecodeError,
+    is_valid_http_field_value, is_video_container_mime, percent_decode_utf8, trim_http_ows,
+    PercentDecodeError,
 };
 
 use crate::error::IpcError;
@@ -312,11 +313,11 @@ struct StreamHeaderSpec<'a> {
     status_reason: &'static str,
 }
 
-/// Returns true when `content_type` is an allowlisted streamable `video/*` or `audio/*` MIME type.
+/// Returns true when `content_type` is an allowlisted streamable video or `audio/*` MIME type.
 #[must_use]
 pub(crate) fn is_allowed_stream_media_mime(content_type: &str) -> bool {
     let essence = content_type.split(';').next().map_or("", str::trim);
-    essence.starts_with("video/") || essence.starts_with("audio/")
+    is_video_container_mime(essence) || essence.starts_with("audio/")
 }
 
 /// Accepts loopback TCP connections until `context.shutdown` is raised and dispatches bounded workers.
@@ -1382,6 +1383,10 @@ mod tests {
     fn allowed_stream_media_mime_accepts_only_video_and_audio() {
         assert!(is_allowed_stream_media_mime("video/x-matroska"));
         assert!(is_allowed_stream_media_mime("video/x-ms-wmv"));
+        assert!(is_allowed_stream_media_mime("video/x-msvideo"));
+        assert!(is_allowed_stream_media_mime("video/mpeg"));
+        assert!(is_allowed_stream_media_mime("video/3gpp"));
+        assert!(is_allowed_stream_media_mime("application/vnd.rn-realmedia"));
         assert!(is_allowed_stream_media_mime("video/mp4; codecs=avc1"));
         assert!(is_allowed_stream_media_mime("audio/mpeg"));
         assert!(!is_allowed_stream_media_mime("image/png"));

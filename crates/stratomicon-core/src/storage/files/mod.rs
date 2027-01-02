@@ -21,6 +21,7 @@ pub use self::types::{
 };
 
 pub(crate) use self::file_store::{ensure_vault_directories, FileStore};
+pub(crate) use self::media_probe::probe_opened_media_file_with_sample;
 pub(crate) use self::ops::{
     ensure_contained_target_parent, extract_file_name, extract_folder_path,
     is_strictly_contained_non_hidden_path,

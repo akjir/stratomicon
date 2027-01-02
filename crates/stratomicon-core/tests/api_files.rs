@@ -1573,5 +1573,82 @@ fn probe_vault_media_inspects_video_image_and_enforces_containment_exclusions_an
         Err(CoreError::PathExcluded)
     ));
 
+    // 5. Diagnostic logging spies: verify Trace timing, Warn on security/mismatch issues, and zero filename leaks.
+    let _ = core
+        .settings_set(
+            &stratomicon_core::SettingsScope::Global("core".to_owned()),
+            "excluded_paths",
+            stratomicon_core::SettingsValue::StringList(Vec::new()),
+            stratomicon_core::SettingsWriteOptions::new(
+                stratomicon_core::SettingsBucket::VaultLocal,
+            ),
+        )
+        .expect("clear excluded_paths");
+    fs::write(vault_dir.join("media/secret-renamed-clip.rm"), &png_bytes)
+        .expect("write mismatched rm");
+    fs::write(
+        vault_dir.join("media/secret-xxe.svg"),
+        b"<!DOCTYPE svg [ <!ENTITY x SYSTEM \"file:///etc/passwd\"> ]><svg width=\"10\" height=\"10\"></svg>",
+    )
+    .expect("write xxe svg");
+
+    let _ = core
+        .settings_set(
+            &stratomicon_core::SettingsScope::Global("logging".to_owned()),
+            "enabled",
+            stratomicon_core::SettingsValue::Bool(true),
+            stratomicon_core::SettingsWriteOptions::new(stratomicon_core::SettingsBucket::Device),
+        )
+        .expect("enable logging");
+    let _ = core
+        .settings_set(
+            &stratomicon_core::SettingsScope::Global("logging".to_owned()),
+            "level",
+            stratomicon_core::SettingsValue::String("trace".to_owned()),
+            stratomicon_core::SettingsWriteOptions::new(stratomicon_core::SettingsBucket::Device),
+        )
+        .expect("set trace level");
+
+    let mismatch_report = core
+        .probe_vault_media("media/secret-renamed-clip.rm")
+        .expect("probe mismatched rm");
+    assert!(mismatch_report.extension_mismatch);
+    let xxe_report = core
+        .probe_vault_media("media/secret-xxe.svg")
+        .expect("probe xxe svg");
+    assert!(xxe_report
+        .issues
+        .iter()
+        .any(|issue| issue == "forbidden_xml_construct"));
+
+    let tail = core.get_log_snapshot();
+    assert!(
+        tail.lines
+            .iter()
+            .any(|line| line.text.contains("media.probe ") && line.text.contains("duration_ms=")),
+        "expected Trace media.probe timing log line"
+    );
+    assert!(
+        tail.lines
+            .iter()
+            .any(|line| line.text.contains("media.probe_issue")
+                && line.text.contains("extension_mismatch=true")),
+        "expected Warn media.probe_issue for renamed extension mismatch"
+    );
+    assert!(
+        tail.lines
+            .iter()
+            .any(|line| line.text.contains("media.probe_issue")
+                && line.text.contains("forbidden_xml_construct")),
+        "expected Warn media.probe_issue for SVG DOCTYPE/ENTITY"
+    );
+    for line in &tail.lines {
+        assert!(
+            !line.text.contains("secret-renamed-clip") && !line.text.contains("secret-xxe"),
+            "media probe logs must never leak raw filenames: {}",
+            line.text
+        );
+    }
+
     let _ = fs::remove_dir_all(&vault_dir);
 }

@@ -28,6 +28,17 @@ const MAX_ESDS_DESCRIPTORS: usize = 64;
 /// Maximum Xiph lacing header bytes scanned inside an MP4 `esds` Vorbis `DecoderSpecificInfo`.
 const MAX_VORBIS_XIPH_LACING_BYTES: usize = 64;
 
+/// Parsed ISO BMFF box header framing returned by [`parse_isobmff_box_header_streaming`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IsoBmffBoxStep {
+    /// Four-character ISO BMFF box type identifier (for example `*b"moov"` or `*b"mdat"`).
+    pub box_type: [u8; 4],
+    /// Byte length of the box header (`8` for 32-bit/EOF boxes, `16` for 64-bit `largesize`).
+    pub header_len: usize,
+    /// Byte length of the box payload immediately following the header.
+    pub payload_len: u64,
+}
+
 /// Mutable accumulator filled while scanning `AudioSampleEntry` child boxes.
 #[derive(Default)]
 struct AudioChildrenAccumulator {
@@ -182,8 +193,13 @@ pub(crate) fn decode_video_sample_entry(
         "vp09" => ("VP9", Some("vp09".to_owned())),
         "av01" => ("AV1", Some("av01".to_owned())),
         "mp4v" => ("MPEG-4", Some("mp4v".to_owned())),
+        "s263" | "h263" => ("H.263", Some(raw_fourcc.clone())),
         "mjpa" | "mjpb" | "jpeg" => ("MJPEG", None),
         "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => ("Apple ProRes", None),
+        "svq1" | "svq3" => ("Sorenson Video", None),
+        "cvid" => ("Cinepak", None),
+        "rle" => ("Apple Animation", None),
+        "dvc" | "dvcp" | "dvhp" | "dvpp" => ("DV", None),
         _ => ("Unknown video", None),
     };
     let resolved_rfc = codec_rfc6381.or(default_rfc);
@@ -206,9 +222,9 @@ pub(crate) fn decode_video_sample_entry(
 }
 
 /// Parses one ISO BMFF box header inside `bytes[offset..limit]`, returning
-/// `(box_type, payload_start, box_end)`.
+/// `(box_type, payload_start, box_end)` or `None` when truncated or malformed.
 #[must_use]
-pub(crate) fn parse_isobmff_slice_box_header(
+pub(crate) fn parse_isobmff_box_header(
     bytes: &[u8],
     offset: usize,
     limit: usize,
@@ -235,9 +251,14 @@ pub(crate) fn parse_isobmff_slice_box_header(
                 return None;
             }
             let extended_len = usize::try_from(large_size).ok()?;
-            (16_usize, offset.checked_add(extended_len)?)
+            let end = offset.checked_add(extended_len)?;
+            (16_usize, end)
         }
-        size if size >= 8 => (8_usize, offset.checked_add(size as usize)?),
+        size if size >= 8 => {
+            let len = usize::try_from(size).ok()?;
+            let end = offset.checked_add(len)?;
+            (8_usize, end)
+        }
         _ => return None,
     };
     if box_end > limit || box_end <= offset {
@@ -248,6 +269,59 @@ pub(crate) fn parse_isobmff_slice_box_header(
         return None;
     }
     Some((box_type, payload_start, box_end))
+}
+
+/// Parses one ISO BMFF box header from a leading 8- or 16-byte buffer for streaming file seekers.
+///
+/// Handles 32-bit box sizes (`>= 8`), 64-bit `largesize` headers (`size == 1`), and EOF-to-end
+/// boxes (`size == 0`, computing `remaining_file_bytes - header_len`). Returns `None` when
+/// truncated, malformed, or extending past `remaining_file_bytes`.
+#[must_use]
+pub fn parse_isobmff_box_header_streaming(
+    bytes: &[u8],
+    remaining_file_bytes: u64,
+) -> Option<IsoBmffBoxStep> {
+    if bytes.len() < 8 || remaining_file_bytes < 8 {
+        return None;
+    }
+    let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let box_type = [bytes[4], bytes[5], bytes[6], bytes[7]];
+    match raw_size {
+        0 => Some(IsoBmffBoxStep {
+            box_type,
+            header_len: 8,
+            payload_len: remaining_file_bytes.checked_sub(8)?,
+        }),
+        1 => {
+            if bytes.len() < 16 || remaining_file_bytes < 16 {
+                return None;
+            }
+            let large_size = u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            if large_size < 16 || large_size > remaining_file_bytes {
+                return None;
+            }
+            Some(IsoBmffBoxStep {
+                box_type,
+                header_len: 16,
+                payload_len: large_size - 16,
+            })
+        }
+        size if size >= 8 => {
+            let total_size = u64::from(size);
+            if total_size > remaining_file_bytes {
+                return None;
+            }
+            Some(IsoBmffBoxStep {
+                box_type,
+                header_len: 8,
+                payload_len: total_size - 8,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Extracts the raw `\x01vorbis` identification header slice from direct, 2-byte big-endian
@@ -299,7 +373,7 @@ fn find_video_sample_rfc6381(
     while child_offset < payload.len() && *boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         *boxes_scanned += 1;
         let Some((child_type, child_start, child_end)) =
-            parse_isobmff_slice_box_header(payload, child_offset, payload.len())
+            parse_isobmff_box_header(payload, child_offset, payload.len())
         else {
             break;
         };
@@ -702,6 +776,8 @@ fn resolve_isobmff_audio_codec(
             "AMR-WB".to_owned(),
             Some("sawb".to_owned()),
         ),
+        "QDM2" | "QDMC" => (raw_fourcc.to_owned(), "QDesign Music".to_owned(), None),
+        "ima4" => ("ima4".to_owned(), "IMA ADPCM".to_owned(), None),
         ".mp3" | "mp3" => ("mp3".to_owned(), "MP3".to_owned(), Some("mp3".to_owned())),
         other => (
             if other.is_empty() {
@@ -732,7 +808,7 @@ fn scan_audio_sample_children(
     while offset < end && *boxes_scanned < MAX_MEDIA_PROBE_BOXES {
         *boxes_scanned += 1;
         let Some((child_type, child_start, child_end)) =
-            parse_isobmff_slice_box_header(payload, offset, end)
+            parse_isobmff_box_header(payload, offset, end)
         else {
             break;
         };

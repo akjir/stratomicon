@@ -84,6 +84,39 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
     assert.equal(wmvVideoOnly.toHints().allVideos, true);
     assert.equal(wmvVideoOnly.toPreview().icon, "video");
 
+    for (const fileName of ["legacy.avi", "disc.mpg", "disc.mpeg", "mobile.3gp", "stream.rm"]) {
+        const singleVideo = VaultFilesClipboardData.fromRaw([
+            { isDir: false, name: fileName, relativePath: `videos/${fileName}` },
+        ]);
+        assert.ok(singleVideo, `expected VaultFilesClipboardData for ${fileName}`);
+        assert.equal(singleVideo.allVideos, true);
+        assert.equal(singleVideo.toHints().allVideos, true);
+        assert.equal(singleVideo.toPreview().icon, "video");
+    }
+
+    const legacyVideos = VaultFilesClipboardData.fromRaw([
+        { isDir: false, name: "legacy.avi", relativePath: "videos/legacy.avi" },
+        { isDir: false, name: "disc.mpg", relativePath: "videos/disc.mpg" },
+        { isDir: false, name: "disc.mpeg", relativePath: "videos/disc.mpeg" },
+        { isDir: false, name: "mobile.3gp", relativePath: "videos/mobile.3gp" },
+        { isDir: false, name: "stream.rm", relativePath: "videos/stream.rm" },
+    ]);
+    assert.ok(legacyVideos);
+    assert.equal(legacyVideos.allVideos, true);
+    assert.equal(legacyVideos.toHints().allVideos, true);
+    assert.equal(legacyVideos.toPreview().icon, "files");
+
+    const rmByMimeOnly = VaultFilesClipboardData.fromRaw([
+        {
+            isDir: false,
+            mimeType: "application/vnd.rn-realmedia",
+            name: "stream",
+            relativePath: "videos/stream",
+        },
+    ]);
+    assert.ok(rmByMimeOnly);
+    assert.equal(rmByMimeOnly.allVideos, true);
+
     const audioOnly = VaultFilesClipboardData.fromRaw([
         { isDir: false, mimeType: "audio/mpeg", name: "theme.mp3", relativePath: "audio/theme.mp3" },
     ]);

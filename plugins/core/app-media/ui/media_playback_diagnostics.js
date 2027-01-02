@@ -1094,7 +1094,13 @@ function buildAudioCodecProbeMimes(container, containerMime, codecRfc6381) {
             }
         }
     };
-    if (container === "mp4" || container === "m4v" || container === "m4a" || container === "mov") {
+    if (
+        container === "mp4" ||
+        container === "m4v" ||
+        container === "m4a" ||
+        container === "mov" ||
+        container === "3gp"
+    ) {
         pushUnique("audio/mp4");
         pushUnique("video/mp4");
     } else if (container === "webm") {

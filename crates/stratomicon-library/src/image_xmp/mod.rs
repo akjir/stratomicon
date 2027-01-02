@@ -34,7 +34,8 @@ pub use crate::image_xmp::types::{
     MAX_IMAGE_CONTAINER_SCAN_CHUNKS,
 };
 pub use crate::image_xmp::video_header::{
-    inspect_asf_video_header, inspect_ebml_video_header, inspect_moov_video_header,
+    inspect_asf_video_header, inspect_avi_video_header, inspect_ebml_video_header,
+    inspect_moov_video_header, inspect_mpeg_video_header, inspect_realmedia_video_header,
     VideoHeaderMetadata,
 };
 
