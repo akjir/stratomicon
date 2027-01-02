@@ -3194,6 +3194,22 @@ interface ShellLoadedPluginHandle {
     trimMemory?: (() => void) | null;
 }
 
+/** Privacy-safe primitive snapshot of a hover `pointermove` event for diagnostics. */
+interface HoverPointerSnapshot {
+    hitWindowId: string | null;
+    mvX: number | null;
+    mvY: number | null;
+    pid: number | null;
+    prevX: number | null;
+    prevY: number | null;
+    primary: number;
+    scrX: number | null;
+    scrY: number | null;
+    trusted: number;
+    x: number;
+    y: number;
+}
+
 /** Monomorphic mutable state object owned by `createShellHost`. */
 interface ShellHostState {
     activeEntity: Readonly<ShellActiveEntityInfo> | null;
@@ -3209,6 +3225,7 @@ interface ShellHostState {
     language: "de" | "en" | "en-GB";
     lastCoreEventSeq: number;
     lastFocusTrigger: string | null;
+    lastHoverPointerSnapshot: HoverPointerSnapshot | null;
     linkHandlers: LinkHandlerPreference[];
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
     loadingPlugins: Set<string>;
@@ -3220,6 +3237,7 @@ interface ShellHostState {
     osMediaSessionCommandUnsubscribe: (() => void) | null;
     pendingFocusTraceMeta: { targetClass: string; targetTag: string; trigger: string } | null;
     pendingFocusTrigger: string | null;
+    pendingHoverPointerSnapshot: HoverPointerSnapshot | null;
     platformCapabilities: PlatformCapabilities | null;
     pluginDescriptors: Map<string, PluginDescriptor>;
     pluginRuntimeErrors: Map<string, string>;

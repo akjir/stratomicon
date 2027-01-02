@@ -216,6 +216,63 @@ export function formatDiagnosticElement(element) {
 }
 
 /**
+ * Formats a compact privacy-safe hover `pointermove` telemetry summary (`x,y`, prior coords,
+ * movement delta, screen coords, pointer flags, geometric hit window, and live `elementFromPoint`
+ * window ID) strictly inside error/warn diagnostic paths without running on normal hot moves.
+ * @param {Document | null | undefined} documentObject Active host document.
+ * @param {HoverPointerSnapshot | null | undefined} pointerSnapshot Captured hover pointer snapshot.
+ * @returns {string}
+ */
+export function formatHoverPointerInfo(documentObject, pointerSnapshot) {
+    if (!pointerSnapshot || typeof pointerSnapshot !== "object") {
+        return "";
+    }
+    const x = typeof pointerSnapshot.x === "number" && Number.isFinite(pointerSnapshot.x)
+        ? Math.round(pointerSnapshot.x)
+        : "na";
+    const y = typeof pointerSnapshot.y === "number" && Number.isFinite(pointerSnapshot.y)
+        ? Math.round(pointerSnapshot.y)
+        : "na";
+    const prev =
+        typeof pointerSnapshot.prevX === "number" && typeof pointerSnapshot.prevY === "number"
+            ? `${Math.round(pointerSnapshot.prevX)},${Math.round(pointerSnapshot.prevY)}`
+            : "na";
+    const mv =
+        typeof pointerSnapshot.mvX === "number" && typeof pointerSnapshot.mvY === "number"
+            ? `${Math.round(pointerSnapshot.mvX)},${Math.round(pointerSnapshot.mvY)}`
+            : "na";
+    const scr =
+        typeof pointerSnapshot.scrX === "number" && typeof pointerSnapshot.scrY === "number"
+            ? `${Math.round(pointerSnapshot.scrX)},${Math.round(pointerSnapshot.scrY)}`
+            : "na";
+    const pid = typeof pointerSnapshot.pid === "number" ? pointerSnapshot.pid : "na";
+    const tr = typeof pointerSnapshot.trusted === "number" ? pointerSnapshot.trusted : -1;
+    const pri = typeof pointerSnapshot.primary === "number" ? pointerSnapshot.primary : -1;
+    const hit =
+        typeof pointerSnapshot.hitWindowId === "string" && pointerSnapshot.hitWindowId.length > 0
+            ? pointerSnapshot.hitWindowId
+            : "na";
+    let efp = "na";
+    if (
+        typeof documentObject?.elementFromPoint === "function" &&
+        typeof x === "number" &&
+        typeof y === "number"
+    ) {
+        try {
+            const hitElement = documentObject.elementFromPoint(x, y);
+            const described = describeDiagnosticElement(hitElement);
+            efp = described.windowId ?? (described.tag || "none");
+        } catch {
+            efp = "err";
+        }
+    }
+    return `x=${x},${y} prev=${prev} mv=${mv} scr=${scr} pid=${pid} tr=${tr} pri=${pri} hit=${hit} efp=${efp}`.slice(
+        0,
+        MAX_DIAGNOSTIC_FIELD_CHARS
+    );
+}
+
+/**
  * Emits one secret-free, rate-limited, loop-safe diagnostic event via `state.transport.logEvent`.
  * Returns `true` when dispatched and `false` when suppressed by active capture level, disposal,
  * rate limit, re-entrancy, or consecutive transport failure backoff.

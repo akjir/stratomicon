@@ -3307,4 +3307,76 @@ test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_t
         0,
         "disabling logging must immediately stop shell.topbar.rapid_title_change emissions"
     );
+
+    // Rapid hover-pointermove rapid_title_change includes compact pointer_info within 16 fields.
+    settingsState.logging.enabled = true;
+    shellBus.emit("logging:changed", { enabled: true, includePlugins: true, level: "info" });
+    shellDoc.hasFocus = () => true;
+    shellDoc.elementFromPoint = () => docsTile;
+    shellLogs.length = 0;
+    docsTile.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 120,
+        clientY: 160,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 0,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        screenX: 120,
+        screenY: 196,
+        type: "pointermove",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    shellDoc.elementFromPoint = () => mediaTile;
+    mediaTile.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 900,
+        clientY: 160,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 0,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        screenX: 900,
+        screenY: 196,
+        type: "pointermove",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const hoverRapidError = shellLogs.find(
+        (entry) =>
+            entry.level === "error" &&
+            entry.event === "shell.topbar.rapid_title_change" &&
+            entry.fields.trigger === "hover-pointermove"
+    );
+    assert.ok(hoverRapidError, "rapid hover-pointermove must emit rapid_title_change error");
+    assert.equal(Object.keys(hoverRapidError.fields).length <= 16, true);
+    assert.equal(
+        typeof hoverRapidError.fields.pointer_info === "string" &&
+            hoverRapidError.fields.pointer_info.includes("x=120,160") &&
+            hoverRapidError.fields.pointer_info.includes("mv=0,0") &&
+            hoverRapidError.fields.pointer_info.includes(`efp=${docsWindowId}`),
+        true,
+        `hover rapid_title_change must include pointer_info telemetry (got ${String(hoverRapidError.fields.pointer_info)})`
+    );
+    const hoverDampedWarn = shellLogs.find(
+        (entry) =>
+            entry.level === "warn" &&
+            entry.event === "shell.window.focus_oscillation_damped" &&
+            entry.fields.trigger === "hover-pointermove"
+    );
+    assert.ok(hoverDampedWarn, "rapid hover bounceback must emit focus_oscillation_damped warn");
+    assert.equal(
+        typeof hoverDampedWarn.fields.pointer_info === "string" &&
+            hoverDampedWarn.fields.pointer_info.includes("x=900,160") &&
+            hoverDampedWarn.fields.pointer_info.includes("prev=120,160") &&
+            hoverDampedWarn.fields.pointer_info.includes("mv=0,0") &&
+            hoverDampedWarn.fields.pointer_info.includes(`efp=${mediaWindowId}`),
+        true,
+        `hover focus_oscillation_damped must include pointer_info telemetry (got ${String(hoverDampedWarn.fields.pointer_info)})`
+    );
 });

@@ -7118,3 +7118,169 @@ test("createTopBar detects rapid titlebar title changes within 100 ms, tracks st
     assert.equal(activePill.querySelector(".tile-active-window-title")?.textContent, "Sprint Board v2");
     assert.equal(rapidEvents.length, 5);
 });
+
+test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect pointermove and cancels stale dwell on pointerout", async (t) => {
+    const documentObject = createMockDocument();
+    documentObject.hasFocus = () => true;
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const waitHoverDwell = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 45));
+    };
+    const stageContainer = documentObject.createElement("div");
+    stageContainer.getBoundingClientRect = () => ({
+        bottom: 700,
+        height: 700,
+        left: 0,
+        right: 1200,
+        top: 0,
+        width: 1200,
+    });
+    documentObject.body.appendChild(stageContainer);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = store.spawnWindow("mock-notes:doc");
+    const win2 = store.spawnWindow("mock-board:kanban");
+    assert.ok(win1 && win2);
+    store.focusWindow(win1.windowId, { switchWorkspace: false });
+
+    /** @type {Array<{ pointerSnapshot: Record<string, unknown> | null, trigger: string, windowId: string }>} */
+    const focusEvents = [];
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        onFocusWindow: (windowId, meta) => {
+            focusEvents.push({
+                pointerSnapshot: meta?.pointerSnapshot ?? null,
+                trigger: meta?.trigger ?? "",
+                windowId,
+            });
+            store.focusWindow(windowId, { switchWorkspace: false });
+        },
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: () => {},
+        store,
+    });
+    t.after(() => stage.dispose());
+
+    const tiledPolicy = {
+        effectiveMode: "tiled",
+        gapPx: 6,
+        gutterHitPx: 10,
+        headerMode: "pinned",
+        hoverFocusEnabled: true,
+        outerGapPx: 6,
+    };
+    const stageRect = { height: 700, width: 1200, x: 0, y: 0 };
+    stage.reconcile(stageRect, tiledPolicy);
+
+    const shell1 = stage.getWindowShell(win1.windowId);
+    const shell2 = stage.getWindowShell(win2.windowId);
+    assert.ok(shell1 && shell2);
+    const rect1 = stage.getLatestLayout().leafRects.get(win1.windowId);
+    const rect2 = stage.getLatestLayout().leafRects.get(win2.windowId);
+    assert.ok(rect1 && rect2);
+
+    // 1. Untrusted and non-primary mouse pointermove must never schedule hover focus.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 40,
+        clientY: rect2.y + 40,
+        isPrimary: true,
+        isTrusted: false,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 80,
+        clientY: rect2.y + 40,
+        isPrimary: false,
+        isTrusted: true,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    await waitHoverDwell();
+    assert.equal(focusEvents.length, 0, "untrusted and non-primary pointermove must be ignored");
+
+    // 2. Geometric mismatch (target in win2 while coordinates lie inside win1) must be rejected.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect1.x + 30,
+        clientY: rect1.y + 30,
+        isPrimary: true,
+        isTrusted: true,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    await waitHoverDwell();
+    assert.equal(
+        focusEvents.length,
+        0,
+        "pointermove whose coordinates lie outside target tile bounds must be rejected"
+    );
+
+    // 3. pointerout leaving win2 into null (e.g. cross-origin iframe / viewport exit) cancels dwell.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 50,
+        clientY: rect2.y + 50,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 12,
+        movementY: 0,
+        pointerId: 1,
+        pointerType: "mouse",
+        screenX: rect2.x + 50,
+        screenY: rect2.y + 86,
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        relatedTarget: null,
+        type: "pointerout",
+    });
+    await waitHoverDwell();
+    assert.equal(
+        focusEvents.length,
+        0,
+        "pointerout leaving candidate tile before dwell completes must cancel pending hover focus"
+    );
+
+    // 4. Valid trusted primary pointermove inside win2 commits and forwards pointerSnapshot telemetry.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: rect2.x + 90,
+        clientY: rect2.y + 60,
+        isPrimary: true,
+        isTrusted: true,
+        movementX: 40,
+        movementY: 10,
+        pointerId: 1,
+        pointerType: "mouse",
+        screenX: rect2.x + 90,
+        screenY: rect2.y + 96,
+        type: "pointermove",
+    });
+    await waitHoverDwell();
+    assert.equal(focusEvents.length, 1);
+    assert.equal(focusEvents[0].windowId, win2.windowId);
+    assert.equal(focusEvents[0].trigger, "hover-pointermove");
+    assert.equal(focusEvents[0].pointerSnapshot?.x, Math.round(rect2.x + 90));
+    assert.equal(focusEvents[0].pointerSnapshot?.y, Math.round(rect2.y + 60));
+    assert.equal(focusEvents[0].pointerSnapshot?.mvX, 40);
+    assert.equal(focusEvents[0].pointerSnapshot?.mvY, 10);
+    assert.equal(focusEvents[0].pointerSnapshot?.hitWindowId, win2.windowId);
+    assert.equal(focusEvents[0].pointerSnapshot?.trusted, 1);
+    assert.equal(focusEvents[0].pointerSnapshot?.primary, 1);
+});

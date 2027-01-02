@@ -41,7 +41,7 @@ const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
- * @param {{ container: HTMLElement, documentObject: Document, getActiveFullscreenSession?: () => { mode: "app-fullscreen" | "os-fullscreen", windowId: string } | null, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: (windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode, onFocusTrace?: ((detail: { action: "blur_active" | "focus_tile", prevActiveElement?: HTMLElement | null, source?: "last-descendant" | "overlay-drawer" | "root", targetElement?: HTMLElement | null, windowId: string }) => void) | null, onFocusWindow: (windowId: string, focusMeta?: { target?: EventTarget | null, trigger: string }) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSetPresentationMode?: (windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, getActiveFullscreenSession?: () => { mode: "app-fullscreen" | "os-fullscreen", windowId: string } | null, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onBeforeCloseError?: (windowId: string, pluginId: string, error: unknown) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onError?: ((topic: string, error: unknown) => void) | null, onExitPresentationMode?: (windowId: string) => Promise<WindowPresentationMode> | WindowPresentationMode, onFocusTrace?: ((detail: { action: "blur_active" | "focus_tile", prevActiveElement?: HTMLElement | null, source?: "last-descendant" | "overlay-drawer" | "root", targetElement?: HTMLElement | null, windowId: string }) => void) | null, onFocusWindow: (windowId: string, focusMeta?: { pointerSnapshot?: HoverPointerSnapshot | null, target?: EventTarget | null, trigger: string }) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onResetSplitRatio: (splitId: string) => void, onSetPresentationMode?: (windowId: string, mode: WindowPresentationMode) => Promise<WindowPresentationMode> | WindowPresentationMode, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
  */
 export function createTilingStage(options) {
     const {
@@ -87,7 +87,7 @@ export function createTilingStage(options) {
     let lastPointerX = Number.NaN;
     let lastPointerY = Number.NaN;
     let programmaticFocusDepth = 0;
-    /** @type {{ target: EventTarget | null, trigger: string, windowId: string } | null} */
+    /** @type {{ pointerSnapshot: HoverPointerSnapshot | null, target: EventTarget | null, trigger: string, windowId: string } | null} */
     let pendingHoverCandidate = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let pendingHoverTimerId = null;
@@ -166,10 +166,45 @@ export function createTilingStage(options) {
     };
 
     const isHoverFocusSuppressed = () =>
+        programmaticFocusDepth > 0 ||
         (typeof documentObject.hasFocus === "function" && !documentObject.hasFocus()) ||
         Boolean(isHoverFocusBlocked?.()) ||
         Boolean(documentObject.body?.classList?.contains?.("tile-is-dragging")) ||
         Boolean(documentObject.body?.classList?.contains?.("tile-is-transfer-dragging"));
+
+    const resolveMeasurableHitWindow = (clientX, clientY, targetWindowId, targetShell) => {
+        if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+            return { hitWindowId: null, measurable: false };
+        }
+        const stageClientRect =
+            typeof container.getBoundingClientRect === "function"
+                ? container.getBoundingClientRect()
+                : null;
+        if (stageClientRect && stageClientRect.width > 0 && stageClientRect.height > 0) {
+            return {
+                hitWindowId: resolveWindowAtPoint(clientX, clientY, () => stageClientRect, {
+                    fallbackToFocused: false,
+                }),
+                measurable: true,
+            };
+        }
+        const targetRect =
+            typeof targetShell?.root?.getBoundingClientRect === "function"
+                ? targetShell.root.getBoundingClientRect()
+                : null;
+        if (targetRect && targetRect.width > 0 && targetRect.height > 0) {
+            const insideTarget =
+                clientX >= targetRect.left &&
+                clientX <= targetRect.right &&
+                clientY >= targetRect.top &&
+                clientY <= targetRect.bottom;
+            return {
+                hitWindowId: insideTarget ? targetWindowId : null,
+                measurable: true,
+            };
+        }
+        return { hitWindowId: null, measurable: false };
+    };
 
     const commitPendingHoverFocus = () => {
         const candidate = pendingHoverCandidate;
@@ -182,7 +217,7 @@ export function createTilingStage(options) {
         ) {
             return;
         }
-        const { target, trigger, windowId } = candidate;
+        const { pointerSnapshot, target, trigger, windowId } = candidate;
         const shell = mountedShells.get(windowId);
         const record = store.getWindow(windowId);
         const activeWorkspace = store.getActiveWorkspace();
@@ -197,6 +232,17 @@ export function createTilingStage(options) {
             shell.root.classList?.contains?.("is-hidden-tile")
         ) {
             return;
+        }
+        if (Number.isFinite(lastPointerX) && Number.isFinite(lastPointerY)) {
+            const { hitWindowId, measurable } = resolveMeasurableHitWindow(
+                lastPointerX,
+                lastPointerY,
+                windowId,
+                shell
+            );
+            if (measurable && hitWindowId !== windowId) {
+                return;
+            }
         }
         if (activeWorkspace.focusedWindowId === windowId) {
             const activeElement = /** @type {HTMLElement | null} */ (
@@ -216,10 +262,10 @@ export function createTilingStage(options) {
         if (isHoverFocusSuppressed()) {
             return;
         }
-        onFocusWindow(windowId, { target, trigger });
+        onFocusWindow(windowId, { pointerSnapshot, target, trigger });
     };
 
-    const scheduleHoverFocus = (event, trigger) => {
+    const scheduleHoverFocus = (event, trigger, prevX = Number.NaN, prevY = Number.NaN) => {
         if (disposed || !latestHoverFocusEnabled || activeActionMenu !== null) {
             cancelPendingHoverFocus();
             return;
@@ -254,6 +300,16 @@ export function createTilingStage(options) {
             cancelPendingHoverFocus();
             return;
         }
+        const { hitWindowId, measurable } = resolveMeasurableHitWindow(
+            event.clientX,
+            event.clientY,
+            windowId,
+            shell
+        );
+        if (measurable && hitWindowId !== windowId) {
+            cancelPendingHoverFocus();
+            return;
+        }
         if (activeWorkspace.focusedWindowId === windowId) {
             const activeElement = /** @type {HTMLElement | null} */ (
                 documentObject.activeElement ?? null
@@ -267,16 +323,32 @@ export function createTilingStage(options) {
             cancelPendingHoverFocus();
             return;
         }
+        const pointerSnapshot = captureHoverPointerSnapshot(
+            event,
+            prevX,
+            prevY,
+            measurable ? hitWindowId : null
+        );
         if (
             pendingHoverCandidate !== null &&
             pendingHoverCandidate.windowId === windowId &&
             (pendingHoverTimerId !== null || pendingHoverFrameId !== null)
         ) {
-            pendingHoverCandidate = { target: event?.target ?? null, trigger, windowId };
+            pendingHoverCandidate = {
+                pointerSnapshot,
+                target: event?.target ?? null,
+                trigger,
+                windowId,
+            };
             return;
         }
         cancelPendingHoverFocus();
-        pendingHoverCandidate = { target: event?.target ?? null, trigger, windowId };
+        pendingHoverCandidate = {
+            pointerSnapshot,
+            target: event?.target ?? null,
+            trigger,
+            windowId,
+        };
         const scheduleTimerFn =
             typeof globalObject?.setTimeout === "function"
                 ? globalObject.setTimeout
@@ -322,22 +394,44 @@ export function createTilingStage(options) {
         if (!isMousePointerEventWithCoords(event)) {
             return;
         }
+        if (event.isTrusted === false || event.isPrimary === false || programmaticFocusDepth > 0) {
+            return;
+        }
         if (typeof event.buttons === "number" && event.buttons !== 0) {
             cancelPendingHoverFocus();
             lastPointerX = event.clientX;
             lastPointerY = event.clientY;
             return;
         }
-        if (Number.isFinite(lastPointerX) && Number.isFinite(lastPointerY)) {
-            const deltaX = event.clientX - lastPointerX;
-            const deltaY = event.clientY - lastPointerY;
+        const prevX = lastPointerX;
+        const prevY = lastPointerY;
+        if (Number.isFinite(prevX) && Number.isFinite(prevY)) {
+            const deltaX = event.clientX - prevX;
+            const deltaY = event.clientY - prevY;
             if (deltaX * deltaX + deltaY * deltaY < HOVER_FOCUS_DEADBAND_PX * HOVER_FOCUS_DEADBAND_PX) {
                 return;
             }
         }
         lastPointerX = event.clientX;
         lastPointerY = event.clientY;
-        scheduleHoverFocus(event, "hover-pointermove");
+        scheduleHoverFocus(event, "hover-pointermove", prevX, prevY);
+    };
+
+    const handleDocumentPointerOut = (event) => {
+        if (pendingHoverCandidate === null) {
+            return;
+        }
+        const relatedTarget = event?.relatedTarget ?? null;
+        const fromTile = resolveHoveredTileElement(windowsLayer, event?.target);
+        const toTile = resolveHoveredTileElement(windowsLayer, relatedTarget);
+        if (
+            (fromTile !== null &&
+                fromTile.dataset?.windowId === pendingHoverCandidate.windowId &&
+                toTile !== fromTile) ||
+            (event?.target === documentObject.documentElement && relatedTarget === null)
+        ) {
+            cancelPendingHoverFocus();
+        }
     };
 
     const handleActionMenuKeyDown = (event) => {
@@ -424,6 +518,10 @@ export function createTilingStage(options) {
 
     documentObject.addEventListener("pointerdown", handleGlobalDismissMenu, true);
     documentObject.addEventListener("pointermove", handleDocumentPointerMove, {
+        capture: true,
+        passive: true,
+    });
+    documentObject.addEventListener("pointerout", handleDocumentPointerOut, {
         capture: true,
         passive: true,
     });
@@ -1115,6 +1213,9 @@ export function createTilingStage(options) {
         if ((getActiveFullscreenSession?.() ?? null) !== null) {
             return false;
         }
+        if (pendingHoverCandidate !== null && pendingHoverCandidate.windowId !== nextWindowId) {
+            cancelPendingHoverFocus();
+        }
         const nextShell = nextWindowId ? (mountedShells.get(nextWindowId) ?? null) : null;
         if (nextWindowId !== null && (!nextShell || !latestLayout.leafRects.has(nextWindowId))) {
             return false;
@@ -1194,6 +1295,7 @@ export function createTilingStage(options) {
             clearGutters();
             documentObject.removeEventListener("pointerdown", handleGlobalDismissMenu, true);
             documentObject.removeEventListener("pointermove", handleDocumentPointerMove, true);
+            documentObject.removeEventListener("pointerout", handleDocumentPointerOut, true);
             documentObject.removeEventListener("keydown", handleActionMenuKeyDown, true);
             globalObject.removeEventListener?.("blur", handleWindowBlur);
             globalObject.removeEventListener?.("resize", handleWindowResize);
@@ -1211,6 +1313,7 @@ export function createTilingStage(options) {
         },
         focusFromSandbox(windowId) {
             if (mountedShells.has(windowId)) {
+                cancelPendingHoverFocus();
                 closeActionMenu(false);
                 onFocusWindow(windowId, {
                     target: windowIdToIframe.get(windowId) ?? null,
@@ -1231,6 +1334,47 @@ export function createTilingStage(options) {
         },
         resolveWindowAtPoint,
         setDropPreview,
+    };
+}
+
+/**
+ * Captures a privacy-safe primitive snapshot of a hover `pointermove` event for rapid-switch
+ * and oscillation diagnostics.
+ * @param {any} event Mouse `PointerEvent` candidate.
+ * @param {number} prevX Prior tracked `clientX`.
+ * @param {number} prevY Prior tracked `clientY`.
+ * @param {string | null} hitWindowId Window ID resolved geometrically at `(clientX, clientY)`.
+ * @returns {HoverPointerSnapshot}
+ */
+function captureHoverPointerSnapshot(event, prevX, prevY, hitWindowId) {
+    return {
+        hitWindowId,
+        mvX:
+            typeof event.movementX === "number" && Number.isFinite(event.movementX)
+                ? Math.round(event.movementX)
+                : null,
+        mvY:
+            typeof event.movementY === "number" && Number.isFinite(event.movementY)
+                ? Math.round(event.movementY)
+                : null,
+        pid:
+            typeof event.pointerId === "number" && Number.isFinite(event.pointerId)
+                ? Math.round(event.pointerId)
+                : null,
+        prevX: Number.isFinite(prevX) ? Math.round(prevX) : null,
+        prevY: Number.isFinite(prevY) ? Math.round(prevY) : null,
+        primary: typeof event.isPrimary === "boolean" ? (event.isPrimary ? 1 : 0) : -1,
+        scrX:
+            typeof event.screenX === "number" && Number.isFinite(event.screenX)
+                ? Math.round(event.screenX)
+                : null,
+        scrY:
+            typeof event.screenY === "number" && Number.isFinite(event.screenY)
+                ? Math.round(event.screenY)
+                : null,
+        trusted: typeof event.isTrusted === "boolean" ? (event.isTrusted ? 1 : 0) : -1,
+        x: Math.round(event.clientX),
+        y: Math.round(event.clientY),
     };
 }
 

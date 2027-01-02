@@ -803,7 +803,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             bubbles: true,
             buttons: 0,
             clientX: 1050,
-            clientY: 420,
+            clientY: 560,
             pointerType: "mouse",
             type: "pointerover",
         });
@@ -814,7 +814,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
             bubbles: true,
             buttons: 0,
             clientX: 1050,
-            clientY: 420,
+            clientY: 560,
             pointerType: "mouse",
             type: "pointermove",
         });
@@ -1064,6 +1064,35 @@ test("always-on focus oscillation breaker damps rapid non-explicit A<->B bounceb
     assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 1205, targetWindowId: "win-b", trigger: "pointerdown" }), true);
     breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 1205, previousWindowId: "win-a", trigger: "pointerdown" });
     assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 1220, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
+
+    // 1b. 3-window non-explicit cycle (A -> B -> C -> A -> B) also trips damper and attaches pointer_info.
+    breaker.reset();
+    logged.length = 0;
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-a", nowMs: 2000, targetWindowId: "win-b", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-b", nowMs: 2000, previousWindowId: "win-a", trigger: "hover-pointermove" });
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-b", nowMs: 2060, targetWindowId: "win-c", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-c", nowMs: 2060, previousWindowId: "win-b", trigger: "hover-pointermove" });
+    assert.equal(breaker.shouldAllowFocusSwitch({ currentWindowId: "win-c", nowMs: 2120, targetWindowId: "win-a", trigger: "hover-pointermove" }), true);
+    breaker.observeCommittedFocusChange({ nextWindowId: "win-a", nowMs: 2120, previousWindowId: "win-c", trigger: "hover-pointermove" });
+    assert.equal(
+        breaker.shouldAllowFocusSwitch({
+            currentWindowId: "win-a",
+            getPointerInfo: () => "x=400,200 prev=100,200 mv=0,0 pid=1 tr=1 pri=1 hit=win-b",
+            nowMs: 2180,
+            targetWindowId: "win-b",
+            trigger: "hover-pointermove",
+        }),
+        false,
+        "3-window non-explicit hover cycle must trip oscillation damper"
+    );
+    const cycleWarn = logged.find(
+        (entry) => entry.level === "warn" && entry.event === "shell.window.focus_oscillation_damped"
+    );
+    assert.ok(cycleWarn, "3-window cycle damp must emit warn diagnostic");
+    assert.equal(
+        cycleWarn.fields.pointer_info,
+        "x=400,200 prev=100,200 mv=0,0 pid=1 tr=1 pri=1 hit=win-b"
+    );
 
     // 2. Tiled focus fast path preserves #tile-active-window-pill title span node in place.
     const { app, documentObject, stage } = await createProductionTileShellHarness();

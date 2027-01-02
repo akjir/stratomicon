@@ -46,6 +46,7 @@ import {
     captureDiagnosticCallerFrames,
     describeDiagnosticElement,
     formatDiagnosticElement,
+    formatHoverPointerInfo,
     logShellDiagnostic,
     recordPendingFocusTrace,
     shouldEmitShellDiagnostic,
@@ -348,6 +349,10 @@ export function createShellHost(options) {
             }
             const activeElement = formatDiagnosticElement(documentObject.activeElement ?? null);
             const callerFrames = captureDiagnosticCallerFrames(RAPID_TITLE_SKIP_FRAMES);
+            const pointerInfo =
+                detail.trigger === "hover-pointermove" && state.lastHoverPointerSnapshot !== null
+                    ? formatHoverPointerInfo(documentObject, state.lastHoverPointerSnapshot)
+                    : "";
             const storeReason =
                 typeof state.activeStoreReason === "string" && state.activeStoreReason.length > 0
                     ? state.activeStoreReason
@@ -356,7 +361,6 @@ export function createShellHost(options) {
             const fields = {
                 change_kind: detail.changeKind,
                 delta_ms: detail.deltaMs,
-                hover_focus: Boolean(state.windowHoverFocus),
                 is_title_bounceback: detail.isTitleBounceback,
                 plugin_id: detail.nextPluginId ?? "none",
                 previous_plugin_id: detail.previousPluginId ?? "none",
@@ -369,6 +373,11 @@ export function createShellHost(options) {
                 trigger: detail.trigger || "none",
                 window_id: detail.nextWindowId ?? "none",
             };
+            if (pointerInfo.length > 0) {
+                fields.pointer_info = pointerInfo;
+            } else {
+                fields.hover_focus = Boolean(state.windowHoverFocus);
+            }
             if (activeElement.length > 0) {
                 fields.active_element = activeElement;
             }
@@ -520,16 +529,23 @@ export function createShellHost(options) {
         },
         onFocusWindow: (windowId, focusMeta) => {
             const trigger = focusMeta?.trigger ?? "stage";
+            const pointerSnapshot =
+                trigger === "hover-pointermove" ? (focusMeta?.pointerSnapshot ?? null) : null;
             const currentWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
             if (
                 !focusBreaker.shouldAllowFocusSwitch({
                     currentWindowId,
+                    getPointerInfo:
+                        pointerSnapshot !== null
+                            ? () => formatHoverPointerInfo(documentObject, pointerSnapshot)
+                            : null,
                     targetWindowId: windowId,
                     trigger,
                 })
             ) {
                 return;
             }
+            state.pendingHoverPointerSnapshot = pointerSnapshot;
             recordPendingFocusTrace(state, trigger, focusMeta?.target ?? null);
             workspaceStore.focusWindow(windowId, { switchWorkspace: false });
         },
