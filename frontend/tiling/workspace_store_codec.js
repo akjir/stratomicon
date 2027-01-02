@@ -602,6 +602,88 @@ export function registerTypeInternal(map, registration) {
 }
 
 /**
+ * Resolves the target existing window to focus when a multi-window plugin icon is clicked in the
+ * Ribbon without `forceNew`:
+ * - Returns `null` when zero instances of `typeId` exist (caller spawns a new window).
+ * - Returns the sole instance when exactly one window of `typeId` exists across workspaces `1..9`.
+ * - When multiple instances exist and the active workspace already focuses one, advances
+ *   round-robin in deterministic `(Workspace 1..9, BSP leaf order)` sequence.
+ * - Otherwise prefers the active workspace's MRU matching window, or if the active workspace has
+ *   none, the globally most recently focused matching window (ties break by Workspace `1..9` BSP
+ *   order).
+ * @param {{ activeWorkspaceId: number, focusOrderByWindowId: Map<string, number>, typeId: string, windows: Map<string, TileWindowRecord>, workspaces: Map<number, TileWorkspaceRecord> }} params Selection inputs.
+ * @returns {TileWindowRecord | null}
+ */
+export function resolveRibbonFocusTarget(params) {
+    const { activeWorkspaceId, focusOrderByWindowId, typeId, windows, workspaces } = params;
+    /** @type {Array<TileWindowRecord>} */
+    const candidates = [];
+    /** @type {Array<TileWindowRecord>} */
+    const activeWorkspaceCandidates = [];
+    /** @type {Set<string>} */
+    const activeWorkspaceCandidateIds = new Set();
+
+    for (let workspaceId = 1; workspaceId <= MAX_WORKSPACES; workspaceId += 1) {
+        const workspace = workspaces.get(workspaceId);
+        if (!workspace?.root) {
+            continue;
+        }
+        for (const windowId of listLeafWindowIds(workspace.root)) {
+            const record = windows.get(windowId);
+            if (!record || record.typeId !== typeId) {
+                continue;
+            }
+            candidates.push(record);
+            if (workspaceId === activeWorkspaceId) {
+                activeWorkspaceCandidates.push(record);
+                activeWorkspaceCandidateIds.add(record.windowId);
+            }
+        }
+    }
+
+    if (candidates.length === 0) {
+        return null;
+    }
+    if (candidates.length === 1) {
+        return candidates[0];
+    }
+
+    const activeWorkspace = workspaces.get(activeWorkspaceId) ?? null;
+    const focusedWindowId = activeWorkspace?.focusedWindowId ?? null;
+    const focusedIndex =
+        focusedWindowId !== null
+            ? candidates.findIndex((record) => record.windowId === focusedWindowId)
+            : -1;
+    if (focusedIndex >= 0) {
+        return candidates[(focusedIndex + 1) % candidates.length];
+    }
+
+    if (activeWorkspaceCandidates.length > 0) {
+        for (const mruWindowId of activeWorkspace?.mruWindowIds ?? []) {
+            if (activeWorkspaceCandidateIds.has(mruWindowId)) {
+                const matched = windows.get(mruWindowId);
+                if (matched) {
+                    return matched;
+                }
+            }
+        }
+        return activeWorkspaceCandidates[0];
+    }
+
+    let bestRecord = candidates[0];
+    let bestOrder = focusOrderByWindowId.get(bestRecord.windowId) ?? 0;
+    for (let index = 1; index < candidates.length; index += 1) {
+        const candidate = candidates[index];
+        const candidateOrder = focusOrderByWindowId.get(candidate.windowId) ?? 0;
+        if (candidateOrder > bestOrder) {
+            bestOrder = candidateOrder;
+            bestRecord = candidate;
+        }
+    }
+    return bestRecord;
+}
+
+/**
  * Selects the target leaf window and automatic dwindle split axis for spawning or moving a window
  * into `workspace`.
  * @param {TileWorkspaceRecord} workspace Target workspace record.

@@ -370,7 +370,11 @@ export function createRibbonDragController(options) {
         if (disposed || activeSession !== null) {
             return;
         }
-        if (event.isPrimary === false || (typeof event.button === "number" && event.button !== 0)) {
+        if (
+            event.isPrimary === false ||
+            event.ctrlKey === true ||
+            (typeof event.button === "number" && event.button !== 0)
+        ) {
             return;
         }
         const eventTarget = /** @type {Element | null} */ (event.target ?? null);

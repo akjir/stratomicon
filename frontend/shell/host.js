@@ -508,7 +508,7 @@ export function createShellHost(options) {
         onSetPresentationMode: (windowId, mode) =>
             presentationController?.setPresentationMode?.(windowId, mode) ??
             Promise.resolve("normal"),
-        onSpawnType: actions.launchWindowFromRibbon,
+        onSpawnType: actions.spawnWindowByType,
         onStartDrawerResize: (event, windowId, side) => {
             if (!dataTransferController.isDragging()) {
                 dragController?.startDrawerResize(event, windowId, side);
@@ -569,7 +569,7 @@ export function createShellHost(options) {
             ribbonBar?.setSwitcherOpen?.(open);
             syncAppShellInert();
         },
-        onSpawnType: actions.launchWindowFromRibbon,
+        onSpawnType: actions.spawnWindowByType,
         store: workspaceStore,
     });
 

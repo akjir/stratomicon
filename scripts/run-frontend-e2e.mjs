@@ -748,15 +748,25 @@ async function main() {
         logLine("[e2e] 1. Bootstrap, splash dismissal, and initial tile window verified.");
 
         // 2. Flat zero-reparent BSP projection across split, swap, workspace switch, undo & redo.
-        await cdp.evaluate(`(() => {
+        const countAfterPlainRibbonClick = await cdp.evaluate(`(() => {
             window.__e2eFirstWindow = document.querySelector(".tile-window");
             window.__e2eStageWindows = document.querySelector(".tile-stage-windows");
             const docsRibbonBtn = document.querySelector('#tile-ribbon-actions button[data-plugin-id="app-docs"]');
             docsRibbonBtn?.click();
+            const countAfterPlain = document.querySelectorAll(".tile-window").length;
+            docsRibbonBtn?.dispatchEvent(
+                new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true })
+            );
+            return countAfterPlain;
         })()`);
+        assert.equal(
+            countAfterPlainRibbonClick,
+            1,
+            "plain Ribbon click on an already-open multi-window plugin must focus without spawning a duplicate"
+        );
         await cdp.waitFor(
             `document.querySelectorAll(".tile-window").length >= 2`,
-            "second tiled window spawn"
+            "second tiled window spawn via Ctrl+Click"
         );
         const tilingCheck = await cdp.evaluate(`(() => {
             const first = window.__e2eFirstWindow;

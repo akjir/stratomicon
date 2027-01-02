@@ -43,7 +43,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `stratomicon-core` | `0.72.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.46.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.37.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.106.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.107.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.15.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
@@ -73,7 +73,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `strat-ruleset-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
 | `strat-server-mcp-spec` | `category-2` | `0.23.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.17.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
-| `strat-ui-framework-spec` | `category-3` | `0.30.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
+| `strat-ui-framework-spec` | `category-3` | `0.31.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
 
 ### 1.3 Vertical-Slice Change Checklists

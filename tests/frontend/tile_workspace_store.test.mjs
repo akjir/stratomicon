@@ -129,7 +129,7 @@ test("single-window plugins enforce a hard cap of 1 live instance across all wor
     const stageRect = { height: 800, width: 1400 };
 
     const firstNote = store.launchFromRibbon("mock-notes:doc", { stageRect });
-    const secondNote = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    const secondNote = store.launchFromRibbon("mock-notes:doc", { forceNew: true, stageRect });
     assert.notEqual(firstNote.windowId, secondNote.windowId);
     assert.equal(store.getWorkspaceWindows(1).length, 2);
 
@@ -7411,4 +7411,235 @@ test("tiling stage hover-to-focus rejects untrusted/non-primary/mismatched-rect 
     });
     await waitHoverDwell();
     assert.equal(focusEvents.length, 0, "sub-4px sandbox hover must not steal focus");
+});
+
+test("launchFromRibbon uses Option A focus/cycle on plain click, spawns on forceNew, and preserves singleton hard cap", () => {
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const stageRect = { height: 800, width: 1400 };
+
+    // 1. 0 open -> plain launchFromRibbon spawns first instance on active workspace.
+    const note1 = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.ok(note1);
+    assert.equal(note1.workspaceId, 1);
+    assert.equal(store.getWindowCountByType("mock-notes:doc"), 1);
+
+    // 2. 1 open -> plain click focuses it (even from another workspace) without spawning.
+    const sameNote = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(sameNote?.windowId, note1.windowId);
+    assert.equal(store.getWindowCountByType("mock-notes:doc"), 1);
+
+    store.switchWorkspace(2);
+    const jumpedSingle = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(jumpedSingle?.windowId, note1.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 1);
+    assert.equal(store.getWindowCountByType("mock-notes:doc"), 1);
+
+    // 3. forceNew: true spawns new instances on the active workspace regardless of existing count.
+    const note2 = store.launchFromRibbon("mock-notes:doc", { forceNew: true, stageRect });
+    assert.ok(note2 && note2.windowId !== note1.windowId);
+    assert.equal(note2.workspaceId, 1);
+
+    store.switchWorkspace(3);
+    const note3 = store.launchFromRibbon("mock-notes:doc", { forceNew: true, stageRect });
+    assert.ok(note3 && note3.workspaceId === 3);
+
+    store.switchWorkspace(4);
+    const note4 = store.launchFromRibbon("mock-notes:doc", { forceNew: true, stageRect });
+    assert.ok(note4 && note4.workspaceId === 4);
+    assert.equal(store.getWindowCountByType("mock-notes:doc"), 4);
+
+    // 4. Unfocused entry with matching windows in active workspace picks active-workspace MRU.
+    store.switchWorkspace(1);
+    const board1 = store.spawnWindow("mock-board:kanban", { stageRect });
+    assert.ok(board1);
+    store.focusWindow(note2.windowId);
+    store.focusWindow(board1.windowId);
+    const activeWsMruPick = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(
+        activeWsMruPick?.windowId,
+        note2.windowId,
+        "unfocused plain click must pick active-workspace MRU matching window"
+    );
+    assert.equal(store.getActiveWorkspaceId(), 1);
+
+    // 5. Repeated plain clicks while focused on typeId advance round-robin across (WS 1..9, BSP order).
+    const cycle1 = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(cycle1?.windowId, note3.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 3);
+
+    const cycle2 = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(cycle2?.windowId, note4.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 4);
+
+    const cycle3 = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(cycle3?.windowId, note1.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 1);
+
+    const cycle4 = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(cycle4?.windowId, note2.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 1);
+
+    // 6. Unfocused entry from a workspace with NO matching windows picks global MRU across workspaces.
+    store.switchWorkspace(3); // note3 becomes active focused window globally.
+    store.switchWorkspace(2); // empty workspace 2.
+    const globalMruPick = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(
+        globalMruPick?.windowId,
+        note3.windowId,
+        "plain click from workspace without matches must return to global MRU matching window"
+    );
+    assert.equal(store.getActiveWorkspaceId(), 3);
+
+    // Subsequent click advances deterministically instead of ping-ponging.
+    const afterGlobalMru = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(afterGlobalMru?.windowId, note4.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 4);
+
+    // 7. Hydrated store returns to the restored active window on switch-away, and breaks equal
+    // recency ties (when hydrated on a workspace with no matching window) by Workspace 1..9 BSP order.
+    const snapshotOnWs4 = store.serializeState();
+    const hydratedFromWs4 = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    assert.equal(hydratedFromWs4.hydrateState(snapshotOnWs4), true);
+    hydratedFromWs4.switchWorkspace(5);
+    const hydratedActiveReturn = hydratedFromWs4.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(
+        hydratedActiveReturn?.windowId,
+        note4.windowId,
+        "hydrated store must return to the restored focused window after switching to an empty workspace"
+    );
+    assert.equal(hydratedFromWs4.getActiveWorkspaceId(), 4);
+
+    const snapshotOnWs5 = { ...snapshotOnWs4, activeWorkspaceId: 5 };
+    const hydratedFromWs5 = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    assert.equal(hydratedFromWs5.hydrateState(snapshotOnWs5), true);
+    const hydratedTieBreak = hydratedFromWs5.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(
+        hydratedTieBreak?.windowId,
+        note1.windowId,
+        "hydrated store with no prior matching focus sequence must fall back to Workspace 1 BSP first"
+    );
+    assert.equal(hydratedFromWs5.getActiveWorkspaceId(), 1);
+
+    // 8. Closing and moving windows mid-cycle preserves moved-window global recency and updates traversal.
+    store.focusWindow(note3.windowId, { switchWorkspace: true });
+    store.moveWindowToWorkspace(note3.windowId, 2, { follow: false, stageRect });
+    store.switchWorkspace(5);
+    const movedMruPick = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(
+        movedMruPick?.windowId,
+        note3.windowId,
+        "moving a recently focused window with follow: false must preserve its global recency"
+    );
+    assert.equal(store.getActiveWorkspaceId(), 2);
+
+    store.closeWindow(note2.windowId);
+    store.focusWindow(note1.windowId, { switchWorkspace: true });
+    const afterMutation1 = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(afterMutation1?.windowId, note3.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 2);
+    const afterMutation2 = store.launchFromRibbon("mock-notes:doc", { stageRect });
+    assert.equal(afterMutation2?.windowId, note4.windowId);
+    assert.equal(store.getActiveWorkspaceId(), 4);
+
+    // 9. Singleton ignores forceNew and never spawns a second window.
+    const log1 = store.launchFromRibbon("mock-logs:viewer", { stageRect });
+    assert.ok(log1);
+    store.switchWorkspace(5);
+    const logForced = store.launchFromRibbon("mock-logs:viewer", { forceNew: true, stageRect });
+    assert.equal(logForced?.windowId, log1.windowId);
+    assert.equal(store.getActiveWorkspaceId(), log1.workspaceId);
+    assert.equal(store.getWindowCountByType("mock-logs:viewer"), 1);
+});
+
+test("ribbon bar forwards ctrlKey as forceNew, updates multi-window tooltip, and drag controller ignores Ctrl+pointerdown", () => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    const ribbonContainer = documentObject.createElement("aside");
+    const actionsHost = documentObject.createElement("div");
+    actionsHost.id = "tile-ribbon-actions";
+    const bottomHost = documentObject.createElement("div");
+    bottomHost.id = "tile-ribbon-bottom-plugins";
+    ribbonContainer.append(actionsHost, bottomHost);
+    documentObject.body.appendChild(ribbonContainer);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    /** @type {Array<{ forceNew: boolean, typeId: string }>} */
+    const launches = [];
+    let reorders = 0;
+    const ribbon = createRibbonBar({
+        container: ribbonContainer,
+        documentObject,
+        globalObject,
+        onLaunchPlugin: (typeId, launchOptions) => {
+            launches.push({
+                forceNew: Boolean(launchOptions?.forceNew),
+                typeId,
+            });
+        },
+        onOpenFastSwitcher: () => {},
+        onReorderItems: () => {
+            reorders += 1;
+        },
+        store,
+    });
+
+    try {
+        ribbon.render({ ribbonActions: [], ribbonBottomActions: [], ribbonOrder: [] });
+        const notesBtn = actionsHost.querySelector('[data-type-id="mock-notes:doc"]');
+        const logsBtn = actionsHost.querySelector('[data-type-id="mock-logs:viewer"]');
+        assert.ok(notesBtn && logsBtn);
+
+        assert.equal(
+            notesBtn.title,
+            "Notes (click to focus or open; Ctrl+Click for new window)"
+        );
+        assert.equal(
+            logsBtn.title,
+            "Diagnostic logs (single window; click to focus or open)"
+        );
+
+        notesBtn.dispatchEvent({ ctrlKey: false, type: "click" });
+        notesBtn.dispatchEvent({ ctrlKey: true, type: "click" });
+        assert.deepEqual(launches, [
+            { forceNew: false, typeId: "mock-notes:doc" },
+            { forceNew: true, typeId: "mock-notes:doc" },
+        ]);
+
+        // Holding Ctrl during pointerdown + pointermove >= 6px must not start a ribbon drag or suppress click.
+        launches.length = 0;
+        notesBtn.setBoundingRect({ bottom: 32, height: 32, left: 6, right: 38, top: 0, width: 32 });
+        logsBtn.setBoundingRect({ bottom: 72, height: 32, left: 6, right: 38, top: 40, width: 32 });
+        notesBtn.dispatchEvent({
+            button: 0,
+            clientX: 20,
+            clientY: 16,
+            ctrlKey: true,
+            pointerId: 7,
+            type: "pointerdown",
+        });
+        globalObject.dispatchEvent({
+            clientX: 20,
+            clientY: 64,
+            ctrlKey: true,
+            pointerId: 7,
+            type: "pointermove",
+        });
+        assert.equal(
+            documentObject.body.classList.contains("tile-is-dragging"),
+            false,
+            "Ctrl+pointerdown must not activate ribbon drag reordering"
+        );
+        globalObject.dispatchEvent({
+            clientX: 20,
+            clientY: 64,
+            ctrlKey: true,
+            pointerId: 7,
+            type: "pointerup",
+        });
+        assert.equal(reorders, 0);
+        notesBtn.dispatchEvent({ ctrlKey: true, type: "click" });
+        assert.deepEqual(launches, [{ forceNew: true, typeId: "mock-notes:doc" }]);
+    } finally {
+        ribbon.dispose();
+    }
 });

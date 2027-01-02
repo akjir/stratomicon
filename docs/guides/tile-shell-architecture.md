@@ -25,14 +25,14 @@ Every window plugin declares `window_mode multi` or `window_mode single` in `plu
 flowchart TD
     Click["User clicks a plugin icon in Region A (Ribbon)"] --> Mode{"Plugin window_mode?"}
 
-    Mode -->|"multi (e.g. Documents, Media viewer, Task board)"| SpawnMulti["Spawn a NEW independent window\nin the active workspace"]
+    Mode -->|"multi (e.g. Documents, Media viewer, Task board)"| Modifier{"Ctrl+Click or 0 open?"}
+    Modifier -->|"Yes"| SpawnMulti["Spawn a NEW independent window\nin the active workspace"]
     SpawnMulti --> Split["Auto-split focused tile\nalong its longest axis"]
-    Split --> Independent["New window gets its own windowId,\nits own drawers, and its own active view"]
+    Modifier -->|"No (plain click, >= 1 open)"| FocusMulti["Focus sole window across WS 1..9,\nor active-WS / global MRU on entry,\nthen cycle (WS 1..9, BSP order)"]
 
     Mode -->|"single (e.g. Gallery, Diagnostic logs)"| Exists{"Does an instance\nalready exist?"}
     Exists -->|"No (0 open)"| SpawnSingle["Spawn the 1 allowed instance\nin the active workspace"]
-    Exists -->|"Yes (in current WS)"| FocusHere["Focus the existing window\n(never creates a duplicate)"]
-    Exists -->|"Yes (in another WS)"| SwitchWs["Switch to that workspace\nand focus the existing window"]
+    Exists -->|"Yes (click or Ctrl+Click)"| SwitchWs["Focus existing window\n(switching WS if needed;\nnever creates a duplicate)"]
 ```
 
 - **Multi-window (`multi`):** Tile two **Documents (`app-docs`)** windows side by side (live-synced via `DocumentStore`), pair **Documents** with local **Graph (`app-graph`)**, or open multiple **Media (`app-media`)** / **PDF (`app-pdf`)** viewers via file routing (`placement none`).

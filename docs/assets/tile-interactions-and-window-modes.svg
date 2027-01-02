@@ -119,20 +119,20 @@
   <line x1="642" y1="168" x2="872" y2="168" stroke="#2c4461" />
 
   <rect x="642" y="180" width="230" height="34" rx="5" class="sub-card" />
-  <text x="757" y="201" text-anchor="middle" class="label-md">Ribbon click or file_handler</text>
+  <text x="757" y="201" text-anchor="middle" class="label-md">Ribbon click vs Ctrl+Click</text>
   <line x1="757" y1="214" x2="757" y2="234" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
   <rect x="642" y="238" width="230" height="44" rx="5" class="sub-card" />
-  <text x="757" y="257" text-anchor="middle" class="label-md">Spawn NEW windowId</text>
-  <text x="757" y="273" text-anchor="middle" class="mono">Dwindle split along longest axis</text>
+  <text x="757" y="257" text-anchor="middle" class="label-md">Click: open / focus / cycle</text>
+  <text x="757" y="273" text-anchor="middle" class="mono">Ctrl+Click: spawn NEW windowId</text>
   <line x1="757" y1="282" x2="757" y2="302" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
   <rect x="642" y="306" width="230" height="98" rx="5" class="sub-card" />
-  <text x="654" y="326" class="label-muted">• Own drawers &amp; active view</text>
-  <text x="654" y="344" class="label-muted">• Tile 2 notes or boards side</text>
-  <text x="654" y="360" class="label-muted">  by side effortlessly</text>
-  <text x="654" y="380" class="mono">• app-docs shares DocumentStore</text>
-  <text x="654" y="394" class="mono">  live across open windows</text>
+  <text x="654" y="326" class="label-muted">• 0 open -&gt; spawn on active WS</text>
+  <text x="654" y="344" class="label-muted">• 1+ open -&gt; MRU entry, then</text>
+  <text x="654" y="360" class="label-muted">  cycle (WS 1..9, BSP order)</text>
+  <text x="654" y="380" class="mono">• Ctrl+Click / Launchpad /</text>
+  <text x="654" y="394" class="mono">  Fast Switcher always spawn</text>
 
   <!-- Single Card -->
   <rect x="898" y="116" width="258" height="302" rx="7" class="card-single" />
@@ -141,7 +141,7 @@
   <line x1="912" y1="168" x2="1142" y2="168" stroke="#5a4926" />
 
   <rect x="912" y="180" width="230" height="34" rx="5" class="sub-card" />
-  <text x="1027" y="201" text-anchor="middle" class="label-md">User clicks Ribbon icon</text>
+  <text x="1027" y="201" text-anchor="middle" class="label-md">Ribbon click or Ctrl+Click</text>
   <line x1="1027" y1="214" x2="1027" y2="234" class="pipe-amber" marker-end="url(#arrow-amber)" />
 
   <rect x="912" y="238" width="230" height="44" rx="5" class="sub-card" />

@@ -508,10 +508,10 @@ test("unified Command Palette runs built-in shell:* commands and manages Core an
 
     const { app, documentObject, stage } = harness;
     try {
-        // Spawn a second Workspace window so shell:balance-splits resets split ratios cleanly.
+        // Spawn a second Workspace window via Ctrl+Click so shell:balance-splits resets split ratios cleanly.
         const mainRibbonButton = documentObject.querySelector('.tile-ribbon-btn[data-type-id="core-main:main"]');
         assert.ok(mainRibbonButton);
-        mainRibbonButton.click();
+        mainRibbonButton.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         assert.equal(stage.querySelectorAll('.tile-window[data-type-id="core-main:main"]').length, 2);
 
@@ -841,8 +841,10 @@ test("workspace pill context menu, presets, mobile window cycle buttons, and HTT
 
     const { app, documentObject, setViewportSize, stage } = harness;
     try {
-        // Spawn a second Documents window in Workspace 1 and expand visible workspace slots from 5 to 6.
-        documentObject.querySelector('.tile-ribbon-btn[data-type-id="core-docs:docs"]').click();
+        // Spawn a second Documents window in Workspace 1 via Ctrl+Click and expand visible workspace slots from 5 to 6.
+        documentObject
+            .querySelector('.tile-ribbon-btn[data-type-id="core-docs:docs"]')
+            .dispatchEvent({ ctrlKey: true, type: "click" });
         documentObject.getElementById("tile-ws-add-btn").click();
         await flushMicrotasks();
 

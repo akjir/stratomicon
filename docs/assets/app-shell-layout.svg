@@ -148,8 +148,8 @@
     <text x="62" y="351" text-anchor="middle" class="mono-purple">multi</text>
 
     <text x="62" y="382" text-anchor="middle" class="mono-muted">drag: sort</text>
-    <text x="62" y="396" text-anchor="middle" class="mono-muted">multi=new</text>
-    <text x="62" y="410" text-anchor="middle" class="mono-muted">1x=focus</text>
+    <text x="62" y="396" text-anchor="middle" class="mono-muted">click=jump</text>
+    <text x="62" y="410" text-anchor="middle" class="mono-muted">Ctrl=new</text>
 
     <!-- Core-only bottom placement (app-log) -->
     <rect x="36" y="434" width="52" height="62" rx="6" class="slot-core" />

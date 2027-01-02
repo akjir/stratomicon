@@ -1576,7 +1576,7 @@ interface TileWorkspaceStore {
     ) => boolean;
     launchFromRibbon: (
         typeId: string,
-        launchOptions?: Record<string, any>
+        launchOptions?: { forceNew?: boolean } & Record<string, any>
     ) => TileWindowRecord | null;
     moveOrSwapWindow: (
         sourceWindowId: string,

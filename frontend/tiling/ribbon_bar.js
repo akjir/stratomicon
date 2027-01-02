@@ -21,7 +21,7 @@ import {
 
 /**
  * Creates the Region A Ribbon launcher bar controller bound to static skeleton containers.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onError?: ((topic: string, error: unknown) => void) | null, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: (anchor?: HTMLElement | null) => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onError?: ((topic: string, error: unknown) => void) | null, onLaunchPlugin: (typeId: string, launchOptions?: { forceNew?: boolean }) => void, onOpenFastSwitcher: (anchor?: HTMLElement | null) => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
  */
 export function createRibbonBar(options) {
     const {
@@ -157,9 +157,11 @@ export function createRibbonBar(options) {
         const badgeSpan = documentObject.createElement("span");
         badgeSpan.className = "tile-ribbon-count";
 
-        const handleClick = () => {
+        const handleClick = (event) => {
             if (entry.kind === "window") {
-                onLaunchPlugin(entry.spec.typeId);
+                onLaunchPlugin(entry.spec.typeId, {
+                    forceNew: Boolean(event?.ctrlKey),
+                });
                 return;
             }
             if (typeof entry.spec?.onClick !== "function") {
@@ -217,7 +219,7 @@ export function createRibbonBar(options) {
         const isFocusedType = focusedTypeId === typeSpec.typeId;
         const nextTitle = typeSpec.singleton
             ? `${typeSpec.title} (single window; click to focus or open)`
-            : `${typeSpec.title} (click to open new window)`;
+            : `${typeSpec.title} (click to focus or open; Ctrl+Click for new window)`;
         const nextLabel =
             typeof typeSpec.mobileLabel === "string" && typeSpec.mobileLabel.length > 0
                 ? typeSpec.mobileLabel

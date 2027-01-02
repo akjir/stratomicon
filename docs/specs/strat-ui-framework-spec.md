@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.30.0
+**Version:** 0.31.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -34,8 +34,8 @@ This specification defines Stratomicon's **Tile App Shell** (`frontend/`) across
   - Persists `window:<plugin_id>:<type_id>` and `action:<plugin_id>:<action_id>` in `device` `global:app.ribbon_order` (`settings.json`), surviving restarts, vault switches, and `app.restore_workspace_state = false`.
   - Disabling a plugin (directly, via `DisabledByDependency`, or policy change) deletes its entries from `app.ribbon_order` so re-enabling restores default `(order, id)` placement; vault switches preserve order for unloaded external plugins.
 - **Launch Policy (`1A`):**
-  - `window_mode: "multi"`: Click (or `Shift+Click`) spawns a new independent tiled window splitting the focused tile along its longest axis.
-  - `window_mode: "single"`: Max 1 live instance across workspaces `1..9`; click or `spawnWindow` focuses the existing instance (switching workspace if needed) or spawns it if none exists.
+  - `window_mode: "multi"`: Plain left-click spawns a new tiled window in the active workspace when `0` instances of that `typeId` exist; focuses the sole instance across workspaces `1..9` when `1` exists; and when `>= 2` instances exist, focuses the active workspace's MRU matching window (or global MRU across workspaces, breaking ties by Workspace `1..9` BSP order) when unfocused and cycles deterministically round-robin in `(Workspace 1..9, BSP leaf order)` sequence on repeated clicks. `Ctrl+Click` always spawns a new independent tiled window in the active workspace splitting the focused tile along its longest axis (and suppresses ribbon drag reordering). Empty Launchpad cards and Fast Switcher `Launch plugin` always spawn a new instance on the active workspace.
+  - `window_mode: "single"`: Max 1 live instance across workspaces `1..9`; click, `Ctrl+Click`, or `spawnWindow` focuses the existing instance (switching workspace if needed) or spawns it if none exists.
 - **Bottom Zone & Footer:** Core-only `placement: "bottom"` utilities (e.g. `app-log` when `logging.enabled == true`) sit above anchored **Vault switcher** and **Settings** controls.
 
 ### 2.2 Region B: Top Bar (`frontend/tiling/top_bar.js`)

@@ -645,8 +645,8 @@ test("Tile Shell tiles multi-window and single-window plugins side-by-side with 
             1
         );
 
-        // Clicking multi-window Tabbed launcher spawns a second Tabbed window.
-        tabbedBtn.dispatchEvent({ type: "click" });
+        // Ctrl+Click on multi-window Tabbed launcher spawns a second Tabbed window.
+        tabbedBtn.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         assert.equal(
             doc.querySelectorAll('.tile-window[data-type-id="tabbed-plugin:stage"]').length,
@@ -1889,6 +1889,7 @@ test("ultrawide overflow check uses matching 8px gaps via computeSubtreeMinSize 
         // Spawn a second 790px-min pane at stage width 1600 (viewport 1644 >= 1600 ultrawide):
         // With ultrawide 8px gap + 16px outer gap: required 790 + 790 + 8 = 1588 > inner 1584 -> maximized-auto.
         doc.querySelector('.tile-ribbon-btn[data-type-id="wide-host:pane"]').dispatchEvent({
+            ctrlKey: true,
             type: "click",
         });
         await flushMicrotasks();
@@ -2528,7 +2529,7 @@ test("Shell windows inherit latest Shell drawer toggle state per window type acr
         await flushMicrotasks();
         assert.equal(docsWin1.querySelector(".tile-drawer-left").hidden, false);
 
-        docsRibbon.dispatchEvent({ type: "click" });
+        docsRibbon.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         const docsWindows2 = docOne.querySelectorAll('.tile-window[data-type-id="mock-docs:docs"]');
         assert.equal(docsWindows2.length, 2);
@@ -2597,7 +2598,9 @@ test("Shell windows inherit latest Shell drawer toggle state per window type acr
         await appTwo.ready;
         await flushMicrotasks();
 
-        docTwo.querySelector('.tile-ribbon-btn[data-type-id="mock-docs:docs"]').dispatchEvent({ type: "click" });
+        docTwo
+            .querySelector('.tile-ribbon-btn[data-type-id="mock-docs:docs"]')
+            .dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         const restoredDocs = docTwo.querySelectorAll('.tile-window[data-type-id="mock-docs:docs"]');
         const freshlySpawnedDocs = restoredDocs[restoredDocs.length - 1];
@@ -2611,7 +2614,9 @@ test("Shell windows inherit latest Shell drawer toggle state per window type acr
         // Reset workspace state clears persisted per-type drawer state back to closed defaults.
         docTwo.getElementById("settings-reset-workspace-state-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        docTwo.querySelector('.tile-ribbon-btn[data-type-id="mock-docs:docs"]').dispatchEvent({ type: "click" });
+        docTwo
+            .querySelector('.tile-ribbon-btn[data-type-id="mock-docs:docs"]')
+            .dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         const postResetDocs = docTwo.querySelectorAll('.tile-window[data-type-id="mock-docs:docs"]');
         const postResetNewWin = postResetDocs[postResetDocs.length - 1];

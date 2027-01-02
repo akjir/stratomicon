@@ -202,17 +202,31 @@ export function createShellHostActions(context) {
         return record;
     };
 
-    const launchWindowFromRibbon = (typeId) => {
+    const launchWindowFromRibbon = (typeId, launchOptions = {}) => {
         const stageRect = getStageRect();
         const splitWidthMultiplier = getLatestPolicy()?.splitWidthMultiplier ?? 1.0;
+        const previousWorkspaceId = workspaceStore.getActiveWorkspaceId();
+        const previousFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
         recordPendingFocusTrace(state, "ribbon-launch");
         const record = workspaceStore.launchFromRibbon(typeId, {
+            forceNew: Boolean(launchOptions?.forceNew),
             splitWidthMultiplier,
             stageRect,
         });
+        if (state.pendingFocusTrigger === "ribbon-launch") {
+            state.pendingFocusTrigger = null;
+            state.pendingFocusTraceMeta = null;
+        }
         if (!record) {
             notify(translateUi(state.language, "notify.workspaceCapacityReached"), "warn");
             return null;
+        }
+        if (
+            !isModalOpen() &&
+            record.workspaceId === previousWorkspaceId &&
+            record.windowId === previousFocusedWindowId
+        ) {
+            getTilingStage()?.getWindowShell(record.windowId)?.focusTile?.();
         }
         return record;
     };

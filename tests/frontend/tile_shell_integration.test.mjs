@@ -412,12 +412,12 @@ test("production 3-region Tile Shell boots with fixed workspaces 1..5, multi/sin
             1
         );
 
-        // Launch a second app-base window (multi-window plugin) from the Ribbon.
+        // Launch a second app-base window (multi-window plugin) from the Ribbon via Ctrl+Click.
         const appBaseRibbonBtn = documentObject.querySelector(
             '.tile-ribbon-btn[data-type-id="app-docs:documents"]'
         );
         assert.ok(appBaseRibbonBtn);
-        appBaseRibbonBtn.click();
+        appBaseRibbonBtn.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         assert.equal(
             stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
@@ -633,8 +633,10 @@ test("shortcuts modal clears #app-shell inert before restoring focus on Escape a
 test("production Tile Shell integrates Phase 2 ergonomics: mobile cycle buttons, duplicate menu item, command scope, and updated shortcuts modal", async () => {
     const { app, documentObject, setViewportSize, stage } = await createProductionTileShellHarness();
     try {
-        // Spawn a second multi-window app-docs instance so active workspace has 2 windows.
-        documentObject.querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]').click();
+        // Spawn a second multi-window app-docs instance via Ctrl+Click so active workspace has 2 windows.
+        documentObject
+            .querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]')
+            .dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
 
         const cycleButtons = documentObject.querySelectorAll(".tile-mobile-cycle-btn");
@@ -709,8 +711,10 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
     const { app, appShell, configWrites, documentObject, setViewportSize, stage } =
         await createProductionTileShellHarness();
     try {
-        // Spawn a second app-docs window and a sandboxed external iframe window alongside the default window.
-        documentObject.querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]').click();
+        // Spawn a second app-docs window via Ctrl+Click and a sandboxed external iframe window alongside the default window.
+        documentObject
+            .querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]')
+            .dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         documentObject.querySelector('.tile-ribbon-btn[data-type-id="mock-external:mock-panel"]').click();
         await settleSandboxMessages();
@@ -968,8 +972,10 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
 test("production Tile Shell opens Fast Switcher anchored from Ribbon top-left trigger, centered from Alt+P/Alt+Shift+P, and renders passive Top Bar title without window counter", async () => {
     const { app, documentObject } = await createProductionTileShellHarness();
     try {
-        // Spawn a second window so the workspace has 2 windows.
-        documentObject.querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]').click();
+        // Spawn a second window via Ctrl+Click so the workspace has 2 windows.
+        documentObject
+            .querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]')
+            .dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
 
         const topBarTitleHost = documentObject.getElementById("tile-active-window-pill");
@@ -1472,6 +1478,174 @@ test("desktop hover-to-focus works inside external sandboxed plugin iframes via 
             "external iframe hover must not steal focus while a Shell modal is open"
         );
         documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    } finally {
+        app.dispose();
+    }
+});
+
+test("ribbon plain click focuses and cycles multi-window plugins, Ctrl+Click spawns on active workspace, singletons stay capped, and Launchpad/Fast Switcher still spawn", async () => {
+    const { app, documentObject, stage } = await createProductionTileShellHarness();
+    try {
+        const docsRibbonBtn = documentObject.querySelector(
+            '.tile-ribbon-btn[data-type-id="app-docs:documents"]'
+        );
+        assert.ok(docsRibbonBtn);
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            1
+        );
+
+        // 1. Plain click when 1 app-docs window is open focuses it without spawning a duplicate.
+        docsRibbonBtn.focus();
+        docsRibbonBtn.dispatchEvent({ ctrlKey: false, type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            1,
+            "plain click with 1 open multi-window instance must not spawn a 2nd window"
+        );
+        assert.equal(
+            documentObject.activeElement !== docsRibbonBtn,
+            true,
+            "clicking Ribbon button for an already-focused window must return DOM focus to the tile"
+        );
+
+        // Switch to WS 2; plain click jumps back to WS 1 without spawning.
+        documentObject.dispatchEvent({ altKey: true, code: "Digit2", key: "2", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll(".tile-ws-pill")[1].getAttribute("aria-selected"),
+            "true"
+        );
+        docsRibbonBtn.dispatchEvent({ ctrlKey: false, type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll(".tile-ws-pill")[0].getAttribute("aria-selected"),
+            "true",
+            "plain click from WS 2 must jump back to the sole open instance on WS 1"
+        );
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            1
+        );
+
+        // 2. Ctrl+Click spawns a 2nd app-docs window on WS 1 and a 3rd on WS 2.
+        docsRibbonBtn.dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            2,
+            "Ctrl+Click must spawn a 2nd instance on active WS 1"
+        );
+
+        documentObject.dispatchEvent({ altKey: true, code: "Digit2", key: "2", type: "keydown" });
+        await flushMicrotasks();
+        docsRibbonBtn.dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll(".tile-ws-pill")[1].getAttribute("aria-selected"),
+            "true",
+            "Ctrl+Click on WS 2 must spawn on WS 2 without switching away"
+        );
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            3
+        );
+
+        // 3. Repeated plain clicks cycle deterministically through all 3 open app-docs windows.
+        const getFocusedWindowId = () =>
+            stage.querySelector('.tile-window[data-focused="true"]')?.dataset?.windowId ?? null;
+        const firstVisited = getFocusedWindowId();
+        assert.ok(firstVisited);
+
+        docsRibbonBtn.dispatchEvent({ ctrlKey: false, type: "click" });
+        await flushMicrotasks();
+        const secondVisited = getFocusedWindowId();
+        docsRibbonBtn.dispatchEvent({ ctrlKey: false, type: "click" });
+        await flushMicrotasks();
+        const thirdVisited = getFocusedWindowId();
+        docsRibbonBtn.dispatchEvent({ ctrlKey: false, type: "click" });
+        await flushMicrotasks();
+        const fourthVisited = getFocusedWindowId();
+
+        assert.equal(
+            new Set([firstVisited, secondVisited, thirdVisited]).size,
+            3,
+            "plain clicks must visit all 3 distinct app-docs windows"
+        );
+        assert.equal(
+            fourthVisited,
+            firstVisited,
+            "cycling must wrap back to the first window after visiting every instance"
+        );
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            3
+        );
+
+        // 4. Empty Launchpad on WS 3 and Fast Switcher Launch plugin still spawn new multi-window instances.
+        documentObject.dispatchEvent({ altKey: true, code: "Digit3", key: "3", type: "keydown" });
+        await flushMicrotasks();
+        const launchpadCard = stage.querySelector(
+            '.tile-empty-card[data-type-id="app-docs:documents"]'
+        );
+        assert.ok(launchpadCard, "empty WS 3 launchpad must list app-docs:documents");
+        launchpadCard.click();
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll(".tile-ws-pill")[2].getAttribute("aria-selected"),
+            "true",
+            "Empty Launchpad click must open a new window on WS 3"
+        );
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            4
+        );
+
+        documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+        const launchScopeBtn = [...documentObject.querySelectorAll(".tile-switcher-scope-btn")].find(
+            (btn) => btn.textContent === "Launch plugin"
+        );
+        assert.ok(launchScopeBtn);
+        launchScopeBtn.click();
+        const docsLaunchRow = [...documentObject.querySelectorAll(".tile-switcher-row")].find(
+            (row) => row.textContent?.includes("Documents")
+        );
+        assert.ok(docsLaunchRow);
+        docsLaunchRow.click();
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            5,
+            "Fast Switcher Launch plugin must still spawn a new multi-window instance"
+        );
+
+        // 5. Singleton plugin (app-log) ignores Ctrl+Click and stays capped at 1 instance across workspaces.
+        const logRibbonBtn = documentObject.querySelector(
+            '.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'
+        );
+        assert.ok(logRibbonBtn);
+        logRibbonBtn.dispatchEvent({ ctrlKey: false, type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-log:log-viewer"]').length,
+            1
+        );
+
+        documentObject.dispatchEvent({ altKey: true, code: "Digit4", key: "4", type: "keydown" });
+        await flushMicrotasks();
+        logRibbonBtn.dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelectorAll(".tile-ws-pill")[2].getAttribute("aria-selected"),
+            "true",
+            "Ctrl+Click on singleton app-log must still jump to its sole instance on WS 3"
+        );
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="app-log:log-viewer"]').length,
+            1,
+            "singleton app-log must never spawn a 2nd instance even with Ctrl+Click"
+        );
     } finally {
         app.dispose();
     }

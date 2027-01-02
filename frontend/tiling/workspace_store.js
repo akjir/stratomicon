@@ -57,6 +57,7 @@ import {
     normalizeWorkspaceId,
     prepareLayoutPresetApplication,
     registerTypeInternal,
+    resolveRibbonFocusTarget,
     resolveSpawnTarget,
     scrubSnapshotWindows,
     serializeLayoutPresets,
@@ -88,6 +89,8 @@ export function createWorkspaceStore(options = {}) {
 
     /** @type {Map<string, TileWindowRecord>} */
     const windows = new Map();
+    /** @type {Map<string, number>} */
+    const focusOrderByWindowId = new Map();
     /** @type {Map<string, WindowDrawerOpenState>} */
     const lastDrawerOpenStateByType = new Map();
     /** @type {Set<(change: { reason: string, workspaceId: number }) => void>} */
@@ -98,6 +101,7 @@ export function createWorkspaceStore(options = {}) {
     const undoStack = [];
 
     let activeWorkspaceId = 1;
+    let globalFocusSequence = 0;
     /** @type {Array<Record<string, any>>} */
     let layoutPresets = [];
     let nextPresetSequence = 1;
@@ -112,6 +116,21 @@ export function createWorkspaceStore(options = {}) {
 
     const invalidateMinSizeMap = () => {
         minSizeTopologyVersion += 1;
+    };
+
+    const recordGlobalFocus = (windowId) => {
+        if (typeof windowId === "string" && windowId.length > 0 && windows.has(windowId)) {
+            globalFocusSequence += 1;
+            focusOrderByWindowId.set(windowId, globalFocusSequence);
+        }
+    };
+
+    const pruneFocusOrder = () => {
+        for (const windowId of focusOrderByWindowId.keys()) {
+            if (!windows.has(windowId)) {
+                focusOrderByWindowId.delete(windowId);
+            }
+        }
     };
 
     const emit = (reason, workspaceId = activeWorkspaceId) => {
@@ -175,11 +194,14 @@ export function createWorkspaceStore(options = {}) {
         if (hydrateOptions.clearHistory) {
             undoStack.length = 0;
             redoStack.length = 0;
+            focusOrderByWindowId.clear();
+            globalFocusSequence = 0;
         }
         windows.clear();
         for (const [id, record] of hydrated.windows.entries()) {
             windows.set(id, record);
         }
+        pruneFocusOrder();
         invalidateMinSizeMap();
         workspaces.clear();
         for (const [id, workspace] of hydrated.workspaces.entries()) {
@@ -198,6 +220,7 @@ export function createWorkspaceStore(options = {}) {
                 lastDrawerOpenStateByType.set(typeId, drawerOpenState);
             }
         }
+        recordGlobalFocus(workspaces.get(activeWorkspaceId)?.focusedWindowId ?? null);
         emit(recordEmitReason, activeWorkspaceId);
         return true;
     };
@@ -238,6 +261,9 @@ export function createWorkspaceStore(options = {}) {
     const touchMru = (workspace, windowId) => {
         workspace.mruWindowIds = [windowId, ...workspace.mruWindowIds.filter((id) => id !== windowId)];
         workspace.focusedWindowId = windowId;
+        if (workspace.id === activeWorkspaceId) {
+            recordGlobalFocus(windowId);
+        }
     };
 
     const commitTreeLayout = (workspace, nextTree, focusedWindowId) => {
@@ -254,6 +280,9 @@ export function createWorkspaceStore(options = {}) {
             const survivingIds = listLeafWindowIds(workspace.root);
             workspace.focusedWindowId =
                 workspace.mruWindowIds.find((id) => survivingIds.includes(id)) ?? survivingIds[0] ?? null;
+            if (workspace.id === activeWorkspaceId && workspace.focusedWindowId !== null) {
+                recordGlobalFocus(workspace.focusedWindowId);
+            }
         }
     };
 
@@ -266,6 +295,7 @@ export function createWorkspaceStore(options = {}) {
             }
             const workspace = workspaces.get(record.workspaceId);
             windows.delete(record.windowId);
+            focusOrderByWindowId.delete(record.windowId);
             if (workspace) {
                 removeWindowFromWorkspace(workspace, record.windowId);
             }
@@ -412,12 +442,16 @@ export function createWorkspaceStore(options = {}) {
             for (const record of plan.newWindowRecords) {
                 windows.set(record.windowId, record);
             }
+            pruneFocusOrder();
             invalidateMinSizeMap();
             nextWindowSequence = plan.nextWindowSequence;
             targetWorkspace.root = plan.nextTree;
             targetWorkspace.layoutMode = plan.layoutMode;
             targetWorkspace.mruWindowIds = [...plan.leafIds];
             targetWorkspace.focusedWindowId = plan.leafIds[0] ?? null;
+            if (targetWorkspaceId === activeWorkspaceId) {
+                recordGlobalFocus(targetWorkspace.focusedWindowId);
+            }
             visibleWorkspaceCount = Math.max(visibleWorkspaceCount, targetWorkspaceId);
             emit("layout", targetWorkspaceId);
             return true;
@@ -450,6 +484,7 @@ export function createWorkspaceStore(options = {}) {
             }
             const workspace = workspaces.get(record.workspaceId);
             windows.delete(windowId);
+            focusOrderByWindowId.delete(windowId);
             invalidateMinSizeMap();
             if (workspace) {
                 removeWindowFromWorkspace(workspace, windowId);
@@ -595,6 +630,24 @@ export function createWorkspaceStore(options = {}) {
             });
         },
         launchFromRibbon(typeId, launchOptions = {}) {
+            const typeSpec = windowTypes.get(typeId);
+            if (!typeSpec) {
+                return null;
+            }
+            if (typeSpec.singleton || launchOptions?.forceNew === true) {
+                return this.spawnWindow(typeId, launchOptions);
+            }
+            const targetRecord = resolveRibbonFocusTarget({
+                activeWorkspaceId,
+                focusOrderByWindowId,
+                typeId,
+                windows,
+                workspaces,
+            });
+            if (targetRecord) {
+                this.focusWindow(targetRecord.windowId, { switchWorkspace: true });
+                return targetRecord;
+            }
             return this.spawnWindow(typeId, launchOptions);
         },
         moveOrSwapWindow(sourceWindowId, dropTarget, moveOptions = {}) {
@@ -681,6 +734,7 @@ export function createWorkspaceStore(options = {}) {
             visibleWorkspaceCount = Math.max(visibleWorkspaceCount, normalizedTarget);
             if (moveOptions.follow) {
                 activeWorkspaceId = normalizedTarget;
+                recordGlobalFocus(windowId);
             }
             emit("workspace", activeWorkspaceId);
             return true;
@@ -706,6 +760,8 @@ export function createWorkspaceStore(options = {}) {
             layoutPresets = [];
             lastDrawerOpenStateByType.clear();
             windows.clear();
+            focusOrderByWindowId.clear();
+            globalFocusSequence = 0;
             invalidateMinSizeMap();
             for (let id = 1; id <= MAX_WORKSPACES; id += 1) {
                 workspaces.set(id, createEmptyWorkspace(id));
@@ -953,6 +1009,9 @@ export function createWorkspaceStore(options = {}) {
             if (workspaceB.root !== null || workspaceB.label !== null) {
                 visibleWorkspaceCount = Math.max(visibleWorkspaceCount, idB);
             }
+            if (activeWorkspaceId === idA || activeWorkspaceId === idB) {
+                recordGlobalFocus(workspaces.get(activeWorkspaceId)?.focusedWindowId ?? null);
+            }
             emit("layout", activeWorkspaceId);
             return true;
         },
@@ -966,6 +1025,7 @@ export function createWorkspaceStore(options = {}) {
             }
             activeWorkspaceId = normalized;
             visibleWorkspaceCount = Math.max(visibleWorkspaceCount, normalized);
+            recordGlobalFocus(workspaces.get(normalized)?.focusedWindowId ?? null);
             emit("workspace", normalized);
             return true;
         },
