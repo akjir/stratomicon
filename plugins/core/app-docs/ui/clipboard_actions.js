@@ -13,6 +13,11 @@
 import { logDocsDiagnostic } from "./app_docs_runtime.js";
 import { cloneNomFile, insertClonedBlocksAt } from "./editor_model.js";
 import {
+    parseTreeSelectionKey,
+    pruneDescendantTreeSelections,
+    resolveSelectedTreeEntries,
+} from "./file_tree_selection.js";
+import {
     canDeleteOrCutBlock,
     canInsertAtGap,
     computeFixedBlockPolicy,
@@ -48,6 +53,7 @@ import {
  *   blockId: string | null,
  *   clipboardId: string | null,
  *   entityId: string | null,
+ *   entries?: Array<{ isFolder: boolean, relativePath: string }>,
  *   isFolder: boolean,
  *   kind: "nom-block" | "vault-entry",
  *   pending: boolean,
@@ -73,6 +79,8 @@ const IMAGE_CLIPBOARD_EXTENSIONS = new Set([
     ".svg",
     ".webp",
 ]);
+const MAX_CLIPBOARD_SAME_PLUGIN_CUT_CHARS = 12_000;
+const MAX_CLIPBOARD_SAME_PLUGIN_CUT_ENTRIES = 128;
 const NON_MEDIA_EDITOR_PASTE_ACTION_IDS = new Set([
     "app-docs:paste-blocks",
     "app-docs:paste-interlink",
@@ -104,56 +112,91 @@ export function clearCutDimmingState(runtime) {
 }
 
 /**
- * Copies or cuts one vault file or folder entry onto the unified Shell clipboard.
+ * Copies or cuts one or more vault file/folder entries onto the unified Shell clipboard,
+ * pruning nested descendants beneath selected folders and tracking multi-row cut dimming.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ entityId?: string | null, isFolder: boolean, relativePath: string }} entry Target vault entry.
+ * @param {ReadonlyArray<{ entityId?: string | null, isFolder?: boolean, kind?: "file" | "folder", relativePath: string }>} rawEntries Target vault entries.
  * @param {"copy" | "cut"} effect Clipboard effect.
  * @returns {Promise<boolean>}
  */
-export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
+export async function copyOrCutVaultEntries(runtime, controllers, rawEntries, effect) {
     const { shell, state } = runtime;
-    const normalizedPath = normalizeVaultRelativePath(entry?.relativePath);
-    if (normalizedPath.length === 0 || typeof shell.clipboard?.write !== "function") {
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0 || typeof shell.clipboard?.write !== "function") {
         return false;
     }
-    const isFolder = Boolean(entry.isFolder);
-    const summary =
-        !isFolder && typeof entry.entityId === "string" && entry.entityId.length > 0
-            ? (state.entityLookup.get(entry.entityId) ?? null)
-            : !isFolder
-              ? (state.entityPathLookup?.get(normalizedPath) ?? null)
-              : null;
+    const normalizedInput = [];
+    for (const rawEntry of rawEntries) {
+        if (!rawEntry || typeof rawEntry.relativePath !== "string") {
+            continue;
+        }
+        const normalizedPath = normalizeVaultRelativePath(rawEntry.relativePath);
+        if (normalizedPath.length === 0) {
+            continue;
+        }
+        const isFolder = Boolean(rawEntry.isFolder) || rawEntry.kind === "folder";
+        normalizedInput.push({
+            entityId: typeof rawEntry.entityId === "string" ? rawEntry.entityId : null,
+            kind: /** @type {"file" | "folder"} */ (isFolder ? "folder" : "file"),
+            relativePath: normalizedPath,
+        });
+    }
+    const effectiveEntries = pruneDescendantTreeSelections(normalizedInput);
+    if (effectiveEntries.length === 0) {
+        return false;
+    }
+
+    /** @type {Array<{ entityDirective: string | null, entityId: string | null, isDir: boolean, relativePath: string }>} */
+    const vaultFileEntries = [];
+    /** @type {Array<{ directive: string, entityId: string, relativePath: string, title: string }>} */
+    const nomEntities = [];
+    /** @type {Array<{ isFolder: boolean, relativePath: string }>} */
+    const cutEntries = [];
+
+    for (const entry of effectiveEntries) {
+        const isFolder = entry.kind === "folder";
+        const summary =
+            !isFolder && typeof entry.entityId === "string" && entry.entityId.length > 0
+                ? (state.entityLookup.get(entry.entityId) ?? null)
+                : !isFolder
+                  ? (state.entityPathLookup?.get(entry.relativePath) ?? null)
+                  : null;
+        vaultFileEntries.push({
+            entityDirective: summary?.directive ?? null,
+            entityId: summary?.id ?? entry.entityId ?? null,
+            isDir: isFolder,
+            relativePath: entry.relativePath,
+        });
+        cutEntries.push({
+            isFolder,
+            relativePath: entry.relativePath,
+        });
+        if (!isFolder && summary !== null) {
+            nomEntities.push({
+                directive: summary.directive ?? "document",
+                entityId: summary.id,
+                relativePath: entry.relativePath,
+                title: summary.titlePlain || extractVaultFileName(entry.relativePath),
+            });
+        }
+    }
 
     /** @type {Record<string, unknown>} */
     const dataByType = {
         "stratomicon/vault-files": {
-            entries: [
-                {
-                    entityDirective: summary?.directive ?? null,
-                    entityId: summary?.id ?? entry.entityId ?? null,
-                    isDir: isFolder,
-                    relativePath: normalizedPath,
-                },
-            ],
+            entries: vaultFileEntries,
         },
-        "text/plain": normalizedPath,
+        "text/plain": effectiveEntries.map((entry) => entry.relativePath).join("\n"),
     };
     const types = ["stratomicon/vault-files", "text/plain"];
-    if (!isFolder && summary !== null) {
-        dataByType["stratomicon/nom-entities"] = {
-            entities: [
-                {
-                    directive: summary.directive ?? "document",
-                    entityId: summary.id,
-                    relativePath: normalizedPath,
-                    title: summary.titlePlain || extractVaultFileName(normalizedPath),
-                },
-            ],
-        };
+    if (nomEntities.length > 0) {
+        dataByType["stratomicon/nom-entities"] = { entities: nomEntities };
         types.splice(1, 0, "stratomicon/nom-entities");
     }
 
+    const first = effectiveEntries[0];
+    const firstSummary =
+        first.kind === "file" ? (state.entityPathLookup?.get(first.relativePath) ?? null) : null;
     const capturedGeneration = state.vaultGeneration;
     /** @type {ActiveCutTarget | null} */
     let pendingCut = null;
@@ -161,23 +204,27 @@ export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
         pendingCut = {
             blockId: null,
             clipboardId: null,
-            entityId: summary?.id ?? entry.entityId ?? null,
-            isFolder,
+            entityId: firstSummary?.id ?? first.entityId ?? null,
+            entries: cutEntries,
+            isFolder: first.kind === "folder",
             kind: "vault-entry",
             pending: true,
-            relativePath: normalizedPath,
+            relativePath: first.relativePath,
             vaultGeneration: capturedGeneration,
         };
         ACTIVE_CUT_BY_RUNTIME.set(runtime, pendingCut);
     }
+    const boundedMetaCutEntries =
+        effect === "cut" ? buildBoundedClipboardCutMetaEntries(cutEntries) : undefined;
     const written = await shell.clipboard.write({
         dataByType,
         effect,
         samePluginMeta: {
-            entityId: summary?.id ?? entry.entityId ?? null,
-            isFolder,
+            entityId: firstSummary?.id ?? first.entityId ?? null,
+            ...(boundedMetaCutEntries !== undefined ? { entries: boundedMetaCutEntries } : {}),
+            isFolder: first.kind === "folder",
             kind: "vault-entry",
-            relativePath: normalizedPath,
+            relativePath: first.relativePath,
         },
         types,
     });
@@ -195,15 +242,44 @@ export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
             syncCutDimmingClasses(runtime, written);
         }
     }
-    if (written !== null && !staleAfterWrite) {
-        const displayName = extractVaultFileName(normalizedPath) || normalizedPath;
+    if (written === null && !staleAfterWrite && effectiveEntries.length > 1) {
+        logDocsDiagnostic(runtime, "warn", "docs.clipboard_write_rejected", null, {
+            action: effect === "cut" ? "batch_cut" : "batch_copy",
+            rowCount: effectiveEntries.length,
+        });
         controllers.save.setNotice(
-            effect === "cut" ? `Cut ${displayName}.` : `Copied ${displayName}.`,
+            "Selection is too large for clipboard. Move items directly or select fewer items.",
+            "warn"
+        );
+        return false;
+    }
+    if (written !== null && !staleAfterWrite) {
+        const label =
+            effectiveEntries.length === 1
+                ? extractVaultFileName(first.relativePath) || first.relativePath
+                : `${effectiveEntries.length} items`;
+        controllers.save.setNotice(
+            effect === "cut" ? `Cut ${label}.` : `Copied ${label}.`,
             "info"
         );
         return true;
     }
     return false;
+}
+
+/**
+ * Copies or cuts one vault file or folder entry onto the unified Shell clipboard.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {{ entityId?: string | null, isFolder: boolean, relativePath: string }} entry Target vault entry.
+ * @param {"copy" | "cut"} effect Clipboard effect.
+ * @returns {Promise<boolean>}
+ */
+export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
+    if (!entry || typeof entry.relativePath !== "string") {
+        return false;
+    }
+    return copyOrCutVaultEntries(runtime, controllers, [entry], effect);
 }
 
 /**
@@ -339,38 +415,72 @@ export async function pasteIntoFolder(
     const vaultEntries = payload.dataByType?.["stratomicon/vault-files"]?.entries ?? null;
     if (Array.isArray(vaultEntries) && vaultEntries.length > 0) {
         const isCut = payload.effect === "cut";
-        let changedCount = 0;
-        for (const entry of vaultEntries) {
-            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-                logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
-                    action: "paste_into_folder",
-                    folderPath: normalizedFolder,
-                });
-                return none;
-            }
-            const sourcePath = normalizeVaultRelativePath(entry?.relativePath);
-            if (sourcePath.length === 0) {
-                continue;
-            }
-            const ok = entry.isDir
-                ? isCut
-                    ? await controllers.explorer.moveFolderToFolder?.(sourcePath, normalizedFolder)
-                    : await controllers.explorer.copyFolderToFolder?.(sourcePath, normalizedFolder)
-                : isCut
-                  ? await controllers.explorer.moveFileToFolder(sourcePath, normalizedFolder)
-                  : await controllers.explorer.copyFileToFolder(sourcePath, normalizedFolder);
-            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-                logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
-                    action: "paste_into_folder",
-                    folderPath: normalizedFolder,
-                });
-                return none;
-            }
-            if (ok) {
-                changedCount += 1;
-            }
+        const normalizedEntries = pruneDescendantTreeSelections(
+            vaultEntries
+                .filter((entry) => entry && typeof entry.relativePath === "string")
+                .map((entry) => ({
+                    entityId: typeof entry.entityId === "string" ? entry.entityId : null,
+                    kind: /** @type {"file" | "folder"} */ (entry.isDir ? "folder" : "file"),
+                    relativePath: normalizeVaultRelativePath(entry.relativePath),
+                }))
+                .filter((entry) => entry.relativePath.length > 0)
+        );
+        if (normalizedEntries.length === 0) {
+            return none;
         }
-        if (changedCount > 0) {
+        let succeeded = false;
+        if (
+            normalizedEntries.length > 1 &&
+            typeof controllers.explorer.moveEntriesToFolder === "function" &&
+            typeof controllers.explorer.copyEntriesToFolder === "function"
+        ) {
+            succeeded = isCut
+                ? await controllers.explorer.moveEntriesToFolder(normalizedEntries, normalizedFolder)
+                : await controllers.explorer.copyEntriesToFolder(normalizedEntries, normalizedFolder);
+        } else {
+            let changedCount = 0;
+            for (const entry of normalizedEntries) {
+                if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                    logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+                        action: "paste_into_folder",
+                        folderPath: normalizedFolder,
+                    });
+                    return none;
+                }
+                const ok =
+                    entry.kind === "folder"
+                        ? isCut
+                            ? await controllers.explorer.moveFolderToFolder?.(
+                                  entry.relativePath,
+                                  normalizedFolder
+                              )
+                            : await controllers.explorer.copyFolderToFolder?.(
+                                  entry.relativePath,
+                                  normalizedFolder
+                              )
+                        : isCut
+                          ? await controllers.explorer.moveFileToFolder(
+                                entry.relativePath,
+                                normalizedFolder
+                            )
+                          : await controllers.explorer.copyFileToFolder(
+                                entry.relativePath,
+                                normalizedFolder
+                            );
+                if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                    logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
+                        action: "paste_into_folder",
+                        folderPath: normalizedFolder,
+                    });
+                    return none;
+                }
+                if (ok) {
+                    changedCount += 1;
+                }
+            }
+            succeeded = changedCount > 0;
+        }
+        if (succeeded) {
             if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
                 return none;
             }
@@ -1013,6 +1123,53 @@ export function registerAppDocsWindowClipboardTarget(runtime, controllers, pane)
     if (typeof pane.windowShell?.registerClipboardTarget !== "function") {
         return () => {};
     }
+    const isFocusedInFilesDrawer = () => {
+        const filesContainer = pane.drawerContainers?.files ?? null;
+        const activeElement = runtime.documentObject?.activeElement ?? null;
+        if (!filesContainer || !activeElement) {
+            return false;
+        }
+        const tag = String(/** @type {any} */ (activeElement).tagName ?? "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+            return false;
+        }
+        return (
+            filesContainer === activeElement ||
+            (typeof filesContainer.contains === "function" &&
+                filesContainer.contains(/** @type {Node} */ (activeElement)))
+        );
+    };
+
+    const resolveFocusedFilesSelection = () => {
+        if (!isFocusedInFilesDrawer()) {
+            return [];
+        }
+        const selected = resolveSelectedTreeEntries(pane.fileTreeSelection, runtime.state);
+        if (selected.length > 0) {
+            return selected;
+        }
+        const activeElement = /** @type {HTMLElement | null} */ (
+            runtime.documentObject?.activeElement ?? null
+        );
+        const key = activeElement?.getAttribute?.("data-tree-item-key") ?? null;
+        const parsed = parseTreeSelectionKey(key);
+        if (parsed === null) {
+            return [];
+        }
+        const summary =
+            parsed.kind === "file"
+                ? (runtime.state.entityPathLookup?.get(parsed.relativePath) ?? null)
+                : null;
+        return [
+            {
+                displayName: summary?.titlePlain || parsed.relativePath,
+                entityId: summary?.id ?? null,
+                kind: parsed.kind,
+                relativePath: parsed.relativePath,
+            },
+        ];
+    };
+
     return pane.windowShell.registerClipboardTarget({
         accepts: [
             "stratomicon/nom-blocks",
@@ -1020,6 +1177,20 @@ export function registerAppDocsWindowClipboardTarget(runtime, controllers, pane)
             "stratomicon/system-fs-entries",
             "text/plain",
         ],
+        onCopy: async () => {
+            const entries = resolveFocusedFilesSelection();
+            if (entries.length === 0) {
+                return false;
+            }
+            return copyOrCutVaultEntries(runtime, controllers, entries, "copy");
+        },
+        onCut: async () => {
+            const entries = resolveFocusedFilesSelection();
+            if (entries.length === 0) {
+                return false;
+            }
+            return copyOrCutVaultEntries(runtime, controllers, entries, "cut");
+        },
         onPaste: async (payload) => {
             if (runtime.disposed) {
                 return { accepted: false, consumeCut: false, effect: "none" };
@@ -1031,10 +1202,26 @@ export function registerAppDocsWindowClipboardTarget(runtime, controllers, pane)
                 payload.types.includes("stratomicon/vault-files") ||
                 payload.types.includes("stratomicon/system-fs-entries")
             ) {
-                const activePath =
-                    pane.activeDetail?.relativePath ?? pane.activeVaultFile?.relativePath ?? "";
-                const targetFolder = activePath.length > 0 ? parentFolderPath(activePath) : "";
+                let targetFolder = "";
+                if (isFocusedInFilesDrawer()) {
+                    const activeElement = /** @type {HTMLElement | null} */ (
+                        runtime.documentObject?.activeElement ?? null
+                    );
+                    const focusedKey = activeElement?.getAttribute?.("data-tree-item-key") ?? null;
+                    const parsedFocus = parseTreeSelectionKey(focusedKey);
+                    if (parsedFocus !== null) {
+                        targetFolder =
+                            parsedFocus.kind === "folder"
+                                ? parsedFocus.relativePath
+                                : parentFolderPath(parsedFocus.relativePath);
+                    }
+                } else {
+                    const activePath =
+                        pane.activeDetail?.relativePath ?? pane.activeVaultFile?.relativePath ?? "";
+                    targetFolder = activePath.length > 0 ? parentFolderPath(activePath) : "";
+                }
                 if (
+                    !isFocusedInFilesDrawer() &&
                     pane.editMode &&
                     !pane.rawMode &&
                     pane.activeDetail !== null &&
@@ -1277,17 +1464,41 @@ function resolveActiveCutTarget(runtime, info) {
             vaultGeneration: runtime.state.vaultGeneration,
         };
     }
-    if (meta.kind === "vault-entry" && typeof meta.relativePath === "string") {
-        const normalized = normalizeVaultRelativePath(meta.relativePath);
-        if (normalized.length > 0) {
+    if (meta.kind === "vault-entry") {
+        /** @type {Array<{ isFolder: boolean, relativePath: string }>} */
+        const parsedEntries = [];
+        if (Array.isArray(meta.entries) && meta.entries.length > 0) {
+            for (const entry of meta.entries) {
+                if (!entry || typeof entry.relativePath !== "string") {
+                    continue;
+                }
+                const normalized = normalizeVaultRelativePath(entry.relativePath);
+                if (normalized.length > 0) {
+                    parsedEntries.push({
+                        isFolder: Boolean(entry.isFolder),
+                        relativePath: normalized,
+                    });
+                }
+            }
+        } else if (typeof meta.relativePath === "string") {
+            const normalized = normalizeVaultRelativePath(meta.relativePath);
+            if (normalized.length > 0) {
+                parsedEntries.push({
+                    isFolder: Boolean(meta.isFolder),
+                    relativePath: normalized,
+                });
+            }
+        }
+        if (parsedEntries.length > 0) {
             return {
                 blockId: null,
                 clipboardId: infoId,
                 entityId: typeof meta.entityId === "string" ? meta.entityId : null,
-                isFolder: Boolean(meta.isFolder),
+                entries: parsedEntries,
+                isFolder: parsedEntries[0].isFolder,
                 kind: "vault-entry",
                 pending: false,
-                relativePath: normalized,
+                relativePath: parsedEntries[0].relativePath,
                 vaultGeneration: runtime.state.vaultGeneration,
             };
         }
@@ -1318,24 +1529,51 @@ function applyCutDimmingToContainer(runtime, container, target) {
     ) {
         return;
     }
-    if (target.kind === "vault-entry" && target.relativePath) {
-        if (target.isFolder) {
+    if (target.kind === "vault-entry") {
+        const entries =
+            Array.isArray(target.entries) && target.entries.length > 0
+                ? target.entries
+                : target.relativePath
+                  ? [{ isFolder: target.isFolder, relativePath: target.relativePath }]
+                  : [];
+        if (entries.length === 0) {
+            return;
+        }
+        /** @type {Set<string>} */
+        const cutFolderPaths = new Set();
+        /** @type {Set<string>} */
+        const cutFilePaths = new Set();
+        for (const entry of entries) {
+            const normalized = normalizeVaultRelativePath(entry.relativePath);
+            if (normalized.length === 0) {
+                continue;
+            }
+            if (entry.isFolder) {
+                cutFolderPaths.add(normalized);
+            } else {
+                cutFilePaths.add(normalized);
+            }
+        }
+        if (cutFolderPaths.size > 0) {
             for (const element of container.querySelectorAll("[data-folder-path]")) {
                 const rawPath =
                     element.getAttribute?.("data-folder-path") ?? element.dataset?.folderPath ?? "";
-                if (normalizeVaultRelativePath(rawPath) === target.relativePath) {
+                if (cutFolderPaths.has(normalizeVaultRelativePath(rawPath))) {
                     element.classList?.add("is-clipboard-cut");
                     CONTAINERS_WITH_CUT_DIMMING.add(container);
                 }
             }
-            return;
         }
-        for (const element of container.querySelectorAll("[data-relative-path]")) {
-            const rawPath =
-                element.getAttribute?.("data-relative-path") ?? element.dataset?.relativePath ?? "";
-            if (normalizeVaultRelativePath(rawPath) === target.relativePath) {
-                element.classList?.add("is-clipboard-cut");
-                CONTAINERS_WITH_CUT_DIMMING.add(container);
+        if (cutFilePaths.size > 0) {
+            for (const element of container.querySelectorAll("[data-relative-path]")) {
+                const rawPath =
+                    element.getAttribute?.("data-relative-path") ??
+                    element.dataset?.relativePath ??
+                    "";
+                if (cutFilePaths.has(normalizeVaultRelativePath(rawPath))) {
+                    element.classList?.add("is-clipboard-cut");
+                    CONTAINERS_WITH_CUT_DIMMING.add(container);
+                }
             }
         }
         return;
@@ -1439,6 +1677,23 @@ function formatBlockPlainText(block, entityLookup) {
         )
         .filter((part) => part.length > 0)
         .join("\n");
+}
+
+function buildBoundedClipboardCutMetaEntries(cutEntries) {
+    /** @type {Array<{ isFolder: boolean, relativePath: string }>} */
+    const bounded = [];
+    let totalChars = 0;
+    for (const entry of cutEntries) {
+        if (bounded.length >= MAX_CLIPBOARD_SAME_PLUGIN_CUT_ENTRIES) {
+            break;
+        }
+        if (totalChars + entry.relativePath.length > MAX_CLIPBOARD_SAME_PLUGIN_CUT_CHARS) {
+            break;
+        }
+        totalChars += entry.relativePath.length;
+        bounded.push(entry);
+    }
+    return bounded;
 }
 
 function allocateUniquePathInFolder(existingLower, folderPath, fileName) {

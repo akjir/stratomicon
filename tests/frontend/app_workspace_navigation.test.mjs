@@ -191,18 +191,18 @@ test("tab-free tiled workspace windows, file tree, history navigation, and quick
         assert.equal(tiledWindows().length, 1);
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
-        // 6. Ctrl+Click on a file in the tree opens it in a new tiled window while preserving Window 1's view mode.
+        // 6. Middle-click on a file in the tree opens it in a new tiled window while preserving Window 1's view mode.
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
-        const ctrlClickTarget = documentObject
+        const middleClickTarget = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
             .find((button) => button.textContent.includes("Core architecture"));
-        ctrlClickTarget.dispatchEvent({ ctrlKey: true, type: "click" });
+        middleClickTarget.dispatchEvent({ button: 1, type: "auxclick" });
         await flushMicrotasks();
-        assert.equal(tiledWindows().length, 2, "Ctrl+Click must open a new tiled window");
+        assert.equal(tiledWindows().length, 2, "Middle-click must open a new tiled window");
         const thirdWinId = tiledWindows()[1].dataset.windowId;
         assert.equal(
             documentObject.getElementById(`${thirdWinId}-doc-id-badge`).textContent,
@@ -1014,18 +1014,18 @@ test("external deletion of a non-.nom file clears the matching window without di
         await app.ready;
         await flushMicrotasks();
 
-        // Open scratch/notes.txt in a second tiled window via Ctrl+Click.
+        // Open scratch/notes.txt in a second tiled window via middle-click.
         expandFileTreeFolder(doc, "scratch");
         const rawTextItem = doc
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
         assert.ok(rawTextItem);
-        rawTextItem.dispatchEvent({ ctrlKey: true, type: "click" });
+        rawTextItem.dispatchEvent({ button: 1, type: "auxclick" });
         await flushMicrotasks();
 
         const windows = doc.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]');
-        assert.equal(windows.length, 2, "Ctrl+Click on non-.nom file must open it in a new tiled window");
+        assert.equal(windows.length, 2, "Middle-click on non-.nom file must open it in a new tiled window");
         const secondWinId = windows[1].dataset.windowId;
         assert.equal(doc.getElementById(`${secondWinId}-vault-file-pane`).hidden, false);
 
@@ -1568,10 +1568,10 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
         const templateItem = doc
             .getElementById("document-list")
             .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
-        templateItem.dispatchEvent({ ctrlKey: true, type: "click" });
+        templateItem.dispatchEvent({ button: 1, type: "auxclick" });
         await flushMicrotasks();
         const winThree = doc.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]')[2];
-        assert.ok(winThree, "Ctrl+Click must open Task Template in a third window");
+        assert.ok(winThree, "Middle-click must open Task Template in a third window");
         assert.equal(doc.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         doc.getElementById("delete-doc-button").dispatchEvent({ type: "click" });
         assert.equal(doc.getElementById("delete-confirm-group").hidden, false);

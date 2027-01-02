@@ -7,6 +7,7 @@
  */
 
 import { resolveEntityDirectiveBadge } from "./block_ui_helpers.js";
+import { encodeTreeSelectionKey } from "./file_tree_selection.js";
 import { classifyVaultMediaPath } from "./hover_preview_model.js";
 import { preservePanelScrollPosition } from "./panel_dom.js";
 import { parentFolderPath } from "./workspace_helpers.js";
@@ -46,6 +47,7 @@ import { parentFolderPath } from "./workspace_helpers.js";
  *   maxVisibleFilesPerFolder?: number,
  *   renamingFilePath?: string | null,
  *   renamingFolderPath?: string | null,
+ *   selectedKeys?: ReadonlySet<string> | null,
  * }} VaultFileTreeViewState
  */
 
@@ -62,6 +64,8 @@ import { parentFolderPath } from "./workspace_helpers.js";
  *   lastViewState: VaultFileTreeViewState | null,
  *   renamingFilePath: string | null,
  *   renamingFolderPath: string | null,
+ *   rowsByKey: Map<string, HTMLElement>,
+ *   selectedElements: Set<HTMLElement>,
  *   treeRef: VaultTreeRoot | null,
  *   truncatedFolderNodes: Map<string, TruncatedFolderRecord>,
  *   visibleFileLimits: Map<string, number>,
@@ -76,6 +80,26 @@ const EMPTY_EXPANDED_FOLDERS = new Set();
 
 /** @type {WeakMap<HTMLElement, VaultFileTreeDomCache>} */
 const VAULT_TREE_DOM_CACHE = new WeakMap();
+
+/**
+ * Collects currently rendered selectable row keys in exact visual top-to-bottom DOM order.
+ * @param {HTMLElement | null | undefined} container File tree root container.
+ * @returns {Array<string>}
+ */
+export function collectRenderedSelectableKeys(container) {
+    if (!container || typeof container.querySelectorAll !== "function") {
+        return [];
+    }
+    /** @type {Array<string>} */
+    const keys = [];
+    for (const button of container.querySelectorAll("button[data-tree-item-key]")) {
+        const key = button.getAttribute("data-tree-item-key");
+        if (typeof key === "string" && key.length > 0) {
+            keys.push(key);
+        }
+    }
+    return keys;
+}
 
 /**
  * Releases cached DOM maps, listeners, and view references associated with `container`.
@@ -143,6 +167,7 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
             );
         }
         syncVaultTreeActiveRow(cache, viewState);
+        syncVaultTreeSelectedRows(cache, viewState);
         return;
     }
 
@@ -167,6 +192,7 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
             );
         }
         syncVaultTreeActiveRow(cache, viewState);
+        syncVaultTreeSelectedRows(cache, viewState);
         return;
     }
 
@@ -181,6 +207,8 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
     cache.entityRowsById.clear();
     cache.fileRowsByPath.clear();
     cache.folderGroupsByPath.clear();
+    cache.rowsByKey.clear();
+    cache.selectedElements.clear();
     cache.truncatedFolderNodes.clear();
     cache.activeElement = null;
 
@@ -204,6 +232,7 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
     cache.renamingFilePath = renamingFilePath;
     cache.renamingFolderPath = renamingFolderPath;
     syncVaultTreeActiveRow(cache, viewState);
+    syncVaultTreeSelectedRows(cache, viewState);
 }
 
 /**
@@ -263,6 +292,8 @@ function acquireVaultTreeCache(container, callbacks) {
             lastViewState: null,
             renamingFilePath: null,
             renamingFolderPath: null,
+            rowsByKey: new Map(),
+            selectedElements: new Set(),
             treeRef: null,
             truncatedFolderNodes: new Map(),
             visibleFileLimits: new Map(),
@@ -418,15 +449,61 @@ function bindDelegatedTreeListeners(container, cache) {
                 return;
             }
             const folderPath = targetButton.getAttribute("data-folder-path");
+            const hasShift = Boolean(event.shiftKey);
+            const hasToggle = Boolean(event.ctrlKey || event.metaKey);
             if (folderPath !== null) {
                 if (cache.callbacks.shouldSuppressClick?.()) {
                     return;
                 }
-                cache.callbacks.onToggleFolder?.(folderPath);
+                if (
+                    (hasShift || hasToggle) &&
+                    typeof cache.callbacks.onModifyTreeSelection === "function"
+                ) {
+                    const folderKey =
+                        targetButton.getAttribute("data-tree-item-key") ??
+                        encodeTreeSelectionKey("folder", folderPath);
+                    if (folderKey !== null) {
+                        cache.callbacks.onModifyTreeSelection(folderKey, {
+                            range: hasShift,
+                            toggle: hasToggle,
+                        });
+                        return;
+                    }
+                }
+                if (typeof cache.callbacks.onPlainFolderClick === "function") {
+                    cache.callbacks.onPlainFolderClick(folderPath);
+                } else {
+                    cache.callbacks.onToggleFolder?.(folderPath);
+                }
                 return;
             }
             if (cache.callbacks.shouldSuppressClick?.()) {
                 return;
+            }
+            const relativePath = targetButton.getAttribute("data-relative-path");
+            if (
+                (hasShift || hasToggle) &&
+                relativePath !== null &&
+                typeof cache.callbacks.onModifyTreeSelection === "function"
+            ) {
+                const fileKey =
+                    targetButton.getAttribute("data-tree-item-key") ??
+                    encodeTreeSelectionKey("file", relativePath);
+                if (fileKey !== null) {
+                    cache.callbacks.onModifyTreeSelection(fileKey, {
+                        range: hasShift,
+                        toggle: hasToggle,
+                    });
+                    return;
+                }
+            }
+            if (relativePath !== null) {
+                const fileKey =
+                    targetButton.getAttribute("data-tree-item-key") ??
+                    encodeTreeSelectionKey("file", relativePath);
+                if (fileKey !== null) {
+                    cache.callbacks.onPlainFileClick?.(fileKey);
+                }
             }
             const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
             const entityId = targetButton.getAttribute("data-entity-id");
@@ -473,6 +550,9 @@ function bindDelegatedTreeListeners(container, cache) {
             if (Number.isFinite(event.button) && event.button !== 0) {
                 return;
             }
+            if (event.shiftKey) {
+                return;
+            }
             const targetButton = findTreeActionButton(event.target, container);
             if (targetButton === null) {
                 return;
@@ -504,6 +584,51 @@ function bindDelegatedTreeListeners(container, cache) {
         (event) => {
             const targetButton = findTreeActionButton(event.target, container);
             if (targetButton === null) {
+                return;
+            }
+            const itemKey = targetButton.getAttribute("data-tree-item-key");
+            if (event.key === "Escape") {
+                if (cache.callbacks.onClearTreeSelection?.()) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                }
+                return;
+            }
+            if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+                const lowerKey = String(event.key ?? "").toLowerCase();
+                if (lowerKey === "a" && typeof cache.callbacks.onSelectAllTreeItems === "function") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    cache.callbacks.onSelectAllTreeItems();
+                    return;
+                }
+                if (lowerKey === "c" && typeof cache.callbacks.onCopyTreeSelection === "function") {
+                    if (cache.callbacks.onCopyTreeSelection(itemKey)) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                    }
+                    return;
+                }
+                if (lowerKey === "x" && typeof cache.callbacks.onCutTreeSelection === "function") {
+                    if (cache.callbacks.onCutTreeSelection(itemKey)) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                    }
+                    return;
+                }
+                if (lowerKey === "v" && typeof cache.callbacks.onPasteTreeSelection === "function") {
+                    if (cache.callbacks.onPasteTreeSelection(itemKey)) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                    }
+                    return;
+                }
+            }
+            if (event.key === "Delete" && typeof cache.callbacks.onDeleteTreeSelection === "function") {
+                if (cache.callbacks.onDeleteTreeSelection(itemKey)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                }
                 return;
             }
             if (event.key === "F2") {
@@ -603,9 +728,15 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks, cac
     button.type = "button";
     button.className = isActive ? "tree-file-item tree-file-item-active" : "tree-file-item";
     button.setAttribute("role", "treeitem");
+    button.setAttribute("aria-selected", "false");
     button.setAttribute("data-entity-id", summary.id);
     button.setAttribute("data-relative-path", summary.relativePath);
     button.setAttribute("data-display-name", displayName);
+    const itemKey = encodeTreeSelectionKey("file", summary.relativePath);
+    if (itemKey !== null) {
+        button.setAttribute("data-tree-item-key", itemKey);
+        cache.rowsByKey.set(itemKey, button);
+    }
     button.title = summary.relativePath;
 
     const label = documentObject.createElement("span");
@@ -660,6 +791,12 @@ function buildTreeFolderElement(documentObject, folder, viewState, callbacks, ca
             ? "tree-folder-row tree-folder-collapsed"
             : "tree-folder-row";
         toggleButton.setAttribute("data-folder-path", folder.path);
+        toggleButton.setAttribute("aria-selected", "false");
+        const folderKey = encodeTreeSelectionKey("folder", folder.path);
+        if (folderKey !== null) {
+            toggleButton.setAttribute("data-tree-item-key", folderKey);
+            cache.rowsByKey.set(folderKey, toggleButton);
+        }
 
         chevron = documentObject.createElement("span");
         chevron.className = "tree-folder-chevron";
@@ -846,9 +983,15 @@ function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbac
     }
     button.className = classes.join(" ");
     button.setAttribute("role", "treeitem");
+    button.setAttribute("aria-selected", "false");
     button.setAttribute("data-vault-file-path", fileEntry.relativePath);
     button.setAttribute("data-relative-path", fileEntry.relativePath);
     button.setAttribute("data-display-name", displayName);
+    const itemKey = encodeTreeSelectionKey("file", fileEntry.relativePath);
+    if (itemKey !== null) {
+        button.setAttribute("data-tree-item-key", itemKey);
+        cache.rowsByKey.set(itemKey, button);
+    }
     if (isInvalidNom) {
         button.setAttribute("data-invalid-nom", "true");
     } else {
@@ -942,6 +1085,7 @@ function expandFolderFileWindow(container, cache, folderPath) {
         cache.callbacks
     );
     syncVaultTreeActiveRow(cache, cache.lastViewState);
+    syncVaultTreeSelectedRows(cache, cache.lastViewState);
 }
 
 /**
@@ -1211,6 +1355,21 @@ function handleTreeArrowKeyNavigation(event, container, targetButton, cache) {
     ) {
         return;
     }
+    if (
+        event.shiftKey &&
+        (key === "ArrowDown" || key === "ArrowUp" || key === "Home" || key === "End") &&
+        typeof cache.callbacks.onExtendTreeSelectionByKey === "function"
+    ) {
+        const currentKey = targetButton.getAttribute("data-tree-item-key");
+        if (currentKey !== null) {
+            event.preventDefault();
+            const nextKey = cache.callbacks.onExtendTreeSelectionByKey(key, currentKey);
+            if (typeof nextKey === "string" && nextKey.length > 0) {
+                cache.rowsByKey.get(nextKey)?.focus?.();
+            }
+            return;
+        }
+    }
     const items = collectVisibleTreeButtons(container);
     const currentIndex = items.indexOf(targetButton);
     if (currentIndex === -1) {
@@ -1315,6 +1474,8 @@ function resetVaultTreeCacheStructure(cache) {
     cache.lastViewState = null;
     cache.renamingFilePath = null;
     cache.renamingFolderPath = null;
+    cache.rowsByKey.clear();
+    cache.selectedElements.clear();
     cache.treeRef = null;
     cache.truncatedFolderNodes.clear();
     cache.visibleFileLimits.clear();
@@ -1397,6 +1558,54 @@ function syncVaultTreeActiveRow(cache, viewState) {
     cache.activeElement?.classList?.remove("tree-file-item-active");
     nextActive?.classList?.add("tree-file-item-active");
     cache.activeElement = nextActive;
+}
+
+/**
+ * Updates `.tree-item-selected` and `aria-selected` in `O(|old| + |new|)` time without rebuilding DOM.
+ * @param {VaultFileTreeDomCache} cache Container tree DOM cache.
+ * @param {VaultFileTreeViewState} viewState Tree visual state.
+ */
+function syncVaultTreeSelectedRows(cache, viewState) {
+    const selectedKeys = viewState.selectedKeys ?? null;
+    /** @type {Set<HTMLElement>} */
+    const nextSelected = new Set();
+    /** @type {Set<HTMLElement>} */
+    const nextAriaSelected = new Set();
+
+    if (selectedKeys && selectedKeys.size > 0) {
+        const isMulti = selectedKeys.size >= 2;
+        for (const key of selectedKeys) {
+            const row = cache.rowsByKey.get(key) ?? null;
+            if (row === null) {
+                continue;
+            }
+            nextAriaSelected.add(row);
+            if (isMulti || row !== cache.activeElement) {
+                nextSelected.add(row);
+            }
+        }
+    }
+
+    for (const previousRow of [...cache.selectedElements]) {
+        if (!nextSelected.has(previousRow)) {
+            previousRow.classList?.remove("tree-item-selected");
+        }
+        if (!nextAriaSelected.has(previousRow)) {
+            previousRow.setAttribute?.("aria-selected", "false");
+        }
+        if (!nextSelected.has(previousRow) && !nextAriaSelected.has(previousRow)) {
+            cache.selectedElements.delete(previousRow);
+        }
+    }
+    for (const row of nextAriaSelected) {
+        row.setAttribute?.("aria-selected", "true");
+        if (nextSelected.has(row)) {
+            row.classList?.add("tree-item-selected");
+        } else {
+            row.classList?.remove("tree-item-selected");
+        }
+        cache.selectedElements.add(row);
+    }
 }
 
 /**
@@ -1495,7 +1704,12 @@ function unregisterFolderSubtreeCache(cache, rootFolder) {
                     if (cache.activeElement === row) {
                         cache.activeElement = null;
                     }
+                    cache.selectedElements.delete(row);
                     cache.fileRowsByPath.delete(entry.relativePath);
+                }
+                const fileKey = encodeTreeSelectionKey("file", entry.relativePath);
+                if (fileKey !== null) {
+                    cache.rowsByKey.delete(fileKey);
                 }
             } else {
                 const entityId = /** @type {EntitySummary} */ (entry).id;
@@ -1504,7 +1718,12 @@ function unregisterFolderSubtreeCache(cache, rootFolder) {
                     if (cache.activeElement === row) {
                         cache.activeElement = null;
                     }
+                    cache.selectedElements.delete(row);
                     cache.entityRowsById.delete(entityId);
+                }
+                const fileKey = encodeTreeSelectionKey("file", entry.relativePath);
+                if (fileKey !== null) {
+                    cache.rowsByKey.delete(fileKey);
                 }
             }
         }
@@ -1512,6 +1731,11 @@ function unregisterFolderSubtreeCache(cache, rootFolder) {
         for (const childFolder of currentFolder.folders ?? []) {
             const childRecord = cache.folderGroupsByPath.get(childFolder.path);
             if (childRecord !== undefined) {
+                cache.selectedElements.delete(childRecord.toggleButton);
+                const folderKey = encodeTreeSelectionKey("folder", childFolder.path);
+                if (folderKey !== null) {
+                    cache.rowsByKey.delete(folderKey);
+                }
                 cache.folderGroupsByPath.delete(childFolder.path);
                 if (childRecord.childrenContainer !== null) {
                     stack.push(childFolder);

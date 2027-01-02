@@ -7,6 +7,7 @@
  */
 
 import {
+    clearPaneTreeSelection,
     createEmptyFileInFolder,
     createFolderPath,
     createStubEntityForLink,
@@ -14,8 +15,10 @@ import {
     handleMoveEntitySubmit,
     openCreateDrawer,
     openFolderDrawer,
+    promptMovePaneTreeSelection,
     rebuildLookupAndSelectors,
     renderFileTree,
+    selectAllPaneTreeItems,
     syncCreateDrawerTemplateDefaults,
     toggleCollapseAllFolders,
     toggleFolderCollapsed,
@@ -39,6 +42,12 @@ import {
     startInlineFileRename,
     startInlineFolderRename,
 } from "./file_actions.js";
+import {
+    copyEntriesToFolder,
+    deleteSelectedEntries,
+    moveEntriesToFolder,
+    promptMoveSelectedEntries,
+} from "./file_batch_actions.js";
 import { refreshHistoryDrawer } from "./history_drawer_view.js";
 import {
     applySearchAndFilter,
@@ -84,16 +93,25 @@ export function createExplorerController(runtime, controllers) {
             applyTemplateQuickById(runtime, controllers, templateId, paneId),
         cancelInlineFileRename: () => cancelInlineFileRename(runtime, controllers),
         cancelInlineFolderRename: () => cancelInlineFolderRename(runtime, controllers),
+        clearTreeSelection: (paneId) => clearPaneTreeSelection(runtime, controllers, paneId),
         closeQuickSwitcher: () => closeQuickSwitcher(runtime),
         closeTemplateDialog: () => closeActiveTemplateDialog(runtime),
         commitInlineFileRename: (relativePath, rawNextDisplayName, options = {}) =>
             commitInlineFileRename(runtime, controllers, relativePath, rawNextDisplayName, options),
         commitInlineFolderRename: (folderPath, rawNextFolderName, options = {}) =>
             commitInlineFolderRename(runtime, controllers, folderPath, rawNextFolderName, options),
-        copyFileToFolder: (sourceRelativePath, targetFolderPath) =>
-            copyFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
-        copyFolderToFolder: (sourceFolderPath, targetParentFolderPath) =>
-            copyFolderToFolder(runtime, controllers, sourceFolderPath, targetParentFolderPath),
+        copyEntriesToFolder: (entries, targetFolderPath) =>
+            copyEntriesToFolder(runtime, controllers, entries, targetFolderPath),
+        copyFileToFolder: (sourceRelativePath, targetFolderPath, options = {}) =>
+            copyFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath, options),
+        copyFolderToFolder: (sourceFolderPath, targetParentFolderPath, options = {}) =>
+            copyFolderToFolder(
+                runtime,
+                controllers,
+                sourceFolderPath,
+                targetParentFolderPath,
+                options
+            ),
         copyInterlinkToken: (token) => copyInterlinkToken(runtime, controllers, token),
         copyPlainText: (text, label = "text") => copyPlainText(runtime, controllers, text, label),
         createEmptyFileInFolder: (folderPath = "", paneId) =>
@@ -105,19 +123,30 @@ export function createExplorerController(runtime, controllers) {
         createPlainTextFileInFolder: (folderPath = "", paneId) =>
             createPlainTextFileInFolder(runtime, controllers, folderPath, paneId),
         createStubEntityForLink: (target) => createStubEntityForLink(runtime, controllers, target),
-        deleteFolderByPath: (folderPath) => deleteFolderByPath(runtime, controllers, folderPath),
-        deleteVaultFileByPath: (relativePath) =>
-            deleteVaultFileByPath(runtime, controllers, relativePath),
+        deleteFolderByPath: (folderPath, options = {}) =>
+            deleteFolderByPath(runtime, controllers, folderPath, options),
+        deleteSelectedEntries: (entries, paneId) =>
+            deleteSelectedEntries(runtime, controllers, entries, paneId),
+        deleteVaultFileByPath: (relativePath, options = {}) =>
+            deleteVaultFileByPath(runtime, controllers, relativePath, options),
         handleCreateEntitySubmit: (event, paneId) =>
             handleCreateEntitySubmit(runtime, controllers, event, paneId),
         handleMoveEntitySubmit: (event, paneId) =>
             handleMoveEntitySubmit(runtime, controllers, event, paneId),
         invalidateUnlinkedMentions: (changedEntityId = null, options = {}) =>
             invalidateUnlinkedMentions(runtime, controllers, changedEntityId, options),
-        moveFileToFolder: (sourceRelativePath, targetFolderPath) =>
-            moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
-        moveFolderToFolder: (sourceFolderPath, targetParentFolderPath) =>
-            moveFolderToFolder(runtime, controllers, sourceFolderPath, targetParentFolderPath),
+        moveEntriesToFolder: (entries, targetFolderPath) =>
+            moveEntriesToFolder(runtime, controllers, entries, targetFolderPath),
+        moveFileToFolder: (sourceRelativePath, targetFolderPath, options = {}) =>
+            moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath, options),
+        moveFolderToFolder: (sourceFolderPath, targetParentFolderPath, options = {}) =>
+            moveFolderToFolder(
+                runtime,
+                controllers,
+                sourceFolderPath,
+                targetParentFolderPath,
+                options
+            ),
         moveVaultFileToPath: (oldRelativePath, newRelativePath, options = {}) =>
             moveVaultFileToPath(runtime, controllers, oldRelativePath, newRelativePath, options),
         openApplyTemplateDialog: (paneId, options = {}) =>
@@ -132,6 +161,10 @@ export function createExplorerController(runtime, controllers) {
         openSaveAsTemplateDialog: (options = {}) =>
             openSaveAsTemplateDialog(runtime, controllers, options),
         promptMoveFolder: (folderPath) => promptMoveFolder(runtime, controllers, folderPath),
+        promptMoveSelectedEntries: (entries, paneId) =>
+            promptMoveSelectedEntries(runtime, controllers, entries, paneId),
+        promptMoveTreeSelection: (paneId) =>
+            promptMovePaneTreeSelection(runtime, controllers, paneId),
         rebuildIndex: async () => {
             for (const pane of runtime.getVisiblePanes()) {
                 if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
@@ -150,6 +183,7 @@ export function createExplorerController(runtime, controllers) {
         revealFileInExplorer: (relativePath) =>
             revealFileInExplorer(runtime, controllers, relativePath),
         scrollToBlock: (blockId, paneId) => scrollToBlock(runtime, blockId, paneId),
+        selectAllTreeItems: (paneId) => selectAllPaneTreeItems(runtime, controllers, paneId),
         startInlineFileRename: (relativePath, paneId) =>
             startInlineFileRename(runtime, controllers, relativePath, paneId),
         startInlineFolderRename: (folderPath, paneId) =>

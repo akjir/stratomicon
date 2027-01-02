@@ -173,6 +173,33 @@ export function bindFilesPaneListeners(controllers, pane, disposers) {
         () => void controllers.conflict?.openConflictOverview(),
         disposers
     );
+    addListener(
+        filesElements.selectionMoveButton,
+        "click",
+        () => void controllers.explorer.promptMoveTreeSelection?.(paneId),
+        disposers
+    );
+    addListener(
+        filesElements.selectionClearButton,
+        "click",
+        () => {
+            controllers.explorer.clearTreeSelection?.(paneId);
+        },
+        disposers
+    );
+    addListener(
+        filesElements.treeScroll,
+        "click",
+        (event) => {
+            if (
+                event.target === filesElements.treeScroll ||
+                event.target === filesElements.documentList
+            ) {
+                controllers.explorer.clearTreeSelection?.(paneId);
+            }
+        },
+        disposers
+    );
 }
 
 /**

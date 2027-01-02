@@ -12,7 +12,11 @@ import {
     commitCatalogDeltaUi,
     syncCatalogIndexes,
 } from "./catalog_store.js";
-import { syncCutDimmingForContainer } from "./clipboard_actions.js";
+import {
+    copyOrCutVaultEntries,
+    pasteIntoFolder,
+    syncCutDimmingForContainer,
+} from "./clipboard_actions.js";
 import { attachPaneToDocument } from "./document_pane_sync.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import {
@@ -31,6 +35,26 @@ import {
     startInlineFolderRename,
 } from "./file_actions.js";
 import {
+    deleteSelectedEntries,
+    moveEntriesToFolder,
+    promptMoveSelectedEntries,
+} from "./file_batch_actions.js";
+import {
+    MAX_TRANSFER_DRAG_ENTRIES,
+    applyTreeSelectionClick,
+    clearTreeSelection,
+    collectExistingTreeItemKeys,
+    collectVisibleTreeItemKeys,
+    encodeTreeSelectionKey,
+    moveTreeSelectionCursor,
+    parseTreeSelectionKey,
+    pruneDescendantTreeSelections,
+    pruneHiddenSelectionForExpandedFolders,
+    reconcileTreeSelection,
+    resolveSelectedTreeEntries,
+    selectAllVisibleTreeItems,
+} from "./file_tree_selection.js";
+import {
     extractTemplatePrompts,
     instantiateTemplateWithMeta,
     resolveTemplateDefaults,
@@ -44,7 +68,7 @@ import {
     runSerializedSave,
     settleDocumentSaveError,
 } from "./save_queue.js";
-import { renderVaultFileTree } from "./views.js";
+import { collectRenderedSelectableKeys, renderVaultFileTree } from "./views.js";
 import {
     collapseFolderSubtree,
     expandAncestorFolders,
@@ -71,6 +95,73 @@ import {
  * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
+
+/** @type {WeakMap<import("./workspace_types.js").VaultTreeRoot, Set<string>>} */
+const EXISTING_TREE_KEYS_CACHE = new WeakMap();
+/** @type {WeakMap<AppBasePaneRuntime, string | null>} */
+const LAST_ACTIVE_TREE_KEY_BY_PANE = new WeakMap();
+/** @type {WeakMap<AppBasePaneRuntime, import("./workspace_types.js").VaultTreeRoot>} */
+const LAST_RECONCILED_TREE_BY_PANE = new WeakMap();
+
+/**
+ * Clears multi-selection in `paneId`'s Left Files tree and updates rendered selection highlights.
+ * Returns true when at least one selected item was cleared.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @returns {boolean}
+ */
+export function clearPaneTreeSelection(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || !pane.fileTreeSelection) {
+        return false;
+    }
+    const hadSelection =
+        pane.fileTreeSelection.selectedIds.size > 0 ||
+        pane.fileTreeSelection.anchorId !== null ||
+        pane.fileTreeSelection.cursorId !== null;
+    if (!hadSelection) {
+        return false;
+    }
+    clearTreeSelection(pane.fileTreeSelection, runtime.ui?.selection ?? null);
+    renderFileTree(runtime, controllers, pane.paneId);
+    return true;
+}
+
+/**
+ * Opens the destination folder prompt to move all currently selected Files tree items in `paneId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @returns {Promise<boolean>}
+ */
+export function promptMovePaneTreeSelection(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null) {
+        return Promise.resolve(false);
+    }
+    const entries = resolvePaneSelectedTreeEntries(runtime, pane);
+    if (entries.length === 0) {
+        return Promise.resolve(false);
+    }
+    return promptMoveSelectedEntries(runtime, controllers, entries, pane.paneId);
+}
+
+/**
+ * Selects all currently visible selectable items in `paneId`'s Left Files tree (`Ctrl+A`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ */
+export function selectAllPaneTreeItems(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || !pane.fileTreeSelection) {
+        return;
+    }
+    const visibleKeys = resolvePaneVisibleTreeKeys(runtime, pane);
+    selectAllVisibleTreeItems(pane.fileTreeSelection, visibleKeys, runtime.ui?.selection ?? null);
+    renderFileTree(runtime, controllers, pane.paneId);
+}
 
 /**
  * Creates an untitled empty `.nom` file inside `folderPath` and focuses its inline title editor in `paneId`.
@@ -734,6 +825,7 @@ export function toggleCollapseAllFolders(runtime, controllers) {
     const { state } = runtime;
     if (hasAnyExpandedFolder(state.expandedFolders, state.fileTree)) {
         state.expandedFolders.clear();
+        prunePaneSelectionsForExpandedFolders(runtime);
     } else {
         const allFolderPaths = collectFolderPaths(state.fileTree);
         state.expandedFolders.clear();
@@ -759,6 +851,7 @@ export function toggleFolderCollapsed(runtime, controllers, folderPath) {
     }
     if (runtime.state.expandedFolders.has(normalized)) {
         collapseFolderSubtree(runtime.state.expandedFolders, normalized);
+        prunePaneSelectionsForExpandedFolders(runtime);
     } else {
         expandFolderWithAncestors(runtime.state.expandedFolders, normalized);
     }
@@ -875,6 +968,142 @@ function acquirePaneFileTreeCallbacks(runtime, controllers, pane) {
     }
     const { state } = runtime;
     const paneId = pane.paneId;
+    const selectionApi = runtime.ui?.selection ?? null;
+    const startMultiOrSingleDrag = (event, itemElement, singleDescriptor) => {
+        if (
+            (pane.renamingFilePath ?? null) !== null ||
+            (pane.renamingFolderPath ?? null) !== null ||
+            state.isCommittingRename
+        ) {
+            return;
+        }
+        const singleKey = encodeTreeSelectionKey(
+            singleDescriptor.kind,
+            singleDescriptor.relativePath
+        );
+        const isDraggingSelection =
+            singleKey !== null &&
+            Boolean(pane.fileTreeSelection?.selectedIds?.has(singleKey)) &&
+            (pane.fileTreeSelection?.selectedIds?.size ?? 0) > 1;
+
+        if (isDraggingSelection) {
+            const rawEntries = resolvePaneSelectedTreeEntries(runtime, pane);
+            const effectiveEntries = pruneDescendantTreeSelections(rawEntries);
+            if (effectiveEntries.length > MAX_TRANSFER_DRAG_ENTRIES) {
+                controllers.save.setNotice(
+                    `Select at most ${MAX_TRANSFER_DRAG_ENTRIES} items to drag at once.`,
+                    "warn"
+                );
+                return;
+            }
+            if (effectiveEntries.length > 1) {
+                const rowByKey = collectRenderedRowElementsByKey(
+                    pane.drawers.files?.documentList
+                );
+                const dragEntries = effectiveEntries.map((entry) => {
+                    const entryKey = encodeTreeSelectionKey(entry.kind, entry.relativePath);
+                    return {
+                        ...entry,
+                        itemElement: entryKey !== null ? (rowByKey.get(entryKey) ?? null) : null,
+                    };
+                });
+                pane.fileDragController?.beginDrag(event, {
+                    displayName: singleDescriptor.displayName,
+                    dragKind: singleDescriptor.kind,
+                    entityId: singleDescriptor.entityId ?? null,
+                    entries: dragEntries,
+                    itemElement,
+                    onDropEntriesToFolder: (droppedEntries, targetFolderPath) => {
+                        void moveEntriesToFolder(
+                            runtime,
+                            controllers,
+                            droppedEntries,
+                            targetFolderPath
+                        );
+                    },
+                    onDropToFolder: (sourcePath, targetFolderPath) => {
+                        void moveEntriesToFolder(
+                            runtime,
+                            controllers,
+                            [{ kind: singleDescriptor.kind, relativePath: sourcePath }],
+                            targetFolderPath
+                        );
+                    },
+                    relativePath: singleDescriptor.relativePath,
+                });
+                return;
+            }
+            if (effectiveEntries.length === 1) {
+                const sole = effectiveEntries[0];
+                const soleKey = encodeTreeSelectionKey(sole.kind, sole.relativePath);
+                const soleElement =
+                    (soleKey !== null
+                        ? collectRenderedRowElementsByKey(pane.drawers.files?.documentList).get(
+                              soleKey
+                          )
+                        : null) ?? itemElement;
+                pane.fileDragController?.beginDrag(event, {
+                    displayName: sole.displayName || sole.relativePath,
+                    dragKind: sole.kind,
+                    entityId: sole.entityId ?? null,
+                    itemElement: soleElement,
+                    onDropToFolder: (sourcePath, targetFolderPath) => {
+                        if (sole.kind === "folder") {
+                            void moveFolderToFolder(
+                                runtime,
+                                controllers,
+                                sourcePath,
+                                targetFolderPath
+                            );
+                        } else {
+                            void moveFileToFolder(runtime, controllers, sourcePath, targetFolderPath);
+                        }
+                    },
+                    relativePath: sole.relativePath,
+                });
+                return;
+            }
+        }
+
+        pane.fileDragController?.beginDrag(event, {
+            displayName: singleDescriptor.displayName,
+            dragKind: singleDescriptor.kind,
+            entityId: singleDescriptor.entityId ?? null,
+            itemElement,
+            onDropToFolder: (sourcePath, targetFolderPath) => {
+                if (singleDescriptor.kind === "folder") {
+                    void moveFolderToFolder(runtime, controllers, sourcePath, targetFolderPath);
+                } else {
+                    void moveFileToFolder(runtime, controllers, sourcePath, targetFolderPath);
+                }
+            },
+            relativePath: singleDescriptor.relativePath,
+        });
+    };
+
+    const resolveKeyboardTargetEntries = (focusedItemKey) => {
+        const selected = resolvePaneSelectedTreeEntries(runtime, pane);
+        if (selected.length > 0) {
+            return selected;
+        }
+        const parsed = parseTreeSelectionKey(focusedItemKey);
+        if (parsed === null) {
+            return [];
+        }
+        const summary =
+            parsed.kind === "file"
+                ? (state.entityPathLookup?.get(parsed.relativePath) ?? null)
+                : null;
+        return [
+            {
+                displayName: summary?.titlePlain || parsed.relativePath,
+                entityId: summary?.id ?? null,
+                kind: parsed.kind,
+                relativePath: parsed.relativePath,
+            },
+        ];
+    };
+
     pane.fileTreeCallbacks = {
         onCancelFolderRename: () => {
             cancelInlineFolderRename(runtime, controllers, paneId);
@@ -882,6 +1111,7 @@ function acquirePaneFileTreeCallbacks(runtime, controllers, pane) {
         onCancelRename: () => {
             cancelInlineFileRename(runtime, controllers, paneId);
         },
+        onClearTreeSelection: () => clearPaneTreeSelection(runtime, controllers, paneId),
         onCommitFolderRename: (folderPath, nextFolderName, options) => {
             void commitInlineFolderRename(
                 runtime,
@@ -902,6 +1132,113 @@ function acquirePaneFileTreeCallbacks(runtime, controllers, pane) {
                 paneId
             );
         },
+        onCopyTreeSelection: (focusedItemKey) => {
+            const entries = resolveKeyboardTargetEntries(focusedItemKey);
+            if (entries.length === 0) {
+                return false;
+            }
+            void copyOrCutVaultEntries(runtime, controllers, entries, "copy");
+            return true;
+        },
+        onCutTreeSelection: (focusedItemKey) => {
+            const entries = resolveKeyboardTargetEntries(focusedItemKey);
+            if (entries.length === 0) {
+                return false;
+            }
+            void copyOrCutVaultEntries(runtime, controllers, entries, "cut");
+            return true;
+        },
+        onDeleteTreeSelection: (focusedItemKey) => {
+            const entries = resolveKeyboardTargetEntries(focusedItemKey);
+            if (entries.length === 0) {
+                return false;
+            }
+            void deleteSelectedEntries(runtime, controllers, entries, paneId);
+            return true;
+        },
+        onExtendTreeSelectionByKey: (key, focusedItemKey) => {
+            if (!pane.fileTreeSelection) {
+                return null;
+            }
+            const visibleKeys = resolvePaneVisibleTreeKeys(runtime, pane);
+            if (visibleKeys.length === 0) {
+                return null;
+            }
+            const delta =
+                key === "ArrowDown"
+                    ? 1
+                    : key === "ArrowUp"
+                      ? -1
+                      : key === "Home"
+                        ? -visibleKeys.length
+                        : visibleKeys.length;
+            const nextKey = moveTreeSelectionCursor(
+                pane.fileTreeSelection,
+                visibleKeys,
+                delta,
+                { extend: true },
+                selectionApi,
+                focusedItemKey
+            );
+            renderFileTree(runtime, controllers, paneId);
+            return nextKey;
+        },
+        onModifyTreeSelection: (targetKey, modifiers) => {
+            if (!pane.fileTreeSelection) {
+                return;
+            }
+            const visibleKeys = resolvePaneVisibleTreeKeys(runtime, pane);
+            const activePath =
+                pane.activeDetail?.relativePath ??
+                pane.activeVaultFile?.relativePath ??
+                pane.activeInvalidNom?.relativePath ??
+                null;
+            const fallbackAnchorKey =
+                activePath !== null ? encodeTreeSelectionKey("file", activePath) : null;
+            applyTreeSelectionClick(
+                pane.fileTreeSelection,
+                visibleKeys,
+                targetKey,
+                modifiers,
+                selectionApi,
+                fallbackAnchorKey
+            );
+            renderFileTree(runtime, controllers, paneId);
+        },
+        onPasteTreeSelection: (focusedItemKey) => {
+            const parsed = parseTreeSelectionKey(focusedItemKey);
+            const targetFolder =
+                parsed === null
+                    ? ""
+                    : parsed.kind === "folder"
+                      ? parsed.relativePath
+                      : parentFolderPath(parsed.relativePath);
+            void pasteIntoFolder(runtime, controllers, targetFolder);
+            return true;
+        },
+        onPlainFileClick: (fileKey) => {
+            if (!pane.fileTreeSelection) {
+                return;
+            }
+            const visibleKeys = resolvePaneVisibleTreeKeys(runtime, pane);
+            applyTreeSelectionClick(
+                pane.fileTreeSelection,
+                visibleKeys,
+                fileKey,
+                { range: false, toggle: false },
+                selectionApi
+            );
+            renderFileTree(runtime, controllers, paneId);
+        },
+        onPlainFolderClick: (folderPath) => {
+            if (pane.fileTreeSelection && pane.fileTreeSelection.selectedIds.size > 0) {
+                clearTreeSelection(pane.fileTreeSelection, selectionApi);
+            }
+            toggleFolderCollapsed(runtime, controllers, folderPath);
+        },
+        onSelectAllTreeItems: () => {
+            selectAllPaneTreeItems(runtime, controllers, paneId);
+        },
         onSelectEntity: (entityId, openInNewWindow) => {
             void controllers.navigation.openEntityById(entityId, null, {
                 inNewWindow: openInNewWindow,
@@ -915,49 +1252,18 @@ function acquirePaneFileTreeCallbacks(runtime, controllers, pane) {
             });
         },
         onStartFileDrag: (event, itemElement, fileDescriptor) => {
-            if (
-                (pane.renamingFilePath ?? null) !== null ||
-                (pane.renamingFolderPath ?? null) !== null ||
-                state.isCommittingRename
-            ) {
-                return;
-            }
-            pane.fileDragController?.beginDrag(event, {
+            startMultiOrSingleDrag(event, itemElement, {
                 displayName: fileDescriptor.displayName,
-                dragKind: "file",
                 entityId: fileDescriptor.entityId ?? null,
-                itemElement,
-                onDropToFolder: (sourceRelativePath, targetFolderPath) => {
-                    void moveFileToFolder(
-                        runtime,
-                        controllers,
-                        sourceRelativePath,
-                        targetFolderPath
-                    );
-                },
+                kind: "file",
                 relativePath: fileDescriptor.relativePath,
             });
         },
         onStartFolderDrag: (event, itemElement, folderDescriptor) => {
-            if (
-                (pane.renamingFilePath ?? null) !== null ||
-                (pane.renamingFolderPath ?? null) !== null ||
-                state.isCommittingRename
-            ) {
-                return;
-            }
-            pane.fileDragController?.beginDrag(event, {
+            startMultiOrSingleDrag(event, itemElement, {
                 displayName: folderDescriptor.displayName,
-                dragKind: "folder",
-                itemElement,
-                onDropToFolder: (sourceFolderPath, targetFolderPath) => {
-                    void moveFolderToFolder(
-                        runtime,
-                        controllers,
-                        sourceFolderPath,
-                        targetFolderPath
-                    );
-                },
+                entityId: null,
+                kind: "folder",
                 relativePath: folderDescriptor.folderPath,
             });
         },
@@ -973,6 +1279,86 @@ function acquirePaneFileTreeCallbacks(runtime, controllers, pane) {
         shouldSuppressClick: () => Boolean(pane.fileDragController?.shouldSuppressClick()),
     };
     return pane.fileTreeCallbacks;
+}
+
+/**
+ * Maps rendered `data-tree-item-key` values to their row buttons inside `documentList`.
+ * @param {HTMLElement | null | undefined} documentList File tree root element.
+ * @returns {Map<string, HTMLElement>}
+ */
+function collectRenderedRowElementsByKey(documentList) {
+    /** @type {Map<string, HTMLElement>} */
+    const map = new Map();
+    if (!documentList || typeof documentList.querySelectorAll !== "function") {
+        return map;
+    }
+    for (const button of documentList.querySelectorAll("button[data-tree-item-key]")) {
+        const key = button.getAttribute("data-tree-item-key");
+        if (typeof key === "string" && key.length > 0) {
+            map.set(key, /** @type {HTMLElement} */ (button));
+        }
+    }
+    return map;
+}
+
+/**
+ * Prunes selection entries hidden inside collapsed folders across all mounted panes.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ */
+function prunePaneSelectionsForExpandedFolders(runtime) {
+    for (const pane of runtime.getMountedPanes()) {
+        if (pane.fileTreeSelection) {
+            pruneHiddenSelectionForExpandedFolders(
+                pane.fileTreeSelection,
+                runtime.state.expandedFolders
+            );
+        }
+    }
+}
+
+/**
+ * Resolves ordered selected tree entries for `pane` using rendered visible tree order when available.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @returns {Array<{ displayName: string, entityId: string | null, kind: "file" | "folder", relativePath: string }>}
+ */
+export function resolvePaneSelectedTreeEntries(runtime, pane) {
+    if (!pane?.fileTreeSelection || pane.fileTreeSelection.selectedIds.size === 0) {
+        return [];
+    }
+    const visibleKeys = resolvePaneVisibleTreeKeys(runtime, pane);
+    return resolveSelectedTreeEntries(pane.fileTreeSelection, runtime.state, visibleKeys);
+}
+
+/**
+ * Resolves visible selectable item keys for `pane` in exact rendered top-to-bottom order.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @returns {Array<string>}
+ */
+function resolvePaneVisibleTreeKeys(runtime, pane) {
+    const rendered = collectRenderedSelectableKeys(pane.drawers.files?.documentList);
+    if (rendered.length > 0) {
+        return rendered;
+    }
+    return collectVisibleTreeItemKeys(runtime.state.fileTree, runtime.state.expandedFolders);
+}
+
+/**
+ * Synchronizes the compact Files drawer multi-selection bar visibility and count text.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ */
+function syncPaneSelectionBar(pane) {
+    const filesElements = pane.drawers.files;
+    if (!filesElements?.selectionBar) {
+        return;
+    }
+    const count = pane.fileTreeSelection?.selectedIds?.size ?? 0;
+    const isMulti = count >= 2;
+    filesElements.selectionBar.hidden = !isMulti;
+    if (filesElements.selectionCountLabel) {
+        filesElements.selectionCountLabel.textContent = `${count} selected`;
+    }
 }
 
 /**
@@ -993,6 +1379,38 @@ function renderFileTreeForPane(runtime, controllers, pane) {
     }
     pane.pendingHiddenFileTreeRefresh = false;
     const { state } = runtime;
+    const activeFilePath =
+        pane.activeDetail?.relativePath ??
+        pane.activeVaultFile?.relativePath ??
+        pane.activeInvalidNom?.relativePath ??
+        null;
+    const currentActiveTreeKey =
+        activeFilePath !== null ? encodeTreeSelectionKey("file", activeFilePath) : null;
+    const previousActiveTreeKey = LAST_ACTIVE_TREE_KEY_BY_PANE.get(pane) ?? null;
+    if (currentActiveTreeKey !== previousActiveTreeKey) {
+        LAST_ACTIVE_TREE_KEY_BY_PANE.set(pane, currentActiveTreeKey);
+        if (
+            previousActiveTreeKey !== null &&
+            pane.fileTreeSelection &&
+            pane.fileTreeSelection.selectedIds.size === 1 &&
+            pane.fileTreeSelection.selectedIds.has(previousActiveTreeKey)
+        ) {
+            clearTreeSelection(pane.fileTreeSelection, runtime.ui?.selection ?? null);
+        }
+    }
+    if (
+        pane.fileTreeSelection &&
+        LAST_RECONCILED_TREE_BY_PANE.get(pane) !== state.fileTree &&
+        (pane.fileTreeSelection.selectedIds.size > 0 ||
+            pane.fileTreeSelection.anchorId !== null ||
+            pane.fileTreeSelection.cursorId !== null)
+    ) {
+        reconcileTreeSelection(
+            pane.fileTreeSelection,
+            acquireExistingTreeItemKeys(state.fileTree)
+        );
+        LAST_RECONCILED_TREE_BY_PANE.set(pane, state.fileTree);
+    }
     renderVaultFileTree(
         filesElements.documentList,
         state.fileTree,
@@ -1004,10 +1422,27 @@ function renderFileTreeForPane(runtime, controllers, pane) {
             expandedFolders: state.expandedFolders,
             renamingFilePath: pane.renamingFilePath ?? null,
             renamingFolderPath: pane.renamingFolderPath ?? null,
+            selectedKeys: pane.fileTreeSelection?.selectedIds ?? null,
         },
         /** @type {any} */ (acquirePaneFileTreeCallbacks(runtime, controllers, pane))
     );
+    syncPaneSelectionBar(pane);
     syncCutDimmingForContainer(runtime, filesElements.documentList);
+}
+
+/**
+ * Memoizes existing tree keys per `VaultTreeRoot` reference so repeated selection toggles avoid
+ * re-walking the vault tree in `O(N)` time.
+ * @param {import("./workspace_types.js").VaultTreeRoot} tree Root vault file tree.
+ * @returns {Set<string>}
+ */
+function acquireExistingTreeItemKeys(tree) {
+    let cached = EXISTING_TREE_KEYS_CACHE.get(tree);
+    if (cached === undefined) {
+        cached = collectExistingTreeItemKeys(tree);
+        EXISTING_TREE_KEYS_CACHE.set(tree, cached);
+    }
+    return cached;
 }
 
 /**

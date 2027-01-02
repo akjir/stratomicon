@@ -12,6 +12,7 @@ import { createBlockDragController } from "./block_drag.js";
 import {
     buildPasteAsSubmenuItems,
     copyOrCutBlock,
+    copyOrCutVaultEntries,
     copyOrCutVaultEntry,
     cutFromTextInput,
     importOsFilesIntoFolder,
@@ -190,10 +191,14 @@ export function buildContextMenuActions(runtime, controllers) {
             controllers.bookmarksTags?.openBookmarkDialogForActiveView(paneId),
         bookmarkTarget: (target, paneId) =>
             controllers.bookmarksTags?.openBookmarkDialog(target, paneId),
+        clearTreeSelection: (paneId) =>
+            Boolean(controllers.explorer.clearTreeSelection?.(paneId)),
         copyBlock: (blockIndex, paneId) =>
             void copyOrCutBlock(runtime, controllers, blockIndex, "copy", paneId),
         copyInterlink: (token) => void controllers.explorer.copyInterlinkToken(token),
         copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
+        copyVaultEntries: (entries) =>
+            void copyOrCutVaultEntries(runtime, controllers, entries, "copy"),
         copyVaultEntry: (entry) => void copyOrCutVaultEntry(runtime, controllers, entry, "copy"),
         createBookmarkGroup: (parentGroupPath, paneId) =>
             void controllers.bookmarksTags?.promptCreateSubgroup(parentGroupPath, paneId),
@@ -210,15 +215,19 @@ export function buildContextMenuActions(runtime, controllers) {
         cutBlock: (blockIndex, paneId) =>
             void copyOrCutBlock(runtime, controllers, blockIndex, "cut", paneId),
         cutInputSelection: (inputElement) => void cutFromTextInput(runtime, inputElement),
+        cutVaultEntries: (entries) =>
+            void copyOrCutVaultEntries(runtime, controllers, entries, "cut"),
         cutVaultEntry: (entry) => void copyOrCutVaultEntry(runtime, controllers, entry, "cut"),
         deleteBookmarkGroup: (groupPath, paneId) =>
             void controllers.bookmarksTags?.promptDeleteGroup(groupPath, paneId),
         deleteEntity: (entityId) =>
             void controllers.navigation.deleteEntityById(entityId, { confirm: true }),
-        deleteFolder: (folderPath, paneId) =>
-            void controllers.explorer.deleteFolderByPath?.(folderPath, paneId),
-        deleteVaultFile: (relativePath, paneId) =>
-            void controllers.explorer.deleteVaultFileByPath?.(relativePath, paneId),
+        deleteFolder: (folderPath) =>
+            void controllers.explorer.deleteFolderByPath?.(folderPath),
+        deleteSelectedTreeEntries: (entries, paneId) =>
+            void controllers.explorer.deleteSelectedEntries?.(entries, paneId),
+        deleteVaultFile: (relativePath) =>
+            void controllers.explorer.deleteVaultFileByPath?.(relativePath),
         filterTagInSearch: (tagPath, paneId) =>
             controllers.bookmarksTags?.openTagInSearch(tagPath, paneId),
         formatRawSource: (paneId) => {
@@ -231,6 +240,8 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.inline.handleQuickMoveBlock(blockIndex, delta, paneId),
         moveFolder: (folderPath, paneId) =>
             void controllers.explorer.promptMoveFolder?.(folderPath, paneId),
+        moveSelectedTreeEntries: (entries, paneId) =>
+            void controllers.explorer.promptMoveSelectedEntries?.(entries, paneId),
         navigateLink: (targetId, blockId, paneId, inNewWindow = false) =>
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId, inNewWindow),
         newFromTemplate: (folderPath = "", paneId) =>
@@ -333,6 +344,7 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.explorer.openSaveAsTemplateDialog?.({ entityId, paneId }),
         saveRawEntity: (paneId) =>
             void controllers.save.saveRawEntity({ fromAutoSave: false }, paneId),
+        selectAllTreeItems: (paneId) => controllers.explorer.selectAllTreeItems?.(paneId),
         setBlockFixedMode: (blockIndex, nextMode, paneId) =>
             void controllers.inline.handleSetBlockFixedMode(blockIndex, nextMode, paneId),
         setEditMode: (nextEditMode, paneId) =>
@@ -509,7 +521,11 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                 );
                 const idPrefix = isPrimaryDom ? "" : `${windowId}-`;
 
-                const pane = createWorkspacePaneRuntime(windowId, windowShell);
+                const pane = createWorkspacePaneRuntime(
+                    windowId,
+                    windowShell,
+                    runtime.ui?.selection ?? null
+                );
                 pane.isPrimaryDom = isPrimaryDom;
                 pane.container = container;
                 runtime.windows.set(windowId, pane);
@@ -714,15 +730,22 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                                         "success"
                                     );
                                 },
-                                onCopyFileToFolder: (sourceRelativePath, targetFolderPath) =>
-                                    controllers.explorer.copyFileToFolder?.(
-                                        sourceRelativePath,
+                                onCopyEntriesToFolder: (entries, targetFolderPath) =>
+                                    controllers.explorer.copyEntriesToFolder?.(
+                                        entries,
                                         targetFolderPath
                                     ) ?? false,
-                                onCopyFolderToFolder: (sourceFolderPath, targetFolderPath) =>
+                                onCopyFileToFolder: (sourceRelativePath, targetFolderPath, options) =>
+                                    controllers.explorer.copyFileToFolder?.(
+                                        sourceRelativePath,
+                                        targetFolderPath,
+                                        options
+                                    ) ?? false,
+                                onCopyFolderToFolder: (sourceFolderPath, targetFolderPath, options) =>
                                     controllers.explorer.copyFolderToFolder?.(
                                         sourceFolderPath,
-                                        targetFolderPath
+                                        targetFolderPath,
+                                        options
                                     ) ?? false,
                                 onImportSystemFilesToFolder: (hostPaths, targetFolderPath) =>
                                     importOsFilesIntoFolder(
@@ -732,15 +755,22 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                                         targetFolderPath,
                                         { silentNotice: true }
                                     ),
-                                onMoveFileToFolder: (sourceRelativePath, targetFolderPath) =>
+                                onMoveEntriesToFolder: (entries, targetFolderPath) =>
+                                    controllers.explorer.moveEntriesToFolder?.(
+                                        entries,
+                                        targetFolderPath
+                                    ) ?? false,
+                                onMoveFileToFolder: (sourceRelativePath, targetFolderPath, options) =>
                                     controllers.explorer.moveFileToFolder(
                                         sourceRelativePath,
-                                        targetFolderPath
+                                        targetFolderPath,
+                                        options
                                     ),
-                                onMoveFolderToFolder: (sourceFolderPath, targetFolderPath) =>
+                                onMoveFolderToFolder: (sourceFolderPath, targetFolderPath, options) =>
                                     controllers.explorer.moveFolderToFolder?.(
                                         sourceFolderPath,
-                                        targetFolderPath
+                                        targetFolderPath,
+                                        options
                                     ) ?? false,
                                 onOpenDroppedFile: ({ entityId, inNewWindow = false, relativePath }) => {
                                     const resolvedEntityId =

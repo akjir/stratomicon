@@ -31,6 +31,39 @@ export function buildFilesPaneDom(documentObject, container, createIcon, idPrefi
     const folderBundle = buildCreateFolderDrawer(documentObject, elementId);
     const docBundle = buildCreateDocDrawer(documentObject, elementId);
 
+    const selectionBar = documentObject.createElement("div");
+    selectionBar.className = "file-tree-selection-bar";
+    selectionBar.id = elementId("file-tree-selection-bar");
+    selectionBar.setAttribute("role", "region");
+    selectionBar.setAttribute("aria-label", "Selected vault items");
+    selectionBar.hidden = true;
+
+    const selectionCountLabel = documentObject.createElement("span");
+    selectionCountLabel.className = "file-tree-selection-count";
+    selectionCountLabel.id = elementId("file-tree-selection-count");
+    selectionCountLabel.setAttribute("aria-live", "polite");
+    selectionCountLabel.textContent = "0 selected";
+
+    const selectionActions = documentObject.createElement("div");
+    selectionActions.className = "file-tree-selection-actions";
+    const selectionMoveButton = buildTextButton(
+        documentObject,
+        "Move...",
+        "btn btn-xs",
+        "button",
+        elementId("file-tree-selection-move")
+    );
+    const selectionClearButton = buildTextButton(
+        documentObject,
+        "Clear",
+        "btn btn-xs",
+        "button",
+        elementId("file-tree-selection-clear")
+    );
+    selectionClearButton.setAttribute("aria-label", "Clear selection");
+    selectionActions.append(selectionMoveButton, selectionClearButton);
+    selectionBar.append(selectionCountLabel, selectionActions);
+
     const treeScroll = documentObject.createElement("div");
     treeScroll.className = "file-tree-scroll";
     const documentList = documentObject.createElement("div");
@@ -38,6 +71,7 @@ export function buildFilesPaneDom(documentObject, container, createIcon, idPrefi
     documentList.id = elementId("document-list");
     documentList.setAttribute("role", "tree");
     documentList.setAttribute("aria-label", "Vault files");
+    documentList.setAttribute("aria-multiselectable", "true");
     treeScroll.appendChild(documentList);
 
     container.replaceChildren(
@@ -45,6 +79,7 @@ export function buildFilesPaneDom(documentObject, container, createIcon, idPrefi
         syncConflictsBanner,
         folderBundle.createFolderDrawer,
         docBundle.createDocDrawer,
+        selectionBar,
         treeScroll
     );
 
@@ -63,6 +98,10 @@ export function buildFilesPaneDom(documentObject, container, createIcon, idPrefi
         explorerNewEmptyFileButton: toolbarBundle.explorerNewEmptyFileButton,
         explorerNewFolderButton: toolbarBundle.explorerNewFolderButton,
         explorerNewTemplateButton: toolbarBundle.explorerNewTemplateButton,
+        selectionBar,
+        selectionClearButton,
+        selectionCountLabel,
+        selectionMoveButton,
         syncConflictsBanner,
         toggleCreateDrawerButton: toolbarBundle.toggleCreateDrawerButton,
         treeScroll,

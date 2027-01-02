@@ -293,17 +293,19 @@ export async function createPlainTextFileInFolder(runtime, controllers, folderPa
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} folderPath Normalized relative folder path.
+ * @param {{ confirm?: boolean, onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] Optional dialog and toast overrides.
  * @returns {Promise<boolean>}
  */
-export async function deleteFolderByPath(runtime, controllers, folderPath) {
+export async function deleteFolderByPath(runtime, controllers, folderPath, options = {}) {
     const { shell, state } = runtime;
     const expectedGeneration = state.vaultGeneration;
     const normalized = normalizeVaultRelativePath(folderPath);
     if (normalized.length === 0 || state.isCommittingRename) {
         return false;
     }
+    const shouldConfirm = options?.confirm !== false;
     const hasDescendants = folderHasDescendants(state, normalized);
-    if (typeof shell.showConfirm === "function") {
+    if (shouldConfirm && typeof shell.showConfirm === "function") {
         const confirmed = await shell.showConfirm({
             body: hasDescendants
                 ? `Permanently delete "${normalized}" and all files and subfolders inside it?`
@@ -367,16 +369,22 @@ export async function deleteFolderByPath(runtime, controllers, folderPath) {
         if (isVaultActionStale(runtime, expectedGeneration)) {
             return false;
         }
-        controllers.save.setNotice(`Deleted folder ${normalized}.`, "info");
+        if (!options?.suppressNotice) {
+            controllers.save.setNotice(`Deleted folder ${normalized}.`, "info");
+        }
         runtime.markSessionStateDirty();
         return true;
     } catch (error) {
         if (!isVaultActionStale(runtime, expectedGeneration)) {
+            const errorMessage = formatErrorMessage(error);
+            options?.onErrorMessage?.(errorMessage);
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "delete_folder",
                 folderPath: normalized,
             });
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (!options?.suppressNotice) {
+                controllers.save.setNotice(errorMessage, "error");
+            }
         }
         return false;
     } finally {
@@ -389,21 +397,28 @@ export async function deleteFolderByPath(runtime, controllers, folderPath) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
+ * @param {{ confirm?: boolean, onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] Optional dialog and toast overrides.
  * @returns {Promise<boolean>}
  */
-export async function deleteVaultFileByPath(runtime, controllers, relativePath) {
+export async function deleteVaultFileByPath(runtime, controllers, relativePath, options = {}) {
     const { shell, state } = runtime;
     const expectedGeneration = state.vaultGeneration;
     const normalized = normalizeVaultRelativePath(relativePath);
     if (normalized.length === 0 || state.isCommittingRename) {
         return false;
     }
+    const shouldConfirm = options?.confirm !== false;
     const indexedEntity = state.entityPathLookup?.get(normalized) ?? null;
     if (indexedEntity !== null) {
-        await controllers.navigation.deleteEntityById(indexedEntity.id, { confirm: true });
-        return true;
+        return Boolean(
+            await controllers.navigation.deleteEntityById(indexedEntity.id, {
+                confirm: shouldConfirm,
+                onErrorMessage: options?.onErrorMessage,
+                suppressNotice: Boolean(options?.suppressNotice),
+            })
+        );
     }
-    if (typeof shell.showConfirm === "function") {
+    if (shouldConfirm && typeof shell.showConfirm === "function") {
         const confirmed = await shell.showConfirm({
             body: `Permanently delete "${extractVaultFileName(normalized)}" from the vault?`,
             confirmDanger: true,
@@ -477,16 +492,22 @@ export async function deleteVaultFileByPath(runtime, controllers, relativePath) 
         if (isVaultActionStale(runtime, expectedGeneration)) {
             return false;
         }
-        controllers.save.setNotice(`Deleted ${normalized}.`, "info");
+        if (!options?.suppressNotice) {
+            controllers.save.setNotice(`Deleted ${normalized}.`, "info");
+        }
         runtime.markSessionStateDirty();
         return true;
     } catch (error) {
         if (!isVaultActionStale(runtime, expectedGeneration)) {
+            const errorMessage = formatErrorMessage(error);
+            options?.onErrorMessage?.(errorMessage);
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "delete_vault_file",
                 relativePath: normalized,
             });
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (!options?.suppressNotice) {
+                controllers.save.setNotice(errorMessage, "error");
+            }
         }
         return false;
     } finally {
@@ -501,9 +522,16 @@ export async function deleteVaultFileByPath(runtime, controllers, relativePath) 
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} sourceRelativePath Normalized source vault-relative file path.
  * @param {string} targetFolderPath Destination folder path (`""` for vault root).
+ * @param {{ onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] Optional toast override.
  * @returns {Promise<boolean>}
  */
-export async function copyFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath) {
+export async function copyFileToFolder(
+    runtime,
+    controllers,
+    sourceRelativePath,
+    targetFolderPath,
+    options = {}
+) {
     const { state, transport } = runtime;
     const normalizedSource = normalizeVaultRelativePath(sourceRelativePath);
     const normalizedFolder = normalizeVaultRelativePath(targetFolderPath);
@@ -548,16 +576,22 @@ export async function copyFileToFolder(runtime, controllers, sourceRelativePath,
                 })
             );
         }
-        controllers.save.setNotice(`Copied file to ${copied.relativePath}.`, "success");
+        if (!options?.suppressNotice) {
+            controllers.save.setNotice(`Copied file to ${copied.relativePath}.`, "success");
+        }
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            const errorMessage = formatErrorMessage(error);
+            options?.onErrorMessage?.(errorMessage);
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "copy_file",
                 newRelativePath: targetRelativePath,
                 oldRelativePath: normalizedSource,
             });
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (!options?.suppressNotice) {
+                controllers.save.setNotice(errorMessage, "error");
+            }
         }
         return false;
     } finally {
@@ -572,13 +606,15 @@ export async function copyFileToFolder(runtime, controllers, sourceRelativePath,
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} sourceFolderPath Normalized source vault-relative folder path.
  * @param {string} targetParentFolderPath Destination parent folder (`""` for vault root).
+ * @param {{ onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] Optional toast override.
  * @returns {Promise<boolean>}
  */
 export async function copyFolderToFolder(
     runtime,
     controllers,
     sourceFolderPath,
-    targetParentFolderPath
+    targetParentFolderPath,
+    options = {}
 ) {
     const { state } = runtime;
     const normalizedSource = normalizeVaultRelativePath(sourceFolderPath);
@@ -590,10 +626,11 @@ export async function copyFolderToFolder(
         normalizedParent.length > 0 &&
         isPathInsideFolder(normalizedParent, normalizedSource)
     ) {
-        controllers.save.setNotice(
-            "Cannot copy a folder into itself or one of its subfolders.",
-            "error"
-        );
+        const message = "Cannot copy a folder into itself or one of its subfolders.";
+        options?.onErrorMessage?.(message);
+        if (!options?.suppressNotice) {
+            controllers.save.setNotice(message, "error");
+        }
         return false;
     }
     const targetRelativePath = allocateCopyFolderPathInParent(
@@ -610,7 +647,7 @@ export async function copyFolderToFolder(
         }
         expandAncestorFolders(state.expandedFolders, copied.targetRelativePath);
         await controllers.save.refreshCatalogAndStats?.();
-        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+        if (!runtime.disposed && state.vaultGeneration === expectedGeneration && !options?.suppressNotice) {
             controllers.save.setNotice(
                 `Copied folder to ${copied.targetRelativePath}.`,
                 "success"
@@ -619,12 +656,16 @@ export async function copyFolderToFolder(
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            const errorMessage = formatErrorMessage(error);
+            options?.onErrorMessage?.(errorMessage);
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "copy_folder",
                 newRelativePath: targetRelativePath,
                 oldRelativePath: normalizedSource,
             });
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (!options?.suppressNotice) {
+                controllers.save.setNotice(errorMessage, "error");
+            }
         }
         return false;
     } finally {
@@ -638,13 +679,15 @@ export async function copyFolderToFolder(
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} sourceFolderPath Current normalized relative folder path.
  * @param {string} targetParentFolderPath Destination parent folder (`""` for vault root).
+ * @param {{ onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] Optional toast override.
  * @returns {Promise<boolean>}
  */
 export async function moveFolderToFolder(
     runtime,
     controllers,
     sourceFolderPath,
-    targetParentFolderPath
+    targetParentFolderPath,
+    options = {}
 ) {
     const { state } = runtime;
     const expectedGeneration = state.vaultGeneration;
@@ -660,10 +703,11 @@ export async function moveFolderToFolder(
         normalizedParent.length > 0 &&
         isPathInsideFolder(normalizedParent, normalizedSource)
     ) {
-        controllers.save.setNotice(
-            "Cannot move a folder into itself or one of its subfolders.",
-            "error"
-        );
+        const message = "Cannot move a folder into itself or one of its subfolders.";
+        options?.onErrorMessage?.(message);
+        if (!options?.suppressNotice) {
+            controllers.save.setNotice(message, "error");
+        }
         return false;
     }
     const folderName = extractVaultFileName(normalizedSource);
@@ -736,16 +780,22 @@ export async function moveFolderToFolder(
             return false;
         }
         rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds);
-        controllers.save.setNotice(`Moved folder to ${moved.newRelativePath}.`, "success");
+        if (!options?.suppressNotice) {
+            controllers.save.setNotice(`Moved folder to ${moved.newRelativePath}.`, "success");
+        }
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            const errorMessage = formatErrorMessage(error);
+            options?.onErrorMessage?.(errorMessage);
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "move_folder",
                 newRelativePath: nextFolderPath,
                 oldRelativePath: normalizedSource,
             });
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (!options?.suppressNotice) {
+                controllers.save.setNotice(errorMessage, "error");
+            }
         }
         return false;
     } finally {
@@ -789,9 +839,16 @@ export async function promptMoveFolder(runtime, controllers, folderPath) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} sourceRelativePath Current normalized relative file path.
  * @param {string} targetFolderPath Destination relative folder path (empty string for vault root).
+ * @param {{ onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] Optional toast override.
  * @returns {Promise<boolean>}
  */
-export async function moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath) {
+export async function moveFileToFolder(
+    runtime,
+    controllers,
+    sourceRelativePath,
+    targetFolderPath,
+    options = {}
+) {
     const nextRelativePath = buildMovedVaultFilePath(sourceRelativePath, targetFolderPath);
     if (nextRelativePath === null || nextRelativePath === sourceRelativePath) {
         return false;
@@ -799,6 +856,8 @@ export async function moveFileToFolder(runtime, controllers, sourceRelativePath,
     return moveVaultFileToPath(runtime, controllers, sourceRelativePath, nextRelativePath, {
         actionVerb: "Moved",
         keepRenameOnError: false,
+        onErrorMessage: options?.onErrorMessage,
+        suppressNotice: Boolean(options?.suppressNotice),
     });
 }
 
@@ -808,7 +867,7 @@ export async function moveFileToFolder(runtime, controllers, sourceRelativePath,
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} oldRelativePath Source normalized relative file path.
  * @param {string} newRelativePath Destination normalized relative file path.
- * @param {{ actionVerb?: string, keepRenameOnError?: boolean }} [options] UI feedback options.
+ * @param {{ actionVerb?: string, keepRenameOnError?: boolean, onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] UI feedback options.
  * @returns {Promise<boolean>}
  */
 export async function moveVaultFileToPath(
@@ -888,16 +947,22 @@ export async function moveVaultFileToPath(
         commitCatalogDeltaUi(runtime, controllers, moveDelta);
         rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds);
         const verb = options.actionVerb || "Moved";
-        controllers.save.setNotice(`${verb} file to ${moved.newRelativePath}.`, "success");
+        if (!options.suppressNotice) {
+            controllers.save.setNotice(`${verb} file to ${moved.newRelativePath}.`, "success");
+        }
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            const errorMessage = formatErrorMessage(error);
+            options.onErrorMessage?.(errorMessage);
             logDocsDiagnostic(runtime, "error", "docs.file_action_failed", error, {
                 action: "move_file",
                 newRelativePath,
                 oldRelativePath,
             });
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            if (!options.suppressNotice) {
+                controllers.save.setNotice(errorMessage, "error");
+            }
             if (!options.keepRenameOnError) {
                 const clearedPanes = clearPaneRenamePath(runtime, "file", oldRelativePath);
                 for (const clearedPaneId of clearedPanes) {

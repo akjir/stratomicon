@@ -40,12 +40,13 @@ import {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} targetId Stable entity ID to delete.
- * @returns {Promise<void>}
+ * @param {{ confirm?: boolean, onErrorMessage?: (message: string) => void, suppressNotice?: boolean }} [options] Optional confirmation and toast overrides.
+ * @returns {Promise<boolean>}
  */
 export async function deleteEntityById(runtime, controllers, targetId, options = {}) {
     const { shell, state, transport } = runtime;
     if (!targetId) {
-        return;
+        return false;
     }
     const capturedGeneration = state.vaultGeneration;
     if (options.confirm && typeof shell.showConfirm === "function") {
@@ -58,14 +59,14 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
             title: "Delete document",
         });
         if (!confirmed) {
-            return;
+            return false;
         }
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             logDocsDiagnostic(runtime, "warn", "docs.stale_vault_action_aborted", null, {
                 action: "delete_entity",
                 entityId: targetId,
             });
-            return;
+            return false;
         }
     }
     const preDeleteDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
@@ -80,14 +81,14 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
     }
     await controllers.save.waitForInFlightSave();
     if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-        return;
+        return false;
     }
     try {
         await transport.deleteEntity(targetId);
         evictRemoteEntityBlocksCache(runtime, targetId);
         controllers.hoverPreview?.invalidateEntity?.(targetId, { closeIfShowing: true });
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-            return;
+            return false;
         }
         const deletedDoc = runtime.documentStore?.findByEntityId(targetId) ?? null;
         /** @type {Set<string>} */
@@ -129,7 +130,7 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
         const activeChangedSet = new Set([...removed.activeChangedPanes, ...clearedPaneIds]);
         for (const pane of runtime.getVisiblePanes()) {
             if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-                return;
+                return false;
             }
             if (!runtime.windows.has(pane.paneId)) {
                 continue;
@@ -141,14 +142,22 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
             }
         }
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-            return;
+            return false;
         }
-        controllers.save.setNotice(`Deleted ${targetId}.`, "info");
+        if (!options.suppressNotice) {
+            controllers.save.setNotice(`Deleted ${targetId}.`, "info");
+        }
         runtime.markSessionStateDirty();
+        return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
-            controllers.save.setNotice(formatErrorMessage(error), "error");
+            const errorMessage = formatErrorMessage(error);
+            options.onErrorMessage?.(errorMessage);
+            if (!options.suppressNotice) {
+                controllers.save.setNotice(errorMessage, "error");
+            }
         }
+        return false;
     }
 }
 

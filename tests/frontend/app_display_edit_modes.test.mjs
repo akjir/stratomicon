@@ -710,17 +710,17 @@ test("switching Edit -> Display saves dirty inline edits, guards validation erro
         assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
         assert.equal(documentObject.getElementById("raw-nom-editor").readOnly, false);
 
-        // Ctrl+Click opens Core architecture in a new tiled window in Display mode while Window 1 stays Edit + Raw ON
+        // Middle-click opens Core architecture in a new tiled window in Display mode while Window 1 stays Edit + Raw ON
         expandFileTreeFolder(documentObject, "projects");
         const coreFileButton = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
-        coreFileButton.dispatchEvent({ ctrlKey: true, type: "click" });
+        coreFileButton.dispatchEvent({ button: 1, type: "auxclick" });
         await flushMicrotasks();
 
         const tiledWindows = documentObject.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]');
-        assert.equal(tiledWindows.length, 2, "Ctrl+Click must open the file in a new tiled window");
+        assert.equal(tiledWindows.length, 2, "Middle-click must open the file in a new tiled window");
         const secondWindowId = tiledWindows[1].dataset.windowId;
         assert.equal(documentObject.getElementById(`${secondWindowId}-mode-toggle-button`).textContent, "Edit");
         assert.equal(documentObject.getElementById(`${secondWindowId}-mode-toggle-button`).dataset.mode, "display");

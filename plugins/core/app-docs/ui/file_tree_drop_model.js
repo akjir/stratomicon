@@ -338,8 +338,18 @@ export function planVaultDropBatch(entries, targetFolderPath, effect, options = 
 
 /**
  * Summarizes privacy-safe hover offer metadata for `createFileTreeDropTarget.onDragOver`.
+ * Supports both full `samePluginMeta.entries` lists and bounded `CompactTreeDragMeta`
+ * (`uniqueParentFolders`, `folderPaths`, `hasFiles`, `hasFolders`, `count`, `truncated`).
  * @param {unknown} rawOffer Candidate hover offer object.
  * @returns {{
+ *   compactMeta: {
+ *     count: number,
+ *     folderPaths: Array<string>,
+ *     hasFiles: boolean,
+ *     hasFolders: boolean,
+ *     truncated: boolean,
+ *     uniqueParentFolders: Array<string>,
+ *   } | null,
  *   hasFiles: boolean,
  *   hasFolders: boolean,
  *   hasSystemFsEntries: boolean,
@@ -365,14 +375,61 @@ export function resolveDropOfferSummary(rawOffer) {
             : null;
     const inVaultHint = typeof hints?.inVault === "boolean" ? hints.inVault : null;
 
+    const rawSameMeta =
+        offer.samePluginMeta !== null &&
+        typeof offer.samePluginMeta === "object" &&
+        !Array.isArray(offer.samePluginMeta)
+            ? /** @type {Record<string, unknown>} */ (offer.samePluginMeta)
+            : null;
+
+    /** @type {{ count: number, folderPaths: Array<string>, hasFiles: boolean, hasFolders: boolean, truncated: boolean, uniqueParentFolders: Array<string> } | null} */
+    let compactMeta = null;
+    if (rawSameMeta !== null && Array.isArray(rawSameMeta.uniqueParentFolders)) {
+        /** @type {Array<string>} */
+        const folderPaths = [];
+        if (Array.isArray(rawSameMeta.folderPaths)) {
+            for (const candidate of rawSameMeta.folderPaths) {
+                if (folderPaths.length >= MAX_DROP_ENTRIES) {
+                    break;
+                }
+                const normalized = normalizeSafeVaultRelativePath(candidate);
+                if (normalized !== null) {
+                    folderPaths.push(normalized);
+                }
+            }
+        }
+        /** @type {Array<string>} */
+        const uniqueParentFolders = [];
+        for (const candidate of rawSameMeta.uniqueParentFolders) {
+            if (uniqueParentFolders.length >= MAX_DROP_ENTRIES) {
+                break;
+            }
+            if (typeof candidate !== "string") {
+                continue;
+            }
+            const normalizedParent = normalizeVaultRelativePath(candidate);
+            uniqueParentFolders.push(normalizedParent);
+        }
+        const metaCount =
+            typeof rawSameMeta.count === "number" &&
+            Number.isSafeInteger(rawSameMeta.count) &&
+            rawSameMeta.count >= 1
+                ? rawSameMeta.count
+                : 1;
+        compactMeta = {
+            count: metaCount,
+            folderPaths,
+            hasFiles: Boolean(rawSameMeta.hasFiles),
+            hasFolders: Boolean(rawSameMeta.hasFolders),
+            truncated: Boolean(rawSameMeta.truncated),
+            uniqueParentFolders,
+        };
+    }
+
     /** @type {Array<DroppedVaultEntry>} */
     const samePluginEntries = [];
     const rawMetaEntries =
-        offer.samePluginMeta !== null &&
-        typeof offer.samePluginMeta === "object" &&
-        Array.isArray(/** @type {{ entries?: unknown }} */ (offer.samePluginMeta).entries)
-            ? /** @type {{ entries: Array<unknown> }} */ (offer.samePluginMeta).entries
-            : [];
+        rawSameMeta !== null && Array.isArray(rawSameMeta.entries) ? rawSameMeta.entries : [];
     for (const item of rawMetaEntries) {
         if (samePluginEntries.length >= MAX_DROP_ENTRIES) {
             break;
@@ -388,6 +445,9 @@ export function resolveDropOfferSummary(rawOffer) {
     if (samePluginEntries.length > 0) {
         hasFiles = samePluginEntries.some((entry) => entry.kind === "file");
         hasFolders = samePluginEntries.some((entry) => entry.kind === "folder");
+    } else if (compactMeta !== null) {
+        hasFiles = compactMeta.hasFiles;
+        hasFolders = compactMeta.hasFolders;
     } else if (hints !== null) {
         if (typeof hints.hasFiles === "boolean") {
             hasFiles = hints.hasFiles;
@@ -416,13 +476,16 @@ export function resolveDropOfferSummary(rawOffer) {
             ? rawItemCount
             : samePluginEntries.length > 0
               ? samePluginEntries.length
-              : typeof hintItemCount === "number" &&
-                  Number.isSafeInteger(hintItemCount) &&
-                  hintItemCount >= 1
-                ? hintItemCount
-                : 1;
+              : compactMeta !== null
+                ? compactMeta.count
+                : typeof hintItemCount === "number" &&
+                    Number.isSafeInteger(hintItemCount) &&
+                    hintItemCount >= 1
+                  ? hintItemCount
+                  : 1;
 
     return {
+        compactMeta,
         hasFiles,
         hasFolders,
         hasSystemFsEntries,

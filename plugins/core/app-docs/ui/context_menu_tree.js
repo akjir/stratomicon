@@ -322,6 +322,64 @@ export function buildFolderMenuItems(folderPath, context) {
 }
 
 /**
+ * Builds context menu items for a multi-selected group of files and/or folders in the Left Files tree.
+ * @param {ReadonlyArray<{ displayName?: string, entityId?: string | null, kind: "file" | "folder", relativePath: string }>} selectedEntries Ordered selected tree entries.
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string }} context Workspace callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildMultiSelectionTreeMenuItems(selectedEntries, context) {
+    const { actions, paneId } = context;
+    const count = selectedEntries.length;
+    const itemsLabel = count === 1 ? "1 item" : `${count} items`;
+    return [
+        {
+            actionId: "app-docs:tree-batch-cut",
+            label: `Cut ${itemsLabel}`,
+            onSelect: () => actions.cutVaultEntries?.(selectedEntries, paneId),
+            shortLabel: "Cut",
+            shortcut: "Ctrl+X",
+        },
+        {
+            actionId: "app-docs:tree-batch-copy",
+            label: `Copy ${itemsLabel}`,
+            onSelect: () => actions.copyVaultEntries?.(selectedEntries, paneId),
+            shortLabel: "Copy",
+            shortcut: "Ctrl+C",
+        },
+        {
+            actionId: "app-docs:tree-batch-move",
+            label: `Move ${itemsLabel}...`,
+            onSelect: () => actions.moveSelectedTreeEntries?.(selectedEntries, paneId),
+            shortLabel: "Move",
+        },
+        { type: "separator" },
+        {
+            actionId: "app-docs:tree-select-all",
+            label: "Select all",
+            onSelect: () => actions.selectAllTreeItems?.(paneId),
+            shortLabel: "Select all",
+            shortcut: "Ctrl+A",
+        },
+        {
+            actionId: "app-docs:tree-clear-selection",
+            label: "Clear selection",
+            onSelect: () => actions.clearTreeSelection?.(paneId),
+            shortLabel: "Clear",
+            shortcut: "Esc",
+        },
+        { type: "separator" },
+        {
+            actionId: "app-docs:tree-batch-delete",
+            danger: true,
+            label: `Delete ${itemsLabel}`,
+            onSelect: () => actions.deleteSelectedTreeEntries?.(selectedEntries, paneId),
+            shortLabel: "Delete",
+            shortcut: "Del",
+        },
+    ];
+}
+
+/**
  * Builds context menu items for empty space in the left drawer file explorer.
  * @param {{ actions: AppBaseContextMenuActions, clipboardInfo?: Readonly<ClipboardInfo> | null, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}

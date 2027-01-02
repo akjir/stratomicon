@@ -6,6 +6,7 @@
  */
 
 import { cancelRuntimeTimer } from "./app_docs_runtime.js";
+import { clearTreeSelection, createTreeSelectionState } from "./file_tree_selection.js";
 import { syncRawActiveLineHighlight } from "./raw_editor.js";
 import { createRawWrapMeasureCache, resetRawWrapMeasureCache } from "./raw_editor_wrap.js";
 import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
@@ -25,9 +26,10 @@ import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
  * Creates a fresh monomorphic runtime state record for one mounted `app-docs` Tile Window.
  * @param {string} paneId Shell-assigned window ID.
  * @param {WindowShellApi | null} [windowShell] Frozen Window Shell capability handle.
+ * @param {StratomiconUiApi["selection"] | null} [selectionApi] Optional UI kit selection engine.
  * @returns {AppBasePaneRuntimeExtended}
  */
-export function createWorkspacePaneRuntime(paneId, windowShell = null) {
+export function createWorkspacePaneRuntime(paneId, windowShell = null, selectionApi = null) {
     return {
         activeDetail: null,
         activeDisplayView: null,
@@ -75,6 +77,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         externalChangeConflict: null,
         fileDragController: null,
         fileTreeCallbacks: null,
+        fileTreeSelection: createTreeSelectionState(selectionApi),
         filterDirective: "all",
         headerActionsPromoted: false,
         highlightedBlockId: null,
@@ -176,6 +179,7 @@ export function isPaneRuntimeEmpty(pane) {
 export function resetPaneRuntimeState(pane, runtime = null) {
     pane.blockDragController?.cancel();
     pane.fileDragController?.cancel();
+    clearTreeSelection(pane.fileTreeSelection, runtime?.ui?.selection ?? null);
     if (pane.documentUnsubscribe !== null) {
         pane.documentUnsubscribe();
         pane.documentUnsubscribe = null;

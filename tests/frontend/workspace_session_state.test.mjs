@@ -797,8 +797,8 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         // Customize Vault A: open Core architecture in a second tiled window and resize Window 1 left drawer.
         expandFileTreeFolder(doc, "projects");
         doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`).dispatchEvent({
-            ctrlKey: true,
-            type: "click",
+            button: 1,
+            type: "auxclick",
         });
         await flushMicrotasks();
         const leftHandle = doc.querySelector(".tile-drawer-resize-left");
@@ -828,8 +828,8 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         // Customize Vault B: open Task template in a second tiled window.
         expandFileTreeFolder(doc, "templates");
         doc.querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`).dispatchEvent({
-            ctrlKey: true,
-            type: "click",
+            button: 1,
+            type: "auxclick",
         });
         await flushMicrotasks();
 
@@ -1132,8 +1132,8 @@ test("missing/disabled active window plugin and canRestore=false fall back clean
         // Trigger a new app-base save and ensure ext-board's persisted slice remains intact on disk.
         expandFileTreeFolder(sessionTwo.doc, "projects");
         sessionTwo.doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`).dispatchEvent({
-            ctrlKey: true,
-            type: "click",
+            button: 1,
+            type: "auxclick",
         });
         await flushMicrotasks();
     } finally {
@@ -1661,7 +1661,7 @@ test("native window close request flushes dirty state before closing and beforeu
         expandFileTreeFolder(session.doc, "projects");
         session.doc
             .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`)
-            .dispatchEvent({ ctrlKey: true, type: "click" });
+            .dispatchEvent({ button: 1, type: "auxclick" });
         await flushMicrotasks();
         assert.ok(closeRequestedHandler, "shell host must subscribe to native close requests");
         closeRequestedHandler();
@@ -1675,7 +1675,7 @@ test("native window close request flushes dirty state before closing and beforeu
         expandFileTreeFolder(session.doc, "templates");
         session.doc
             .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`)
-            .dispatchEvent({ ctrlKey: true, type: "click" });
+            .dispatchEvent({ button: 1, type: "auxclick" });
         await flushMicrotasks();
         globalObject.dispatchEvent({ type: "beforeunload" });
         await flushMicrotasks();

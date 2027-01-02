@@ -8,6 +8,7 @@
 
 export {
     DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE,
+    collectRenderedSelectableKeys,
     disposeVaultFileTreeCache,
     renderVaultFileTree,
     trimVaultFileTreeMemory,

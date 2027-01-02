@@ -18,11 +18,17 @@ import {
     buildBookmarksEmptyMenuItems,
     buildFileMenuItems,
     buildFolderMenuItems,
+    buildMultiSelectionTreeMenuItems,
     buildSidebarEmptyMenuItems,
     buildTagNodeMenuItems,
     buildTagsEmptyMenuItems,
     buildVaultFileMenuItems,
 } from "./context_menu_tree.js";
+import {
+    pruneDescendantTreeSelections,
+    resolveSelectedTreeEntries,
+} from "./file_tree_selection.js";
+import { collectRenderedSelectableKeys } from "./views.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
@@ -90,6 +96,44 @@ export function resolveContextMenuDescriptor(targetNode, context) {
             },
             items: buildTagNodeMenuItems(tagKey, tagPath, context),
         };
+    }
+
+    const treeItemElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.getAttribute?.("data-tree-item-key"))
+    );
+    if (treeItemElement !== null) {
+        const treeItemKey = treeItemElement.getAttribute("data-tree-item-key") ?? "";
+        const selectedIds = context.pane?.fileTreeSelection?.selectedIds ?? null;
+        if (selectedIds !== null && selectedIds.size > 1) {
+            if (selectedIds.has(treeItemKey)) {
+                const visibleKeys = collectRenderedSelectableKeys(
+                    context.pane?.drawers?.files?.documentList
+                );
+                const selectedEntries = pruneDescendantTreeSelections(
+                    resolveSelectedTreeEntries(
+                        context.pane.fileTreeSelection,
+                        context.state,
+                        visibleKeys.length > 0 ? visibleKeys : null
+                    )
+                );
+                if (selectedEntries.length > 1) {
+                    return {
+                        context: {
+                            data: {
+                                selectionCount: selectedEntries.length,
+                                windowId,
+                            },
+                            kind: "vault-file",
+                            ownerData: { paneId: context.paneId },
+                        },
+                        items: buildMultiSelectionTreeMenuItems(selectedEntries, context),
+                    };
+                }
+            } else {
+                context.actions.clearTreeSelection?.(context.paneId);
+            }
+        }
     }
 
     const fileElement = findClosestAncestor(
