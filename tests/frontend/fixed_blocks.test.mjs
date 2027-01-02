@@ -34,6 +34,7 @@ import {
 import {
     createDefaultActiveSchema,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import {
@@ -667,6 +668,7 @@ test("mounted app-docs enforces fixed=top/bottom/all in documents, strips fixed 
     assert.equal(Boolean(firstWin), true);
 
     const openEntityByTree = async (entityId) => {
+        expandFileTreeFolder(firstWin, "templates");
         const treeBtn = firstWin.querySelector(`[data-entity-id="${entityId}"]`);
         assert.equal(Boolean(treeBtn), true, `Expected Files tree row for ${entityId}`);
         treeBtn.dispatchEvent({ type: "click" });
@@ -851,6 +853,7 @@ test("unchecking Lock document structure (fixed=all) on a template clears entity
     const firstWin = documentObject.querySelector('.tile-window[data-type-id="app-docs:documents"]');
     assert.equal(Boolean(firstWin), true, "Expected mounted app-docs window");
 
+    expandFileTreeFolder(firstWin, "templates");
     const treeBtn = firstWin.querySelector(`[data-entity-id="${lockedTpl.file.entity.id}"]`);
     assert.equal(Boolean(treeBtn), true, "Expected template row in Files tree");
     treeBtn.dispatchEvent({ type: "click" });

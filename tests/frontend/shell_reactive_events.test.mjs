@@ -27,6 +27,7 @@ import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
     createDefaultActiveSchema,
+    expandFileTreeFolder,
     makeBlock,
 } from "./helpers/app_base_harness.mjs";
 import {
@@ -477,8 +478,9 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         });
         await waitForCondition(() => {
             const text = doc.getElementById("document-list")?.textContent ?? "";
-            return text.includes("api-inbox") && text.includes("API Created Note");
+            return text.includes("api-inbox");
         }, { intervalMs: 5, timeoutMs: 400 });
+        expandFileTreeFolder(doc, "api-inbox");
 
         const fileTreeText = doc.getElementById("document-list")?.textContent ?? "";
         assert.ok(

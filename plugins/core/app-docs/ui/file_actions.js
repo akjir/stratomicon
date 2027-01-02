@@ -22,6 +22,7 @@ import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
 import {
     buildMovedVaultFilePath,
     buildRenamedVaultFilePath,
+    expandAncestorFolders,
     extractVaultFileName,
     focusAndSelectText,
     formatErrorMessage,
@@ -29,12 +30,11 @@ import {
     normalizeVaultRelativePath,
     parentFolderPath,
     splitFileNameStemExtension,
-    uncollapseAncestorFolders,
     validateVaultFileNameStem,
     validateVaultFolderName,
 } from "./workspace_helpers.js";
 import {
-    remapCollapsedFoldersForRename,
+    remapExpandedFoldersForRename,
     removeEntityFromWorkspace,
     removeVaultFileFromWorkspace,
     updateFolderPrefixInWorkspace,
@@ -257,7 +257,7 @@ export async function createPlainTextFileInFolder(runtime, controllers, folderPa
         if (isVaultActionStale(runtime, expectedGeneration)) {
             return false;
         }
-        uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
+        expandAncestorFolders(state.expandedFolders, created.relativePath);
         commitCatalogDeltaUi(
             runtime,
             controllers,
@@ -525,7 +525,7 @@ export async function copyFileToFolder(runtime, controllers, sourceRelativePath,
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        uncollapseAncestorFolders(state.collapsedFolders, copied.relativePath);
+        expandAncestorFolders(state.expandedFolders, copied.relativePath);
         if (copied.isNom && copied.entityId && typeof transport.getEntity === "function") {
             const detail = await transport.getEntity(copied.entityId);
             if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
@@ -608,7 +608,7 @@ export async function copyFolderToFolder(
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        uncollapseAncestorFolders(state.collapsedFolders, copied.targetRelativePath);
+        expandAncestorFolders(state.expandedFolders, copied.targetRelativePath);
         await controllers.save.refreshCatalogAndStats?.();
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
             controllers.save.setNotice(
@@ -701,12 +701,12 @@ export async function moveFolderToFolder(
             return false;
         }
         clearPaneRenamePath(runtime, "folder", normalizedSource);
-        remapCollapsedFoldersForRename(
-            state.collapsedFolders,
+        remapExpandedFoldersForRename(
+            state.expandedFolders,
             moved.oldRelativePath,
             moved.newRelativePath
         );
-        uncollapseAncestorFolders(state.collapsedFolders, moved.newRelativePath);
+        expandAncestorFolders(state.expandedFolders, moved.newRelativePath);
         const affectedPaneIds = syncWorkspaceAfterFolderRename(
             runtime,
             moved.oldRelativePath,
@@ -857,7 +857,7 @@ export async function moveVaultFileToPath(
             return false;
         }
         clearPaneRenamePath(runtime, "file", oldRelativePath);
-        uncollapseAncestorFolders(state.collapsedFolders, moved.newRelativePath);
+        expandAncestorFolders(state.expandedFolders, moved.newRelativePath);
         const affectedPaneIds = syncWorkspaceAfterVaultFileMove(runtime, moved);
 
         const moveDelta =
@@ -961,12 +961,12 @@ export async function renameVaultFolder(
             return false;
         }
         clearPaneRenamePath(runtime, "folder", oldFolderPath);
-        remapCollapsedFoldersForRename(
-            state.collapsedFolders,
+        remapExpandedFoldersForRename(
+            state.expandedFolders,
             renamed.oldRelativePath,
             renamed.newRelativePath
         );
-        uncollapseAncestorFolders(state.collapsedFolders, renamed.newRelativePath);
+        expandAncestorFolders(state.expandedFolders, renamed.newRelativePath);
         const affectedPaneIds = syncWorkspaceAfterFolderRename(
             runtime,
             renamed.oldRelativePath,
@@ -1067,7 +1067,7 @@ export function startInlineFileRename(runtime, controllers, relativePath, paneId
     }
     targetPane.windowShell?.setDrawerOpen("left", true);
     targetPane.windowShell?.activateDrawerView("left", "files");
-    uncollapseAncestorFolders(runtime.state.collapsedFolders, relativePath);
+    expandAncestorFolders(runtime.state.expandedFolders, relativePath);
     targetPane.renamingFolderPath = null;
     targetPane.renamingFilePath = relativePath;
     controllers.explorer.renderFileTree();
@@ -1098,7 +1098,7 @@ export function startInlineFolderRename(runtime, controllers, folderPath, paneId
     }
     targetPane.windowShell?.setDrawerOpen("left", true);
     targetPane.windowShell?.activateDrawerView("left", "files");
-    uncollapseAncestorFolders(runtime.state.collapsedFolders, folderPath);
+    expandAncestorFolders(runtime.state.expandedFolders, folderPath);
     targetPane.renamingFilePath = null;
     targetPane.renamingFolderPath = folderPath;
     controllers.explorer.renderFileTree();

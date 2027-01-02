@@ -8,6 +8,7 @@ import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
@@ -260,6 +261,7 @@ test("bookmark dialog saves hierarchical groups to vault_shared config via setBa
     documentObject
         .querySelector('.tile-drawer-tab[data-drawer-view-id="files"]')
         .dispatchEvent({ type: "click" });
+    expandFileTreeFolder(documentObject, "projects");
     const coreDocItem = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")
@@ -707,6 +709,7 @@ test("tags drawer clicks, single-tag toggles, non-tag edits, and vault-file swit
         .querySelector('.tile-drawer-tab[data-drawer-view-id="files"]')
         .dispatchEvent({ type: "click" });
     await flushMicrotasks();
+    expandFileTreeFolder(documentObject, "scratch");
     const rawFileButton = documentObject
         .getElementById("document-list")
         ?.querySelector('[data-vault-file-path="scratch/notes.txt"]');
@@ -832,6 +835,7 @@ test("bookmarks drawer document clicks and single-group toggles preserve DOM nod
     });
     await flushMicrotasks();
 
+    expandFileTreeFolder(documentObject, "projects");
     const coreDocItem = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")

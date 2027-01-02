@@ -19,6 +19,7 @@ import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     makeBlock,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
@@ -82,6 +83,7 @@ test("Notes and templates both support unlocked block add, remove, Up/Down, and 
         assert.equal(transport.calls.saveEntity[1].entity.blocks.length, 4);
 
         // 3. Template editing exposes reorder handles and does not claim linked-document propagation
+        expandFileTreeFolder(documentObject, "templates");
         const templateButton = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -418,6 +420,8 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
         );
 
         // Non-.nom raw text file enables fill; binary fallback clears it
+        expandFileTreeFolder(documentObject, "scratch");
+        expandFileTreeFolder(documentObject, "dumps");
         const treeButtons = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item");

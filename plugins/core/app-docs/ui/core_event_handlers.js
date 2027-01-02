@@ -52,7 +52,7 @@ import {
     createWorkspaceState,
     ensureWindowPane,
     parentFolderPath,
-    remapCollapsedFoldersForRename,
+    remapExpandedFoldersForRename,
     removeEntityFromWorkspace,
     removeVaultFileFromWorkspace,
     updateFolderPrefixInWorkspace,
@@ -301,7 +301,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.unlinkedMentionsCatalogSeq = (state.unlinkedMentionsCatalogSeq ?? 0) + 1;
     invalidateSearchCache(state);
     controllers.conflict?.syncIndicators();
-    state.collapsedFolders.clear();
+    state.expandedFolders.clear();
     state.entityPathLookup?.clear();
     state.entityRevisions.clear();
     state.workspace = createWorkspaceState();
@@ -1023,7 +1023,7 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
     }
 
     const isOwnUiRename = envelope?.source === "ui";
-    remapCollapsedFoldersForRename(state.collapsedFolders, oldRelativePath, newRelativePath);
+    remapExpandedFoldersForRename(state.expandedFolders, oldRelativePath, newRelativePath);
     if (typeof oldRelativePath === "string" && typeof newRelativePath === "string") {
         controllers.bookmarksTags?.handleFolderRenamed?.(oldRelativePath, newRelativePath);
     }

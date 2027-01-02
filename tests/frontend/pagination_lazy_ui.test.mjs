@@ -272,7 +272,7 @@ test("File tree renders bounded leaf windows, expands on Show more, auto-reveals
     const tree = buildVaultFileTree(entities, ["archive"], []);
     const viewState = {
         activeEntityId: null,
-        collapsedFolders: new Set(),
+        expandedFolders: new Set(["archive"]),
     };
     const callbacks = {
         onSelectEntity: () => {},

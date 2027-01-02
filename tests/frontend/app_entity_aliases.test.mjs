@@ -27,6 +27,7 @@ import {
     WELCOME_ENTITY_ID,
     computeFakeRevision,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import {
@@ -442,6 +443,7 @@ test("app-docs inline aliases editor adds, validates, removes, persists, exclude
         documentObject.getElementById("quick-switcher-close").dispatchEvent({ type: "click" });
 
         // 4. Template entity does NOT show + Add alias UI (documents only).
+        expandFileTreeFolder(documentObject, "templates");
         const templateTreeBtn = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")

@@ -23,6 +23,7 @@ import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, createMockGlobalObject } from "./helpers/mock_dom.mjs";
@@ -302,6 +303,7 @@ test("handleCutBlockConsumed sends expectedRevision for non-open entities, prese
     );
 
     // Navigate same pane to Core Design (Welcome is now closed) and paste the cut block there.
+    expandFileTreeFolder(firstWin, "projects");
     const coreRow = firstWin.querySelector(`.tree-file-item[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
     assert.equal(Boolean(coreRow), true);
     coreRow.dispatchEvent({ type: "click" });
@@ -498,6 +500,7 @@ test("Paste as -> Paste interlink on nom-editor persists a text block and import
     }
 
     // 1. Copy Core Design document in Files tree.
+    expandFileTreeFolder(firstWin, "projects");
     const coreRow = firstWin.querySelector(`.tree-file-item[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
     assert.equal(Boolean(coreRow), true);
     coreRow.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
@@ -614,7 +617,7 @@ test("copyFolderToFolder allocates collision-free '<name> Copy' suffix from stat
         },
         state: {
             allEntities: [{ relativePath: "implicit/sub/Note.nom" }],
-            collapsedFolders: new Set(),
+            expandedFolders: new Set(),
             isCommittingRename: false,
             vaultFiles: [{ relativePath: "implicit Copy/readme.txt" }],
             vaultFolders: ["archive", "projects/alpha", "projects/alpha Copy"],

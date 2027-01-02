@@ -55,11 +55,13 @@ import {
     resetPaneRuntimeState,
 } from "../../plugins/core/app-docs/ui/workspace_pane_state.js";
 import { createWorkspaceRenderer } from "../../plugins/core/app-docs/ui/workspace_renderer.js";
+import { APP_BASE_STATE_VERSION } from "../../plugins/core/app-docs/ui/workspace_session_state.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     TASK_TEMPLATE_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import {
@@ -151,8 +153,9 @@ test("tab-free tiled workspace windows, file tree, history navigation, and quick
         // 4. Navigating to another entity inside Window 2 enables Back/Forward history.
         tiledWindows()[1].querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const templateFileButton = documentObject
-            .getElementById(`${winTwoId}-document-list`)
+        const winTwoTree = documentObject.getElementById(`${winTwoId}-document-list`);
+        expandFileTreeFolder(winTwoTree, "templates");
+        const templateFileButton = winTwoTree
             .querySelectorAll(".tree-file-item")
             .find((button) => button.textContent.includes("Structured task"));
         templateFileButton.dispatchEvent({ type: "click" });
@@ -899,6 +902,7 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         assert.equal(displayBlocks.querySelector(".block-card-highlighted"), null);
 
         // 4. Navigating to another document and returning via history preserves the cleared highlight state.
+        expandFileTreeFolder(doc, "projects");
         const coreTreeItem = doc
             .getElementById("document-list")
             .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
@@ -952,6 +956,8 @@ test("slow async tab load cannot overwrite a newer tab selected before it resolv
         await app.ready;
         await flushMicrotasks();
 
+        expandFileTreeFolder(doc, "projects");
+        expandFileTreeFolder(doc, "templates");
         const treeItems = doc.getElementById("document-list").querySelectorAll(".tree-file-item");
         const coreItem = treeItems.find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         const templateItem = treeItems.find((button) => button.dataset.entityId === TASK_TEMPLATE_ENTITY_ID);
@@ -1009,6 +1015,7 @@ test("external deletion of a non-.nom file clears the matching window without di
         await flushMicrotasks();
 
         // Open scratch/notes.txt in a second tiled window via Ctrl+Click.
+        expandFileTreeFolder(doc, "scratch");
         const rawTextItem = doc
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -1507,6 +1514,7 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
         });
 
         // 4. Unsaved Raw .txt buffer in Window 2 survives moving an unrelated file in Window 1 AND per-keystroke Raw input skips redundant title rewrites!
+        expandFileTreeFolder(winTwoEl("document-list"), "scratch");
         const winTwoTxtItem = winTwoEl("document-list")
             .querySelectorAll(".tree-file-item")
             .find((item) => item.dataset.vaultFilePath === "scratch/notes.txt");
@@ -1556,6 +1564,7 @@ test("end-to-end app-base fixes: Quick Switcher shortcut guard, Search drawer un
         );
 
         // 5. Deleting an entity open ONLY in a sibling window does not reload Window 1 or hide its delete confirm UI.
+        expandFileTreeFolder(doc, "templates");
         const templateItem = doc
             .getElementById("document-list")
             .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
@@ -1810,7 +1819,7 @@ test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hos
     searchQueries = 0;
     const restored = await reactive.restoreSavedWorkspaceState({
         data: {
-            collapsedFolders: [],
+            expandedFolders: [],
             explorer: { filterDirective: "all", searchQuery: "readme" },
             windows: {
                 "win-1": {
@@ -1825,7 +1834,7 @@ test("folder rename rekeys DocumentStore, pluginHostRenderSeq disposes stale hos
                 },
             },
         },
-        version: 3,
+        version: APP_BASE_STATE_VERSION,
     });
     assert.equal(restored, true);
     assert.equal(
@@ -1907,6 +1916,7 @@ test("non-.nom file context menu, middle-click, Quick Switcher Ctrl+Enter open n
         );
 
         // 2. Right-click on non-.nom vault file exposes Open in new window + Open to the right (no Open in new tab).
+        expandFileTreeFolder(documentObject, "notes");
         const vaultFileButton = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -1944,6 +1954,7 @@ test("non-.nom file context menu, middle-click, Quick Switcher Ctrl+Enter open n
         );
 
         // 3. Middle-click on a .nom file tree item opens a new tiled window.
+        expandFileTreeFolder(documentObject, "projects");
         const coreButton = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -2325,10 +2336,10 @@ test("logDocsDiagnostic and catch paths emit structured secret-free diagnostics 
         log: mockLog,
         state: {
             allEntities: [],
-            collapsedFolders: new Set(),
             entityLookup: new Map(),
             entityPathLookup: new Map(),
             entityRevisions: new Map(),
+            expandedFolders: new Set(),
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 1,
@@ -2549,4 +2560,141 @@ test("logDocsDiagnostic and catch paths emit structured secret-free diagnostics 
         true,
         "template_apply_flow catch must emit docs.template_apply_failed"
     );
+});
+
+test("app-docs Files tree starts all-collapsed even with nested initial file, cascades subfolder collapse, and defers hidden drawer renders", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport({
+        extraFolders: ["projects/sub", "projects/sub/deep", "projects-extra"],
+    });
+    // Remove root Welcome entity so the first default-opened entity resides inside projects/.
+    await baseTransport.deleteEntity(WELCOME_ENTITY_ID);
+
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport: baseTransport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const tree = documentObject.getElementById("document-list");
+        assert.ok(tree);
+
+        // 1. All folders start collapsed even though the initial opened entity lives inside projects/.
+        const initialGroups = tree.querySelectorAll(".tree-folder-group");
+        assert.ok(initialGroups.length >= 2);
+        assert.equal(
+            initialGroups.every((group) => group.getAttribute("aria-expanded") === "false"),
+            true,
+            "All folders must start collapsed by default on fresh vault launch"
+        );
+        assert.equal(
+            tree.querySelectorAll(".tree-file-item").length,
+            0,
+            "No nested file rows may render while all folders are collapsed"
+        );
+
+        // Context menu offers Expand all folders while all folders are collapsed.
+        const firstFolderRow = tree.querySelector(".tree-folder-row");
+        firstFolderRow.dispatchEvent({ clientX: 40, clientY: 80, type: "contextmenu" });
+        const expandAllItem = documentObject.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Expand all folders");
+        assert.ok(expandAllItem, "Folder context menu must show Expand all folders when all are collapsed");
+        documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        // 2. Expand projects, projects/sub, projects/sub/deep, and sibling projects-extra.
+        expandFileTreeFolder(tree, "projects/sub/deep");
+        expandFileTreeFolder(tree, "projects-extra");
+        assert.equal(
+            tree.querySelector('[data-folder-group-path="projects/sub"]')?.getAttribute("aria-expanded"),
+            "true"
+        );
+        assert.equal(
+            tree.querySelector('[data-folder-group-path="projects/sub/deep"]')?.getAttribute("aria-expanded"),
+            "true"
+        );
+        assert.equal(
+            tree.querySelector('[data-folder-group-path="projects-extra"]')?.getAttribute("aria-expanded"),
+            "true"
+        );
+
+        // 3. Collapsing projects cascades to projects/sub and projects/sub/deep without touching projects-extra.
+        const projectsRow = tree.querySelector('[data-folder-path="projects"]');
+        projectsRow.dispatchEvent({ type: "click" });
+        assert.equal(
+            tree.querySelector('[data-folder-group-path="projects"]')?.getAttribute("aria-expanded"),
+            "false"
+        );
+        assert.equal(tree.querySelector('[data-folder-path="projects/sub"]') === null, true);
+        assert.equal(
+            tree.querySelector('[data-folder-group-path="projects-extra"]')?.getAttribute("aria-expanded"),
+            "true",
+            "Collapsing projects must not affect sibling projects-extra"
+        );
+
+        // 4. Re-expanding projects keeps projects/sub collapsed.
+        projectsRow.dispatchEvent({ type: "click" });
+        assert.equal(
+            tree.querySelector('[data-folder-group-path="projects"]')?.getAttribute("aria-expanded"),
+            "true"
+        );
+        assert.equal(
+            tree.querySelector('[data-folder-group-path="projects/sub"]')?.getAttribute("aria-expanded"),
+            "false",
+            "Subfolder must remain collapsed after parent collapse and re-expand"
+        );
+        assert.equal(tree.querySelector('[data-folder-path="projects/sub/deep"]') === null, true);
+
+        // 5. Switching to Search hides Files pane and defers tree DOM work until Files reactivates.
+        documentObject
+            .querySelector('.tile-drawer-tab[data-drawer-view-id="search"]')
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.querySelector('.tile-drawer-view-pane[data-drawer-view-id="files"]')?.hidden,
+            true
+        );
+
+        // Create a folder via toolbar action while Files is hidden; tree DOM stays untouched until activated.
+        let hiddenTreeAppendCount = 0;
+        const origReplaceChildren = tree.replaceChildren.bind(tree);
+        tree.replaceChildren = (...nodes) => {
+            hiddenTreeAppendCount += 1;
+            return origReplaceChildren(...nodes);
+        };
+        documentObject.getElementById("create-folder-input").value = "deferred-folder";
+        documentObject.getElementById("create-folder-form").dispatchEvent({
+            preventDefault() {},
+            type: "submit",
+        });
+        await flushMicrotasks();
+        assert.equal(
+            hiddenTreeAppendCount,
+            0,
+            "Hidden Files drawer must defer DOM rebuilds while another Left drawer view is active"
+        );
+
+        // Activating Files drawer flushes the pending render cleanly.
+        documentObject
+            .querySelector('.tile-drawer-tab[data-drawer-view-id="files"]')
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            tree.querySelector('[data-folder-path="deferred-folder"]') !== null,
+            true,
+            "Re-activating Files drawer must flush deferred tree updates"
+        );
+    } finally {
+        app.dispose();
+    }
 });

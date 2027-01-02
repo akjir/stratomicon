@@ -3,14 +3,20 @@
 
 /**
  * Pure serialization, schema validation, and disk-catalog reconciliation for `app-base`
- * multi-window workspace session state (`version: 3`, one active view per tiled window).
+ * multi-window workspace session state (`version: 4`, one active view per tiled window).
  */
 
-import { collectAncestorFolders, normalizeVaultRelativePath } from "./workspace_helpers.js";
+import {
+    collectAncestorFolders,
+    normalizeVaultRelativePath,
+    parentFolderPath,
+} from "./workspace_helpers.js";
 
-export const APP_BASE_STATE_VERSION = 3;
+export const APP_BASE_STATE_VERSION = 4;
 
-const MAX_COLLAPSED_FOLDERS = 512;
+const MAX_EXPANDED_FOLDERS = 512;
+const MAX_EXPANDED_FOLDERS_SCAN = MAX_EXPANDED_FOLDERS * 4;
+const MAX_EXPANDED_FOLDER_PATH_LENGTH = 2048;
 const MAX_FILTER_LENGTH = 512;
 const MAX_VIEW_HISTORY = 32;
 const MAX_WINDOWS = 32;
@@ -29,14 +35,14 @@ const MAX_WINDOWS = 32;
 
 /**
  * @typedef {{
- *   collapsedFolders: Array<string>,
+ *   expandedFolders: Array<string>,
  *   explorer: { filterDirective: string, searchQuery: string },
  *   windows: Record<string, ReconciledWindowState>,
  * }} ReconciledAppBaseState
  */
 
 /**
- * Captures the live multi-window `app-base` workspace state into a JSON-serializable `version: 3` snapshot.
+ * Captures the live multi-window `app-base` workspace state into a JSON-serializable `version: 4` snapshot.
  * Unsaved raw buffers and inline edit drafts are never captured.
  * @param {AppBaseRuntime} runtime Shared `app-base` runtime.
  * @returns {Record<string, unknown>}
@@ -69,10 +75,10 @@ export function captureAppBaseWorkspaceState(runtime) {
     }
 
     return {
-        collapsedFolders: [...state.collapsedFolders]
+        expandedFolders: [...(state.expandedFolders ?? [])]
             .filter((folderPath) => typeof folderPath === "string" && folderPath.length > 0)
-            .sort()
-            .slice(0, MAX_COLLAPSED_FOLDERS),
+            .sort(compareFolderPathsShallowFirst)
+            .slice(0, MAX_EXPANDED_FOLDERS),
         explorer: {
             filterDirective:
                 typeof state.filterDirective === "string" && state.filterDirective.length > 0
@@ -85,7 +91,7 @@ export function captureAppBaseWorkspaceState(runtime) {
 }
 
 /**
- * Validates and reconciles persisted `app-base` `version: 3` state against the current vault disk catalog.
+ * Validates and reconciles persisted `app-base` `version: 4` state against the current vault disk catalog.
  * Returns `null` when the payload is structurally invalid or zero window views survive reconciliation.
  * @param {unknown} rawData Persisted `app-base` state data object.
  * @param {{
@@ -143,7 +149,7 @@ export function reconcileAppBaseWorkspaceState(rawData, catalog) {
     }
 
     return {
-        collapsedFolders: reconcileCollapsedFolders(rawData.collapsedFolders, existingFolders),
+        expandedFolders: reconcileExpandedFolders(rawData.expandedFolders, existingFolders),
         explorer: reconcileExplorerState(rawData.explorer, catalog.validDirectives ?? null),
         windows: reconciledWindows,
     };
@@ -205,6 +211,35 @@ function buildVaultFileLookup(vaultFiles) {
 }
 
 /**
+ * Orders folder paths shallowest-first so parent paths always precede nested descendants.
+ * @param {string} left First folder path.
+ * @param {string} right Second folder path.
+ * @returns {number}
+ */
+function compareFolderPathsShallowFirst(left, right) {
+    const depthDelta = countPathSlashes(left) - countPathSlashes(right);
+    if (depthDelta !== 0) {
+        return depthDelta;
+    }
+    return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Counts `/` separators in `pathText` without allocating an array.
+ * @param {string} pathText Normalized relative folder path.
+ * @returns {number}
+ */
+function countPathSlashes(pathText) {
+    let count = 0;
+    for (let index = 0; index < pathText.length; index += 1) {
+        if (pathText.charCodeAt(index) === 47) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/**
  * Returns true when `value` is a non-null plain object record.
  * @param {unknown} value Candidate value.
  * @returns {value is Record<string, unknown>}
@@ -226,25 +261,46 @@ function normalizeScrollTop(rawScrollTop) {
 }
 
 /**
- * Reconciles collapsed folder paths against existing folders in the active vault.
- * @param {unknown} rawCollapsed Candidate collapsed folders list.
+ * Reconciles expanded folder paths against existing disk folders while enforcing ancestor closure.
+ * @param {unknown} rawExpanded Candidate expanded folders list.
  * @param {Set<string>} existingFolders Valid folder paths on disk.
  * @returns {Array<string>}
  */
-function reconcileCollapsedFolders(rawCollapsed, existingFolders) {
-    if (!Array.isArray(rawCollapsed)) {
+function reconcileExpandedFolders(rawExpanded, existingFolders) {
+    if (!Array.isArray(rawExpanded) || rawExpanded.length === 0) {
         return [];
     }
-    /** @type {Array<string>} */
-    const surviving = [];
-    for (const entry of rawCollapsed) {
-        if (surviving.length >= MAX_COLLAPSED_FOLDERS) {
-            break;
+    /** @type {Set<string>} */
+    const uniqueCandidates = new Set();
+    const scanLimit = Math.min(rawExpanded.length, MAX_EXPANDED_FOLDERS_SCAN);
+    for (let index = 0; index < scanLimit; index += 1) {
+        const entry = rawExpanded[index];
+        if (typeof entry !== "string" || entry.length === 0 || entry.length > MAX_EXPANDED_FOLDER_PATH_LENGTH) {
+            continue;
         }
         const normalized = normalizeVaultRelativePath(entry);
         if (normalized.length > 0 && existingFolders.has(normalized)) {
-            surviving.push(normalized);
+            uniqueCandidates.add(normalized);
         }
+    }
+    if (uniqueCandidates.size === 0) {
+        return [];
+    }
+    const orderedCandidates = [...uniqueCandidates].sort(compareFolderPathsShallowFirst);
+    /** @type {Set<string>} */
+    const accepted = new Set();
+    /** @type {Array<string>} */
+    const surviving = [];
+    for (const folderPath of orderedCandidates) {
+        if (surviving.length >= MAX_EXPANDED_FOLDERS) {
+            break;
+        }
+        const parent = parentFolderPath(folderPath);
+        if (parent.length > 0 && !accepted.has(parent)) {
+            continue;
+        }
+        accepted.add(folderPath);
+        surviving.push(folderPath);
     }
     return surviving;
 }

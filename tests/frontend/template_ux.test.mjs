@@ -38,6 +38,7 @@ import {
     WELCOME_ENTITY_ID,
     createDefaultActiveSchema,
     createFakeTransport,
+    expandFileTreeFolder,
     makeBlock,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
@@ -508,6 +509,7 @@ test("app-docs full template UX: authoring card, New from template modal + promp
     await flushMicrotasks();
 
     // 1. Open template in Edit mode: verify default_folder, title_pattern, Used by count, and placeholder chip insertion.
+    expandFileTreeFolder(documentObject, "templates");
     const templateTreeButton = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")
@@ -746,7 +748,7 @@ test("app-docs full template UX: authoring card, New from template modal + promp
         paneId: "win-1",
         state: {
             bookmarks: { groups: [], items: [] },
-            collapsedFolders: new Set(),
+            expandedFolders: new Set(),
             entityLookup: new Map([
                 [
                     WELCOME_ENTITY_ID,
@@ -805,7 +807,7 @@ test("app-docs full template UX: authoring card, New from template modal + promp
         paneId: "win-1",
         state: {
             bookmarks: { groups: [], items: [] },
-            collapsedFolders: new Set(),
+            expandedFolders: new Set(),
             entityLookup: new Map([
                 [
                     TASK_TEMPLATE_ENTITY_ID,
@@ -980,6 +982,7 @@ test("template engine audit regressions: segment trimming, nested sub-block fres
     await app.ready;
     await flushMicrotasks();
 
+    expandFileTreeFolder(documentObject, "templates");
     const templateBtn = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")
@@ -1136,6 +1139,7 @@ test("templates targeting plugin entities support adding, inline-editing, contex
     await flushMicrotasks();
 
     const firstWin = documentObject.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+    expandFileTreeFolder(firstWin, "templates");
     const tplRow = firstWin.querySelector(`.tree-file-item[data-entity-id="${createdTpl.file.entity.id}"]`);
     assert.equal(Boolean(tplRow), true);
     tplRow.dispatchEvent({ type: "click" });

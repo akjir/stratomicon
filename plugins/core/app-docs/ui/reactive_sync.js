@@ -134,8 +134,8 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.syncConflictCount = 0;
     controllers.conflict?.syncIndicators();
     state.collapsedBookmarkGroups.clear();
-    state.collapsedFolders.clear();
     state.collapsedTagKeys.clear();
+    state.expandedFolders.clear();
     state.bookmarks = createEmptyBookmarksStore();
     state.entityRevisions.clear();
     state.filterDirective = "all";
@@ -189,7 +189,7 @@ async function openDefaultInitialView(runtime, controllers) {
         pane.outlineFilter = "";
         pane.outlineHeadingsOnly = false;
     }
-    state.collapsedFolders.clear();
+    state.expandedFolders.clear();
     state.filterDirective = "all";
     state.searchHasMore = false;
     state.searchLoading = false;
@@ -230,13 +230,17 @@ async function openDefaultInitialView(runtime, controllers) {
     if (preferred !== null) {
         await controllers.navigation.openEntityById(preferred.id, null, {
             paneId: primaryPane.paneId,
+            preserveFolderExpansion: true,
         });
     } else if (firstInvalidNom !== null) {
         await controllers.navigation.openVaultFileByPath(firstInvalidNom.relativePath, {
             paneId: primaryPane.paneId,
+            preserveFolderExpansion: true,
         });
     } else {
-        await controllers.navigation.loadActiveViewFromBackend(primaryPane.paneId, false);
+        await controllers.navigation.loadActiveViewFromBackend(primaryPane.paneId, false, {
+            preserveFolderExpansion: true,
+        });
     }
     if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
         return;
@@ -244,7 +248,9 @@ async function openDefaultInitialView(runtime, controllers) {
 
     for (const pane of runtime.getVisiblePanes()) {
         if (pane !== primaryPane) {
-            await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
+            await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false, {
+                preserveFolderExpansion: true,
+            });
             if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
                 return;
             }
@@ -288,7 +294,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
     for (const pane of mountedPanes) {
         resetPaneRuntimeState(pane, runtime);
     }
-    state.collapsedFolders = new Set(reconciled.collapsedFolders);
+    state.expandedFolders = new Set(reconciled.expandedFolders);
     state.filterDirective = reconciled.explorer.filterDirective;
     state.searchQuery = reconciled.explorer.searchQuery;
     state.searchHasMore = false;
@@ -380,7 +386,7 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
         applyRestoredPaneScrollTop(runtime, pane.paneId);
     }
 
-    state.collapsedFolders = new Set(reconciled.collapsedFolders);
+    state.expandedFolders = new Set(reconciled.expandedFolders);
     controllers.explorer.syncRightPanelViews();
     controllers.explorer.renderFileTree();
     controllers.navigation.syncWindowShellMeta();

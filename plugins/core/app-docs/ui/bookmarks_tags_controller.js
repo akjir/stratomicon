@@ -41,10 +41,10 @@ import {
 } from "./tags_model.js";
 import { addListener } from "./workspace_bindings.js";
 import {
+    expandFolderWithAncestors,
     focusAndPlaceCaret,
     formatErrorMessage,
     normalizeVaultRelativePath,
-    uncollapseAncestorFolders,
 } from "./workspace_helpers.js";
 
 /**
@@ -578,8 +578,7 @@ export function createBookmarksTagsController(runtime, controllers) {
         if (normalized.length === 0 || !pane) {
             return;
         }
-        uncollapseAncestorFolders(runtime.state.collapsedFolders, `${normalized}/placeholder.nom`);
-        runtime.state.collapsedFolders.delete(normalized);
+        expandFolderWithAncestors(runtime.state.expandedFolders, normalized);
         pane.windowShell?.setDrawerOpen("left", true);
         pane.windowShell?.activateDrawerView("left", "files");
         controllers.explorer.renderFileTree(pane.paneId);

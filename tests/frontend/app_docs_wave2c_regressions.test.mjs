@@ -180,7 +180,6 @@ test("Task 1 [SECURITY]: file, window, and clipboard actions abort cleanly on va
     const makeHarness = (overrides = {}) => {
         const state = {
             allEntities: [{ id: WELCOME_ENTITY_ID, relativePath: "docs/Welcome.nom", titlePlain: "Welcome" }],
-            collapsedFolders: new Set(),
             entityLookup: new Map([
                 [WELCOME_ENTITY_ID, { id: WELCOME_ENTITY_ID, relativePath: "docs/Welcome.nom", titlePlain: "Welcome" }],
             ]),
@@ -191,6 +190,7 @@ test("Task 1 [SECURITY]: file, window, and clipboard actions abort cleanly on va
                 ],
             ]),
             entityRevisions: new Map(),
+            expandedFolders: new Set(),
             inFlightSavePromise: null,
             isCommittingRename: false,
             saveQueueTail: Promise.resolve(),
@@ -1831,10 +1831,10 @@ test("Wave 3A Task 3 [HIGH MEM]: undo controller deduplicates adjacent AST snaps
         state: {
             allEntities: [{ id: CORE_DESIGN_ENTITY_ID, relativePath: "docs/B.nom", titlePlain: "B" }],
             catalogRevision: 0,
-            collapsedFolders: new Set(),
             entityLookup: new Map([[CORE_DESIGN_ENTITY_ID, { id: CORE_DESIGN_ENTITY_ID, relativePath: "docs/B.nom", titlePlain: "B" }]]),
             entityPathLookup: new Map([["docs/B.nom", { id: CORE_DESIGN_ENTITY_ID, relativePath: "docs/B.nom", titlePlain: "B" }]]),
             entityRevisions: new Map(),
+            expandedFolders: new Set(),
             remoteEntityBlocksCache: new Map(),
             searchCacheEpoch: 0,
             searchTimerId: null,
@@ -2496,10 +2496,10 @@ test("Wave 3A Task 8 [TRACE PERF]: logDocsDiagnostic preserves trace level + tim
         shell: { notify: () => {} },
         state: {
             allEntities: [],
-            collapsedFolders: new Set(),
             entityLookup: new Map(),
             entityPathLookup: new Map(),
             entityRevisions: new Map([[WELCOME_ENTITY_ID, initialDetail.revision]]),
+            expandedFolders: new Set(),
             inFlightSavePromise: null,
             remoteEntityBlocksCache: new Map(),
             saveQueueTail: Promise.resolve(),

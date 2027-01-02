@@ -8,7 +8,7 @@
 
 import { collectBookmarkGroupPaths, findBookmarkItem } from "./bookmarks_model.js";
 import { getCachedTagTreeKeys } from "./tags_model.js";
-import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
+import { hasAnyExpandedFolder, parentFolderPath } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
@@ -200,11 +200,9 @@ export function buildFileMenuItems(entityId, context) {
  */
 export function buildFolderMenuItems(folderPath, context) {
     const { actions, clipboardInfo = null, paneId, state } = context;
-    const isCollapsed = state.collapsedFolders.has(folderPath);
-    const allFolderPaths = collectFolderPaths(state.fileTree);
-    const allCollapsed =
-        allFolderPaths.length > 0 &&
-        allFolderPaths.every((path) => state.collapsedFolders.has(path));
+    const isCollapsed = !state.expandedFolders.has(folderPath);
+    const hasFolders = (state.fileTree?.folders?.length ?? 0) > 0;
+    const allCollapsed = hasFolders && !hasAnyExpandedFolder(state.expandedFolders, state.fileTree);
     const isBookmarked = findBookmarkItem(state.bookmarks, "folder", folderPath) !== null;
     /** @type {Array<ContextMenuItem>} */
     const items = [
@@ -306,7 +304,7 @@ export function buildFolderMenuItems(folderPath, context) {
         },
         {
             actionId: "app-docs:folder-toggle-collapse-all",
-            disabled: allFolderPaths.length === 0,
+            disabled: !hasFolders,
             label: allCollapsed ? "Expand all folders" : "Collapse all folders",
             onSelect: () => actions.toggleCollapseAllFolders(),
             shortLabel: allCollapsed ? "Expand all" : "Collapse all",
@@ -330,10 +328,8 @@ export function buildFolderMenuItems(folderPath, context) {
  */
 export function buildSidebarEmptyMenuItems(context) {
     const { actions, clipboardInfo = null, paneId, state } = context;
-    const allFolderPaths = collectFolderPaths(state.fileTree);
-    const allCollapsed =
-        allFolderPaths.length > 0 &&
-        allFolderPaths.every((folderPath) => state.collapsedFolders.has(folderPath));
+    const hasFolders = (state.fileTree?.folders?.length ?? 0) > 0;
+    const allCollapsed = hasFolders && !hasAnyExpandedFolder(state.expandedFolders, state.fileTree);
     return [
         {
             actionId: "app-docs:new-empty-file",
@@ -377,7 +373,7 @@ export function buildSidebarEmptyMenuItems(context) {
         { type: "separator" },
         {
             actionId: "app-docs:folder-toggle-collapse-all",
-            disabled: allFolderPaths.length === 0,
+            disabled: !hasFolders,
             label: allCollapsed ? "Expand all folders" : "Collapse all folders",
             onSelect: () => actions.toggleCollapseAllFolders(),
             shortLabel: allCollapsed ? "Expand all" : "Collapse all",

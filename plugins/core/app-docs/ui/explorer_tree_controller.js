@@ -46,17 +46,22 @@ import {
 } from "./save_queue.js";
 import { renderVaultFileTree } from "./views.js";
 import {
+    collapseFolderSubtree,
+    expandAncestorFolders,
+    expandFolderWithAncestors,
     focusAndPlaceCaret,
     formatErrorMessage,
+    normalizeVaultRelativePath,
     parentFolderPath,
     populateEntityCreateSelect,
-    uncollapseAncestorFolders,
 } from "./workspace_helpers.js";
 import {
     allocateUntitledEntityPath,
     buildVaultFileTree,
     collectFolderPaths,
+    hasAnyExpandedFolder,
     openEntityInWorkspace,
+    pruneExpandedFoldersForTree,
     setActiveViewEditMode,
     setActiveViewRawMode,
 } from "./workspace_model.js";
@@ -126,7 +131,7 @@ export async function createFolderPath(runtime, controllers, rawFolderPath, pane
             filesElements.createFolderDrawer.hidden = true;
             filesElements.explorerNewFolderButton.setAttribute("aria-expanded", "false");
         }
-        uncollapseAncestorFolders(state.collapsedFolders, `${trimmed}/placeholder.nom`);
+        expandAncestorFolders(state.expandedFolders, trimmed);
         rebuildLookupAndSelectors(runtime, controllers);
         controllers.save.setNotice(`Created folder ${trimmed}.`, "success");
     } catch (error) {
@@ -244,7 +249,7 @@ export async function createStubEntityForLink(runtime, controllers, target) {
             return null;
         }
         recordEntityRevision(state, created);
-        uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
+        expandAncestorFolders(state.expandedFolders, created.relativePath);
         commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, created));
         const createdTitle = created.title || extractTitleFromRelativePath(created.relativePath);
         controllers.save.setNotice(
@@ -502,7 +507,7 @@ export async function moveActiveEntityInPane(
                     pane.viewport.moveFileForm.hidden = true;
                 }
             }
-            uncollapseAncestorFolders(state.collapsedFolders, moved.relativePath);
+            expandAncestorFolders(state.expandedFolders, moved.relativePath);
             commitCatalogDeltaUi(
                 runtime,
                 controllers,
@@ -682,6 +687,7 @@ export function rebuildLookupAndSelectors(runtime, controllers) {
         state.vaultFolders,
         state.vaultFiles
     );
+    pruneExpandedFoldersForTree(state.expandedFolders, state.fileTree);
     for (const pane of runtime.getVisiblePanes()) {
         if (pane.drawers.files) {
             populateEntityCreateSelect(
@@ -720,20 +726,19 @@ export function renderFileTree(runtime, controllers, paneId = null) {
 }
 
 /**
- * Collapses all folders when any are expanded, or expands all folders when all are collapsed.
+ * Collapses all folders when any are expanded (`O(1)` clear), or expands all folders when all are collapsed.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
 export function toggleCollapseAllFolders(runtime, controllers) {
     const { state } = runtime;
-    const allFolderPaths = collectFolderPaths(state.fileTree);
-    const allCollapsed =
-        allFolderPaths.length > 0 &&
-        allFolderPaths.every((folderPath) => state.collapsedFolders.has(folderPath));
-    state.collapsedFolders.clear();
-    if (!allCollapsed) {
+    if (hasAnyExpandedFolder(state.expandedFolders, state.fileTree)) {
+        state.expandedFolders.clear();
+    } else {
+        const allFolderPaths = collectFolderPaths(state.fileTree);
+        state.expandedFolders.clear();
         for (const folderPath of allFolderPaths) {
-            state.collapsedFolders.add(folderPath);
+            state.expandedFolders.add(folderPath);
         }
     }
     renderFileTree(runtime, controllers);
@@ -741,16 +746,21 @@ export function toggleCollapseAllFolders(runtime, controllers) {
 }
 
 /**
- * Toggles the collapsed state of a single folder in the file tree and re-renders.
+ * Toggles one folder between expanded and collapsed. Collapsing a folder also collapses every
+ * nested expanded subfolder beneath it so re-expanding starts with subfolders collapsed.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} folderPath Relative folder path.
  */
 export function toggleFolderCollapsed(runtime, controllers, folderPath) {
-    if (runtime.state.collapsedFolders.has(folderPath)) {
-        runtime.state.collapsedFolders.delete(folderPath);
+    const normalized = normalizeVaultRelativePath(folderPath);
+    if (normalized.length === 0) {
+        return;
+    }
+    if (runtime.state.expandedFolders.has(normalized)) {
+        collapseFolderSubtree(runtime.state.expandedFolders, normalized);
     } else {
-        runtime.state.collapsedFolders.add(folderPath);
+        expandFolderWithAncestors(runtime.state.expandedFolders, normalized);
     }
     renderFileTree(runtime, controllers);
     runtime.markSessionStateDirty();
@@ -843,7 +853,7 @@ export async function mountNewlyCreatedEntity(runtime, controllers, targetPane, 
         : firstBlock
           ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
           : null;
-    uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
+    expandAncestorFolders(state.expandedFolders, created.relativePath);
     commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, created));
     controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
         focusInlineTarget: true,
@@ -853,7 +863,121 @@ export async function mountNewlyCreatedEntity(runtime, controllers, targetPane, 
 }
 
 /**
- * Renders the file tree inside one window's mounted Left `Files` drawer.
+ * Returns cached per-pane file tree callbacks so active-row updates and toggles allocate zero closures.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @returns {Record<string, any>}
+ */
+function acquirePaneFileTreeCallbacks(runtime, controllers, pane) {
+    if (pane.fileTreeCallbacks) {
+        return pane.fileTreeCallbacks;
+    }
+    const { state } = runtime;
+    const paneId = pane.paneId;
+    pane.fileTreeCallbacks = {
+        onCancelFolderRename: () => {
+            cancelInlineFolderRename(runtime, controllers, paneId);
+        },
+        onCancelRename: () => {
+            cancelInlineFileRename(runtime, controllers, paneId);
+        },
+        onCommitFolderRename: (folderPath, nextFolderName, options) => {
+            void commitInlineFolderRename(
+                runtime,
+                controllers,
+                folderPath,
+                nextFolderName,
+                options,
+                paneId
+            );
+        },
+        onCommitRename: (relativePath, nextDisplayName, options) => {
+            void commitInlineFileRename(
+                runtime,
+                controllers,
+                relativePath,
+                nextDisplayName,
+                options,
+                paneId
+            );
+        },
+        onSelectEntity: (entityId, openInNewWindow) => {
+            void controllers.navigation.openEntityById(entityId, null, {
+                inNewWindow: openInNewWindow,
+                paneId,
+            });
+        },
+        onSelectVaultFile: (relativePath, openInNewWindow) => {
+            void controllers.navigation.openVaultFileByPath(relativePath, {
+                inNewWindow: openInNewWindow,
+                paneId,
+            });
+        },
+        onStartFileDrag: (event, itemElement, fileDescriptor) => {
+            if (
+                (pane.renamingFilePath ?? null) !== null ||
+                (pane.renamingFolderPath ?? null) !== null ||
+                state.isCommittingRename
+            ) {
+                return;
+            }
+            pane.fileDragController?.beginDrag(event, {
+                displayName: fileDescriptor.displayName,
+                dragKind: "file",
+                entityId: fileDescriptor.entityId ?? null,
+                itemElement,
+                onDropToFolder: (sourceRelativePath, targetFolderPath) => {
+                    void moveFileToFolder(
+                        runtime,
+                        controllers,
+                        sourceRelativePath,
+                        targetFolderPath
+                    );
+                },
+                relativePath: fileDescriptor.relativePath,
+            });
+        },
+        onStartFolderDrag: (event, itemElement, folderDescriptor) => {
+            if (
+                (pane.renamingFilePath ?? null) !== null ||
+                (pane.renamingFolderPath ?? null) !== null ||
+                state.isCommittingRename
+            ) {
+                return;
+            }
+            pane.fileDragController?.beginDrag(event, {
+                displayName: folderDescriptor.displayName,
+                dragKind: "folder",
+                itemElement,
+                onDropToFolder: (sourceFolderPath, targetFolderPath) => {
+                    void moveFolderToFolder(
+                        runtime,
+                        controllers,
+                        sourceFolderPath,
+                        targetFolderPath
+                    );
+                },
+                relativePath: folderDescriptor.folderPath,
+            });
+        },
+        onStartFolderRename: (folderPath) => {
+            startInlineFolderRename(runtime, controllers, folderPath, paneId);
+        },
+        onStartRename: (relativePath) => {
+            startInlineFileRename(runtime, controllers, relativePath, paneId);
+        },
+        onToggleFolder: (folderPath) => {
+            toggleFolderCollapsed(runtime, controllers, folderPath);
+        },
+        shouldSuppressClick: () => Boolean(pane.fileDragController?.shouldSuppressClick()),
+    };
+    return pane.fileTreeCallbacks;
+}
+
+/**
+ * Renders the file tree inside one window's mounted Left `Files` drawer, deferring work while
+ * the tile or Files drawer pane is hidden.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target window runtime.
@@ -863,116 +987,25 @@ function renderFileTreeForPane(runtime, controllers, pane) {
     if (!filesElements) {
         return;
     }
+    if (pane.isTileHidden || pane.drawerContainers?.files?.hidden === true) {
+        pane.pendingHiddenFileTreeRefresh = true;
+        return;
+    }
+    pane.pendingHiddenFileTreeRefresh = false;
     const { state } = runtime;
-    const paneId = pane.paneId;
     renderVaultFileTree(
         filesElements.documentList,
         state.fileTree,
         {
             activeEntityId: pane.activeDetail?.file.entity.id ?? null,
+            activeEntityPath: pane.activeDetail?.relativePath ?? null,
             activeInvalidNomPath: pane.activeInvalidNom?.relativePath ?? null,
             activeVaultFilePath: pane.activeVaultFile?.relativePath ?? null,
-            collapsedFolders: state.collapsedFolders,
+            expandedFolders: state.expandedFolders,
             renamingFilePath: pane.renamingFilePath ?? null,
             renamingFolderPath: pane.renamingFolderPath ?? null,
         },
-        {
-            onCancelFolderRename: () => {
-                cancelInlineFolderRename(runtime, controllers, paneId);
-            },
-            onCancelRename: () => {
-                cancelInlineFileRename(runtime, controllers, paneId);
-            },
-            onCommitFolderRename: (folderPath, nextFolderName, options) => {
-                void commitInlineFolderRename(
-                    runtime,
-                    controllers,
-                    folderPath,
-                    nextFolderName,
-                    options,
-                    paneId
-                );
-            },
-            onCommitRename: (relativePath, nextDisplayName, options) => {
-                void commitInlineFileRename(
-                    runtime,
-                    controllers,
-                    relativePath,
-                    nextDisplayName,
-                    options,
-                    paneId
-                );
-            },
-            onSelectEntity: (entityId, openInNewWindow) => {
-                void controllers.navigation.openEntityById(entityId, null, {
-                    inNewWindow: openInNewWindow,
-                    paneId,
-                });
-            },
-            onSelectVaultFile: (relativePath, openInNewWindow) => {
-                void controllers.navigation.openVaultFileByPath(relativePath, {
-                    inNewWindow: openInNewWindow,
-                    paneId,
-                });
-            },
-            onStartFileDrag: (event, itemElement, fileDescriptor) => {
-                if (
-                    (pane.renamingFilePath ?? null) !== null ||
-                    (pane.renamingFolderPath ?? null) !== null ||
-                    state.isCommittingRename
-                ) {
-                    return;
-                }
-                pane.fileDragController?.beginDrag(event, {
-                    displayName: fileDescriptor.displayName,
-                    dragKind: "file",
-                    entityId: fileDescriptor.entityId ?? null,
-                    itemElement,
-                    onDropToFolder: (sourceRelativePath, targetFolderPath) => {
-                        void moveFileToFolder(
-                            runtime,
-                            controllers,
-                            sourceRelativePath,
-                            targetFolderPath
-                        );
-                    },
-                    relativePath: fileDescriptor.relativePath,
-                });
-            },
-            onStartFolderDrag: (event, itemElement, folderDescriptor) => {
-                if (
-                    (pane.renamingFilePath ?? null) !== null ||
-                    (pane.renamingFolderPath ?? null) !== null ||
-                    state.isCommittingRename
-                ) {
-                    return;
-                }
-                pane.fileDragController?.beginDrag(event, {
-                    displayName: folderDescriptor.displayName,
-                    dragKind: "folder",
-                    itemElement,
-                    onDropToFolder: (sourceFolderPath, targetFolderPath) => {
-                        void moveFolderToFolder(
-                            runtime,
-                            controllers,
-                            sourceFolderPath,
-                            targetFolderPath
-                        );
-                    },
-                    relativePath: folderDescriptor.folderPath,
-                });
-            },
-            onStartFolderRename: (folderPath) => {
-                startInlineFolderRename(runtime, controllers, folderPath, paneId);
-            },
-            onStartRename: (relativePath) => {
-                startInlineFileRename(runtime, controllers, relativePath, paneId);
-            },
-            onToggleFolder: (folderPath) => {
-                toggleFolderCollapsed(runtime, controllers, folderPath);
-            },
-            shouldSuppressClick: () => Boolean(pane.fileDragController?.shouldSuppressClick()),
-        }
+        /** @type {any} */ (acquirePaneFileTreeCallbacks(runtime, controllers, pane))
     );
     syncCutDimmingForContainer(runtime, filesElements.documentList);
 }

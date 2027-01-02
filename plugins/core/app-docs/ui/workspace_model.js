@@ -11,8 +11,10 @@ import {
     buildVaultFileTree,
     collectAncestorFolders,
     collectFolderPaths,
+    hasAnyExpandedFolder,
     parentFolderPath,
-    remapCollapsedFoldersForRename,
+    pruneExpandedFoldersForTree,
+    remapExpandedFoldersForRename,
 } from "./file_tree_model.js";
 import { normalizeVaultRelativePath, rewriteFolderPrefix } from "./workspace_helpers.js";
 
@@ -44,8 +46,10 @@ export {
     buildVaultFileTree,
     collectAncestorFolders,
     collectFolderPaths,
+    hasAnyExpandedFolder,
     parentFolderPath,
-    remapCollapsedFoldersForRename,
+    pruneExpandedFoldersForTree,
+    remapExpandedFoldersForRename,
 };
 
 /**

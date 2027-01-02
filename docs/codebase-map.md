@@ -48,7 +48,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.57.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-docs` | Documents | `0.58.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
 | `app-gallery` | Gallery | `0.23.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Graph | `0.19.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-infobox` | Infobox | `0.2.0` | `core` | `false` | [`plugins/core/app-infobox/plugin.nom`](../plugins/core/app-infobox/plugin.nom) |
@@ -66,7 +66,7 @@ Authoritative versions for all crates, plugins, and specs (`docs/specs/*.md`, `>
 | `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |
 | `nom-sync-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-sync-spec.md`](specs/nom-sync-spec.md) |
 | `strat-config-spec` | `category-2` | `0.28.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
-| `strat-core-state-events-spec` | `category-3` | `0.21.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
+| `strat-core-state-events-spec` | `category-3` | `0.22.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.21.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.21.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
 | `strat-plugin-spec` | `category-2` | `0.35.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |

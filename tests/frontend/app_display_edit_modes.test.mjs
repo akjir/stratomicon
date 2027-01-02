@@ -21,6 +21,7 @@ import {
     WELCOME_ENTITY_ID,
     createDefaultActiveSchema,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
@@ -710,6 +711,7 @@ test("switching Edit -> Display saves dirty inline edits, guards validation erro
         assert.equal(documentObject.getElementById("raw-nom-editor").readOnly, false);
 
         // Ctrl+Click opens Core architecture in a new tiled window in Display mode while Window 1 stays Edit + Raw ON
+        expandFileTreeFolder(documentObject, "projects");
         const coreFileButton = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -1361,6 +1363,7 @@ test("Display <-> Edit toggle updates document and template views synchronously 
     );
 
     // Template entities must also preserve <stratomicon-template-view> and block nodes while updating template header controls.
+    expandFileTreeFolder(documentObject, "templates");
     const templateItem = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")

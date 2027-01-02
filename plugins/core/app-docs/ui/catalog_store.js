@@ -10,10 +10,11 @@
  */
 
 import { extractTitleFromRelativePath } from "./editor_model.js";
-import { buildVaultFileTree } from "./file_tree_model.js";
+import { buildVaultFileTree, pruneExpandedFoldersForTree } from "./file_tree_model.js";
 import { invalidateSearchCache } from "./search_inspector_controller.js";
 import { haveSameNormalizedTags } from "./tags_model.js";
 import {
+    collapseFolderSubtree,
     collectAncestorFolders,
     computeUtf8ByteLength,
     extractVaultFileName,
@@ -580,11 +581,7 @@ export function applyFolderDeletedCatalogDelta(state, relativePath) {
         }
     }
 
-    for (const collapsedPath of [...state.collapsedFolders]) {
-        if (isPathInsideFolder(collapsedPath, normalized)) {
-            state.collapsedFolders.delete(collapsedPath);
-        }
-    }
+    collapseFolderSubtree(state.expandedFolders, normalized);
 
     return {
         changed,
@@ -1056,6 +1053,7 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
             state.vaultFolders,
             state.vaultFiles
         );
+        pruneExpandedFoldersForTree(state.expandedFolders, state.fileTree);
         controllers.explorer?.renderFileTree?.();
         controllers.bookmarksTags?.renderBookmarksDrawers?.();
         if (!options?.skipShellMetaSync) {

@@ -44,6 +44,7 @@ import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
     createFakeTransport,
+    expandFileTreeFolder,
 } from "./helpers/app_base_harness.mjs";
 import {
     MockElement,
@@ -612,13 +613,14 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         const doc = sessionOne.doc;
         const globalOne = sessionOne.globalObject;
 
-        // Open Core architecture inside Window 1.
+        // Open Core architecture inside Window 1 (folders start collapsed by default).
+        expandFileTreeFolder(doc, "projects");
         const designTreeItem = doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
         assert.ok(designTreeItem, "Core architecture tree item must render");
         designTreeItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        // Switch Window 1 to Edit + Raw mode and collapse projects folder.
+        // Switch Window 1 to Edit + Raw mode and keep templates expanded while collapsing projects.
         doc.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         doc.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
@@ -652,6 +654,7 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         const winTwo = appBaseWindows[1];
         winTwo.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        expandFileTreeFolder(winTwo, "templates");
         const templateItem = winTwo.querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`);
         assert.ok(templateItem, "Window 2 Left drawer must list Task template");
         templateItem.dispatchEvent({ type: "click" });
@@ -792,6 +795,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         const globalObj = session.globalObject;
 
         // Customize Vault A: open Core architecture in a second tiled window and resize Window 1 left drawer.
+        expandFileTreeFolder(doc, "projects");
         doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`).dispatchEvent({
             ctrlKey: true,
             type: "click",
@@ -822,6 +826,7 @@ test("per-vault restore_workspace_state toggle deletes active vault state withou
         );
 
         // Customize Vault B: open Task template in a second tiled window.
+        expandFileTreeFolder(doc, "templates");
         doc.querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`).dispatchEvent({
             ctrlKey: true,
             type: "click",
@@ -922,12 +927,17 @@ test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID,
                 sizeBytes: 120,
             },
         ],
-        vaultFolders: ["archive"],
+        vaultFolders: ["archive", "archive/2026", "orphan-parent/child"],
     };
 
     const reconciled = reconcileAppBaseWorkspaceState(
         {
-            collapsedFolders: ["archive", "deleted-folder"],
+            expandedFolders: [
+                "archive/2026",
+                "archive",
+                "deleted-folder",
+                "orphan-parent/child",
+            ],
             explorer: { filterDirective: "document", searchQuery: "arch" },
             windows: {
                 "win-1": {
@@ -958,7 +968,35 @@ test("reconcileAppBaseWorkspaceState survives external .nom moves via stable ID,
     assert.deepEqual(reconciled.windows["win-1"].view.history, [CORE_DESIGN_ENTITY_ID]);
     assert.equal(reconciled.windows["win-1"].view.historyIndex, 0);
     assert.equal(reconciled.windows["win-1"].rightPanelFilters.backlinks, "arch");
-    assert.deepEqual(reconciled.collapsedFolders, ["archive"]);
+    assert.deepEqual(
+        reconciled.expandedFolders,
+        ["archive", "archive/2026"],
+        "Reconciliation must retain valid ancestor-closed expanded folders shallow-first and prune orphans/deleted paths"
+    );
+
+    // Oversized untrusted expandedFolders arrays are strictly bounded and non-strings ignored.
+    const hugeFolders = Array.from({ length: 600 }, (_, index) => `dir-${String(index).padStart(4, "0")}`);
+    const boundedReconciled = reconcileAppBaseWorkspaceState(
+        {
+            expandedFolders: [null, 42, "a".repeat(3000), ...hugeFolders],
+            windows: {
+                "win-1": {
+                    view: { entityId: CORE_DESIGN_ENTITY_ID, kind: "entity" },
+                },
+            },
+        },
+        {
+            entityLookup,
+            vaultFiles: catalog.vaultFiles,
+            vaultFolders: hugeFolders,
+        }
+    );
+    assert.ok(boundedReconciled);
+    assert.equal(
+        boundedReconciled.expandedFolders.length,
+        512,
+        "Reconciled expandedFolders must enforce MAX_EXPANDED_FOLDERS = 512"
+    );
 
     // When all saved window views point to deleted targets, reconciliation returns null to trigger resetToDefault.
     const emptyResult = reconcileAppBaseWorkspaceState(
@@ -1092,6 +1130,7 @@ test("missing/disabled active window plugin and canRestore=false fall back clean
             "window fallback must log warning"
         );
         // Trigger a new app-base save and ensure ext-board's persisted slice remains intact on disk.
+        expandFileTreeFolder(sessionTwo.doc, "projects");
         sessionTwo.doc.querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`).dispatchEvent({
             ctrlKey: true,
             type: "click",
@@ -1297,7 +1336,7 @@ test("late app-base activation against an open vault restores saved window view 
         plugins: {
             "app-docs": {
                 data: {
-                    collapsedFolders: [],
+                    expandedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
                     windows: {
                         "win-1": {
@@ -1619,6 +1658,7 @@ test("native window close request flushes dirty state before closing and beforeu
         await flushMicrotasks();
 
         // Trigger a debounced mutation (5000 ms timer) and immediately send native close request.
+        expandFileTreeFolder(session.doc, "projects");
         session.doc
             .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`)
             .dispatchEvent({ ctrlKey: true, type: "click" });
@@ -1632,6 +1672,7 @@ test("native window close request flushes dirty state before closing and beforeu
         assert.ok(batchCalls.length >= 1, "pending debounced state must flush before native close");
 
         // Trigger another mutation and fire beforeunload -> must forward keepalive: true.
+        expandFileTreeFolder(session.doc, "templates");
         session.doc
             .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`)
             .dispatchEvent({ ctrlKey: true, type: "click" });
@@ -1684,7 +1725,7 @@ test("restoring an external_open file tab displays fallback without launching ex
         plugins: {
             "app-base": {
                 data: {
-                    collapsedFolders: [],
+                    expandedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
                     windows: {
                         "win-1": {
@@ -1749,7 +1790,7 @@ test("restored window applies saved scrollTop and same-window navigation resets 
         plugins: {
             "app-base": {
                 data: {
-                    collapsedFolders: [],
+                    expandedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
                     windows: {
                         "win-1": {
@@ -1783,6 +1824,7 @@ test("restored window applies saved scrollTop and same-window navigation resets 
         assert.equal(scrollContainer.scrollTop, 95);
 
         // Navigating to Core architecture inside the same window resets scrollTop to 0.
+        expandFileTreeFolder(session.doc, "projects");
         session.doc
             .getElementById("document-list")
             .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`)

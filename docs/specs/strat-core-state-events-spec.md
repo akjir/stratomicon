@@ -1,6 +1,6 @@
 # Stratomicon Core State Machine and Reactive Event Specification
 
-**Version:** 0.21.0
+**Version:** 0.22.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -235,7 +235,7 @@ Both transports deliver identical `CoreEventEnvelope` payloads through `transpor
   - **`resync_required`:** Coalesces into one refresh pass. Same open vault keeps open tiles and unsaved drafts and emits `core:resync`; changed vault hydrates `vault:opened` and sets `catalogAlreadyHydrated: true`.
   - **Shell bus forwarding:** Maps every `CoreEvent` to `core:event` plus `core:change_group:updated`, `core:vault:*`, `core:entity:*`, `core:folder:*`, `core:file:*`, `core:file-tags:updated`, `core:fs:changed`, `core:devices:changed`, `core:index:*`, `core:settings:changed`, `core:plugins:changed`, `core:logs:*`, `core:resync`, and `core:sync:*`.
 - **Core Plugins:**
-  - **`app-docs` (catalog & pagination):** Applies `CoreEvent` deltas incrementally in `catalog_store.js` without full reloads (pure text edits set `structureChanged: false`); paginates search (`SEARCH_PAGE_SIZE = 50`) and tree leaves (`DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE = 100`).
+  - **`app-docs` (catalog & pagination):** Applies `CoreEvent` deltas incrementally in `catalog_store.js` without full reloads (pure text edits set `structureChanged: false`); keeps the Files tree collapsed by default (`expandedFolders` session v4 with cascading subfolder collapse, surgical in-place DOM patching, and visibility deferral); paginates search (`SEARCH_PAGE_SIZE = 50`) and incremental tree leaves (`DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE = 100`).
   - **`app-docs` (draft safety):** Protects dirty drafts with a non-destructive external-change banner; updates paths on move; removes deleted entities/subtrees cleanly; resets state on `core:vault:closed`.
   - **`app-sync`:** Reacts to `core:sync:*`, `core:settings:changed`, `core:vault:{opened,closed}`, and `app-sync:open-conflicts` to drive Top Bar status pill, Settings, and Conflict Center.
   - **`app-log`:** Reacts to `core:logs:{updated,cleared}`, `core:settings:changed`, and `core:plugins:changed` for live console refresh.

@@ -15,6 +15,7 @@ import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import {
@@ -646,6 +647,7 @@ test("split-view revert, cancel, raw-text dirty sync, scroll preservation, and c
         );
 
         // 3. Raw .txt file dirty dot syncs on sibling edit and clears on both origin & sibling save.
+        expandFileTreeFolder(documentObject, "scratch");
         const rawTextTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -1053,6 +1055,7 @@ test("invalid->valid .nom reload rekeys shared DocumentInstance in place so sibl
         await flushMicrotasks();
 
         // Open projects/Broken.nom in Window 1 and split into Window 2.
+        expandFileTreeFolder(documentObject, "projects");
         const brokenItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")

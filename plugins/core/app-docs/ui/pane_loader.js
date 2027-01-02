@@ -21,7 +21,7 @@ import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile } from "./editor_model.js";
 import { recordEntityRevision } from "./save_queue.js";
 import { syncSearchActiveSelection } from "./search_inspector_controller.js";
-import { formatErrorMessage, uncollapseAncestorFolders } from "./workspace_helpers.js";
+import { expandAncestorFolders, formatErrorMessage } from "./workspace_helpers.js";
 import {
     getActiveWindowView,
     openEntityInWorkspace,
@@ -105,7 +105,13 @@ export function clearEmptyWindowWorkspaceState(runtime, controllers, paneId) {
  * @param {string} paneId Target window ID.
  * @param {OpenedInvalidNomFile} opened Invalid `.nom` payload returned by `openVaultFile`.
  */
-export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
+export function displayOpenedInvalidNom(
+    runtime,
+    controllers,
+    paneId,
+    opened,
+    displayOptions = {}
+) {
     const pane = runtime.getPane(paneId);
     if (pane === null) {
         return;
@@ -171,7 +177,9 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
         pane.viewport.docMoreButton?.setAttribute("aria-expanded", "false");
         pane.viewport.moveFileForm.hidden = true;
     }
-    uncollapseAncestorFolders(state.collapsedFolders, opened.relativePath);
+    if (!displayOptions?.preserveFolderExpansion) {
+        expandAncestorFolders(state.expandedFolders, opened.relativePath);
+    }
     const hasSharedRawDraft =
         typeof pane.document?.state.draftRawNom === "string" &&
         pane.document.state.draftRawNom !== pane.lastSavedRawSource;
@@ -198,7 +206,13 @@ export function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
  * @param {string} paneId Target window ID.
  * @param {OpenedVaultFile} opened Vault file descriptor.
  */
-export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
+export function displayOpenedVaultFile(
+    runtime,
+    controllers,
+    paneId,
+    opened,
+    displayOptions = {}
+) {
     const pane = runtime.getPane(paneId);
     if (pane === null) {
         return;
@@ -253,7 +267,9 @@ export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
         pane.activeVaultFile = opened;
     }
     syncPaneConflictBannerDom(pane);
-    uncollapseAncestorFolders(state.collapsedFolders, opened.relativePath);
+    if (!displayOptions?.preserveFolderExpansion) {
+        expandAncestorFolders(state.expandedFolders, opened.relativePath);
+    }
     controllers.renderer.renderActiveVaultFilePane(pane.paneId);
     if (
         pane.activeVaultFile?.kind === "raw_text" &&
@@ -273,7 +289,7 @@ export function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
  * @param {boolean} [announceBlock] Whether to post a notice when scrolling to a deep-linked block.
- * @param {{ fromRestore?: boolean }} [loadOptions] Optional restore-mode flags.
+ * @param {{ fromRestore?: boolean, preserveFolderExpansion?: boolean }} [loadOptions] Optional restore-mode flags.
  * @returns {Promise<void>}
  */
 export async function loadActiveViewFromBackend(
@@ -319,6 +335,9 @@ export async function loadActiveViewFromBackend(
         return;
     }
 
+    const preserveFolderExpansion = Boolean(
+        loadOptions?.preserveFolderExpansion || loadOptions?.fromRestore
+    );
     const knownPath = state.entityLookup.get(requestedEntityId)?.relativePath ?? null;
     const { created, instance: doc } = documentStore.acquire(
         {
@@ -339,7 +358,8 @@ export async function loadActiveViewFromBackend(
             doc.state.detail,
             capturedGeneration,
             requestSequence,
-            announceBlock
+            announceBlock,
+            preserveFolderExpansion
         );
         return;
     }
@@ -362,7 +382,8 @@ export async function loadActiveViewFromBackend(
                 doc.state.detail,
                 capturedGeneration,
                 requestSequence,
-                announceBlock
+                announceBlock,
+                preserveFolderExpansion
             );
         }
         return;
@@ -437,7 +458,8 @@ export async function loadActiveViewFromBackend(
             detail,
             capturedGeneration,
             requestSequence,
-            announceBlock
+            announceBlock,
+            preserveFolderExpansion
         );
     } catch (error) {
         if (doc.inFlightLoadPromise === loadPromise) {
@@ -481,7 +503,9 @@ export async function loadActiveViewFromBackend(
                         activeView.entityId = null;
                         activeView.vaultFilePath = opened.relativePath;
                         activeView.rawMode = true;
-                        displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
+                        displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened, {
+                            preserveFolderExpansion,
+                        });
                         return;
                     }
                     if (doc.status === DOCUMENT_STATES.LOADING && doc.loadSeq === docLoadSeq) {
@@ -553,7 +577,7 @@ export async function loadActiveViewFromBackend(
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
  * @param {string} [paneId] Target window ID (defaults to focused window).
- * @param {{ fromRestore?: boolean }} [loadOptions] Optional restore-mode flags preventing automatic OS launches.
+ * @param {{ fromRestore?: boolean, preserveFolderExpansion?: boolean }} [loadOptions] Optional restore-mode flags preventing automatic OS launches.
  * @returns {Promise<void>}
  */
 export async function loadVaultFileIntoActiveView(
@@ -567,6 +591,9 @@ export async function loadVaultFileIntoActiveView(
     if (pane === null || typeof runtime.transport.openVaultFile !== "function") {
         return;
     }
+    const preserveFolderExpansion = Boolean(
+        loadOptions?.preserveFolderExpansion || loadOptions?.fromRestore
+    );
     const existingDoc = runtime.documentStore?.findByPath(relativePath) ?? null;
     if (
         existingDoc !== null &&
@@ -574,11 +601,23 @@ export async function loadVaultFileIntoActiveView(
         existingDoc.vaultGeneration === runtime.state.vaultGeneration
     ) {
         if (existingDoc.state.kind === "invalid_nom" && existingDoc.state.invalidNom !== null) {
-            displayOpenedInvalidNom(runtime, controllers, pane.paneId, existingDoc.state.invalidNom);
+            displayOpenedInvalidNom(
+                runtime,
+                controllers,
+                pane.paneId,
+                existingDoc.state.invalidNom,
+                { preserveFolderExpansion }
+            );
             return;
         }
         if (existingDoc.state.vaultFile !== null) {
-            displayOpenedVaultFile(runtime, controllers, pane.paneId, existingDoc.state.vaultFile);
+            displayOpenedVaultFile(
+                runtime,
+                controllers,
+                pane.paneId,
+                existingDoc.state.vaultFile,
+                { preserveFolderExpansion }
+            );
             return;
         }
     }
@@ -660,6 +699,7 @@ export async function loadVaultFileIntoActiveView(
                 }
                 await openEntityById(runtime, controllers, opened.detail.file.entity.id, null, {
                     paneId: pane.paneId,
+                    preserveFolderExpansion,
                 });
             }
             return;
@@ -722,7 +762,9 @@ export async function loadVaultFileIntoActiveView(
             return;
         }
         if (opened.kind === "invalid_nom") {
-            displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
+            displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened, {
+                preserveFolderExpansion,
+            });
             return;
         }
         if (opened.kind === "external_open") {
@@ -731,7 +773,8 @@ export async function loadVaultFileIntoActiveView(
                     runtime,
                     controllers,
                     pane.paneId,
-                    buildExternalFallbackFile(opened)
+                    buildExternalFallbackFile(opened),
+                    { preserveFolderExpansion }
                 );
                 return;
             }
@@ -758,7 +801,8 @@ export async function loadVaultFileIntoActiveView(
                 runtime,
                 controllers,
                 pane.paneId,
-                buildExternalFallbackFile(opened)
+                buildExternalFallbackFile(opened),
+                { preserveFolderExpansion }
             );
             if (outcome.ok) {
                 controllers.save.setNotice(
@@ -770,7 +814,9 @@ export async function loadVaultFileIntoActiveView(
             }
             return;
         }
-        displayOpenedVaultFile(runtime, controllers, pane.paneId, opened);
+        displayOpenedVaultFile(runtime, controllers, pane.paneId, opened, {
+            preserveFolderExpansion,
+        });
     } catch (error) {
         if (!runtime.disposed && runtime.state.vaultGeneration === capturedGeneration) {
             const failedDoc =
@@ -802,7 +848,7 @@ export async function loadVaultFileIntoActiveView(
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} entityId Stable entity ID.
  * @param {string | null} blockId Optional block ID to highlight and scroll into view.
- * @param {{ announceBlock?: boolean, inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
+ * @param {{ announceBlock?: boolean, inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right", preserveFolderExpansion?: boolean }} [openOptions] Window opening options.
  * @returns {Promise<void>}
  */
 export async function openEntityById(runtime, controllers, entityId, blockId, openOptions = {}) {
@@ -869,7 +915,8 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
         runtime,
         controllers,
         result.paneId,
-        openOptions.announceBlock ?? blockId !== null
+        openOptions.announceBlock ?? blockId !== null,
+        { preserveFolderExpansion: Boolean(openOptions.preserveFolderExpansion) }
     );
     if (
         runtime.disposed ||
@@ -887,7 +934,7 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
- * @param {{ fromShellRouter?: boolean, inNewWindow?: boolean, opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
+ * @param {{ fromShellRouter?: boolean, inNewWindow?: boolean, opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null, paneId?: string, placement?: "auto" | "bottom" | "right", preserveFolderExpansion?: boolean }} [openOptions] Window opening options.
  * @returns {Promise<void>}
  */
 export async function openVaultFileByPath(runtime, controllers, relativePath, openOptions = {}) {
@@ -1004,9 +1051,13 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
             return;
         }
         if (opened.kind === "invalid_nom") {
-            displayOpenedInvalidNom(runtime, controllers, result.paneId, opened);
+            displayOpenedInvalidNom(runtime, controllers, result.paneId, opened, {
+                preserveFolderExpansion: Boolean(openOptions.preserveFolderExpansion),
+            });
         } else {
-            displayOpenedVaultFile(runtime, controllers, result.paneId, opened);
+            displayOpenedVaultFile(runtime, controllers, result.paneId, opened, {
+                preserveFolderExpansion: Boolean(openOptions.preserveFolderExpansion),
+            });
         }
         runtime.markSessionStateDirty();
     } catch (error) {
@@ -1062,7 +1113,8 @@ async function finalizeLoadedEntityPane(
     detail,
     capturedGeneration,
     requestSequence,
-    announceBlock
+    announceBlock,
+    preserveFolderExpansion = false
 ) {
     const { autocomplete, state } = runtime;
     controllers.save.clearRawValidationTimer(pane.paneId);
@@ -1083,7 +1135,9 @@ async function finalizeLoadedEntityPane(
         pane.viewport.docMoreButton?.setAttribute("aria-expanded", "false");
         pane.viewport.moveFileForm.hidden = true;
     }
-    uncollapseAncestorFolders(state.collapsedFolders, detail.relativePath);
+    if (!preserveFolderExpansion) {
+        expandAncestorFolders(state.expandedFolders, detail.relativePath);
+    }
     const sharedRawDraft = pane.document?.state.draftRawNom ?? null;
     const hasSharedRawDraft =
         typeof sharedRawDraft === "string" && sharedRawDraft !== pane.lastSavedRawSource;

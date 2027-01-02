@@ -65,7 +65,7 @@ function createTestRuntime(transport, initialDetail) {
         },
         state: {
             allEntities: [],
-            collapsedFolders: new Set(),
+            expandedFolders: new Set(),
             editorConfig: { autoFormat: true, autoIndent: true, tabWidth: 4 },
             entityRevisions: new Map([[initialDetail.file.entity.id, initialDetail.revision]]),
             inFlightSavePromise: null,

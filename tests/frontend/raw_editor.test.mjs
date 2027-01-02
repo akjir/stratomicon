@@ -30,6 +30,7 @@ import {
 import {
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import {
@@ -274,6 +275,7 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         await app.ready;
 
         // 1. Invalid .nom file appears in explorer tree with ERR badge
+        expandFileTreeFolder(documentObject, "projects");
         const brokenTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -943,6 +945,7 @@ test("legacy saveRawNom path without saveRawNomFile checks targetEntityId before
         await app.ready;
         await flushMicrotasks();
 
+        expandFileTreeFolder(documentObject, "projects");
         const brokenItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")

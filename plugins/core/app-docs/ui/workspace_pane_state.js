@@ -74,6 +74,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         editMode: false,
         externalChangeConflict: null,
         fileDragController: null,
+        fileTreeCallbacks: null,
         filterDirective: "all",
         headerActionsPromoted: false,
         highlightedBlockId: null,
@@ -100,6 +101,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         outlineFilter: "",
         outlineHeadingsOnly: false,
         paneId,
+        pendingHiddenFileTreeRefresh: false,
         pendingHiddenLinksRefresh: false,
         pendingHiddenRightPanelRefresh: false,
         pluginHostRenderSeq: 0,
@@ -236,6 +238,7 @@ export function resetPaneRuntimeState(pane, runtime = null) {
     pane.lastSavedRawSource = "";
     pane.lastShellDirty = null;
     pane.lastShellTitle = null;
+    pane.pendingHiddenFileTreeRefresh = false;
     pane.pendingHiddenLinksRefresh = false;
     pane.pendingHiddenRightPanelRefresh = false;
     pane.rawLineNumbersCache = {

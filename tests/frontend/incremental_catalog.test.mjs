@@ -27,6 +27,7 @@ import {
     computeFakeRevision,
     createAppBasePluginDescriptor,
     createDefaultActiveSchema,
+    expandFileTreeFolder,
     makeBlock,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
@@ -715,6 +716,7 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
         await flushMicrotasks();
 
         const treeEl = harness.doc.getElementById("document-list");
+        expandFileTreeFolder(treeEl, "projects");
         assert.ok(
             treeEl.textContent.includes("projects") && treeEl.textContent.includes("Alpha Spec"),
             "external entity_created must appear in explorer tree immediately"
@@ -736,6 +738,7 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
         harness.clock.advance(100);
         await flushMicrotasks();
 
+        expandFileTreeFolder(treeEl, "notes");
         assert.ok(
             treeEl.textContent.includes("Welcome Renamed"),
             "renamed document must update explorer node label"
@@ -761,6 +764,7 @@ test("incremental Create, Rename, Move, Folder Rename/Delete, and Delete update 
         );
         harness.clock.advance(100);
         await flushMicrotasks();
+        expandFileTreeFolder(treeEl, "archive");
         assert.ok(
             treeEl.textContent.includes("archive") &&
                 treeEl.textContent.includes("Beta Spec") &&
@@ -889,6 +893,7 @@ test("controlled resync executes exactly once on sequence gap (seq 5 -> seq 8) a
             { listEntities: 2, listFolders: 2, listVaultFiles: 2 },
             "sequence gap 5 -> 8 must trigger exactly one controlled full resync"
         );
+        expandFileTreeFolder(harness.doc, "recovered");
         assert.ok(
             harness.doc.getElementById("document-list").textContent.includes("Missed During Gap"),
             "resync must restore missed entities into the explorer tree"
@@ -960,6 +965,7 @@ test("controlled resync executes exactly once on sequence gap (seq 5 -> seq 8) a
             { listEntities: 3, listFolders: 3, listVaultFiles: 3 },
             "rebuilding -> current transition coalesced with index_rebuilt must trigger exactly one resync"
         );
+        expandFileTreeFolder(harness.doc, "rebuilt");
         assert.ok(
             harness.doc
                 .getElementById("document-list")
@@ -1139,6 +1145,7 @@ test("duplicate and same-revision events are idempotent and never corrupt catalo
         harness.clock.advance(100);
         await flushMicrotasks();
 
+        expandFileTreeFolder(harness.doc, "notes");
         const matches = harness.doc
             .getElementById("document-list")
             .querySelectorAll(`[data-entity-id="${EXTRA_ENTITY_ID}"]`);
@@ -1166,10 +1173,10 @@ test("catalog_store pure reducer handles invalid .nom transitions, template flag
                 titlePlain: "Meeting",
             },
         ],
-        collapsedFolders: new Set(["templates"]),
         entityLookup: new Map(),
         entityPathLookup: new Map(),
         entityRevisions: new Map([["1tMpL00001", "sha256:rev1"]]),
+        expandedFolders: new Set(["templates"]),
         vaultFiles: [
             {
                 entityDirective: "template",

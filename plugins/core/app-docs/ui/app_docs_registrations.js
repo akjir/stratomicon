@@ -32,6 +32,7 @@ import { displayOpenedInvalidNom, displayOpenedVaultFile } from "./pane_loader.j
 import { openOrRenderCachedSearch } from "./search_inspector_controller.js";
 import { toggleUnlinkedMentionsExpanded } from "./unlinked_mentions_controller.js";
 import { buildUnlinkedMentionsSectionDom } from "./unlinked_mentions_view.js";
+import { disposeVaultFileTreeCache, trimVaultFileTreeMemory } from "./views.js";
 import { syncWindowShellHeaderActions } from "./window_controller.js";
 import {
     addListener,
@@ -533,10 +534,15 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     if (!visible || runtime.disposed || runtime.windows.get(windowId) !== pane) {
                         return;
                     }
+                    const needsFileTreeRefresh = Boolean(pane.pendingHiddenFileTreeRefresh);
                     const needsLinksRefresh = Boolean(pane.pendingHiddenLinksRefresh);
                     const needsRightPanelRefresh = Boolean(pane.pendingHiddenRightPanelRefresh);
+                    pane.pendingHiddenFileTreeRefresh = false;
                     pane.pendingHiddenLinksRefresh = false;
                     pane.pendingHiddenRightPanelRefresh = false;
+                    if (needsFileTreeRefresh) {
+                        controllers.explorer.renderFileTree(pane.paneId);
+                    }
                     if (needsLinksRefresh) {
                         void controllers.reactive.refreshActiveEntityLinks?.(pane.paneId);
                     } else if (needsRightPanelRefresh) {
@@ -547,6 +553,17 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     const visibilityHandle = runtime.ui.dom.observeTileVisibility(container, {
                         onTrim: () => {
                             pane.activeDisplayView?.trimMemory?.();
+                            const releaseDom = Boolean(
+                                pane.isTileHidden || pane.drawerContainers?.files?.hidden === true
+                            );
+                            if (
+                                trimVaultFileTreeMemory(pane.drawers.files?.documentList, {
+                                    releaseDom,
+                                }) &&
+                                releaseDom
+                            ) {
+                                pane.pendingHiddenFileTreeRefresh = true;
+                            }
                         },
                         onVisibilityChange: handleVisibilityChanged,
                     });
@@ -971,12 +988,15 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                 controllers.conflict?.syncIndicators();
                 return () => {
                     controllers.hoverPreview?.close?.();
+                    disposeVaultFileTreeCache(pane.drawers.files?.documentList);
                     for (const disposeFn of drawerDisposers) {
                         disposeFn();
                     }
                     drawerDisposers.length = 0;
                     pane.renamingFilePath = null;
                     pane.renamingFolderPath = null;
+                    pane.fileTreeCallbacks = null;
+                    pane.pendingHiddenFileTreeRefresh = false;
                     delete drawerContainer.dataset.appBaseDrawer;
                     pane.fileDragController?.dispose();
                     pane.fileDragController = null;
@@ -984,6 +1004,14 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                     pane.drawerContainers.files = null;
                     runtime.ownedContainers.delete(drawerContainer);
                 };
+            },
+            onActivate() {
+                if (
+                    pane.pendingHiddenFileTreeRefresh ||
+                    (pane.drawers.files?.documentList?.childNodes?.length ?? 0) === 0
+                ) {
+                    controllers.explorer.renderFileTree(pane.paneId);
+                }
             },
             order: 10,
             title: "Files",
@@ -1451,13 +1479,17 @@ async function openDefaultViewInPane(runtime, controllers, pane) {
     if (preferred !== null) {
         await controllers.navigation.openEntityById(preferred.id, null, {
             paneId: pane.paneId,
+            preserveFolderExpansion: true,
         });
     } else if (firstInvalidNom !== null) {
         await controllers.navigation.openVaultFileByPath(firstInvalidNom.relativePath, {
             paneId: pane.paneId,
+            preserveFolderExpansion: true,
         });
     } else {
-        await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
+        await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false, {
+            preserveFolderExpansion: true,
+        });
     }
 }
 

@@ -29,6 +29,7 @@ import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
@@ -593,6 +594,7 @@ test("Backlinks drawer scans unlinked mentions lazily on open and converts singl
     await flushMicrotasks();
 
     // Open Arden while Right drawer is closed: ZERO FTS5 unlinked-mention scans must run.
+    expandFileTreeFolder(doc, "Wiki");
     const ardenTreeButton = doc.querySelector(`[data-entity-id="${targetEntityId}"]`);
     assert.ok(ardenTreeButton, "Arden document must appear in Files tree");
     ardenTreeButton.click();
@@ -772,6 +774,8 @@ test("Blocks outline headings-only toggle switches to TOC mode, persists in sess
     await flushMicrotasks();
 
     // Open Geschichten/Kapitel.nom and inspect subtle word count indicator.
+    expandFileTreeFolder(doc, "Geschichten");
+    expandFileTreeFolder(doc, "Wiki");
     doc.querySelector(`[data-entity-id="${storyEntityId}"]`).click();
     await flushMicrotasks();
 
@@ -824,6 +828,7 @@ test("Blocks outline headings-only toggle switches to TOC mode, persists in sess
     assert.match(outlineList.textContent, /No headings in this document\./);
 
     // Opening a non-.nom vault text file hides the document word count badge cleanly.
+    expandFileTreeFolder(doc, "scratch");
     const rawFileNode = doc.querySelector('[data-vault-file-path="scratch/notes.txt"]');
     assert.ok(rawFileNode, "scratch/notes.txt must appear in Files tree");
     rawFileNode.click();
@@ -837,7 +842,7 @@ test("Blocks outline headings-only toggle switches to TOC mode, persists in sess
     ]);
     const reconciled = reconcileAppBaseWorkspaceState(
         {
-            collapsedFolders: [],
+            expandedFolders: [],
             explorer: { filterDirective: "all", searchQuery: "" },
             windows: {
                 "win-1": {
@@ -920,6 +925,7 @@ test("Link all converts every unlinked mention in one source document and live i
     await app.ready;
     await flushMicrotasks();
 
+    expandFileTreeFolder(doc, "Wiki");
     doc.querySelector(`[data-entity-id="${targetEntityId}"]`).click();
     await flushMicrotasks();
 
@@ -1016,6 +1022,7 @@ test("Unlinked mention linking protects unsaved raw edits in a sibling window vi
     await flushMicrotasks();
 
     // Open source document in window 1, split into window 2, and open target Wiki/Zitadelle.nom in window 2.
+    expandFileTreeFolder(doc, "Geschichten");
     doc.querySelector(`[data-entity-id="${sourceEntityId}"]`).click();
     await flushMicrotasks();
 
@@ -1026,6 +1033,7 @@ test("Unlinked mention linking protects unsaved raw edits in a sibling window vi
     const secondWindow = windows[1];
     secondWindow.querySelector(".tile-window-left-toggle").click();
     await flushMicrotasks();
+    expandFileTreeFolder(secondWindow, "Wiki");
     const secondTargetBtn = secondWindow.querySelector(`[data-entity-id="${targetEntityId}"]`);
     assert.ok(secondTargetBtn);
     secondTargetBtn.click();
@@ -1194,6 +1202,7 @@ test("Step 5 regressions: multi-unit lowercase boundary guard, collapsed documen
     await flushMicrotasks();
 
     // Open Falkenstein and open Backlinks drawer (1 mention found).
+    expandFileTreeFolder(doc, "Wiki");
     doc.querySelector(`[data-entity-id="${targetOneId}"]`).click();
     await flushMicrotasks();
     doc.querySelector(".tile-window-right-toggle").click();

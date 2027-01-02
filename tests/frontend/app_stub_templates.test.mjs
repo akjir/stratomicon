@@ -34,6 +34,7 @@ import {
     WELCOME_ENTITY_ID,
     createDefaultActiveSchema,
     createFakeTransport,
+    expandFileTreeFolder,
     makeBlock,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
@@ -768,6 +769,7 @@ test("subfolder stubs always move to default_folder, while destination collision
     await flushMicrotasks();
 
     // 1. Open subfolder stub campaign/General Voss.nom and click PersonQuick -> always moves to people/General Voss.nom.
+    expandFileTreeFolder(documentObject, "campaign");
     const vossRow = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")
@@ -801,6 +803,7 @@ test("subfolder stubs always move to default_folder, while destination collision
     );
 
     // 2. Open drafts/vela iv.nom (case-insensitive collision with planets/Vela IV.nom) and click Planet chip.
+    expandFileTreeFolder(documentObject, "drafts");
     const moveCountBeforeCollision = transport.calls.moveEntity.length;
     const collidingRow = documentObject
         .getElementById("document-list")
@@ -859,6 +862,7 @@ test("prompt-bearing quick chip opens pre-selected Apply modal with hidden inser
     await flushMicrotasks();
 
     // Open empty stub campaign/General Voss.nom.
+    expandFileTreeFolder(documentObject, "campaign");
     const vossRow = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")
@@ -976,6 +980,7 @@ test("stub bar obeys visibility guards, double-click lock, and reactive template
     assert.equal(stubBar.hidden, true, "Stub bar must be hidden on non-empty document");
 
     // 2. Hidden on template entity.
+    expandFileTreeFolder(documentObject, "templates");
     const templateRow = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")
@@ -985,6 +990,7 @@ test("stub bar obeys visibility guards, double-click lock, and reactive template
     assert.equal(stubBar.hidden, true, "Stub bar must be hidden when viewing a template");
 
     // 3. Open stub, verify hidden in Raw mode, visible again when exiting Raw mode.
+    expandFileTreeFolder(documentObject, "campaign");
     const vossRow = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")
@@ -1161,6 +1167,8 @@ test("reactive template metadata updates refresh open stub bar folder hints", as
 
     // Open Planet template first, split right so the second window holds Planet template,
     // then switch the primary window to General Voss stub.
+    expandFileTreeFolder(documentObject, "templates");
+    expandFileTreeFolder(documentObject, "campaign");
     const templateRow = documentObject
         .getElementById("document-list")
         .querySelectorAll(".tree-file-item")

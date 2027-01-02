@@ -521,10 +521,10 @@ test("buildVaultFileTree hides paired XMP sidecars and catalog deltas maintain v
 
     const state = {
         allEntities: [],
-        collapsedFolders: new Set(),
         entityLookup: new Map(),
         entityPathLookup: new Map(),
         entityRevisions: new Map(),
+        expandedFolders: new Set(),
         vaultFileTags: [],
         vaultFiles: [
             {

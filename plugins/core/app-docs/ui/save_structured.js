@@ -48,7 +48,7 @@ import {
     waitForInFlightSave,
 } from "./save_queue.js";
 import { saveActiveRawTextFile } from "./save_raw.js";
-import { uncollapseAncestorFolders } from "./workspace_helpers.js";
+import { expandAncestorFolders } from "./workspace_helpers.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -955,7 +955,7 @@ async function persistTitleRename(
             pane.inlineOriginFile = null;
             pane.inlineAutoSaved = false;
         }
-        uncollapseAncestorFolders(state.collapsedFolders, moved.relativePath);
+        expandAncestorFolders(state.expandedFolders, moved.relativePath);
         commitCatalogDeltaUi(
             runtime,
             controllers,

@@ -28,6 +28,7 @@ import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
     createFakeTransport,
+    expandFileTreeFolder,
     makeBlock,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
@@ -447,8 +448,10 @@ test("app-docs Explorer exposes full PluginFilesApi CRUD (plain text create, dup
         await flushMicrotasks();
 
         const firstWin = doc.querySelector('.tile-window[data-type-id="app-docs:documents"]');
-        firstWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
-        await flushMicrotasks();
+        if (firstWin.querySelector(".tile-drawer-left")?.hidden) {
+            firstWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+            await flushMicrotasks();
+        }
 
         // 1. Create plain text file inside folder via context menu + prompt dialog.
         const archiveFolder = firstWin.querySelector('.tree-folder-row[data-folder-path="archive"]');
@@ -468,6 +471,7 @@ test("app-docs Explorer exposes full PluginFilesApi CRUD (plain text create, dup
         assert.equal(transport.calls.pluginCreateRawTextFile[0].relativePath, "archive/readme.md");
 
         // 2. Copy & Paste non-.nom file via unified clipboard context menu (no Duplicate item).
+        expandFileTreeFolder(firstWin, "scratch");
         const txtRow = firstWin.querySelector('.tree-file-item[data-vault-file-path="scratch/notes.txt"]');
         assert.ok(txtRow, "scratch/notes.txt row must render in Explorer");
         txtRow.dispatchEvent({ clientX: 50, clientY: 80, type: "contextmenu" });
@@ -921,7 +925,7 @@ test("legacy app-base session state transparently migrates into app-docs on vaul
         plugins: {
             "app-base": {
                 data: {
-                    collapsedFolders: [],
+                    expandedFolders: [],
                     explorer: { filterDirective: "all", searchQuery: "" },
                     windows: {
                         "win-legacy-1": {
@@ -1565,7 +1569,7 @@ test("openVaultFileByPath delegates non-.nom files to authoritative shell.openVa
             },
         },
         state: {
-            collapsedFolders: new Set(),
+            expandedFolders: new Set(),
             vaultGeneration: 1,
             workspace: {
                 focusedPaneId: "win-2",

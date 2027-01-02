@@ -22,6 +22,7 @@ import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     makeBlock,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
@@ -756,6 +757,7 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
         // 4. Non-.nom raw text file auto-saves on debounced input without recreating textarea
+        expandFileTreeFolder(documentObject, "scratch");
         const rawFileTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -1418,7 +1420,7 @@ test("save serializer executes 3 overlapping saves strictly sequentially in FIFO
         },
         state: {
             allEntities: [],
-            collapsedFolders: new Set(),
+            expandedFolders: new Set(),
             editorConfig: { autoFormat: true, autoIndent: true, tabWidth: 4 },
             entityRevisions: new Map([[initialDetail.file.entity.id, initialDetail.revision]]),
             inFlightSavePromise: null,
@@ -1522,6 +1524,7 @@ test("status-bar Undo refuses cross-vault saves and preserves another active ent
         assert.ok(undoButton, "removing a block must expose Toast Undo");
 
         // Switch to Core architecture in the SAME vault, then click Undo.
+        expandFileTreeFolder(documentObject, "projects");
         const coreItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -2767,6 +2770,7 @@ test("same-entity saves, cancels, mode switches, and resting toggles preserve sc
         assert.equal(collapsedDuringSameEntityRender, 0, "same-entity Display renders must never collapse scrollTop");
 
         // 7. Navigating to a different entity resets scrollTop to 0 and clears minHeight.
+        expandFileTreeFolder(documentObject, "projects");
         const coreTreeButton = documentObject
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);

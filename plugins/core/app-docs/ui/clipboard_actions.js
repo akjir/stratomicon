@@ -29,12 +29,12 @@ import {
     getBlockFieldString,
 } from "./nom_ast_helpers.js";
 import {
+    expandAncestorFolders,
     extractVaultFileName,
     formatErrorMessage,
     normalizeVaultRelativePath,
     parentFolderPath,
     splitFileNameStemExtension,
-    uncollapseAncestorFolders,
 } from "./workspace_helpers.js";
 
 /**
@@ -60,6 +60,8 @@ import {
 const ACTIVE_CUT_BY_RUNTIME = new WeakMap();
 const AUDIO_CLIPBOARD_EXTENSIONS = new Set([".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"]);
 const BARE_ENUM_TOKEN_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+/** @type {WeakSet<HTMLElement>} */
+const CONTAINERS_WITH_CUT_DIMMING = new WeakSet();
 const IMAGE_CLIPBOARD_EXTENSIONS = new Set([
     ".avif",
     ".bmp",
@@ -396,7 +398,7 @@ export async function pasteIntoFolder(
             return none;
         }
         if (imported.length > 0) {
-            uncollapseAncestorFolders(state.collapsedFolders, imported[0]);
+            expandAncestorFolders(state.expandedFolders, imported[0]);
             return { accepted: true, consumeCut: false, effect: "copy" };
         }
     }
@@ -1283,9 +1285,14 @@ function resolveActiveCutTarget(runtime, info) {
 }
 
 function clearCutDimmingInContainer(container) {
-    if (typeof container?.querySelectorAll !== "function") {
+    if (
+        !container ||
+        !CONTAINERS_WITH_CUT_DIMMING.has(container) ||
+        typeof container.querySelectorAll !== "function"
+    ) {
         return;
     }
+    CONTAINERS_WITH_CUT_DIMMING.delete(container);
     for (const element of container.querySelectorAll(".is-clipboard-cut")) {
         element.classList?.remove("is-clipboard-cut");
     }
@@ -1307,6 +1314,7 @@ function applyCutDimmingToContainer(runtime, container, target) {
                     element.getAttribute?.("data-folder-path") ?? element.dataset?.folderPath ?? "";
                 if (normalizeVaultRelativePath(rawPath) === target.relativePath) {
                     element.classList?.add("is-clipboard-cut");
+                    CONTAINERS_WITH_CUT_DIMMING.add(container);
                 }
             }
             return;
@@ -1316,6 +1324,7 @@ function applyCutDimmingToContainer(runtime, container, target) {
                 element.getAttribute?.("data-relative-path") ?? element.dataset?.relativePath ?? "";
             if (normalizeVaultRelativePath(rawPath) === target.relativePath) {
                 element.classList?.add("is-clipboard-cut");
+                CONTAINERS_WITH_CUT_DIMMING.add(container);
             }
         }
         return;
@@ -1338,6 +1347,7 @@ function applyCutDimmingToContainer(runtime, container, target) {
                 }
             }
             element.classList?.add("is-clipboard-cut");
+            CONTAINERS_WITH_CUT_DIMMING.add(container);
         }
     }
 }

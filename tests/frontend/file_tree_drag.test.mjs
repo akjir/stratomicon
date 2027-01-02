@@ -25,13 +25,14 @@ import {
     validateVaultFolderName,
 } from "../../plugins/core/app-docs/ui/workspace_helpers.js";
 import {
-    remapCollapsedFoldersForRename,
+    remapExpandedFoldersForRename,
     updateFolderPrefixInWorkspace,
 } from "../../plugins/core/app-docs/ui/workspace_model.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createFakeTransport,
+    expandFileTreeFolder,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
@@ -267,6 +268,8 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         documentList.getBoundingClientRect = () => ({ bottom: 600, left: 0, right: 260, top: 0 });
 
         // 1. Extensions are hidden on displayed file labels while badges remain visible.
+        expandFileTreeFolder(documentList, "scratch");
+        expandFileTreeFolder(documentList, "dumps");
         const rawFileItem = documentList
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
@@ -475,6 +478,7 @@ test("non-desktop platforms omit Reveal in system explorer while preserving inli
         assert.equal(nomLabels.includes("Move"), false);
         documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
 
+        expandFileTreeFolder(documentList, "scratch");
         const rawItem = documentList
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
@@ -550,6 +554,7 @@ test("reactive vault_file_moved core events update open non-.nom tab paths and d
     try {
         await app.ready;
         const documentList = documentObject.getElementById("document-list");
+        expandFileTreeFolder(documentList, "scratch");
         const rawItem = documentList
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
@@ -624,9 +629,9 @@ test("pure folder rename helpers validate names, rewrite prefixes strictly, and 
         );
     }
 
-    const collapsed = new Set(["projects", "projects/q4", "projects-extra", "templates"]);
-    remapCollapsedFoldersForRename(collapsed, "projects", "initiatives");
-    assert.deepEqual([...collapsed].sort(), [
+    const expanded = new Set(["projects", "projects/q4", "projects-extra", "templates"]);
+    remapExpandedFoldersForRename(expanded, "projects", "initiatives");
+    assert.deepEqual([...expanded].sort(), [
         "initiatives",
         "initiatives/q4",
         "projects-extra",
@@ -677,6 +682,7 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
         const menu = documentObject.body.querySelector(".context-menu");
 
         // Open a .nom document inside projects/ so we verify active path chip updates after rename.
+        expandFileTreeFolder(documentList, "projects");
         const coreDocItem = documentList
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
@@ -764,16 +770,16 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
             "A file with that name already exists in this location."
         );
 
-        // 6. Collapse projects/sub, press F2 on projects, test Escape, then rename to initiatives.
+        // 6. Expand projects/sub, press F2 on projects, test Escape, then rename to initiatives.
         const subRow = documentList
             .querySelectorAll(".tree-folder-row")
             .find((row) => row.dataset.folderPath === "projects/sub");
         assert.ok(subRow);
         subRow.dispatchEvent({ type: "click" });
-        const collapsedSubGroup = documentList
+        const expandedSubGroup = documentList
             .querySelectorAll(".tree-folder-group")
             .find((group) => group.getAttribute("data-folder-group-path") === "projects/sub");
-        assert.equal(collapsedSubGroup.getAttribute("aria-expanded"), "false");
+        assert.equal(expandedSubGroup.getAttribute("aria-expanded"), "true");
 
         const refreshedProjectsRow = documentList
             .querySelectorAll(".tree-folder-row")
@@ -811,11 +817,12 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
         assert.ok(renamedSubGroup, "Nested subfolder must appear under renamed parent");
         assert.equal(
             renamedSubGroup.getAttribute("aria-expanded"),
-            "false",
-            "Collapsed state must be preserved across folder rename"
+            "true",
+            "Expanded state must be preserved across folder rename"
         );
 
         // 7. Open non-.nom file inside scratch/, rename scratch -> drafts, and confirm active tab updates.
+        expandFileTreeFolder(documentList, "scratch");
         const scratchFileItem = documentList
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
@@ -870,6 +877,7 @@ test("reactive folder_renamed core events update file tree, active .nom path chi
     try {
         await app.ready;
         const documentList = documentObject.getElementById("document-list");
+        expandFileTreeFolder(documentList, "projects");
         const coreDocItem = documentList
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
@@ -925,6 +933,7 @@ test("vault file tree reuses exact DOM nodes via O(1) active toggle and delegate
     try {
         await app.ready;
         const documentList = documentObject.getElementById("document-list");
+        expandFileTreeFolder(documentList, "projects");
         const welcomeBefore = documentList
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
@@ -986,6 +995,7 @@ test("multi-window folder rename updates relativePath and header chrome across A
         await flushMicrotasks();
 
         // Open projects/Core architecture.nom in Window 1 and split into Window 2 (shared DocumentInstance).
+        expandFileTreeFolder(documentObject, "projects");
         const coreItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
@@ -1385,6 +1395,7 @@ test("app-docs transfers vault files and folders between two tiled windows (move
         });
 
         // 3. Cross-window FILE DROP ON VIEWPORT: drag Core architecture.nom onto Window 2 central surface opens it in Window 2.
+        expandFileTreeFolder(win1List, "projects");
         const coreItem = win1List
             .querySelectorAll(".tree-file-item")
             .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);

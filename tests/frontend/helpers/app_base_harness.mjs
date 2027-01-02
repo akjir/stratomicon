@@ -2219,6 +2219,33 @@ export function mountApp(options = {}) {
 }
 
 /**
+ * Expands `folderPath` (and every collapsed ancestor segment) inside a rendered Files tree container.
+ * @param {Document | HTMLElement | null | undefined} rootNode Document, window element, or `#document-list`.
+ * @param {string} folderPath Normalized relative folder path (for example `"projects/sub"`).
+ */
+export function expandFileTreeFolder(rootNode, folderPath) {
+    if (!rootNode || typeof folderPath !== "string" || folderPath.length === 0) {
+        return;
+    }
+    const tree =
+        typeof /** @type {any} */ (rootNode).getElementById === "function"
+            ? /** @type {Document} */ (rootNode).getElementById("document-list")
+            : /** @type {HTMLElement} */ (rootNode);
+    if (!tree || typeof tree.querySelector !== "function") {
+        return;
+    }
+    const segments = folderPath.split("/").filter((segment) => segment.length > 0);
+    let currentPath = "";
+    for (const segment of segments) {
+        currentPath = currentPath.length === 0 ? segment : `${currentPath}/${segment}`;
+        const row = tree.querySelector(`.tree-folder-row[data-folder-path="${currentPath}"]`);
+        if (row && row.classList?.contains("tree-folder-collapsed")) {
+            row.dispatchEvent({ type: "click" });
+        }
+    }
+}
+
+/**
  * Constructs a `NomBlock` AST node helper for test fixtures.
  * @param {string} directive Block directive name.
  * @param {string} id Four-character Base62 block ID.

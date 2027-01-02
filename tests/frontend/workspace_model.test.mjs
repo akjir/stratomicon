@@ -5,11 +5,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { handleExternalFileDropInPane } from "../../plugins/core/app-docs/ui/app_docs_registrations.js";
-import { renderVaultFileTree } from "../../plugins/core/app-docs/ui/file_tree_view.js";
 import {
+    disposeVaultFileTreeCache,
+    renderVaultFileTree,
+    trimVaultFileTreeMemory,
+} from "../../plugins/core/app-docs/ui/file_tree_view.js";
+import {
+    collapseFolderSubtree,
+    expandAncestorFolders,
+    expandFolderWithAncestors,
     isWindowsReservedDeviceName,
     normalizeVaultRelativePath,
-    uncollapseAncestorFolders,
     validateVaultFileNameStem,
     validateVaultFolderName,
 } from "../../plugins/core/app-docs/ui/workspace_helpers.js";
@@ -23,10 +29,13 @@ import {
     createWorkspaceState,
     ensureWindowPane,
     getActiveWindowView,
+    hasAnyExpandedFolder,
     navigateWindowHistory,
     openEntityInWorkspace,
     openVaultFileInWorkspace,
     parentFolderPath,
+    pruneExpandedFoldersForTree,
+    remapExpandedFoldersForRename,
     removeEntityFromWorkspace,
     removeVaultFileFromWorkspace,
     removeWindowPane,
@@ -263,12 +272,27 @@ test("removeVaultFileFromWorkspace clears matching vault file windows and shared
     assert.equal(getActiveWindowView(workspace, "win-1").entityId, WELCOME_ENTITY_ID);
     assert.equal(getActiveWindowView(workspace, "win-2").vaultFilePath, null);
 
-    // Shared path normalization, ancestor uncollapsing, and stem/folder validation helpers.
+    // Shared path normalization, ancestor expansion, cascading collapse, and stem/folder validation helpers.
     assert.equal(normalizeVaultRelativePath(" /projects\\\\sub/doc.nom/ "), "projects/sub/doc.nom");
     assert.equal(normalizeVaultRelativePath(null), "");
-    const collapsed = new Set(["projects", "projects/sub", "other"]);
-    uncollapseAncestorFolders(collapsed, "projects/sub/doc.nom");
-    assert.deepEqual([...collapsed], ["other"]);
+    const expanded = new Set(["other", "projects-extra"]);
+    assert.equal(expandAncestorFolders(expanded, "projects/sub/doc.nom"), true);
+    assert.deepEqual([...expanded].sort(), ["other", "projects", "projects-extra", "projects/sub"]);
+    assert.equal(expandFolderWithAncestors(expanded, "projects/sub/deep"), true);
+    assert.deepEqual([...expanded].sort(), [
+        "other",
+        "projects",
+        "projects-extra",
+        "projects/sub",
+        "projects/sub/deep",
+    ]);
+    assert.equal(collapseFolderSubtree(expanded, "projects"), true);
+    assert.deepEqual(
+        [...expanded].sort(),
+        ["other", "projects-extra"],
+        "Collapsing a folder must cascade to all descendants without touching sibling prefix matches"
+    );
+    assert.equal(collapseFolderSubtree(expanded, "projects"), false);
     assert.equal(validateVaultFileNameStem("CON").valid, false);
     assert.equal(validateVaultFileNameStem("CON").message, "File name uses a reserved system name.");
     assert.equal(validateVaultFolderName("a/b").valid, false);
@@ -348,7 +372,7 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
         "buildVaultFileTree must sort using hoisted Intl.Collator instead of per-comparison localeCompare"
     );
 
-    const collapsedFolders = new Set(["collapsed"]);
+    const expandedFolders = new Set(["big"]);
     const callbacks = {
         onSelectEntity() {},
         onSelectVaultFile() {},
@@ -360,7 +384,8 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
         tree,
         {
             activeEntityId: "1rOoT00001",
-            collapsedFolders,
+            activeEntityPath: "Root.nom",
+            expandedFolders,
             maxVisibleFilesPerFolder: 5,
         },
         callbacks
@@ -371,8 +396,8 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
     assert.ok(initialRootButton);
     assert.ok(initialFirstBigButton);
     assert.equal(
-        container.querySelector('[data-entity-id="3bIgEnT009"]'),
-        null,
+        container.querySelector('[data-entity-id="3bIgEnT009"]') === null,
+        true,
         "item beyond page size inside expanded truncated folder must start hidden"
     );
 
@@ -382,19 +407,20 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
         tree,
         {
             activeEntityId: "2cOlL00001",
-            collapsedFolders,
+            activeEntityPath: "collapsed/HiddenInCollapsed.nom",
+            expandedFolders,
             maxVisibleFilesPerFolder: 5,
         },
         callbacks
     );
     assert.equal(
-        container.querySelector('[data-entity-id="1rOoT00001"]'),
-        initialRootButton,
+        container.querySelector('[data-entity-id="1rOoT00001"]') === initialRootButton,
+        true,
         "active entity inside a collapsed folder must preserve O(1) fast path without rebuilding tree DOM"
     );
     assert.equal(
-        container.querySelector('[data-entity-id="3bIgEnT001"]'),
-        initialFirstBigButton,
+        container.querySelector('[data-entity-id="3bIgEnT001"]') === initialFirstBigButton,
+        true,
         "truncated sibling folder rows must remain untouched on collapsed-folder selection"
     );
 
@@ -405,14 +431,14 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
         {
             activeEntityId: null,
             activeVaultFilePath: "collapsed/CollapsedNote.txt",
-            collapsedFolders,
+            expandedFolders,
             maxVisibleFilesPerFolder: 5,
         },
         callbacks
     );
     assert.equal(
-        container.querySelector('[data-entity-id="1rOoT00001"]'),
-        initialRootButton,
+        container.querySelector('[data-entity-id="1rOoT00001"]') === initialRootButton,
+        true,
         "active vault file inside a collapsed folder must preserve O(1) fast path"
     );
 
@@ -422,7 +448,8 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
         tree,
         {
             activeEntityId: "3bIgEnT009",
-            collapsedFolders,
+            activeEntityPath: "big/Note 09.nom",
+            expandedFolders,
             maxVisibleFilesPerFolder: 5,
         },
         callbacks
@@ -438,7 +465,7 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
         {
             activeEntityId: null,
             activeVaultFilePath: "big/Zebra.txt",
-            collapsedFolders,
+            expandedFolders,
             maxVisibleFilesPerFolder: 5,
         },
         callbacks
@@ -446,6 +473,221 @@ test("renderVaultFileTree keeps O(1) active-row fast path for collapsed folders 
     const revealedFileButton = container.querySelector('[data-vault-file-path="big/Zebra.txt"]');
     assert.ok(revealedFileButton, "hidden vault file inside expanded truncated folder must be revealed");
     assert.equal(revealedFileButton.classList.contains("tree-file-item-active"), true);
+});
+
+test("renderVaultFileTree defaults collapsed, patches expand/cascading collapse/Show more in place, and trims/disposes cache cleanly", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const container = documentObject.createElement("div");
+
+    const entities = [
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "1rOoT00001",
+            relativePath: "Root.nom",
+            titlePlain: "Root",
+        },
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "2pRoJ00001",
+            relativePath: "projects/sub/Deep.nom",
+            titlePlain: "Deep",
+        },
+        ...Array.from({ length: 12 }, (_, index) => {
+            const suffix = String(index + 1).padStart(2, "0");
+            return {
+                blockCount: 1,
+                directive: "document",
+                fields: [],
+                id: `3aRcH000${suffix}`,
+                relativePath: `archive/Item ${suffix}.nom`,
+                titlePlain: `Item ${suffix}`,
+            };
+        }),
+    ];
+    const tree = buildVaultFileTree(entities, ["archive", "projects/sub/leaf"], []);
+    const expandedFolders = new Set();
+    const callbacks = {
+        onSelectEntity() {},
+        onSelectVaultFile() {},
+        onToggleFolder() {},
+    };
+
+    let replaceChildrenCount = 0;
+    const originalReplaceChildren = container.replaceChildren.bind(container);
+    container.replaceChildren = (...nodes) => {
+        replaceChildrenCount += 1;
+        return originalReplaceChildren(...nodes);
+    };
+
+    // 1. Empty expandedFolders renders all folders collapsed (only root file + top-level folders).
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "1rOoT00001", activeEntityPath: "Root.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(replaceChildrenCount, 1);
+    assert.equal(container.querySelectorAll(".tree-folder-row").length, 2);
+    assert.equal(container.querySelectorAll(".tree-file-item").length, 1);
+    const rootButtonRef = container.querySelector('[data-entity-id="1rOoT00001"]');
+    const projectsButtonRef = container.querySelector('[data-folder-path="projects"]');
+    const archiveButtonRef = container.querySelector('[data-folder-path="archive"]');
+    assert.equal(projectsButtonRef?.classList.contains("tree-folder-collapsed"), true);
+    assert.equal(
+        container.querySelector('[data-folder-group-path="projects"]')?.getAttribute("aria-expanded"),
+        "false"
+    );
+
+    // 2. Single folder expand patches in place without container.replaceChildren.
+    expandFolderWithAncestors(expandedFolders, "projects");
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "1rOoT00001", activeEntityPath: "Root.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(replaceChildrenCount, 1, "Single folder expand must patch DOM in place");
+    assert.equal(container.querySelector('[data-folder-path="projects"]') === projectsButtonRef, true);
+    assert.equal(container.querySelector('[data-entity-id="1rOoT00001"]') === rootButtonRef, true);
+    assert.equal(container.querySelector('[data-folder-path="projects/sub"]') !== null, true);
+    assert.equal(
+        container.querySelector('[data-folder-group-path="projects/sub"]')?.getAttribute("aria-expanded"),
+        "false",
+        "Subfolder must start collapsed when parent expands"
+    );
+
+    // 3. Expand nested subfolders projects/sub and projects/sub/leaf, then collapse projects.
+    expandFolderWithAncestors(expandedFolders, "projects/sub");
+    expandFolderWithAncestors(expandedFolders, "projects/sub/leaf");
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "2pRoJ00001", activeEntityPath: "projects/sub/Deep.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(replaceChildrenCount, 1, "Nested folder expand must patch in place");
+    assert.equal(container.querySelector('[data-entity-id="2pRoJ00001"]')?.classList.contains("tree-file-item-active"), true);
+    assert.equal(container.querySelector('[data-folder-path="projects/sub/leaf"]') !== null, true);
+
+    collapseFolderSubtree(expandedFolders, "projects");
+    assert.deepEqual([...expandedFolders], []);
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "2pRoJ00001", activeEntityPath: "projects/sub/Deep.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(replaceChildrenCount, 1, "Cascading collapse must patch parent group in place");
+    assert.equal(container.querySelector('[data-folder-path="projects"]') === projectsButtonRef, true);
+    assert.equal(container.querySelector('[data-folder-path="projects/sub"]') === null, true);
+
+    // 4. Re-expanding projects keeps projects/sub collapsed.
+    expandFolderWithAncestors(expandedFolders, "projects");
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "2pRoJ00001", activeEntityPath: "projects/sub/Deep.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(replaceChildrenCount, 1);
+    assert.equal(
+        container.querySelector('[data-folder-group-path="projects/sub"]')?.getAttribute("aria-expanded"),
+        "false",
+        "Re-expanding parent after collapse must keep subfolders collapsed"
+    );
+    assert.equal(container.querySelector('[data-entity-id="2pRoJ00001"]') === null, true);
+
+    // 5. Incremental Show more appends only the next page without rebuilding existing rows or tree root.
+    expandFolderWithAncestors(expandedFolders, "archive");
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "1rOoT00001", activeEntityPath: "Root.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    const firstArchiveRow = container.querySelector('[data-entity-id="3aRcH00001"]');
+    assert.ok(firstArchiveRow);
+    const showMoreBtn = container.querySelector('[data-show-more-folder="archive"]');
+    assert.ok(showMoreBtn);
+    showMoreBtn.click();
+    assert.equal(replaceChildrenCount, 1, "Show more must append next slice in place without full rebuild");
+    assert.equal(
+        container.querySelector('[data-entity-id="3aRcH00001"]') === firstArchiveRow,
+        true,
+        "Existing rendered leaf rows must be preserved across Show more"
+    );
+    assert.equal(
+        container.querySelectorAll('[data-folder-group-path="archive"] .tree-file-item').length,
+        10
+    );
+
+    // 6. Collapsing archive resets its pagination limit back to initial page size on next expand.
+    collapseFolderSubtree(expandedFolders, "archive");
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "1rOoT00001", activeEntityPath: "Root.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(replaceChildrenCount, 1);
+    assert.equal(container.querySelector('[data-folder-path="archive"]') === archiveButtonRef, true);
+    expandFolderWithAncestors(expandedFolders, "archive");
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "1rOoT00001", activeEntityPath: "Root.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(
+        container.querySelectorAll('[data-folder-group-path="archive"] .tree-file-item').length,
+        5,
+        "Collapsing a paginated folder must reset its expanded leaf limit to reclaim memory"
+    );
+
+    // 7. Collapse all patches top-level groups in place without container.replaceChildren.
+    expandedFolders.clear();
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "1rOoT00001", activeEntityPath: "Root.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    assert.equal(replaceChildrenCount, 1, "Collapse all must patch top-level expanded groups in place");
+    assert.equal(container.querySelectorAll(".tree-folder-children").length, 0);
+
+    // 8. Prune & hasAnyExpandedFolder enforce tree existence and ancestor closure.
+    const dirtyExpanded = new Set(["projects/sub", "ghost", "archive"]);
+    assert.equal(hasAnyExpandedFolder(dirtyExpanded, tree), true);
+    assert.equal(pruneExpandedFoldersForTree(dirtyExpanded, tree), true);
+    assert.deepEqual([...dirtyExpanded], ["archive"]);
+
+    const renamedExpanded = new Set(["projects", "projects/sub", "projects-extra"]);
+    assert.equal(remapExpandedFoldersForRename(renamedExpanded, "projects", "initiatives"), true);
+    assert.deepEqual([...renamedExpanded].sort(), ["initiatives", "initiatives/sub", "projects-extra"]);
+
+    // 9. trimVaultFileTreeMemory releases hidden DOM and disposeVaultFileTreeCache clears cached refs cleanly.
+    expandFolderWithAncestors(expandedFolders, "archive");
+    renderVaultFileTree(
+        container,
+        tree,
+        { activeEntityId: "1rOoT00001", activeEntityPath: "Root.nom", expandedFolders, maxVisibleFilesPerFolder: 5 },
+        callbacks
+    );
+    container.querySelector('[data-show-more-folder="archive"]')?.click();
+    assert.equal(container.querySelectorAll('[data-folder-group-path="archive"] .tree-file-item').length, 10);
+    trimVaultFileTreeMemory(container, { releaseDom: false });
+    assert.equal(
+        container.querySelectorAll('[data-folder-group-path="archive"] .tree-file-item').length,
+        5,
+        "trimVaultFileTreeMemory must shrink inflated pagination windows back to page size"
+    );
+    trimVaultFileTreeMemory(container, { releaseDom: true });
+    assert.equal(container.childNodes.length, 0, "Hidden-drawer trim must release DOM nodes");
+    disposeVaultFileTreeCache(container);
 });
 
 test("isWindowsReservedDeviceName and vault segment validators reject trailing-space DOS device stems", () => {

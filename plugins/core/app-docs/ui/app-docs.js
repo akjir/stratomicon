@@ -28,6 +28,7 @@ import { createNavigationController } from "./navigation_controller.js";
 import { createReactiveSyncController } from "./reactive_sync.js";
 import { createSaveController } from "./save_controller.js";
 import { createUndoHistoryController } from "./undo_history_controller.js";
+import { trimVaultFileTreeMemory } from "./views.js";
 import { createWorkspaceRenderer } from "./workspace_renderer.js";
 import {
     APP_BASE_STATE_VERSION,
@@ -136,6 +137,17 @@ export function activate(context) {
             }
         }
         controllers.undo?.trimMemory?.(visibleEntityIds);
+        for (const pane of runtime.windows.values()) {
+            const releaseDom = Boolean(
+                pane.isTileHidden || pane.drawerContainers?.files?.hidden === true
+            );
+            if (
+                trimVaultFileTreeMemory(pane.drawers?.files?.documentList, { releaseDom }) &&
+                releaseDom
+            ) {
+                pane.pendingHiddenFileTreeRefresh = true;
+            }
+        }
         for (const pane of visiblePanes) {
             pane.activeDisplayView?.trimMemory?.();
             if (typeof pane.activePluginHost?.trimMemory === "function") {

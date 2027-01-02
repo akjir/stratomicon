@@ -1605,7 +1605,7 @@ test("file tree media rows expose data-vault-media-kind and hover previews rende
         }),
         {
             activeEntityId: null,
-            collapsedFolders: new Set(),
+            expandedFolders: new Set(),
         },
         {
             onSelectEntity: () => {},

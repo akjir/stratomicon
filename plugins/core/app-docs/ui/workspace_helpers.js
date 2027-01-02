@@ -110,6 +110,31 @@ export function buildRenamedVaultFolderPath(oldFolderPath, nextFolderName) {
 }
 
 /**
+ * Removes `folderPath` and every nested descendant path (`folderPath/*`) from `expandedFolders`.
+ * @param {Set<string> | null | undefined} expandedFolders Mutable expanded-folder set.
+ * @param {unknown} folderPath Vault-relative folder path to collapse.
+ * @returns {boolean}
+ */
+export function collapseFolderSubtree(expandedFolders, folderPath) {
+    if (!expandedFolders || expandedFolders.size === 0) {
+        return false;
+    }
+    const normalized = normalizeVaultRelativePath(folderPath);
+    if (normalized.length === 0) {
+        return false;
+    }
+    const descendantPrefix = `${normalized}/`;
+    let changed = expandedFolders.delete(normalized);
+    for (const entry of expandedFolders) {
+        if (entry.startsWith(descendantPrefix)) {
+            expandedFolders.delete(entry);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+/**
  * Extracts all ancestor folder paths for a normalized relative vault file path.
  * @param {unknown} relativePath Relative file path (for example `archive/2026/item.nom`).
  * @returns {Array<string>}
@@ -230,6 +255,48 @@ export function computeUtf8ByteLength(text) {
         }
     }
     return bytes;
+}
+
+/**
+ * Expands every ancestor folder of `relativePath` inside `expandedFolders`.
+ * @param {Set<string> | null | undefined} expandedFolders Mutable expanded-folder set.
+ * @param {unknown} relativePath Vault-relative file or folder path.
+ * @returns {boolean}
+ */
+export function expandAncestorFolders(expandedFolders, relativePath) {
+    if (!expandedFolders) {
+        return false;
+    }
+    let changed = false;
+    for (const folderPath of collectAncestorFolders(relativePath)) {
+        if (!expandedFolders.has(folderPath)) {
+            expandedFolders.add(folderPath);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+/**
+ * Expands `folderPath` and every ancestor folder leading to it inside `expandedFolders`.
+ * @param {Set<string> | null | undefined} expandedFolders Mutable expanded-folder set.
+ * @param {unknown} folderPath Vault-relative folder path to expand.
+ * @returns {boolean}
+ */
+export function expandFolderWithAncestors(expandedFolders, folderPath) {
+    if (!expandedFolders) {
+        return false;
+    }
+    const normalized = normalizeVaultRelativePath(folderPath);
+    if (normalized.length === 0) {
+        return false;
+    }
+    let changed = expandAncestorFolders(expandedFolders, normalized);
+    if (!expandedFolders.has(normalized)) {
+        expandedFolders.add(normalized);
+        changed = true;
+    }
+    return changed;
 }
 
 /**
@@ -841,17 +908,6 @@ export function syncWorkspaceScrollFill(viewportElements, shouldFill) {
         "workspace-scroll-fill",
         Boolean(shouldFill)
     );
-}
-
-/**
- * Expands every ancestor folder of `relativePath` inside `collapsedFolders`.
- * @param {Set<string>} collapsedFolders Mutable collapsed-folder set.
- * @param {unknown} relativePath Vault-relative file or folder path.
- */
-export function uncollapseAncestorFolders(collapsedFolders, relativePath) {
-    for (const folderPath of collectAncestorFolders(relativePath)) {
-        collapsedFolders.delete(folderPath);
-    }
 }
 
 /**

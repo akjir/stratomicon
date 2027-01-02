@@ -851,7 +851,7 @@ test("app-docs file tree, inspector panels, and unlinked mentions preserve scrol
     renderVaultFileTree(
         treeContainer,
         tree,
-        { activeEntityId: "1111111111", collapsedFolders: new Set() },
+        { activeEntityId: "1111111111", expandedFolders: new Set(["notes"]) },
         treeCallbacks
     );
     treeScroll.scrollTop = 280;
@@ -859,7 +859,7 @@ test("app-docs file tree, inspector panels, and unlinked mentions preserve scrol
     renderVaultFileTree(
         treeContainer,
         tree,
-        { activeEntityId: "1111111111", collapsedFolders: new Set(["notes"]) },
+        { activeEntityId: "1111111111", expandedFolders: new Set() },
         treeCallbacks
     );
     assert.equal(treeScroll.scrollTop, 280, "file tree folder toggle rebuild must preserve scrollTop");

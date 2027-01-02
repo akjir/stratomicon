@@ -17,6 +17,7 @@ import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
     createDefaultActiveSchema,
+    expandFileTreeFolder,
     makeBlock,
 } from "./helpers/app_base_harness.mjs";
 import {
@@ -712,6 +713,7 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         doc.getElementById("settings-close-button").dispatchEvent({ type: "click" });
 
         // Clicking an external_open file in the explorer launches externally WITHOUT replacing the open .nom note.
+        expandFileTreeFolder(doc, "notes/daily");
         const treeButtons = doc
             .getElementById("document-list")
             .querySelectorAll("[data-vault-file-path]");
