@@ -13,17 +13,14 @@ import { reconcileElementChildren, sortByOrderThenId } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 import { MAX_WORKSPACES } from "./types.js";
 
-export const RAPID_TITLE_CHANGE_WINDOW_MS = 100;
-
 /**
  * Creates the Region B Top Bar controller bound to static skeleton containers in `index.html`.
- * @param {{ container: HTMLElement, documentObject: Document, nowMs?: (() => number) | null, onBalanceSplits?: () => void, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onMediaLinkJump?: () => void, onMediaLinkNext?: () => void, onMediaLinkPrevious?: () => void, onMediaLinkStop?: () => void, onMediaLinkToggle?: () => void, onOpenShortcuts: () => void, onRapidTitleChange?: ((detail: { changeKind: "empty_workspace" | "same_window_title_update" | "window_bounceback" | "window_switch" | "workspace_switch", deltaMs: number, isTitleBounceback: boolean, isWindowBounceback: boolean, nextPluginId: string | null, nextTypeId: string | null, nextWindowId: string | null, nextWorkspaceId: number | null, previousPluginId: string | null, previousTrigger: string, previousTypeId: string | null, previousWindowId: string | null, previousWorkspaceId: number | null, priorWindowId: string | null, rapidStreak: number, renderPath: string, sameWindow: boolean, thresholdMs: number, trigger: string }) => void) | null, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, rapidTitleChangeWindowMs?: number, resolveTitleChangeTrigger?: (() => string) | null, store: TileWorkspaceStore }} options Controller dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, onBalanceSplits?: () => void, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onMediaLinkJump?: () => void, onMediaLinkNext?: () => void, onMediaLinkPrevious?: () => void, onMediaLinkStop?: () => void, onMediaLinkToggle?: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
  */
 export function createTopBar(options) {
     const {
         container,
         documentObject,
-        nowMs = null,
         onBalanceSplits = null,
         onCycleWindow = null,
         onExpandWorkspaces,
@@ -33,33 +30,14 @@ export function createTopBar(options) {
         onMediaLinkStop = null,
         onMediaLinkToggle = null,
         onOpenShortcuts,
-        onRapidTitleChange = null,
         onRenameWorkspace,
         onSwitchWorkspace,
         onToggleHeaderVisibility,
         onToggleMaximizeMode,
         onToggleTheme,
         onWorkspaceContextMenu = null,
-        rapidTitleChangeWindowMs = RAPID_TITLE_CHANGE_WINDOW_MS,
-        resolveTitleChangeTrigger = null,
         store,
     } = options;
-
-    const rapidThresholdMs =
-        typeof rapidTitleChangeWindowMs === "number" &&
-        Number.isFinite(rapidTitleChangeWindowMs) &&
-        rapidTitleChangeWindowMs > 0
-            ? rapidTitleChangeWindowMs
-            : RAPID_TITLE_CHANGE_WINDOW_MS;
-    const readNowMs = () => {
-        if (typeof nowMs === "function") {
-            const sample = nowMs();
-            if (typeof sample === "number" && Number.isFinite(sample)) {
-                return sample;
-            }
-        }
-        return readMonotonicNowMs();
-    };
 
     const workspaceStrip =
         container.querySelector("#tile-workspace-strip") ??
@@ -114,16 +92,6 @@ export function createTopBar(options) {
     let lastActiveTitleIcon = "";
     let lastActiveTitleText = "";
     let activeTitleMounted = false;
-    let hasCommittedTitle = false;
-    let lastTitleChangeAtMs = /** @type {number | null} */ (null);
-    let lastTitleChangeTrigger = "";
-    let lastTitlePluginId = /** @type {string | null} */ (null);
-    let lastTitleTypeId = /** @type {string | null} */ (null);
-    let lastTitleWindowId = /** @type {string | null} */ (null);
-    let lastTitleWorkspaceId = /** @type {number | null} */ (null);
-    let priorTitleText = "";
-    let priorTitleWindowId = /** @type {string | null} */ (null);
-    let rapidTitleStreak = 0;
     let lastThemeIcon = "";
     let lastWindowMaximized = /** @type {boolean | null} */ (null);
 
@@ -357,23 +325,12 @@ export function createTopBar(options) {
     };
 
     /**
-     * Synchronizes the Top Bar active-window icon and title, notifying `onRapidTitleChange` when
-     * the committed title text changes again within `rapidThresholdMs`.
+     * Synchronizes the Top Bar active-window icon and title in place.
      * @param {TileWindowRecord | null | undefined} focusedRecord Currently focused window record.
-     * @param {{ renderPath?: string } | null} [syncMeta] Optional render path metadata.
      */
-    const syncActiveWindowFocus = (focusedRecord, syncMeta = null) => {
+    const syncActiveWindowFocus = (focusedRecord) => {
         const activeTitleIcon = focusedRecord ? focusedRecord.icon : "grid";
         const activeTitleText = focusedRecord ? focusedRecord.title : "Empty workspace";
-        const nextWindowId = typeof focusedRecord?.windowId === "string" ? focusedRecord.windowId : null;
-        const nextPluginId = typeof focusedRecord?.pluginId === "string" ? focusedRecord.pluginId : null;
-        const nextTypeId = typeof focusedRecord?.typeId === "string" ? focusedRecord.typeId : null;
-        const recordWorkspaceId = focusedRecord?.workspaceId;
-        const nextWorkspaceId =
-            typeof recordWorkspaceId === "number" && Number.isSafeInteger(recordWorkspaceId)
-                ? recordWorkspaceId
-                : store.getActiveWorkspaceId();
-
         if (!activeTitleMounted) {
             activeTitleMounted = true;
             activeWindowIndicator.replaceChildren(activeWindowIconHost, activeWindowTitleSpan);
@@ -384,100 +341,14 @@ export function createTopBar(options) {
                 createShellIcon(documentObject, activeTitleIcon, "ui-icon-xs")
             );
         }
-        if (!hasCommittedTitle) {
-            hasCommittedTitle = true;
+        if (activeTitleText !== lastActiveTitleText) {
             lastActiveTitleText = activeTitleText;
-            lastTitleWindowId = nextWindowId;
-            lastTitlePluginId = nextPluginId;
-            lastTitleTypeId = nextTypeId;
-            lastTitleWorkspaceId = nextWorkspaceId;
             activeWindowTitleSpan.textContent = activeTitleText;
-            return;
         }
-        if (activeTitleText === lastActiveTitleText) {
-            lastTitleWindowId = nextWindowId;
-            lastTitlePluginId = nextPluginId;
-            lastTitleTypeId = nextTypeId;
-            lastTitleWorkspaceId = nextWorkspaceId;
-            return;
-        }
-
-        const now = readNowMs();
-        const deltaMs =
-            lastTitleChangeAtMs === null
-                ? -1
-                : Math.max(0, Math.round((now - lastTitleChangeAtMs) * 100) / 100);
-        const currentTrigger =
-            typeof resolveTitleChangeTrigger === "function"
-                ? resolveTitleChangeTrigger()
-                : "direct";
-        const previousTitleText = lastActiveTitleText;
-        const previousTrigger = lastTitleChangeTrigger;
-        const previousWindowId = lastTitleWindowId;
-        const previousPluginId = lastTitlePluginId;
-        const previousTypeId = lastTitleTypeId;
-        const previousWorkspaceId = lastTitleWorkspaceId;
-        const priorWindowId = priorTitleWindowId;
-        const isTitleBounceback = priorTitleText.length > 0 && activeTitleText === priorTitleText;
-        const isWindowBounceback = nextWindowId !== null && nextWindowId === priorWindowId;
-        const sameWindow = nextWindowId !== null && nextWindowId === previousWindowId;
-
-        activeWindowTitleSpan.textContent = activeTitleText;
-        priorTitleText = previousTitleText;
-        priorTitleWindowId = previousWindowId;
-        lastActiveTitleText = activeTitleText;
-        lastTitleChangeAtMs = now;
-        lastTitleChangeTrigger = currentTrigger;
-        lastTitleWindowId = nextWindowId;
-        lastTitlePluginId = nextPluginId;
-        lastTitleTypeId = nextTypeId;
-        lastTitleWorkspaceId = nextWorkspaceId;
-
-        if (deltaMs >= 0 && deltaMs <= rapidThresholdMs) {
-            rapidTitleStreak += 1;
-            const changeKind = classifyRapidTitleChangeKind(
-                previousWindowId,
-                nextWindowId,
-                sameWindow,
-                isWindowBounceback,
-                previousWorkspaceId,
-                nextWorkspaceId
-            );
-            if (typeof onRapidTitleChange === "function") {
-                try {
-                    onRapidTitleChange({
-                        changeKind,
-                        deltaMs,
-                        isTitleBounceback,
-                        isWindowBounceback,
-                        nextPluginId,
-                        nextTypeId,
-                        nextWindowId,
-                        nextWorkspaceId,
-                        previousPluginId,
-                        previousTrigger,
-                        previousTypeId,
-                        previousWindowId,
-                        previousWorkspaceId,
-                        priorWindowId,
-                        rapidStreak: rapidTitleStreak,
-                        renderPath:
-                            typeof syncMeta?.renderPath === "string" ? syncMeta.renderPath : "direct",
-                        sameWindow,
-                        thresholdMs: rapidThresholdMs,
-                        trigger: currentTrigger,
-                    });
-                } catch {
-                    // Isolate rapid title change diagnostics from Top Bar rendering.
-                }
-            }
-            return;
-        }
-        rapidTitleStreak = 0;
     };
 
     const render = (renderContext) => {
-        const { policy, renderPath, theme, topBarItems, windowState } = renderContext;
+        const { policy, theme, topBarItems, windowState } = renderContext;
         const activeWorkspaceId = store.getActiveWorkspaceId();
         const visibleCount = store.getVisibleWorkspaceCount();
 
@@ -554,9 +425,7 @@ export function createTopBar(options) {
         const focusedRecord = activeWorkspace?.focusedWindowId
             ? store.getWindow(activeWorkspace.focusedWindowId)
             : null;
-        syncActiveWindowFocus(focusedRecord, {
-            renderPath: typeof renderPath === "string" ? renderPath : "render",
-        });
+        syncActiveWindowFocus(focusedRecord);
 
         const isMaximized = policy.effectiveMode !== "tiled";
         const showMobileCycle = openWindows.length > 1 && isMaximized;
@@ -688,18 +557,8 @@ export function createTopBar(options) {
         dispose() {
             abortController.abort();
             activeConnectionRetry = null;
-            hasCommittedTitle = false;
             lastActiveTitleIcon = "";
             lastActiveTitleText = "";
-            lastTitleChangeAtMs = null;
-            lastTitleChangeTrigger = "";
-            lastTitlePluginId = null;
-            lastTitleTypeId = null;
-            lastTitleWindowId = null;
-            lastTitleWorkspaceId = null;
-            priorTitleText = "";
-            priorTitleWindowId = null;
-            rapidTitleStreak = 0;
             workspacePills.clear();
             for (const dispose of disposers) {
                 dispose();
@@ -718,39 +577,6 @@ export function createTopBar(options) {
         syncActiveWindowFocus,
         syncWindowControls,
     };
-}
-
-/**
- * Classifies a rapid Top Bar title transition into a privacy-safe category.
- * @param {string | null} previousWindowId Window ID before the transition.
- * @param {string | null} nextWindowId Window ID after the transition.
- * @param {boolean} sameWindow True when the title changed within the same window.
- * @param {boolean} isWindowBounceback True when focus returned to the prior window ID.
- * @param {number | null} previousWorkspaceId Workspace ID before the transition.
- * @param {number | null} nextWorkspaceId Workspace ID after the transition.
- * @returns {"empty_workspace" | "same_window_title_update" | "window_bounceback" | "window_switch" | "workspace_switch"}
- */
-function classifyRapidTitleChangeKind(
-    previousWindowId,
-    nextWindowId,
-    sameWindow,
-    isWindowBounceback,
-    previousWorkspaceId,
-    nextWorkspaceId
-) {
-    if (nextWindowId === null || previousWindowId === null) {
-        return "empty_workspace";
-    }
-    if (sameWindow) {
-        return "same_window_title_update";
-    }
-    if (isWindowBounceback) {
-        return "window_bounceback";
-    }
-    if (previousWorkspaceId !== nextWorkspaceId) {
-        return "workspace_switch";
-    }
-    return "window_switch";
 }
 
 function createChild(documentObject, tagName, className) {
@@ -807,11 +633,4 @@ function insertChildBefore(parent, node, referenceNode) {
         }
     }
     parent.appendChild(node);
-}
-
-function readMonotonicNowMs() {
-    if (typeof globalThis.performance?.now === "function") {
-        return globalThis.performance.now();
-    }
-    return Date.now();
 }

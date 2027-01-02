@@ -13,7 +13,7 @@ Load for `/wt-merge all` or `/wt-merge all push`. Sequentially merges strictly `
 - Run `scripts/wt.sh ready-list --porcelain` BEFORE `title merging-all` so self-owned `WT: REVIEW:` stays `ready`. Track `ready` rows (oldest-tip-first, `RUN_STATE_IDLE`, non-campaign), `skip` reasons, `self_owned_slug`, any prior unqueued runner state (`analyze`/`draft`/`building`), and pre-batch base title via `branch.wt/<slug>.antigravityConversationId`. Stop cleanly if `0` ready.
 
 ### 2. Mark Runner & Publish Checklist
-- Run `scripts/wt.sh title merging-all --title "<short summary>"` (`WT: ALL: MERGING: <short summary>`) and publish `update_steps` (`1..N` plus final report).
+- Build `<short summary>` from the queued worktrees' concise topics using `"<N> tasks (<topic1>, <topic2>, ...)"` (e.g. `"4 tasks (media, focus, player, context menu)"`, or `"<topic>"` for `1` item; never generic labels like `"Merge N review worktrees"` or `"Git Worktree Merge All"`), run `scripts/wt.sh title merging-all --title "<short summary>"` (`WT: ALL: MERGING: <short summary>`), and publish `update_steps` (`1..N` plus final report).
 
 ### 3. Sequential Per-Worktree Loop (`1..N`)
 For each queued `<slug>`:
@@ -36,5 +36,5 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" timeout 900 bash scripts/verify.sh --
 On green, run `git push origin main` (`pre-push` hook reuses stamp); on failure, report without reverting landed commits.
 
 ### 5. Finalize Runner Title & Report
-- Restore runner title: if `self_owned_slug` ended blocked and open -> `title review --slug <self_owned_slug> --title "<original base title>"`; if runner owns an open unqueued worktree -> restore prior state (`analyze`/`draft`/`building`) + `--title "<original base title>"`; else `title clear`.
+- Restore runner title: if `self_owned_slug` ended blocked and open -> `title review --slug <self_owned_slug> --title "<original base title>"`; if runner owns an open unqueued worktree -> restore prior state (`analyze`/`draft`/`building`) + `--title "<original base title>"`; else `title clear` (strips `WT: ALL: MERGING: ` and keeps `<short summary>`).
 - Run `scripts/wt.sh ready-list` and `git status -sb`, mark all `update_steps` `done`, and report merged items (commit, versions, rebase/repair notes), blocked items, skipped/newly ready items, push result, and status.

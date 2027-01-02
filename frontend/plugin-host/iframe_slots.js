@@ -451,8 +451,10 @@ export function activateSandboxedExternalPluginWithMount(
             entryPath: extraOptions.entryPath ?? plugin.ui?.entry ?? null,
             fetchAssetText: context.fetchPluginAssetText,
             frameId,
+            getHoverFocusEnabled: () => Boolean(state.windowHoverFocus),
             getPluginDescriptor: () => state.pluginDescriptors.get(plugin.id) ?? null,
             getVaultEpoch: () => capturedVaultEpoch,
+            getWindowFocused: extraOptions.getWindowFocused ?? null,
             globalObject,
             initialDrawerState: extraOptions.initialDrawerState ?? null,
             isAlive: () => isContextAlive() && !state.disposed,
@@ -476,6 +478,8 @@ export function activateSandboxedExternalPluginWithMount(
                 }
             },
             onFocusFromSandbox: extraOptions.onFocusFromSandbox,
+            onHoverFromSandbox: extraOptions.onHoverFromSandbox,
+            onHoverLeaveFromSandbox: extraOptions.onHoverLeaveFromSandbox,
             onIframeMounted: context.onSandboxIframeMounted,
             onIframeReplaced: extraOptions.onIframeReplaced,
             onSandboxShortcut: context.dispatchSandboxShortcut,
@@ -665,14 +669,17 @@ export function activateSandboxedExternalPluginWithMount(
  *   container: HTMLElement,
  *   documentObject: Document,
  *   getPluginDescriptor?: (() => Record<string, any> | null | undefined) | null,
+ *   getWindowFocused?: (() => boolean) | null,
  *   globalObject: Record<string, any>,
  *   hostCleanups: Array<() => void>,
+ *   initialWindowFocused?: boolean,
  *   onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void,
  *   plugin: Record<string, any>,
  *   requestStateFlush?: ((captureAll?: boolean) => Promise<void>) | null,
  *   sendEvent: (eventName: string, payload?: unknown) => boolean,
  *   setLastSentTheme: (theme: string) => void,
  *   surface?: string,
+ *   windowId?: string | null,
  *   wrapper: HTMLElement,
  * }} args Bound host listeners and frame elements.
  */
@@ -681,17 +688,24 @@ export function attachSandboxHostObservers(args) {
         container,
         documentObject,
         getPluginDescriptor = null,
+        getWindowFocused = null,
         globalObject,
         hostCleanups,
+        initialWindowFocused = false,
         onShellEvent,
         plugin,
         requestStateFlush = null,
         sendEvent,
         setLastSentTheme,
         surface = "window",
+        windowId = null,
         wrapper,
     } = args;
     const allowsSessionStateLifecycle = surface === "window" || surface === "background";
+    let lastFocusedState =
+        typeof getWindowFocused === "function"
+            ? Boolean(getWindowFocused())
+            : Boolean(initialWindowFocused);
     const resolveLivePlugin = () =>
         typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? null) : plugin;
 
@@ -829,7 +843,22 @@ export function attachSandboxHostObservers(args) {
                 if (projected !== null) {
                     sendEvent("system-fs:job-progress", projected);
                 }
-            })
+            }),
+            ...(surface === "window" && typeof windowId === "string" && windowId.length > 0
+                ? [
+                      onShellEvent("window:focused", (payload) => {
+                          const nextFocused =
+                              typeof payload?.windowId === "string" && payload.windowId === windowId;
+                          if (nextFocused !== lastFocusedState) {
+                              lastFocusedState = nextFocused;
+                              sendEvent("window:focus-state", { focused: nextFocused });
+                          }
+                      }),
+                      onShellEvent("shell:hover-focus-changed", (payload) => {
+                          sendEvent("window:hover-focus", { enabled: Boolean(payload?.enabled) });
+                      }),
+                  ]
+                : [])
         );
     }
 
@@ -1046,6 +1075,43 @@ export function canAcceptSandboxFocus(documentObject, iframe, isModalOpen = null
             return false;
         }
     } else if (activeElement !== null && activeElement !== iframe) {
+        return false;
+    }
+    const hostWindow =
+        typeof iframe.closest === "function"
+            ? /** @type {HTMLElement | null} */ (iframe.closest(".tile-window"))
+            : null;
+    if (
+        hostWindow !== null &&
+        (hostWindow.hidden ||
+            hostWindow.classList?.contains?.("is-hidden-tile") ||
+            hostWindow.getAttribute?.("aria-hidden") === "true" ||
+            Boolean(/** @type {{ inert?: boolean }} */ (hostWindow).inert))
+    ) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Verifies whether a mounted sandbox window iframe is visible, non-inert, and eligible to request
+ * hover-to-focus without requiring the iframe to already own `document.activeElement`.
+ * @param {Document | null | undefined} documentObject Host document.
+ * @param {HTMLIFrameElement | null | undefined} iframe Target sandbox iframe.
+ * @param {(() => boolean) | null} [isModalOpen] Optional host modal check.
+ * @returns {boolean}
+ */
+export function canAcceptSandboxHover(documentObject, iframe, isModalOpen = null) {
+    if (!iframe || iframe.hidden || !iframe.parentNode) {
+        return false;
+    }
+    if (typeof isModalOpen === "function" && isModalOpen()) {
+        return false;
+    }
+    if (typeof documentObject?.hasFocus === "function" && !documentObject.hasFocus()) {
+        return false;
+    }
+    if (hasHiddenOrInertAncestor(iframe)) {
         return false;
     }
     const hostWindow =
@@ -1304,6 +1370,9 @@ function registerManifestSlotsInSandbox(args) {
                     };
                     const mounted = mountSlotFrame(container, "window", slot.id, {
                         entryPath: slotEntryPath,
+                        getWindowFocused: () =>
+                            context.workspaceStore?.getActiveWorkspace?.()?.focusedWindowId ===
+                            windowId,
                         initialDrawerState,
                         launchParams,
                         onFocusFromSandbox: () => {
@@ -1313,6 +1382,9 @@ function registerManifestSlotsInSandbox(args) {
                             }
                             context.focusWindowFromSandbox?.(windowId);
                         },
+                        onHoverFromSandbox: (pointerDetail) =>
+                            context.hoverWindowFromSandbox?.(windowId, pointerDetail),
+                        onHoverLeaveFromSandbox: () => context.cancelHoverFromSandbox?.(windowId),
                         onIframeReplaced: (nextIframe) =>
                             context.registerWindowIframe?.(windowId, nextIframe),
                         onTransferCancel: (payload) =>

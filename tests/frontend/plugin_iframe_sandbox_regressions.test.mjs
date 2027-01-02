@@ -33,6 +33,7 @@ import {
 import {
     attachSandboxHostObservers,
     canAcceptSandboxFocus,
+    canAcceptSandboxHover,
 } from "../../frontend/plugin-host/iframe_slots.js";
 import {
     disposeAllLazyPluginRuntimes,
@@ -5358,4 +5359,234 @@ test("bridge diagnostics and optional host trace record iframe mountMs and slow 
         0,
         "scopedLog.trace must not be invoked when host logDiagnostic handles trace or trace is inactive"
     );
+});
+
+test("sandbox hover bridge enforces canAcceptSandboxHover visibility/focus/modal guards, surface checks, bounds validation, host coordinate translation, and rate limits", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    let docFocused = true;
+    doc.hasFocus = () => docFocused;
+
+    const tileWindow = doc.createElement("section");
+    tileWindow.className = "tile-window";
+    const windowContainer = doc.createElement("div");
+    tileWindow.appendChild(windowContainer);
+    doc.body.appendChild(tileWindow);
+
+    const probeIframe = doc.createElement("iframe");
+    windowContainer.appendChild(probeIframe);
+
+    // 1. canAcceptSandboxHover succeeds without requiring activeElement === iframe.
+    assert.equal(canAcceptSandboxHover(doc, probeIframe, () => false), true);
+    assert.equal(canAcceptSandboxHover(doc, probeIframe, () => true), false);
+    docFocused = false;
+    assert.equal(canAcceptSandboxHover(doc, probeIframe, () => false), false);
+    docFocused = true;
+    tileWindow.classList.add("is-hidden-tile");
+    assert.equal(canAcceptSandboxHover(doc, probeIframe, () => false), false);
+    tileWindow.classList.remove("is-hidden-tile");
+    tileWindow.inert = true;
+    assert.equal(canAcceptSandboxHover(doc, probeIframe, () => false), false);
+    tileWindow.inert = false;
+    probeIframe.remove();
+
+    // 2. Host bridge enforces surface, bounds, translation, rate limit, and hover-leave.
+    const hoverEvents = [];
+    let hoverLeaveCount = 0;
+    const bridgeDiagnostics = createPluginBridgeDiagnosticsCollector();
+    let nowMs = 10_000;
+    const hostListeners = new Map();
+    const fakeGlobal = {
+        MessageChannel,
+        addEventListener(type, fn) {
+            if (!hostListeners.has(type)) {
+                hostListeners.set(type, new Set());
+            }
+            hostListeners.get(type).add(fn);
+        },
+        dispatchEvent(ev) {
+            for (const fn of [...(hostListeners.get(ev.type) ?? [])]) {
+                fn(ev);
+            }
+        },
+        removeEventListener(type, fn) {
+            hostListeners.get(type)?.delete(fn);
+        },
+    };
+    const mountWithPortCapture = (containerEl, surface, extra) => {
+        /** @type {MessagePort | null} */
+        let capturedPort = null;
+        /** @type {HTMLIFrameElement | null} */
+        let capturedIframe = null;
+        const handle = mountSandboxedPluginIframe(containerEl, {
+            documentObject: doc,
+            entrySource: "export function activate() {}",
+            globalObject: fakeGlobal,
+            now: () => nowMs,
+            onBridgeDiagnostic: bridgeDiagnostics,
+            onIframeMounted({ iframe, nonce }) {
+                capturedIframe = iframe;
+                const fakeFrameWindow = {
+                    postMessage(msg, _origin, transfers) {
+                        if (msg?.type === "host:init" && transfers?.[0]) {
+                            capturedPort = transfers[0];
+                            capturedPort.start?.();
+                            capturedPort.postMessage({
+                                protocol: PLUGIN_BRIDGE_PROTOCOL,
+                                type: "sandbox:mounted",
+                            });
+                        }
+                    },
+                };
+                iframe.contentWindow = fakeFrameWindow;
+                queueMicrotask(() => {
+                    fakeGlobal.dispatchEvent({
+                        data: { nonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:ready" },
+                        origin: "null",
+                        source: fakeFrameWindow,
+                        type: "message",
+                    });
+                });
+            },
+            plugin: { id: "ext-hover-sec", origin: "external", permissions: [] },
+            surface,
+            transport: { kind: "tauri" },
+            ...extra,
+        });
+        t.after(() => {
+            try {
+                capturedPort?.close?.();
+            } catch {
+                // Ignore closed port cleanup.
+            }
+            handle.dispose({ immediate: true });
+        });
+        return {
+            getIframe: () => capturedIframe,
+            getPort: () => capturedPort,
+            handle,
+        };
+    };
+
+    const winMount = mountWithPortCapture(windowContainer, "window", {
+        initialHoverFocusEnabled: true,
+        initialWindowFocused: false,
+        onHoverFromSandbox: (detail) => hoverEvents.push(detail),
+        onHoverLeaveFromSandbox: () => {
+            hoverLeaveCount += 1;
+        },
+        windowId: "win-hover-sec",
+    });
+    assert.equal(await winMount.handle.ready, true);
+    await settleSandboxMessages(10);
+    const winIframe = winMount.getIframe();
+    const winPort = winMount.getPort();
+    assert.equal(winIframe !== null && winPort !== null, true);
+
+    winIframe.getBoundingClientRect = () => ({
+        bottom: 600,
+        height: 500,
+        left: 200,
+        right: 600,
+        top: 100,
+        width: 400,
+    });
+
+    // Reject non-finite and out-of-bounds spoofed coordinates.
+    for (const badPayload of [
+        { clientX: Number.NaN, clientY: 50, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:hover" },
+        { clientX: -10, clientY: 50, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:hover" },
+        { clientX: 450, clientY: 50, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:hover" },
+        { clientX: 50, clientY: 600, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:hover" },
+    ]) {
+        winPort.postMessage(badPayload);
+    }
+    await settleSandboxMessages(10);
+    assert.equal(hoverEvents.length, 0, "invalid and out-of-bounds sandbox:hover must be rejected");
+
+    // Start a fresh 1-second rate-limit window so the 4 rejected probes above do not consume quota.
+    nowMs += 2_000;
+
+    // Valid in-bounds coordinates translate to host viewport space.
+    winPort.postMessage({
+        clientX: 40,
+        clientY: 60,
+        movementX: 5,
+        movementY: 2,
+        pointerId: 1,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "sandbox:hover",
+    });
+    await settleSandboxMessages(10);
+    assert.equal(hoverEvents.length, 1);
+    assert.equal(hoverEvents[0].clientX, 240);
+    assert.equal(hoverEvents[0].clientY, 160);
+    assert.equal(hoverEvents[0].translatedToHost, true);
+
+    // Rate limit caps valid sandbox:hover bursts at 30/s.
+    for (let i = 0; i < 40; i += 1) {
+        winPort.postMessage({
+            clientX: 10 + i,
+            clientY: 20,
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "sandbox:hover",
+        });
+    }
+    await settleSandboxMessages(15);
+    assert.equal(hoverEvents.length, 30, "sandbox:hover must be rate-limited at 30 events per second");
+
+    // Hidden window iframe rejects hover as not_interactive even after rate-limit window advances.
+    nowMs += 2_000;
+    tileWindow.classList.add("is-hidden-tile");
+    winPort.postMessage({
+        clientX: 25,
+        clientY: 25,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "sandbox:hover",
+    });
+    await settleSandboxMessages(10);
+    assert.equal(hoverEvents.length, 30, "hidden window tile must reject sandbox:hover");
+    tileWindow.classList.remove("is-hidden-tile");
+
+    // sandbox:hover-leave forwards to onHoverLeaveFromSandbox.
+    winPort.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:hover-leave" });
+    await settleSandboxMessages(10);
+    assert.equal(hoverLeaveCount, 1);
+
+    // Non-window surfaces must reject sandbox:hover and ignore sandbox:hover-leave.
+    const topBarContainer = doc.createElement("div");
+    doc.body.appendChild(topBarContainer);
+    let topBarHoverCount = 0;
+    let topBarLeaveCount = 0;
+    const topBarMount = mountWithPortCapture(topBarContainer, "top_bar", {
+        onHoverFromSandbox: () => {
+            topBarHoverCount += 1;
+        },
+        onHoverLeaveFromSandbox: () => {
+            topBarLeaveCount += 1;
+        },
+    });
+    assert.equal(await topBarMount.handle.ready, true);
+    await settleSandboxMessages(10);
+    const topBarPort = topBarMount.getPort();
+    assert.equal(topBarPort !== null, true);
+    topBarPort.postMessage({
+        clientX: 10,
+        clientY: 10,
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "sandbox:hover",
+    });
+    topBarPort.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:hover-leave" });
+    await settleSandboxMessages(10);
+    assert.equal(topBarHoverCount, 0, "non-window surface must reject sandbox:hover");
+    assert.equal(topBarLeaveCount, 0, "non-window surface must ignore sandbox:hover-leave");
+
+    const denialCodes = bridgeDiagnostics
+        .getSnapshot()
+        .entries.filter((entry) => entry.kind === "denial")
+        .map((entry) => `${entry.method}:${entry.reason}`);
+    assert.equal(denialCodes.includes("sandbox:hover:invalid_coordinates"), true);
+    assert.equal(denialCodes.includes("sandbox:hover:out_of_bounds"), true);
+    assert.equal(denialCodes.includes("sandbox:hover:rate_limit_exceeded"), true);
+    assert.equal(denialCodes.includes("sandbox:hover:not_interactive"), true);
+    assert.equal(denialCodes.includes("sandbox:hover:unsupported_surface"), true);
 });

@@ -2067,6 +2067,18 @@ interface PluginSandboxDiagnostics {
     probeBlobCounts: (timeoutMs?: number) => Promise<SandboxBlobCounts>;
 }
 
+/** Validated pointer movement detail forwarded from a sandboxed window iframe on hover. */
+interface SandboxHoverPointerDetail {
+    clientX: number;
+    clientY: number;
+    movementX?: number | null;
+    movementY?: number | null;
+    pointerId?: number | null;
+    screenX?: number | null;
+    screenY?: number | null;
+    translatedToHost?: boolean;
+}
+
 /** Host options passed to `mountSandboxedPluginIframe`. */
 interface MountSandboxedPluginIframeOptions {
     beforeCloseTimeoutMs?: number;
@@ -2079,12 +2091,16 @@ interface MountSandboxedPluginIframeOptions {
     ) => Promise<string>;
     fileCallbacks?: { onOpenExternally?: () => void } | null;
     fileContext?: Record<string, unknown> | null;
+    getHoverFocusEnabled?: (() => boolean) | null;
     getPluginDescriptor?: (() => PluginDescriptor | null | undefined) | null;
     getVaultEpoch?: () => number;
+    getWindowFocused?: (() => boolean) | null;
     globalObject?: StratomiconGlobalObject;
     handler?: Record<string, unknown> | null;
     handshakeTimeoutMs?: number;
     initialDrawerState?: WindowDrawerState | null;
+    initialHoverFocusEnabled?: boolean;
+    initialWindowFocused?: boolean;
     isAlive?: () => boolean;
     isAuthorizedInteractive?: () => boolean;
     isCurrentEpoch?: () => boolean;
@@ -2100,6 +2116,8 @@ interface MountSandboxedPluginIframeOptions {
     onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null;
     onCustomShellEvent?: (eventName: string, payload: unknown) => void;
     onFocusFromSandbox?: () => void;
+    onHoverFromSandbox?: (pointerDetail: SandboxHoverPointerDetail) => void;
+    onHoverLeaveFromSandbox?: () => void;
     stateSaveDebounceMs?: number;
     onIframeMounted?: (info: {
         frameDocument: Readonly<{
@@ -3213,7 +3231,6 @@ interface HoverPointerSnapshot {
 /** Monomorphic mutable state object owned by `createShellHost`. */
 interface ShellHostState {
     activeEntity: Readonly<ShellActiveEntityInfo> | null;
-    activeStoreReason: string | null;
     activeVaultEpoch: number;
     contextMenuMode: "classic" | "radial_default" | "radial_trigger";
     coreEventUnsubscribe: CoreEventSubscriptionDispose | null;
@@ -3224,8 +3241,6 @@ interface ShellHostState {
     externalPluginSessionGeneration: number;
     language: "de" | "en" | "en-GB";
     lastCoreEventSeq: number;
-    lastFocusTrigger: string | null;
-    lastHoverPointerSnapshot: HoverPointerSnapshot | null;
     linkHandlers: LinkHandlerPreference[];
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
     loadingPlugins: Set<string>;
@@ -3384,6 +3399,7 @@ interface ShellPluginManager {
 interface ShellPluginManagerContext {
     autoSaveDebounceMs?: number;
     bridgeDiagnostics?: PluginBridgeDiagnosticsCollector | null;
+    cancelHoverFromSandbox?: (windowId: string) => void;
     clipboardController?: ShellClipboardController | null;
     closeWindowById: (windowId: string) => Promise<boolean>;
     commandRegistry?: ShellCommandRegistry;
@@ -3424,6 +3440,10 @@ interface ShellPluginManagerContext {
     getPluginManager?: () => ShellPluginManager | null;
     getWindowShell?: (windowId: string) => MountedWindowShell | null;
     globalObject: StratomiconGlobalObject;
+    hoverWindowFromSandbox?: (
+        windowId: string,
+        pointerDetail?: SandboxHoverPointerDetail | null
+    ) => void;
     importPluginModule: (url: string) => Promise<unknown>;
     isModalOpen?: () => boolean;
     isPluginSettingsTabActive?: (pluginId: string) => boolean;

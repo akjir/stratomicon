@@ -389,6 +389,7 @@ async function createProductionTileShellHarness() {
         configWrites,
         documentObject,
         globalObject,
+        sandboxBridge,
         setViewportSize,
         siblingShell,
         stage,
@@ -1114,6 +1115,213 @@ test("always-on focus oscillation breaker damps rapid non-explicit A<->B bounceb
         assert.equal(titleSpanAfter === titleSpanBefore, true, "tiled focus fast path must update active title span in place");
         assert.equal(docsTile.dataset.focused, "true");
         assert.equal(extTile.dataset.focused, "false");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("desktop hover-to-focus works inside external sandboxed plugin iframes via sandbox:hover while enforcing trusted mouse movement, bounds, and modal guards", async () => {
+    const { app, documentObject, sandboxBridge, stage } = await createProductionTileShellHarness();
+    try {
+        documentObject.querySelector('.tile-ribbon-btn[data-type-id="mock-external:mock-panel"]').click();
+        await settleSandboxMessages();
+        await flushMicrotasks();
+
+        const docsTile = stage.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+        const extTile = stage.querySelector('.tile-window[data-type-id="mock-external:mock-panel"]');
+        assert.ok(docsTile && extTile);
+        const extIframe = extTile.querySelector("iframe");
+        assert.ok(extIframe);
+        extIframe.getBoundingClientRect = () => ({
+            bottom: 854,
+            height: 781,
+            left: 727,
+            right: 1398,
+            top: 73,
+            width: 671,
+        });
+        const extFrame = sandboxBridge.frames.find((entry) => entry.iframe === extIframe);
+        assert.ok(extFrame && extFrame.frameDocument, "external window sandbox frame must expose frameDocument");
+
+        const waitHoverDwell = async () => {
+            await settleSandboxMessages();
+            await new Promise((resolve) => setTimeout(resolve, 45));
+            await settleSandboxMessages();
+            await flushMicrotasks();
+        };
+
+        // Focus docsTile first while hover-to-focus is OFF.
+        docsTile.dispatchEvent({ bubbles: true, button: 0, clientX: 200, clientY: 200, type: "pointerdown" });
+        await settleSandboxMessages();
+        await flushMicrotasks();
+        assert.equal(docsTile.dataset.focused, "true");
+        assert.equal(extTile.dataset.focused, "false");
+
+        // 1. With hover-to-focus OFF, trusted mouse movement inside the external iframe must NOT focus it.
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 120,
+            clientY: 160,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 12,
+            movementY: 0,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await waitHoverDwell();
+        assert.equal(
+            extTile.dataset.focused,
+            "false",
+            "hover-to-focus off must ignore trusted pointermove inside external plugin iframe"
+        );
+
+        // 2. Enable hover-to-focus in Settings -> Appearance.
+        const hoverFocusCheckbox = documentObject.getElementById("settings-window-hover-focus-checkbox");
+        assert.ok(hoverFocusCheckbox);
+        hoverFocusCheckbox.checked = true;
+        hoverFocusCheckbox.dispatchEvent({ type: "change" });
+        await settleSandboxMessages();
+        await flushMicrotasks();
+
+        // 3. Untrusted, non-primary, touch, held-button, or out-of-bounds moves inside external iframe must NOT focus it.
+        for (const badEvent of [
+            { buttons: 0, clientX: 140, clientY: 160, isPrimary: true, isTrusted: false, pointerType: "mouse" },
+            { buttons: 0, clientX: 160, clientY: 160, isPrimary: false, isTrusted: true, pointerType: "mouse" },
+            { buttons: 0, clientX: 180, clientY: 160, isPrimary: true, isTrusted: true, pointerType: "touch" },
+            { buttons: 1, clientX: 200, clientY: 160, isPrimary: true, isTrusted: true, pointerType: "mouse" },
+            { buttons: 0, clientX: 9999, clientY: 160, isPrimary: true, isTrusted: true, pointerType: "mouse" },
+        ]) {
+            extFrame.frameDocument.body.dispatchEvent({
+                bubbles: true,
+                type: "pointermove",
+                ...badEvent,
+            });
+        }
+        await waitHoverDwell();
+        assert.equal(
+            extTile.dataset.focused,
+            "false",
+            "untrusted, non-primary, touch, held-button, and out-of-bounds moves inside iframe must not focus external tile"
+        );
+
+        // 4. Real trusted mouse movement inside the external iframe body focuses extTile after dwell
+        // (including trailing-edge flush when the first move lands within the host deadband right across a gutter).
+        documentObject.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 726,
+            clientY: 273,
+            isPrimary: true,
+            isTrusted: true,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 0.5,
+            clientY: 200,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 1.5,
+            movementY: 0,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 240,
+            clientY: 200,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 20,
+            movementY: 4,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        await waitHoverDwell();
+        assert.equal(
+            extTile.dataset.focused,
+            "true",
+            "trusted mouse movement inside external plugin iframe must focus its tile when hover-to-focus is on"
+        );
+        assert.equal(docsTile.dataset.focused, "false");
+
+        // 5. Moving back to docsTile after the oscillation window focuses docsTile, then re-entering external iframe focuses extTile again.
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        extFrame.frameDocument.documentElement.dispatchEvent({
+            bubbles: false,
+            relatedTarget: null,
+            type: "pointerleave",
+        });
+        await settleSandboxMessages();
+        docsTile.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 260,
+            clientY: 240,
+            isPrimary: true,
+            isTrusted: true,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await waitHoverDwell();
+        assert.equal(docsTile.dataset.focused, "true");
+        assert.equal(extTile.dataset.focused, "false");
+
+        // Wait past oscillation window before re-entering external iframe.
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 280,
+            clientY: 220,
+            isPrimary: true,
+            isTrusted: true,
+            movementX: 14,
+            movementY: 2,
+            pointerId: 1,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await waitHoverDwell();
+        assert.equal(
+            extTile.dataset.focused,
+            "true",
+            "re-entering external plugin iframe after focusing Core tile must hover-focus external tile again"
+        );
+
+        // 6. When a modal is open (Alt+P), moving inside external iframe must NOT steal focus.
+        docsTile.dispatchEvent({ bubbles: true, button: 0, clientX: 200, clientY: 200, type: "pointerdown" });
+        await settleSandboxMessages();
+        await flushMicrotasks();
+        assert.equal(docsTile.dataset.focused, "true");
+        documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+        await settleSandboxMessages();
+        extFrame.frameDocument.body.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 320,
+            clientY: 260,
+            isPrimary: true,
+            isTrusted: true,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await waitHoverDwell();
+        assert.equal(
+            extTile.dataset.focused,
+            "false",
+            "external iframe hover must not steal focus while a Shell modal is open"
+        );
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
     } finally {
         app.dispose();
     }

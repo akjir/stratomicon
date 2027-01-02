@@ -478,6 +478,10 @@ export async function initializeSandboxSession(context) {
             fileContext: options.fileContext ?? null,
             handler: options.handler ?? null,
             hasShellApi: options.shellApi !== null && options.shellApi !== undefined,
+            hoverFocusEnabled:
+                typeof options.getHoverFocusEnabled === "function"
+                    ? Boolean(options.getHoverFocusEnabled())
+                    : options.initialHoverFocusEnabled === true,
             initialClipboardCutState,
             initialClipboardInfo,
             initialDrawerState: options.initialDrawerState ?? null,
@@ -510,6 +514,10 @@ export async function initializeSandboxSession(context) {
             type: "host:init",
             uiKitStylesSource,
             vaultEpoch: Number.isFinite(resolvedVaultEpoch) ? resolvedVaultEpoch : 0,
+            windowFocused:
+                typeof options.getWindowFocused === "function"
+                    ? Boolean(options.getWindowFocused())
+                    : options.initialWindowFocused === true,
             windowId,
             workspaceId,
         };

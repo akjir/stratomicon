@@ -3005,47 +3005,39 @@ test("logShellDiagnosticLazy gates debug/trace with zero RPCs, isolates 64/s tra
     });
 });
 
-test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_title_change with sanitized caller frames and zero title or path leaks", async (t) => {
-    const { captureDiagnosticCallerFrames, formatDiagnosticElement } = await import(
-        "../../frontend/shell/diagnostics.js"
-    );
+test("hover focus oscillation damping logs compact pointer_info telemetry without leaking window titles or paths and stays silent when logging is disabled", async (t) => {
+    const { formatHoverPointerInfo } = await import("../../frontend/shell/diagnostics.js");
 
-    // 1. Caller frame sanitizer strips OS paths, URLs, credentials, query strings, and non-JS paths.
-    const syntheticStack = [
-        "Error",
-        "    at captureDiagnosticCallerFrames (file:///home/alice/private-vault/frontend/shell/diagnostics.js:120:15)",
-        "    at onRapidTitleChange (tauri://localhost/shell/host.js?token=secret123:345:11)",
-        "    at syncActiveWindowFocus@http://user:pass@127.0.0.1:4200/tiling/top_bar.js?v=1:356:9",
-        "    at C:\\Users\\alice\\Documents\\stratomicon\\frontend\\shell\\host_observers.js:664:22",
-        "    at /var/private/secret-vault/MyDiary.nom:1:1",
-        "    at onFocusWindow (tauri://localhost/shell/host.js:475:17)",
-        "    at workspace_store.js:504:5",
-    ].join("\n");
-    const sanitizedFrames = captureDiagnosticCallerFrames(
-        ["diagnostics.js", "host.js", "top_bar.js"],
-        syntheticStack
-    );
-    assert.equal(
-        sanitizedFrames,
-        "host_observers.js:664 <- host.js:475 <- workspace_store.js:504"
-    );
-    assert.equal(sanitizedFrames.includes("alice"), false);
-    assert.equal(sanitizedFrames.includes("secret123"), false);
-    assert.equal(sanitizedFrames.includes("user:pass"), false);
-    assert.equal(sanitizedFrames.includes("MyDiary"), false);
-    assert.equal(sanitizedFrames.includes("/"), false);
-    assert.equal(sanitizedFrames.includes("\\"), false);
-
-    assert.equal(
-        formatDiagnosticElement({
-            className: "video-viewport-el active",
+    // 1. formatHoverPointerInfo emits compact viewport/delta/elementFromPoint metadata only.
+    const fakeDoc = {
+        elementFromPoint: () => ({
+            className: "doc-surface",
             closest: () => ({ dataset: { windowId: "win-2" } }),
-            tagName: "VIDEO",
+            tagName: "DIV",
         }),
-        "video.video-viewport-el@win-2"
+    };
+    const formatted = formatHoverPointerInfo(fakeDoc, {
+        hitWindowId: "win-2",
+        mvX: 0,
+        mvY: 0,
+        pid: 1,
+        prevX: 120,
+        prevY: 160,
+        primary: 1,
+        scrX: 900,
+        scrY: 196,
+        trusted: 1,
+        x: 900,
+        y: 160,
+    });
+    assert.equal(
+        formatted,
+        "x=900,160 prev=120,160 mv=0,0 scr=900,196 pid=1 tr=1 pri=1 hit=win-2 efp=win-2"
     );
+    assert.equal(formatHoverPointerInfo(fakeDoc, null), "");
 
-    // 2. End-to-end mountApp emits [ERROR] [UI] shell.topbar.rapid_title_change at default info level.
+    // 2. End-to-end mountApp emits zero rapid-titlebar errors (100ms check removed) while still
+    // damping hover oscillation with pointer_info and zero title/path leaks.
     const shellDoc = createMockDocumentFromIndexHtml();
     /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string, message: string | null, tag: string }>} */
     const shellLogs = [];
@@ -3059,7 +3051,7 @@ test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_t
         async getRuntimeStatus() {
             return {
                 applicationName: "Stratomicon",
-                coreVersion: "0.98.0",
+                coreVersion: "0.99.0",
                 health: "ready",
                 mode: "local_vault",
                 vaultPath: "/home/alice/private-vault-secret",
@@ -3175,8 +3167,6 @@ test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_t
     };
     /** @type {any} */
     let shellBus = null;
-    /** @type {any} */
-    let mediaWindowShell = null;
     const pluginModules = new Map([
         [
             "mock-plugin://app-docs/ui/app-docs.js",
@@ -3196,15 +3186,11 @@ test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_t
             "mock-plugin://app-media/ui/app-media.js",
             {
                 activate(context) {
-                    const dispose = context.shell.mountWindowSlot(
-                        "app-media:viewer",
-                        ({ container, windowShell }) => {
-                            mediaWindowShell = windowShell;
-                            const video = container.ownerDocument.createElement("video");
-                            video.className = "video-viewport-el";
-                            container.replaceChildren(video);
-                        }
-                    );
+                    const dispose = context.shell.mountWindowSlot("app-media:viewer", ({ container }) => {
+                        const video = container.ownerDocument.createElement("video");
+                        video.className = "video-viewport-el";
+                        container.replaceChildren(video);
+                    });
                     return { dispose };
                 },
             },
@@ -3235,85 +3221,20 @@ test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_t
     const mediaTile = shellDoc.querySelector(`.tile-window[data-window-id="${mediaWindowId}"]`);
     assert.equal(docsTile !== null && mediaTile !== null, true);
 
-    shellLogs.length = 0;
-
-    // Rapid focus ping-pong between docs and media within < 100 ms at default info capture level.
-    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
-    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
-
-    const rapidFocusErrors = shellLogs.filter(
-        (entry) => entry.level === "error" && entry.event === "shell.topbar.rapid_title_change"
-    );
-    assert.equal(
-        rapidFocusErrors.length >= 1,
-        true,
-        "rapid Top Bar title switch within 100 ms must emit error shell.topbar.rapid_title_change at info level"
-    );
-    const focusError = rapidFocusErrors.at(-1);
-    assert.equal(focusError?.tag, "ui");
-    assert.equal(focusError?.fields.threshold_ms, 100);
-    assert.equal(Number(focusError?.fields.delta_ms) <= 100, true);
-    assert.equal(focusError?.fields.window_id, mediaWindowId);
-    assert.equal(focusError?.fields.previous_window_id, docsWindowId);
-    assert.equal(focusError?.fields.plugin_id, "app-media");
-    assert.equal(focusError?.fields.previous_plugin_id, "app-docs");
-    assert.equal(focusError?.fields.trigger, "pointerdown");
-    assert.equal(focusError?.fields.previous_trigger, "pointerdown");
-    assert.equal(focusError?.fields.store_reason, "focus");
-    assert.equal(focusError?.fields.render_path, "focus_fast_path");
-    assert.equal(focusError?.fields.change_kind, "window_bounceback");
-    assert.equal(focusError?.fields.is_title_bounceback, true);
-    assert.equal(Object.keys(focusError?.fields ?? {}).length <= 16, true);
-    assert.equal(
-        typeof focusError?.fields.caller_frames === "string" &&
-            focusError.fields.caller_frames.includes(".js:"),
-        true,
-        "error diagnostic must include sanitized basename.js:line caller_frames"
-    );
-
-    // Rapid same-window setTitle mutation on the focused window also emits rapid_title_change.
-    shellLogs.length = 0;
-    mediaWindowShell.setTitle("Another Private Clip 02.mp4");
-    const sameWindowErrors = shellLogs.filter(
-        (entry) => entry.level === "error" && entry.event === "shell.topbar.rapid_title_change"
-    );
-    assert.equal(
-        sameWindowErrors.length >= 1,
-        true,
-        "rapid same-window setTitle update within 100 ms must emit shell.topbar.rapid_title_change"
-    );
-    assert.equal(sameWindowErrors[0].fields.change_kind, "same_window_title_update");
-    assert.equal(sameWindowErrors[0].fields.store_reason, "window-meta");
-    assert.equal(sameWindowErrors[0].fields.trigger, "window-meta");
-
-    // Verify zero title, filename, or vault path leakage across all emitted error logs.
-    for (const entry of [...rapidFocusErrors, ...sameWindowErrors]) {
-        const serialized = JSON.stringify(entry);
-        assert.equal(serialized.includes("Private Secret Document Title"), false);
-        assert.equal(serialized.includes("Private Video Clip"), false);
-        assert.equal(serialized.includes("Another Private Clip"), false);
-        assert.equal(serialized.includes("private-vault-secret"), false);
-        assert.equal(serialized.includes("/home/alice"), false);
-    }
-
-    // Disabling logging immediately silences shell.topbar.rapid_title_change.
-    settingsState.logging.enabled = false;
-    shellBus.emit("logging:changed", { enabled: false, includePlugins: true, level: "info" });
-    shellLogs.length = 0;
-    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
-    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
-    assert.equal(
-        shellLogs.length,
-        0,
-        "disabling logging must immediately stop shell.topbar.rapid_title_change emissions"
-    );
-
-    // Rapid hover-pointermove rapid_title_change includes compact pointer_info within 16 fields.
-    settingsState.logging.enabled = true;
-    shellBus.emit("logging:changed", { enabled: true, includePlugins: true, level: "info" });
     shellDoc.hasFocus = () => true;
-    shellDoc.elementFromPoint = () => docsTile;
     shellLogs.length = 0;
+
+    // Rapid explicit pointerdown switches must NOT emit any rapid_title_change error.
+    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
+    assert.equal(
+        shellLogs.some((entry) => entry.event === "shell.topbar.rapid_title_change"),
+        false,
+        "100ms rapid titlebar check must be removed"
+    );
+
+    // Rapid hover-pointermove bounceback trips oscillation damper and attaches pointer_info.
+    shellDoc.elementFromPoint = () => docsTile;
     docsTile.dispatchEvent({
         bubbles: true,
         buttons: 0,
@@ -3347,22 +3268,7 @@ test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_t
         type: "pointermove",
     });
     await new Promise((resolve) => setTimeout(resolve, 45));
-    const hoverRapidError = shellLogs.find(
-        (entry) =>
-            entry.level === "error" &&
-            entry.event === "shell.topbar.rapid_title_change" &&
-            entry.fields.trigger === "hover-pointermove"
-    );
-    assert.ok(hoverRapidError, "rapid hover-pointermove must emit rapid_title_change error");
-    assert.equal(Object.keys(hoverRapidError.fields).length <= 16, true);
-    assert.equal(
-        typeof hoverRapidError.fields.pointer_info === "string" &&
-            hoverRapidError.fields.pointer_info.includes("x=120,160") &&
-            hoverRapidError.fields.pointer_info.includes("mv=0,0") &&
-            hoverRapidError.fields.pointer_info.includes(`efp=${docsWindowId}`),
-        true,
-        `hover rapid_title_change must include pointer_info telemetry (got ${String(hoverRapidError.fields.pointer_info)})`
-    );
+
     const hoverDampedWarn = shellLogs.find(
         (entry) =>
             entry.level === "warn" &&
@@ -3379,4 +3285,19 @@ test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_t
         true,
         `hover focus_oscillation_damped must include pointer_info telemetry (got ${String(hoverDampedWarn.fields.pointer_info)})`
     );
+    for (const entry of shellLogs) {
+        const serialized = JSON.stringify(entry);
+        assert.equal(serialized.includes("Private Secret Document Title"), false);
+        assert.equal(serialized.includes("Private Video Clip"), false);
+        assert.equal(serialized.includes("private-vault-secret"), false);
+        assert.equal(serialized.includes("/home/alice"), false);
+    }
+
+    // Disabling logging immediately stops diagnostic emissions.
+    settingsState.logging.enabled = false;
+    shellBus.emit("logging:changed", { enabled: false, includePlugins: true, level: "info" });
+    shellLogs.length = 0;
+    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
+    assert.equal(shellLogs.length, 0);
 });

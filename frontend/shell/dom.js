@@ -83,7 +83,6 @@ export function createInitialShellState(documentObject) {
     const initialTheme = documentObject.documentElement?.dataset?.theme === "light" ? "light" : "dark";
     return {
         activeEntity: null,
-        activeStoreReason: null,
         activeVaultEpoch: 0,
         contextMenuMode: DEFAULT_CONTEXT_MENU_MODE,
         coreEventUnsubscribe: null,
@@ -94,8 +93,6 @@ export function createInitialShellState(documentObject) {
         externalPluginSessionGeneration: 0,
         language: "en",
         lastCoreEventSeq: 0,
-        lastFocusTrigger: null,
-        lastHoverPointerSnapshot: null,
         linkHandlers: [],
         loadedPlugins: new Map(),
         loadingPlugins: new Set(),
@@ -423,6 +420,7 @@ export function createShellAppearanceController(context) {
         state.windowHoverFocus = normalized;
         getSettingsController()?.setWindowHoverFocus?.(normalized);
         reconcileShellView?.();
+        emit("shell:hover-focus-changed", Object.freeze({ enabled: normalized }));
         if (hoverOptions.persist !== false) {
             persistConfig(
                 { kind: "global", name: "app" },

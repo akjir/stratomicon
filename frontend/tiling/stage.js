@@ -265,6 +265,57 @@ export function createTilingStage(options) {
         onFocusWindow(windowId, { pointerSnapshot, target, trigger });
     };
 
+    const armHoverDwell = (windowId, target, trigger, pointerSnapshot) => {
+        if (
+            pendingHoverCandidate !== null &&
+            pendingHoverCandidate.windowId === windowId &&
+            (pendingHoverTimerId !== null || pendingHoverFrameId !== null)
+        ) {
+            pendingHoverCandidate = {
+                pointerSnapshot,
+                target,
+                trigger,
+                windowId,
+            };
+            return;
+        }
+        cancelPendingHoverFocus();
+        pendingHoverCandidate = {
+            pointerSnapshot,
+            target,
+            trigger,
+            windowId,
+        };
+        const scheduleTimerFn =
+            typeof globalObject?.setTimeout === "function"
+                ? globalObject.setTimeout
+                : globalThis.setTimeout;
+        const timerReceiver =
+            typeof globalObject?.setTimeout === "function" ? globalObject : globalThis;
+        const flushAfterDwell = () => {
+            pendingHoverTimerId = null;
+            if (disposed || pendingHoverCandidate === null) {
+                return;
+            }
+            if (typeof globalObject?.requestAnimationFrame === "function") {
+                pendingHoverFrameId = globalObject.requestAnimationFrame(() => {
+                    pendingHoverFrameId = null;
+                    commitPendingHoverFocus();
+                });
+            } else {
+                commitPendingHoverFocus();
+            }
+        };
+        pendingHoverTimerId = scheduleTimerFn.call(
+            timerReceiver,
+            flushAfterDwell,
+            HOVER_FOCUS_DWELL_MS
+        );
+        /** @type {{ unref?: () => void } | null} */ (
+            /** @type {unknown} */ (pendingHoverTimerId)
+        )?.unref?.();
+    };
+
     const scheduleHoverFocus = (event, trigger, prevX = Number.NaN, prevY = Number.NaN) => {
         if (disposed || !latestHoverFocusEnabled || activeActionMenu !== null) {
             cancelPendingHoverFocus();
@@ -329,54 +380,114 @@ export function createTilingStage(options) {
             prevY,
             measurable ? hitWindowId : null
         );
+        armHoverDwell(windowId, event?.target ?? null, trigger, pointerSnapshot);
+    };
+
+    /**
+     * Handles a validated hover pointer move forwarded from a sandboxed external window iframe.
+     * @param {string} windowId Target tiled window ID.
+     * @param {SandboxHoverPointerDetail | null} [pointerDetail] Validated pointer coordinates.
+     */
+    const hoverFromSandbox = (windowId, pointerDetail = null) => {
         if (
-            pendingHoverCandidate !== null &&
-            pendingHoverCandidate.windowId === windowId &&
-            (pendingHoverTimerId !== null || pendingHoverFrameId !== null)
+            disposed ||
+            !latestHoverFocusEnabled ||
+            activeActionMenu !== null ||
+            programmaticFocusDepth > 0 ||
+            isHoverFocusSuppressed()
         ) {
-            pendingHoverCandidate = {
-                pointerSnapshot,
-                target: event?.target ?? null,
-                trigger,
-                windowId,
-            };
             return;
         }
-        cancelPendingHoverFocus();
-        pendingHoverCandidate = {
-            pointerSnapshot,
-            target: event?.target ?? null,
-            trigger,
-            windowId,
-        };
-        const scheduleTimerFn =
-            typeof globalObject?.setTimeout === "function"
-                ? globalObject.setTimeout
-                : globalThis.setTimeout;
-        const timerReceiver =
-            typeof globalObject?.setTimeout === "function" ? globalObject : globalThis;
-        const flushAfterDwell = () => {
-            pendingHoverTimerId = null;
-            if (disposed || pendingHoverCandidate === null) {
+        const shell = mountedShells.get(windowId);
+        const record = store.getWindow(windowId);
+        const activeWorkspace = store.getActiveWorkspace();
+        if (
+            !shell ||
+            !record ||
+            !activeWorkspace ||
+            record.workspaceId !== activeWorkspace.id ||
+            !latestLayout.leafRects.has(windowId) ||
+            shell.root.hidden ||
+            Boolean(/** @type {{ inert?: boolean }} */ (shell.root).inert) ||
+            shell.root.classList?.contains?.("is-hidden-tile")
+        ) {
+            return;
+        }
+        const rawX = pointerDetail?.clientX;
+        const rawY = pointerDetail?.clientY;
+        if (
+            typeof rawX !== "number" ||
+            !Number.isFinite(rawX) ||
+            typeof rawY !== "number" ||
+            !Number.isFinite(rawY)
+        ) {
+            return;
+        }
+        let hostX = rawX;
+        let hostY = rawY;
+        if (pointerDetail?.translatedToHost !== true) {
+            const stageClientRect =
+                typeof container.getBoundingClientRect === "function"
+                    ? container.getBoundingClientRect()
+                    : null;
+            const leafRect = latestLayout.leafRects.get(windowId);
+            if (
+                stageClientRect &&
+                stageClientRect.width > 0 &&
+                stageClientRect.height > 0 &&
+                leafRect
+            ) {
+                hostX = stageClientRect.left + leafRect.x + Math.min(Math.max(0, rawX), leafRect.width);
+                hostY = stageClientRect.top + leafRect.y + Math.min(Math.max(0, rawY), leafRect.height);
+            }
+        }
+        const prevX = lastPointerX;
+        const prevY = lastPointerY;
+        if (Number.isFinite(prevX) && Number.isFinite(prevY)) {
+            const deltaX = hostX - prevX;
+            const deltaY = hostY - prevY;
+            if (deltaX * deltaX + deltaY * deltaY < HOVER_FOCUS_DEADBAND_PX * HOVER_FOCUS_DEADBAND_PX) {
                 return;
             }
-            if (typeof globalObject?.requestAnimationFrame === "function") {
-                pendingHoverFrameId = globalObject.requestAnimationFrame(() => {
-                    pendingHoverFrameId = null;
-                    commitPendingHoverFocus();
-                });
-            } else {
-                commitPendingHoverFocus();
-            }
-        };
-        pendingHoverTimerId = scheduleTimerFn.call(
-            timerReceiver,
-            flushAfterDwell,
-            HOVER_FOCUS_DWELL_MS
+        }
+        const { hitWindowId, measurable } = resolveMeasurableHitWindow(hostX, hostY, windowId, shell);
+        if (measurable && hitWindowId !== windowId) {
+            return;
+        }
+        lastPointerX = hostX;
+        lastPointerY = hostY;
+        if (activeWorkspace.focusedWindowId === windowId) {
+            cancelPendingHoverFocus();
+            return;
+        }
+        const pointerSnapshot = captureHoverPointerSnapshot(
+            {
+                clientX: hostX,
+                clientY: hostY,
+                isPrimary: true,
+                isTrusted: true,
+                movementX: pointerDetail?.movementX,
+                movementY: pointerDetail?.movementY,
+                pointerId: pointerDetail?.pointerId,
+                screenX: pointerDetail?.screenX,
+                screenY: pointerDetail?.screenY,
+            },
+            prevX,
+            prevY,
+            measurable ? hitWindowId : null
         );
-        /** @type {{ unref?: () => void } | null} */ (
-            /** @type {unknown} */ (pendingHoverTimerId)
-        )?.unref?.();
+        armHoverDwell(
+            windowId,
+            windowIdToIframe.get(windowId) ?? shell.root,
+            "hover-pointermove",
+            pointerSnapshot
+        );
+    };
+
+    const cancelHoverFromSandbox = (windowId) => {
+        if (pendingHoverCandidate !== null && pendingHoverCandidate.windowId === windowId) {
+            cancelPendingHoverFocus();
+        }
     };
 
     const handleGlobalDismissMenu = (event) => {
@@ -1284,6 +1395,7 @@ export function createTilingStage(options) {
             }
             return false;
         },
+        cancelHoverFromSandbox,
         closeActionMenu: () => closeActionMenu(false),
         dispose() {
             if (disposed) {
@@ -1324,6 +1436,7 @@ export function createTilingStage(options) {
         getLatestLayout: () => latestLayout,
         getWindowIframe: (windowId) => windowIdToIframe.get(windowId) ?? null,
         getWindowShell: (windowId) => mountedShells.get(windowId) ?? null,
+        hoverFromSandbox,
         isActionMenuOpen: () => activeActionMenu !== null,
         reconcile,
         registerWindowIframe(windowId, iframeElement) {

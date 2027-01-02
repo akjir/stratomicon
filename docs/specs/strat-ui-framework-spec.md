@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.27.0
+**Version:** 0.28.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -103,8 +103,7 @@ Each window wraps plugin content in `WindowShell` with `isolation: isolate` and 
      - Suppress recursive `focusin` and `window` `blur` re-entry during programmatic focus/blur transitions (`suppressingProgrammaticFocusDepth` / `programmaticFocusDepth`).
      - Execute focus-B-before-blur-A transfers in `applyFocusChange`: mark and focus the incoming tile before unfocusing the previous tile so intermediate `document.body` blurs never trigger false focus switches.
      - Run an always-on `150 ms` focus oscillation damper (`createFocusOscillationBreaker`): after `FOCUS_OSCILLATION_STREAK_THRESHOLD = 2` non-explicit (`hover`/`focusin`/`window-blur-iframe`) 2-window bouncebacks or 3-window revisit cycles within `250 ms`, damp further non-explicit switches for `150 ms` and emit `WARN` `shell.window.focus_oscillation_damped` (including compact `pointer_info` on hover triggers), while explicit user actions (`pointerdown`, keyboard, programmatic) always win immediately and reset the breaker.
-     - Run a `100 ms` Top Bar rapid title-change detector (`RAPID_TITLE_CHANGE_WINDOW_MS = 100` in `tiling/top_bar.js`): whenever `#tile-active-window-pill` (`.tile-active-window-title`) changes from one committed title to another within `<= 100 ms` of the preceding title change, emit `[ERROR] [UI] shell.topbar.rapid_title_change` with privacy-safe transition metadata (`delta_ms`, `rapid_streak`, `change_kind`, `is_title_bounceback`, `trigger`/`previous_trigger`, `store_reason`, `render_path`, `window_id`/`plugin_id` pairs, `active_element`, hover `pointer_info`, and basename-only `caller_frames`) so `app-log` surfaces the error immediately without leaking document titles or OS paths.
-   - Host `window` `"blur"` + `WeakMap<HTMLIFrameElement, string>`, `pointerover` on tiled iframes, and `plugin-bridge/1` `"sandbox:focus"` keep tile focus and MRU order synced for external plugins without weakening isolation.
+   - Host `window` `"blur"` + `WeakMap<HTMLIFrameElement, string>`, trusted `plugin-bridge/1` `"sandbox:hover"` / `"sandbox:hover-leave"` (validated against live iframe bounds, rate-limited, and translated into host coordinates for desktop hover-to-focus when `app.window_hover_focus` is enabled), and `"sandbox:focus"` keep tile focus and MRU order synced for external plugins without weakening isolation.
 4. **4-Tier Presentation Modes (`shell/presentation_modes.js`):**
    - Orthogonal to workspace-wide Maximum Mode (`Alt+M`), every `WindowShell` supports four zero-reparent presentation tiers without reloading plugin DOM or iframes:
      - `normal`: Standard tiled or workspace-maximized window with header and drawers.

@@ -131,6 +131,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const RPC_CLIENT_TIMEOUT_MS = 16_000;
     const STATE_SAVE_DEBOUNCE_MS = 150;
     const FOCUS_DEDUP_WINDOW_MS = 150;
+    const HOVER_DEADBAND_PX = 2;
+    const HOVER_NOTIFY_THROTTLE_MS = 40;
     const MAX_ERROR_CHARS = 512;
     const MAX_PENDING_RPC_REQUESTS = 128;
     const INTERACTIVE_MODAL_RPC_METHODS = new Set(["shell.showConfirm", "shell.showPrompt"]);
@@ -220,6 +222,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeHeightPx: 480,
         activeHostContextMenuOpen: false,
         activeHostModalOpen: false,
+        activeHoverFocusEnabled: false,
         /** @type {"no-preference" | "reduce" | "system"} */
         activeMotion: "system",
         /** @type {Record<string, any> | null} */
@@ -242,18 +245,26 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeWindowController: null,
         /** @type {string | null} */
         activeWindowId: null,
+        activeWindowFocused: false,
         activeWorkspaceId: 1,
         disposed: false,
         /** @type {(() => { mediaBlobUrls: number, mediaPoolCount: number }) | null} */
         getMediaPoolDiagnostics: null,
         /** @type {(() => { thumbnailBlobUrls: number, thumbnailPoolEntries: number }) | null} */
         getThumbnailDiagnostics: null,
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        hoverNotifyTimerId: null,
         lastFocusNotifyMs: -Infinity,
         lastFocusNotifyType: "",
+        lastHoverNotifyMs: -Infinity,
+        lastHoverPointerX: Number.NaN,
+        lastHoverPointerY: Number.NaN,
         /** @type {{ disconnectedCallback?: () => void, isConnected?: boolean, pluginContext?: unknown, setPluginContext?: (context: unknown) => void, tagName?: string, trimMemory?: () => void, updateNomContext?: (nom: unknown) => void } | null} */
         mountedElement: null,
         mountedTagName: "",
         nextRequestId: 1,
+        /** @type {Record<string, unknown> | null} */
+        pendingHoverPayload: null,
         /** @type {(() => void) | null} */
         remeasureAutoHeight: null,
         stateDirty: false,
@@ -526,9 +537,129 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 return;
             }
         }
+        clearPendingHoverNotify();
+        runtime.activeWindowFocused = true;
         runtime.lastFocusNotifyMs = nowMs;
         runtime.lastFocusNotifyType = eventType;
         postBridgeMessage({ type: "sandbox:focus", windowId: runtime.activeWindowId });
+    };
+    const clearPendingHoverNotify = () => {
+        runtime.pendingHoverPayload = null;
+        if (runtime.hoverNotifyTimerId !== null) {
+            clearTimeout(runtime.hoverNotifyTimerId);
+            runtime.hoverNotifyTimerId = null;
+        }
+    };
+    const onSandboxHoverPointerMove = (event) => {
+        if (
+            runtime.disposed ||
+            runtime.activePort === null ||
+            runtime.activeSurface !== "window" ||
+            !runtime.activeHoverFocusEnabled ||
+            runtime.activeHostModalOpen ||
+            runtime.activeHostContextMenuOpen ||
+            event?.isTrusted !== true ||
+            event.pointerType !== "mouse" ||
+            event.isPrimary === false
+        ) {
+            return;
+        }
+        if (typeof event.buttons === "number" && event.buttons !== 0) {
+            clearPendingHoverNotify();
+            return;
+        }
+        if (
+            typeof event.clientX !== "number" ||
+            !Number.isFinite(event.clientX) ||
+            typeof event.clientY !== "number" ||
+            !Number.isFinite(event.clientY)
+        ) {
+            return;
+        }
+        if (Number.isFinite(runtime.lastHoverPointerX) && Number.isFinite(runtime.lastHoverPointerY)) {
+            const deltaX = event.clientX - runtime.lastHoverPointerX;
+            const deltaY = event.clientY - runtime.lastHoverPointerY;
+            if (deltaX * deltaX + deltaY * deltaY < HOVER_DEADBAND_PX * HOVER_DEADBAND_PX) {
+                return;
+            }
+        }
+        runtime.lastHoverPointerX = event.clientX;
+        runtime.lastHoverPointerY = event.clientY;
+        if (runtime.activeWindowFocused) {
+            clearPendingHoverNotify();
+            return;
+        }
+        const hoverPayload = {
+            clientX: event.clientX,
+            clientY: event.clientY,
+            movementX:
+                typeof event.movementX === "number" && Number.isFinite(event.movementX)
+                    ? event.movementX
+                    : null,
+            movementY:
+                typeof event.movementY === "number" && Number.isFinite(event.movementY)
+                    ? event.movementY
+                    : null,
+            pointerId:
+                typeof event.pointerId === "number" && Number.isFinite(event.pointerId)
+                    ? event.pointerId
+                    : null,
+            screenX:
+                typeof event.screenX === "number" && Number.isFinite(event.screenX)
+                    ? event.screenX
+                    : null,
+            screenY:
+                typeof event.screenY === "number" && Number.isFinite(event.screenY)
+                    ? event.screenY
+                    : null,
+            type: "sandbox:hover",
+            windowId: runtime.activeWindowId,
+        };
+        const nowMs = Date.now();
+        const elapsedMs = nowMs - runtime.lastHoverNotifyMs;
+        if (elapsedMs >= HOVER_NOTIFY_THROTTLE_MS) {
+            clearPendingHoverNotify();
+            runtime.lastHoverNotifyMs = nowMs;
+            postBridgeMessage(hoverPayload);
+            return;
+        }
+        runtime.pendingHoverPayload = hoverPayload;
+        if (runtime.hoverNotifyTimerId === null) {
+            const remainingMs = Math.max(1, HOVER_NOTIFY_THROTTLE_MS - elapsedMs);
+            runtime.hoverNotifyTimerId = setTimeout(() => {
+                runtime.hoverNotifyTimerId = null;
+                const trailingPayload = runtime.pendingHoverPayload;
+                runtime.pendingHoverPayload = null;
+                if (
+                    runtime.disposed ||
+                    runtime.activePort === null ||
+                    runtime.activeSurface !== "window" ||
+                    !runtime.activeHoverFocusEnabled ||
+                    runtime.activeWindowFocused ||
+                    runtime.activeHostModalOpen ||
+                    runtime.activeHostContextMenuOpen ||
+                    trailingPayload === null
+                ) {
+                    return;
+                }
+                runtime.lastHoverNotifyMs = Date.now();
+                postBridgeMessage(trailingPayload);
+            }, remainingMs);
+            /** @type {any} */ (runtime.hoverNotifyTimerId)?.unref?.();
+        }
+    };
+    const onSandboxHoverPointerLeave = () => {
+        clearPendingHoverNotify();
+        runtime.lastHoverPointerX = Number.NaN;
+        runtime.lastHoverPointerY = Number.NaN;
+        if (
+            !runtime.disposed &&
+            runtime.activePort !== null &&
+            runtime.activeSurface === "window" &&
+            runtime.activeHoverFocusEnabled
+        ) {
+            postBridgeMessage({ type: "sandbox:hover-leave", windowId: runtime.activeWindowId });
+        }
     };
     const postShortcut = (key, code, altKey, shiftKey) =>
         postBridgeMessage({
@@ -600,6 +731,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             flushDirtyStateProviders(false);
         }
         runtime.disposed = true;
+        clearPendingHoverNotify();
         clearStateSaveTimer();
         for (const [eventType, listener] of [
             ["contextmenu", onSandboxContextMenu],
@@ -610,6 +742,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             windowObject.removeEventListener?.(eventType, listener);
         }
         documentObject?.removeEventListener?.("pointerdown", onInteractionFocus, true);
+        documentObject?.removeEventListener?.("pointermove", onSandboxHoverPointerMove, true);
+        documentObject?.documentElement?.removeEventListener?.(
+            "pointerleave",
+            onSandboxHoverPointerLeave
+        );
         documentObject?.removeEventListener?.("focusin", onInteractionFocus);
         documentObject?.removeEventListener?.("keydown", onSandboxKeyDown);
         runIsolated(() => lifecycleController.abort());
@@ -729,6 +866,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "shell:overlay-state": (payload) => {
             runtime.activeHostModalOpen = Boolean(payload?.modalOpen);
             runtime.activeHostContextMenuOpen = Boolean(payload?.contextMenuOpen);
+            if (runtime.activeHostModalOpen || runtime.activeHostContextMenuOpen) {
+                clearPendingHoverNotify();
+            }
         },
         "core:event": (payload) => {
             syncVaultEpoch(payload);
@@ -972,6 +1112,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "window:external-file-drop": (payload) => {
             runtime.activeWindowController?.deliverExternalFileDrop(payload);
             emitLocalEvent("window:external-file-drop", payload);
+        },
+        "window:focus-state": (payload) => {
+            runtime.activeWindowFocused = Boolean(payload?.focused);
+            if (runtime.activeWindowFocused) {
+                clearPendingHoverNotify();
+            }
+        },
+        "window:hover-focus": (payload) => {
+            runtime.activeHoverFocusEnabled = Boolean(payload?.enabled);
+            if (!runtime.activeHoverFocusEnabled) {
+                clearPendingHoverNotify();
+                runtime.lastHoverPointerX = Number.NaN;
+                runtime.lastHoverPointerY = Number.NaN;
+            }
         },
         "window:header-action": (payload) => {
             if (typeof payload?.id === "string") {
@@ -1472,6 +1626,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         runtime.activeSurface = typeof initPayload.surface === "string" ? initPayload.surface : "background";
         runtime.activeSlotId = typeof initPayload.slotId === "string" ? initPayload.slotId : null;
         runtime.activeWindowId = typeof initPayload.windowId === "string" ? initPayload.windowId : null;
+        runtime.activeHoverFocusEnabled = initPayload.hoverFocusEnabled === true;
+        runtime.activeWindowFocused = initPayload.windowFocused === true;
         runtime.activeWorkspaceId = Number.isSafeInteger(initPayload.workspaceId) ? initPayload.workspaceId : 1;
         if (documentObject?.documentElement) {
             applyRootDataset(
@@ -1700,6 +1856,15 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         windowObject.addEventListener?.("error", onWindowError);
         windowObject.addEventListener?.("unhandledrejection", onUnhandledRejection);
         documentObject?.addEventListener?.("pointerdown", onInteractionFocus, true);
+        documentObject?.addEventListener?.("pointermove", onSandboxHoverPointerMove, {
+            capture: true,
+            passive: true,
+        });
+        documentObject?.documentElement?.addEventListener?.(
+            "pointerleave",
+            onSandboxHoverPointerLeave,
+            { passive: true }
+        );
         documentObject?.addEventListener?.("focusin", onInteractionFocus);
         documentObject?.addEventListener?.("keydown", onSandboxKeyDown);
         void loadAndMountPlugin(event.data).catch((error) => reportPluginError(error, true));

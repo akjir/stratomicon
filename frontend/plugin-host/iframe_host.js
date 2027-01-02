@@ -36,6 +36,7 @@ import {
     buildSandboxErrorCard,
     buildSandboxHostElements,
     canAcceptSandboxFocus,
+    canAcceptSandboxHover,
     normalizeSandboxShortcutPayload,
     resolvePositiveMs,
     sanitizeHostPluginErrorMessage,
@@ -74,6 +75,7 @@ const MAX_REPORTED_FRAME_HEIGHT_PX = 2_400;
 const MAX_REPORTED_SETTINGS_FRAME_HEIGHT_PX = 4_800;
 const DEFAULT_STATE_FLUSH_TIMEOUT_MS = 250;
 const MAX_SANDBOX_FOCUS_PER_SECOND = 20;
+const MAX_SANDBOX_HOVER_PER_SECOND = 30;
 const MAX_SECURITY_WARN_LOGS_PER_SECOND = 10;
 const MAX_TRANSFER_CONTROL_EVENTS_PER_SECOND = 30;
 const MAX_TRANSFER_MOVE_EVENTS_PER_SECOND = 120;
@@ -91,6 +93,7 @@ const QUEUEABLE_PRE_MOUNT_EVENTS = new Set([
     "slot:activate",
 ]);
 const SANDBOX_FOCUS_RATE_WINDOW_MS = 1_000;
+const SANDBOX_HOVER_RATE_WINDOW_MS = 1_000;
 const TRANSFER_EVENT_RATE_WINDOW_MS = 1_000;
 
 export { SANDBOX_IFRAME_ATTRIBUTE, serializeNomContextSnapshot };
@@ -262,6 +265,11 @@ export function mountSandboxedPluginIframe(container, options) {
     const focusRateLimiter = createSlidingWindowRateLimiter(
         MAX_SANDBOX_FOCUS_PER_SECOND,
         SANDBOX_FOCUS_RATE_WINDOW_MS,
+        nowFunction
+    );
+    const hoverRateLimiter = createSlidingWindowRateLimiter(
+        MAX_SANDBOX_HOVER_PER_SECOND,
+        SANDBOX_HOVER_RATE_WINDOW_MS,
         nowFunction
     );
     const securityWarnRateLimiter = createSlidingWindowRateLimiter(
@@ -1052,8 +1060,10 @@ export function mountSandboxedPluginIframe(container, options) {
             container,
             documentObject,
             getPluginDescriptor,
+            getWindowFocused: options.getWindowFocused ?? null,
             globalObject,
             hostCleanups,
+            initialWindowFocused: options.initialWindowFocused === true,
             onShellEvent: options.onShellEvent,
             plugin,
             requestStateFlush,
@@ -1062,6 +1072,7 @@ export function mountSandboxedPluginIframe(container, options) {
                 lastSentTheme = theme;
             },
             surface,
+            windowId,
             wrapper,
         });
     };
@@ -1149,6 +1160,105 @@ export function mountSandboxedPluginIframe(container, options) {
                     return;
                 }
                 options.onFocusFromSandbox?.();
+                return;
+            }
+            if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:hover") {
+                if (surface !== "window") {
+                    recordSecurityDenial("sandbox:hover", "unsupported_surface");
+                    return;
+                }
+                if (
+                    isModalOpen() ||
+                    (typeof documentObject?.hasFocus === "function" && !documentObject.hasFocus())
+                ) {
+                    return;
+                }
+                if (!canAcceptSandboxHover(documentObject, sessionIframe, isModalOpen)) {
+                    recordSecurityDenial("sandbox:hover", "not_interactive");
+                    return;
+                }
+                if (!hoverRateLimiter.allow()) {
+                    recordSecurityDenial("sandbox:hover", "rate_limit_exceeded");
+                    return;
+                }
+                const rawX = payload.clientX;
+                const rawY = payload.clientY;
+                if (
+                    typeof rawX !== "number" ||
+                    !Number.isFinite(rawX) ||
+                    typeof rawY !== "number" ||
+                    !Number.isFinite(rawY)
+                ) {
+                    recordSecurityDenial("sandbox:hover", "invalid_coordinates");
+                    return;
+                }
+                const iframeRect =
+                    typeof sessionIframe?.getBoundingClientRect === "function"
+                        ? sessionIframe.getBoundingClientRect()
+                        : null;
+                const hasMeasurableRect =
+                    iframeRect !== null &&
+                    Number.isFinite(iframeRect.left) &&
+                    Number.isFinite(iframeRect.top) &&
+                    Number.isFinite(iframeRect.width) &&
+                    Number.isFinite(iframeRect.height) &&
+                    iframeRect.width > 0 &&
+                    iframeRect.height > 0;
+                if (hasMeasurableRect) {
+                    if (
+                        rawX < -1 ||
+                        rawX > iframeRect.width + 1 ||
+                        rawY < -1 ||
+                        rawY > iframeRect.height + 1
+                    ) {
+                        recordSecurityDenial("sandbox:hover", "out_of_bounds");
+                        return;
+                    }
+                } else if (rawX < 0 || rawY < 0) {
+                    recordSecurityDenial("sandbox:hover", "out_of_bounds");
+                    return;
+                }
+                const clampedLocalX = hasMeasurableRect
+                    ? Math.min(Math.max(0, rawX), iframeRect.width)
+                    : rawX;
+                const clampedLocalY = hasMeasurableRect
+                    ? Math.min(Math.max(0, rawY), iframeRect.height)
+                    : rawY;
+                options.onHoverFromSandbox?.({
+                    clientX: hasMeasurableRect ? iframeRect.left + clampedLocalX : rawX,
+                    clientY: hasMeasurableRect ? iframeRect.top + clampedLocalY : rawY,
+                    movementX:
+                        typeof payload.movementX === "number" && Number.isFinite(payload.movementX)
+                            ? payload.movementX
+                            : null,
+                    movementY:
+                        typeof payload.movementY === "number" && Number.isFinite(payload.movementY)
+                            ? payload.movementY
+                            : null,
+                    pointerId:
+                        typeof payload.pointerId === "number" && Number.isFinite(payload.pointerId)
+                            ? payload.pointerId
+                            : null,
+                    screenX:
+                        typeof payload.screenX === "number" && Number.isFinite(payload.screenX)
+                            ? payload.screenX
+                            : null,
+                    screenY:
+                        typeof payload.screenY === "number" && Number.isFinite(payload.screenY)
+                            ? payload.screenY
+                            : null,
+                    translatedToHost: hasMeasurableRect,
+                });
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:hover-leave"
+            ) {
+                if (surface !== "window") {
+                    return;
+                }
+                options.onHoverLeaveFromSandbox?.();
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:shortcut") {
