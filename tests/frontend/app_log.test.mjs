@@ -13,6 +13,7 @@ import {
     parseSearchQuery,
     resolveEntryDurationMs,
 } from "../../plugins/core/app-log/ui/log_filter_model.js";
+import { createAppLogRuntime } from "../../plugins/core/app-log/ui/log_runtime.js";
 import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
 import {
     getWrappedPrefixOffsets,
@@ -4210,4 +4211,305 @@ test("log_settings_view fallback toggle uses <button role='switch' class='skit-t
     assert.equal(enabledButton.tagName, "BUTTON");
     assert.equal(enabledButton.getAttribute("role"), "switch");
     assert.equal(enabledButton.classList.contains("skit-toggle"), true);
+});
+
+test("app-log catches up when core:logs:updated arrives during in-flight clear, resets Paused unseen counter on clear, and applies empty delta.pluginSources", async (t) => {
+    const initialSnapshot = {
+        activeFileName: "stratomicon_2027-01-02_linux_vault1.log",
+        activeFilePath: "/tmp/logs/stratomicon_2027-01-02_linux_vault1.log",
+        bufferBytes: 512,
+        crashCount: 0,
+        diskWriteErrors: 0,
+        droppedRateLimitedCount: 0,
+        enabled: true,
+        errorCount: 0,
+        headerSummary: "v0.10.0 · linux · vault1 · DEBUG",
+        includePlugins: true,
+        lastWriteError: null,
+        latestSeq: 2,
+        lines: [
+            {
+                event: "pre.clear.entry",
+                fields: {},
+                isHeader: false,
+                level: "info",
+                message: null,
+                seq: 2,
+                sourceLabel: "PLUGIN:app-media",
+                text: "2027-01-02T15:56:00.000Z [INFO ] [PLUGIN:app-media] pre.clear.entry",
+                timestampUtc: "2027-01-02T15:56:00.000Z",
+            },
+        ],
+        maxFileBytes: 2097152,
+        maxLines: 5000,
+        metadata: {
+            appVersion: "0.72.0",
+            includePlugins: true,
+            minimumLevel: "debug",
+            platform: "linux",
+            runtimeMode: "local_vault",
+            sessionId: "bf138342",
+            sessionStartUtc: "2027-01-02T15:56:00.000Z",
+            vaultId: "vault1",
+        },
+        minimumLevel: "debug",
+        pluginSources: ["app-media"],
+        prunedCount: 0,
+        rateLimitedPlugins: {},
+        revision: 10,
+        totalEntries: 1,
+        warningCount: 0,
+    };
+    const clearedSnapshot = {
+        ...initialSnapshot,
+        bufferBytes: 240,
+        latestSeq: 6,
+        lines: [
+            { isHeader: true, level: null, seq: 3, sourceLabel: null, text: "=== STRATOMICON DIAGNOSTIC LOG ===" },
+            { isHeader: true, level: null, seq: 4, sourceLabel: null, text: "@meta format=1 file=stratomicon_2027-01-02_linux_vault1.log" },
+            { isHeader: true, level: null, seq: 5, sourceLabel: null, text: "@meta session=bf138342 vault=vault1 min_level=DEBUG include_plugins=true" },
+            { isHeader: true, level: null, seq: 6, sourceLabel: null, text: "==================================" },
+        ],
+        pluginSources: [],
+        revision: 11,
+        totalEntries: 0,
+    };
+    const deltaAfterClear = {
+        ...clearedSnapshot,
+        bufferBytes: 340,
+        errorCount: 1,
+        fromSeq: 6,
+        latestSeq: 7,
+        lines: [
+            {
+                event: "post.clear.inflight",
+                fields: {},
+                isHeader: false,
+                level: "error",
+                message: "arrived during clear",
+                seq: 7,
+                sourceLabel: "CORE",
+                text: "2027-01-02T15:56:05.000Z [ERROR] [CORE     ] post.clear.inflight | message=\"arrived during clear\"",
+                timestampUtc: "2027-01-02T15:56:05.000Z",
+            },
+        ],
+        pluginSources: [],
+        reset: false,
+        revision: 12,
+        totalEntries: 1,
+    };
+
+    const deferredClear = createDeferredPromise();
+    const deltaCalls = [];
+    const harness = createDirectPluginTestHarness({
+        configGet: async () => ({ enabled: true, include_plugins: true, level: "debug" }),
+        pluginClearLogs: () => deferredClear.promise,
+        pluginGetLogs: async () => initialSnapshot,
+    });
+    harness.context.transport.pluginGetLogsSince = async (pluginId, sinceSeq) => {
+        deltaCalls.push({ pluginId, sinceSeq });
+        return deltaAfterClear;
+    };
+
+    const handle = await appLogPlugin.activate(harness.context);
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(harness.doc);
+    const unmount = harness.getWindowTypeSpec().mount({
+        container,
+        signal: harness.abortController.signal,
+        windowId: "win-log-clear-race",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    // Pause auto-follow before clicking Clear log.
+    const followPill = container.querySelector("#log-viewer-follow-pill");
+    followPill.dispatchEvent({ type: "click" });
+    assert.equal(followPill.textContent, "Paused");
+
+    // Start Clear log (in-flight), then simulate a newer log arriving before pluginClearLogs resolves.
+    container.querySelector("#log-viewer-clear-button").dispatchEvent({ type: "click" });
+    harness.shell.emit("core:logs:cleared", { event: { type: "logs_cleared" } });
+    harness.shell.emit("core:logs:updated", {
+        event: { crashCount: 0, errorCount: 1, revision: 12, totalEntries: 1, type: "logs_updated", warningCount: 0 },
+    });
+
+    // Fire any refresh timer scheduled while clear was in flight before clear resolves.
+    for (const [timerId, entry] of [...harness.activeTimeouts.entries()]) {
+        harness.activeTimeouts.delete(timerId);
+        entry.callback();
+    }
+    await flushMicrotasks();
+
+    // Now resolve pluginClearLogs with revision 11 (older than observed revision 12).
+    deferredClear.resolve(clearedSnapshot);
+    await flushMicrotasks();
+
+    // Clearing while paused must NOT count the 4 newly installed @meta header lines as Paused (+4).
+    assert.equal(
+        followPill.textContent,
+        "Paused",
+        "clearing while paused must reset unseen count to 0 instead of counting 4 @meta header lines"
+    );
+    assert.equal(
+        harness.activeTimeouts.size > 0,
+        true,
+        "handleClearLogs must schedule a catch-up refresh when a newer logs_updated revision arrived in flight"
+    );
+
+    // Fire the catch-up refresh timer and verify the post-clear entry renders cleanly.
+    for (const [timerId, entry] of [...harness.activeTimeouts.entries()]) {
+        harness.activeTimeouts.delete(timerId);
+        entry.callback();
+    }
+    await flushMicrotasks();
+
+    assert.equal(deltaCalls.length >= 1, true);
+    assert.equal(deltaCalls[deltaCalls.length - 1].sinceSeq, 6);
+    assert.equal(
+        container.querySelector("#log-viewer-console").textContent.includes("post.clear.inflight"),
+        true,
+        "catch-up delta refresh after clear must render post-clear entries"
+    );
+    assert.equal(followPill.textContent, "Paused (+1)");
+
+    // Verify empty delta.pluginSources clears stale pluginSources instead of keeping pre-clear plugins.
+    const nextDeltaWithEmptyPlugins = {
+        ...deltaAfterClear,
+        fromSeq: 7,
+        latestSeq: 8,
+        lines: [
+            {
+                event: "post.clear.second",
+                fields: {},
+                isHeader: false,
+                level: "info",
+                message: null,
+                seq: 8,
+                sourceLabel: "CORE",
+                text: "2027-01-02T15:56:06.000Z [INFO ] [CORE     ] post.clear.second",
+                timestampUtc: "2027-01-02T15:56:06.000Z",
+            },
+        ],
+        pluginSources: [],
+        revision: 13,
+        totalEntries: 2,
+    };
+    const priorSnapshotWithStalePlugin = { ...deltaAfterClear, pluginSources: ["app-media"] };
+    let servedSecond = false;
+    harness.context.transport.pluginGetLogs = async () => priorSnapshotWithStalePlugin;
+    harness.context.transport.pluginGetLogsSince = async () => {
+        servedSecond = true;
+        return nextDeltaWithEmptyPlugins;
+    };
+    // Force full load of snapshot with pluginSources: ["app-media"], then apply delta with pluginSources: [].
+    harness.shell.emit("core:logs:cleared", { event: { type: "logs_cleared" } });
+    await flushMicrotasks();
+    harness.shell.emit("core:logs:updated", {
+        event: { crashCount: 0, errorCount: 1, revision: 13, totalEntries: 2, type: "logs_updated", warningCount: 0 },
+    });
+    for (const [timerId, entry] of [...harness.activeTimeouts.entries()]) {
+        harness.activeTimeouts.delete(timerId);
+        entry.callback();
+    }
+    await flushMicrotasks();
+    assert.equal(servedSecond, true);
+    assert.equal(
+        container.querySelector("#log-viewer-console").textContent.includes("post.clear.second"),
+        true
+    );
+
+    // Direct runtime check: incremental delta with empty pluginSources must replace stale pluginSources.
+    const runtimeHarness = createDirectPluginTestHarness({
+        configGet: async () => ({ enabled: true, include_plugins: true, level: "debug" }),
+        pluginGetLogs: async () => priorSnapshotWithStalePlugin,
+    });
+    runtimeHarness.context.transport.pluginGetLogsSince = async () => nextDeltaWithEmptyPlugins;
+    const runtime = createAppLogRuntime({
+        context: runtimeHarness.context,
+        globalObject: runtimeHarness.context.globalObject,
+        windowTypeId: "app-log:log-viewer",
+    });
+    t.after(() => runtime.dispose());
+    runtime.attachControllers({
+        onAlertsChanged: () => {},
+        settingsController: { sync: () => {} },
+        viewerController: {
+            isMounted: () => true,
+            registerPluginIds: () => {},
+            render: () => {},
+        },
+    });
+    runtime.applyLoggingConfigSection({ enabled: true, include_plugins: true, level: "debug" });
+    runtime.handleViewerMounted();
+    await flushMicrotasks();
+    assert.deepEqual(runtime.getLiveSnapshot()?.pluginSources, ["app-media"]);
+    runtime.handleViewerRefresh();
+    await flushMicrotasks();
+    assert.deepEqual(
+        runtime.getLiveSnapshot()?.pluginSources,
+        [],
+        "empty delta.pluginSources must clear stale pluginSources on merged snapshot"
+    );
+
+    // Direct runtime check: in-flight clear must preserve newer alertCounts when viewer is unmounted
+    // and must not resurrect clearedSnapshot if logging is disabled before pluginClearLogs resolves.
+    const unmountedClearDeferred = {};
+    unmountedClearDeferred.promise = new Promise((resolve) => {
+        unmountedClearDeferred.resolve = resolve;
+    });
+    const unmountedHarness = createDirectPluginTestHarness({
+        configGet: async () => ({ enabled: true, include_plugins: true, level: "debug" }),
+        pluginClearLogs: () => unmountedClearDeferred.promise,
+        pluginGetLogs: async () => priorSnapshotWithStalePlugin,
+    });
+    const unmountedRuntime = createAppLogRuntime({
+        context: unmountedHarness.context,
+        globalObject: unmountedHarness.context.globalObject,
+        windowTypeId: "app-log:log-viewer",
+    });
+    t.after(() => unmountedRuntime.dispose());
+    unmountedRuntime.attachControllers({
+        onAlertsChanged: () => {},
+        settingsController: { sync: () => {} },
+        viewerController: {
+            isMounted: () => false,
+            registerPluginIds: () => {},
+            render: () => {},
+        },
+    });
+    unmountedRuntime.registerEventSubscriptions();
+    unmountedRuntime.applyLoggingConfigSection({ enabled: true, include_plugins: true, level: "debug" });
+    const clearPromise = unmountedRuntime.handleClearLogs();
+    unmountedHarness.shell.emit("core:logs:updated", {
+        event: { crashCount: 0, errorCount: 1, revision: 12, totalEntries: 1, type: "logs_updated", warningCount: 0 },
+    });
+    unmountedClearDeferred.resolve(clearedSnapshot);
+    await clearPromise;
+    assert.equal(
+        unmountedRuntime.getAlertCounts().errorCount,
+        1,
+        "older clearedSnapshot resolution must not clobber fresher in-flight errorCount"
+    );
+
+    const disableRaceDeferred = {};
+    disableRaceDeferred.promise = new Promise((resolve) => {
+        disableRaceDeferred.resolve = resolve;
+    });
+    unmountedHarness.context.transport.pluginClearLogs = () => disableRaceDeferred.promise;
+    const disableClearPromise = unmountedRuntime.handleClearLogs();
+    unmountedRuntime.applyLoggingConfigSection({ enabled: false, include_plugins: true, level: "info" });
+    disableRaceDeferred.resolve(clearedSnapshot);
+    await disableClearPromise;
+    assert.equal(
+        unmountedRuntime.getLiveSnapshot() === null,
+        true,
+        "disabling logging during an in-flight clear must prevent clearedSnapshot from being restored"
+    );
 });

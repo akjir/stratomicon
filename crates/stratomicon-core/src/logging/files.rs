@@ -7,7 +7,9 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, ReadDir};
-use std::io::{BufWriter, Error as IoError, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use stratomicon_library::{parse_utc_date_days, sanitize_slug_token};
@@ -35,6 +37,41 @@ const LOG_STORAGE_DIR_ERROR: &str =
 
 /// Maximum leading `@meta` header lines preserved separately when reading a historical log file.
 const MAX_LOG_HEADER_LINES: usize = 8;
+
+/// Platform regular-file identity snapshot detecting external deletion, truncation, or replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ActiveLogFileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl ActiveLogFileIdentity {
+    /// Extracts platform regular-file identity metadata from an already-verified file handle.
+    #[must_use]
+    pub(super) fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Self {}
+        }
+    }
+}
+
+/// Verified append handle and post-open regular-file state returned by [`open_append_log_file`].
+pub(super) struct OpenedAppendLogFile {
+    pub(super) file: File,
+    pub(super) identity: ActiveLogFileIdentity,
+    pub(super) is_empty: bool,
+}
 
 /// Parsed metadata extracted from a validated canonical daily diagnostic log filename.
 pub(super) struct ParsedLogFileName {
@@ -153,6 +190,39 @@ pub(super) fn ensure_non_symlink_log_directory(directory: &Path) -> Result<(), C
     ensure_non_symlink_directory(&target, LOG_STORAGE_DIR_ERROR)
 }
 
+/// Verifies that `path` still refers to the same non-empty regular non-symlink file represented by
+/// `expected_identity`, returning `Ok(true)` when unchanged, `Ok(false)` when deleted, truncated
+/// empty, or replaced by another regular file, and `Err` when replaced by a symlink or non-file.
+pub(super) fn is_active_log_path_unchanged(
+    path: &Path,
+    expected_identity: ActiveLogFileIdentity,
+) -> Result<bool, CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                return Err(CoreError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    LOG_FILE_REGULAR_ERROR,
+                )));
+            }
+            if metadata.len() == 0 {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            {
+                Ok(ActiveLogFileIdentity::from_metadata(&metadata) == expected_identity)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = expected_identity;
+                Ok(true)
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
 /// Lists retained regular non-symlink diagnostic log files inside `directory` sorted newest first.
 pub(super) fn list_log_files(
     directory: &Path,
@@ -201,8 +271,8 @@ pub(super) fn list_log_files(
     Ok(entries.into_iter().map(|(_, summary)| summary).collect())
 }
 
-/// Opens a buffered append handle to `path` after verifying parent directories and non-symlink regular file type.
-pub(super) fn open_append_log_file(path: &Path) -> Result<BufWriter<File>, CoreError> {
+/// Opens a verified append handle to `path` after checking parent directories and non-symlink regular file type.
+pub(super) fn open_append_log_file(path: &Path) -> Result<OpenedAppendLogFile, CoreError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -210,7 +280,14 @@ pub(super) fn open_append_log_file(path: &Path) -> Result<BufWriter<File>, CoreE
         ensure_non_symlink_log_directory(parent)?;
     }
     let file = open_regular_file_append_nofollow(path)?;
-    Ok(BufWriter::new(file))
+    let metadata = file.metadata()?;
+    let identity = ActiveLogFileIdentity::from_metadata(&metadata);
+    let is_empty = metadata.len() == 0;
+    Ok(OpenedAppendLogFile {
+        file,
+        identity,
+        is_empty,
+    })
 }
 
 /// Validates and parses a canonical `stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log` filename.
@@ -709,9 +786,8 @@ mod tests {
                     break;
                 }
             }
-            if let Ok(mut writer) = open_append_log_file(&log_path) {
-                let _ = writer.write_all(b"APPENDED_LOG_LINE\n");
-                let _ = writer.flush();
+            if let Ok(mut opened) = open_append_log_file(&log_path) {
+                let _ = opened.file.write_all(b"APPENDED_LOG_LINE\n");
             }
         }
 

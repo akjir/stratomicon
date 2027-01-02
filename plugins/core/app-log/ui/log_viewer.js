@@ -1001,7 +1001,11 @@ export function createLogViewerController(options) {
                     : 0;
             const totalEntries = snapshot?.totalEntries ?? 0;
             if (latestSeq > 0) {
-                if (viewerState.autoFollow || latestSeq < viewerState.lastLiveSeq) {
+                if (
+                    viewerState.autoFollow ||
+                    totalEntries === 0 ||
+                    latestSeq < viewerState.lastLiveSeq
+                ) {
                     viewerState.unseenWhilePausedCount = 0;
                 } else if (viewerState.lastLiveSeq > 0 && latestSeq > viewerState.lastLiveSeq) {
                     viewerState.unseenWhilePausedCount += Math.max(

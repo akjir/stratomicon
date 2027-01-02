@@ -1,6 +1,6 @@
 # Stratomicon Diagnostic Logging Specification
 
-**Version:** 0.21.0
+**Version:** 0.22.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -107,7 +107,7 @@ Every event name, field key, field value, and message passes through single-pass
 - **Incremental queries:** `snapshot_since` binary-searches (`partition_point`) monotonic `seq` in `O(log N + delta)` with incremental `plugin_source_counts`.
 - **Deferred off-lock & read-only queue (`DeferredLogQueue`):** Off-lock workers and read-only helpers (`ThumbnailRuntime`, `IndexService`, `FileStore`, `PluginService`, `HistoryStore`) enqueue structured core logs through `DeferredLogQueue` (`MAX_DEFERRED_LOG_ENTRIES = 2_048`) gated by `LogFilterGate`. On overflow, oldest records drop FIFO and drain emits one coalesced `[WARN ] [CORE] logging.deferred.dropped` entry (`capacity`, `dropped`). Draining into `LogStore` (on any subsequent `LogService` access, snapshot, or mutable sink) sets `has_unnotified_entries` so `EventLogSink` emits a coalesced `CoreEvent::LogsUpdated` wakeup.
 - **Snapshot telemetry:** Exposes `buffer_bytes`, `max_file_bytes`, `max_lines`, `pruned_count`, `crash_count`, `latest_seq`, `dropped_rate_limited_count`, `rate_limited_plugins`, `disk_write_errors`, `last_write_error`, `metadata.{runtime_mode,session_id}`. `LogsUpdated` sends `{ revision, total_entries, warning_count, error_count, crash_count }`.
-- **Daily files:** Outside vault (`<LOCAL_APP_DATA>/logs/`), named `stratomicon_<YYYY-MM-DD>_<platform>_<vault_slug>.log` (6-char SHA-256 suffix; `app` when closed). `Trace` and `Debug` batch up to `8` lines; `Info`+ / batches / rollovers / clears / `Drop` flush immediately. Full rewrites use `write_bytes_atomically`.
+- **Daily files:** Outside vault (`<LOCAL_APP_DATA>/logs/`), named `stratomicon_<YYYY-MM-DD>_<platform>_<vault_slug>.log` (6-char SHA-256 suffix; `app` when closed). `Trace` and `Debug` batch up to `8` lines or `1s` (`MAX_UNFLUSHED_DEBUG_AGE`), flushing immediately on `Info`+, plugin batches, snapshots, retained file list/read/reveal, rollovers, clears, and `Drop`. Appends and pending flushes verify active regular-file identity (`symlink_metadata` + Unix `(dev, ino)` and non-empty checks) and reopen cleanly with restored `@meta` headers if externally deleted, truncated, or atomically replaced, while refusing symlinks and non-regular files. Full rewrites use `write_bytes_atomically`.
 - **Retention & deletion:** Auto-prunes files older than `MAX_RETAINED_LOG_DAYS = 7` days and keeps at most `MAX_RETAINED_LOG_FILES = 5` files per `(platform, vault_slug)`. `Clear log` deletes the active stream's files immediately; disabling `global:logging.enabled` deletes all platform log files across vaults.
 
 ### 6.2 Cross-Layer Domain Instrumentation

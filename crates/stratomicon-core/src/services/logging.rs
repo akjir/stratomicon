@@ -216,7 +216,9 @@ impl LogService {
         plugin_id: &str,
     ) -> Result<Vec<LogFileSummary>, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.deferred.drain_into(&mut store);
+        store.flush_active_file_if_pending();
         store.list_files()
     }
 
@@ -347,7 +349,9 @@ impl LogService {
         file_name: &str,
     ) -> Result<LogFileContent, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.deferred.drain_into(&mut store);
+        store.flush_active_file_if_pending();
         store.read_file(file_name)
     }
 
@@ -380,7 +384,9 @@ impl LogService {
         plugin_id: &str,
     ) -> Result<PathBuf, CoreError> {
         require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
-        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.deferred.drain_into(&mut store);
+        store.flush_active_file_if_pending();
         store
             .log_directory()
             .map(Path::to_path_buf)
@@ -448,6 +454,7 @@ impl LogService {
     pub(crate) fn snapshot(&self) -> LogSnapshot {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = self.deferred.drain_into(&mut store);
+        store.flush_active_file_if_pending();
         store.snapshot()
     }
 
@@ -456,6 +463,7 @@ impl LogService {
     pub(crate) fn snapshot_since(&self, after_seq: u64) -> LogDeltaSnapshot {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = self.deferred.drain_into(&mut store);
+        store.flush_active_file_if_pending();
         store.snapshot_since(after_seq)
     }
 

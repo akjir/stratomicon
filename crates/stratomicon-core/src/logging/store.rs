@@ -7,10 +7,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use stratomicon_library::{sha256_hex, UtcTimestamp};
 
@@ -20,8 +21,8 @@ use crate::runtime::{RuntimeMode, CORE_VERSION};
 
 use super::files::{
     delete_all_platform_log_files, delete_stream_log_files, ensure_non_symlink_log_directory,
-    list_log_files, open_append_log_file, prune_expired_log_files, read_log_file_by_name,
-    read_trailing_file_utf8, write_full_log_file,
+    is_active_log_path_unchanged, list_log_files, open_append_log_file, prune_expired_log_files,
+    read_log_file_by_name, read_trailing_file_utf8, write_full_log_file, ActiveLogFileIdentity,
 };
 use super::format::{
     build_formatted_log_entry, format_log_file_name, format_meta_header_lines, LogEntryFormatInput,
@@ -51,7 +52,10 @@ const LOG_GATE_LEVEL_MASK: u8 = 0b0000_0111;
 /// Maximum buffered deferred log records retained from off-lock workers before dropping oldest.
 const MAX_DEFERRED_LOG_ENTRIES: usize = 2_048;
 
-/// Maximum buffered `Trace` or `Debug` lines held in `BufWriter` before forcing a write flush.
+/// Maximum elapsed time buffered `Trace` or `Debug` lines remain unflushed in memory.
+const MAX_UNFLUSHED_DEBUG_AGE: Duration = Duration::from_secs(1);
+
+/// Maximum buffered `Trace` or `Debug` lines held in memory before forcing a file write.
 const MAX_UNFLUSHED_DEBUG_LINES: usize = 8;
 
 /// Monotonic counter ensuring distinct short session IDs even within the same millisecond and PID.
@@ -250,7 +254,7 @@ impl LogFilterGate {
 /// Core-owned diagnostic logger coordinating structured buffers, rate limits, and daily log files.
 pub struct LogStore {
     active_date: String,
-    active_file: Option<BufWriter<File>>,
+    active_file: Option<ActiveLogFile>,
     active_file_path: Option<PathBuf>,
     buffer_bytes: usize,
     cleaned_disabled_directory: DisabledCleanupState,
@@ -260,6 +264,7 @@ pub struct LogStore {
     entries: VecDeque<Arc<LogLineEntry>>,
     error_count: usize,
     filter_gate: LogFilterGate,
+    first_unflushed_debug_at: Option<Instant>,
     has_unnotified_entries: bool,
     include_plugins: bool,
     last_reset_seq: u64,
@@ -304,6 +309,7 @@ impl LogStore {
             entries: VecDeque::new(),
             error_count: 0,
             filter_gate: LogFilterGate::new(false, true, LogLevel::Info),
+            first_unflushed_debug_at: None,
             has_unnotified_entries: false,
             include_plugins: true,
             last_reset_seq: 0,
@@ -502,14 +508,42 @@ impl LogStore {
         self.filter_gate.clone()
     }
 
-    /// Flushes any buffered writes pending on the active daily log file handle.
+    /// Flushes any buffered writes pending on the active daily log file handle after verifying
+    /// the target path still refers to the same non-empty regular non-symlink file.
     pub fn flush_active_file(&mut self) {
-        if let Some(writer) = self.active_file.as_mut() {
-            if let Err(error) = writer.flush() {
-                self.active_file = None;
-                self.record_disk_write_error(&CoreError::Io(error));
+        let has_pending = self
+            .active_file
+            .as_ref()
+            .is_some_and(|active| !active.pending_bytes.is_empty());
+        if has_pending {
+            let identity_check = match (self.active_file_path.as_deref(), self.active_file.as_ref())
+            {
+                (Some(path), Some(active)) => is_active_log_path_unchanged(path, active.identity),
+                _ => Ok(true),
+            };
+            match identity_check {
+                Ok(true) => {
+                    if let Some(active) = self.active_file.as_mut() {
+                        let write_result = active.file.write_all(&active.pending_bytes);
+                        active.pending_bytes.clear();
+                        if let Err(error) = write_result {
+                            self.active_file = None;
+                            self.record_disk_write_error(&CoreError::Io(error));
+                        }
+                    }
+                }
+                Ok(false) => {
+                    // External deletion, truncation, or atomic replacement invalidated the cached handle;
+                    // discard pre-change buffered bytes without writing into an orphaned or truncated file.
+                    self.active_file = None;
+                }
+                Err(error) => {
+                    self.active_file = None;
+                    self.record_disk_write_error(&error);
+                }
             }
         }
+        self.first_unflushed_debug_at = None;
         self.unflushed_debug_lines = 0;
     }
 
@@ -736,6 +770,18 @@ impl LogStore {
         self.has_unnotified_entries = false;
     }
 
+    /// Flushes buffered `Trace`/`Debug` writes on the active daily log file when pending lines exist.
+    pub(crate) fn flush_active_file_if_pending(&mut self) {
+        if self.unflushed_debug_lines > 0
+            || self
+                .active_file
+                .as_ref()
+                .is_some_and(|active| !active.pending_bytes.is_empty())
+        {
+            self.flush_active_file();
+        }
+    }
+
     /// Flushes and releases the cached active file writer handle without disabling logging.
     pub(crate) fn flush_and_close_active_file(&mut self) {
         self.flush_active_file();
@@ -794,33 +840,60 @@ impl LogStore {
         self.next_seq
     }
 
-    /// Appends one line to the cached daily log file handle, batching `Trace`/`Debug` flushes cleanly.
+    /// Appends one line to the cached daily log file handle, verifying target file identity against
+    /// external deletion/replacement and bounding `Trace`/`Debug` flush lag by line count and age.
     fn append_line_to_file(&mut self, line: &str, level: LogLevel) -> Result<(), CoreError> {
-        if self.active_file.is_none() {
-            self.open_active_file()?;
+        if let (Some(path), Some(active)) =
+            (self.active_file_path.as_deref(), self.active_file.as_ref())
+        {
+            match is_active_log_path_unchanged(path, active.identity) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.active_file = None;
+                    self.first_unflushed_debug_at = None;
+                    self.unflushed_debug_lines = 0;
+                }
+                Err(error) => {
+                    self.active_file = None;
+                    self.first_unflushed_debug_at = None;
+                    self.unflushed_debug_lines = 0;
+                    self.record_disk_write_error(&error);
+                    return Err(error);
+                }
+            }
         }
-        let Some(writer) = self.active_file.as_mut() else {
+        if self.active_file.is_none() {
+            if let Err(error) = self.open_active_file() {
+                self.record_disk_write_error(&error);
+                return Err(error);
+            }
+        }
+        let Some(active) = self.active_file.as_mut() else {
             return Ok(());
         };
-        let mut write_result = writer
-            .write_all(line.as_bytes())
-            .and_then(|()| writer.write_all(b"\n"));
+        active.pending_bytes.reserve(line.len().saturating_add(1));
+        active.pending_bytes.extend_from_slice(line.as_bytes());
+        active.pending_bytes.push(b'\n');
         let should_flush = if matches!(level, LogLevel::Trace | LogLevel::Debug) {
+            let now = Instant::now();
+            let batch_started = *self.first_unflushed_debug_at.get_or_insert(now);
             self.unflushed_debug_lines = self.unflushed_debug_lines.saturating_add(1);
             self.unflushed_debug_lines >= MAX_UNFLUSHED_DEBUG_LINES
+                || now.saturating_duration_since(batch_started) >= MAX_UNFLUSHED_DEBUG_AGE
         } else {
             true
         };
-        if write_result.is_ok() && should_flush {
-            write_result = writer.flush();
+        if should_flush {
+            let write_result = active.file.write_all(&active.pending_bytes);
+            active.pending_bytes.clear();
+            self.first_unflushed_debug_at = None;
             self.unflushed_debug_lines = 0;
-        }
-        if let Err(error) = write_result {
-            self.active_file = None;
-            self.unflushed_debug_lines = 0;
-            let core_error = CoreError::Io(error);
-            self.record_disk_write_error(&core_error);
-            return Err(core_error);
+            if let Err(error) = write_result {
+                self.active_file = None;
+                let core_error = CoreError::Io(error);
+                self.record_disk_write_error(&core_error);
+                return Err(core_error);
+            }
         }
         self.last_write_error = None;
         Ok(())
@@ -1040,12 +1113,27 @@ impl LogStore {
         self.last_reset_seq = self.next_seq;
     }
 
-    /// Opens and caches a buffered append handle to the active daily log file after symlink checks.
+    /// Opens and caches an append handle to the active daily log file after symlink checks,
+    /// restoring the `@meta` header block when the file was created fresh or truncated empty.
     fn open_active_file(&mut self) -> Result<(), CoreError> {
         let Some(path) = self.active_file_path.as_deref() else {
             return Ok(());
         };
-        self.active_file = Some(open_append_log_file(path)?);
+        let mut opened = open_append_log_file(path)?;
+        if opened.is_empty {
+            let header_lines = format_meta_header_lines(&self.metadata, &self.active_file_name());
+            let mut header_bytes = String::new();
+            for header_line in header_lines {
+                header_bytes.push_str(&header_line);
+                header_bytes.push('\n');
+            }
+            opened.file.write_all(header_bytes.as_bytes())?;
+        }
+        self.active_file = Some(ActiveLogFile {
+            file: opened.file,
+            identity: opened.identity,
+            pending_bytes: Vec::new(),
+        });
         Ok(())
     }
 
@@ -1302,6 +1390,13 @@ impl Drop for LogStore {
     fn drop(&mut self) {
         self.flush_active_file();
     }
+}
+
+/// Cached append handle paired with its verified regular-file identity and pending write buffer.
+struct ActiveLogFile {
+    file: File,
+    identity: ActiveLogFileIdentity,
+    pending_bytes: Vec<u8>,
 }
 
 /// Tracks whether local log file cleanup has already run for the current directory while disabled.
@@ -2659,5 +2754,103 @@ mod tests {
             .filter(|entry| entry.event.as_deref() == Some("index.deferred.item"))
             .count();
         assert_eq!(drained_items, MAX_DEFERRED_LOG_ENTRIES);
+    }
+
+    #[test]
+    fn debug_batch_flushes_after_max_age_and_recovers_after_in_place_truncate() {
+        let dir = unique_log_dir("age-flush-and-truncate");
+        let mut store = LogStore::new();
+        store.configure_directory(&dir);
+        store.configure_from_settings(true, LogLevel::Debug, true);
+        let cleared = store.clear().expect("clear log store");
+        let active_path = PathBuf::from(cleared.active_file_path.expect("active log path"));
+
+        assert!(store.record(
+            LogLevel::Debug,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "debug.age.first",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert!(
+            store.unflushed_debug_lines == 1 && store.first_unflushed_debug_at.is_some(),
+            "first Debug line after clear should start a bounded flush batch"
+        );
+
+        // Simulate elapsed time >= MAX_UNFLUSHED_DEBUG_AGE without sleeping.
+        store.first_unflushed_debug_at = Instant::now()
+            .checked_sub(MAX_UNFLUSHED_DEBUG_AGE + Duration::from_millis(50))
+            .or(store.first_unflushed_debug_at);
+        assert!(store.record(
+            LogLevel::Debug,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "debug.age.second",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert_eq!(
+            store.unflushed_debug_lines, 0,
+            "second Debug line past MAX_UNFLUSHED_DEBUG_AGE must flush immediately"
+        );
+        let disk_after_age = fs::read_to_string(&active_path).expect("read disk after age flush");
+        assert!(disk_after_age.contains("debug.age.first"));
+        assert!(disk_after_age.contains("debug.age.second"));
+
+        // Buffer one Debug line, then externally truncate the file to 0 bytes in place.
+        // Dropping the invalidated handle must NOT flush stale pre-truncate bytes back into
+        // the truncated file, and the next write must restore @meta headers cleanly at byte 0.
+        assert!(store.record(
+            LogLevel::Debug,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "debug.pre.truncate.buffered",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert_eq!(store.unflushed_debug_lines, 1);
+        fs::write(&active_path, b"").expect("truncate active log in place");
+        assert!(store.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "after.inplace.truncate",
+            &BTreeMap::new(),
+            None,
+        ));
+        let disk_after_truncate =
+            fs::read_to_string(&active_path).expect("read disk after in-place truncate");
+        assert!(
+            disk_after_truncate.starts_with(super::super::types::LOG_HEADER_START_BANNER),
+            "header banner must be restored at byte 0 after in-place truncation"
+        );
+        assert!(
+            disk_after_truncate.contains("@meta format=1"),
+            "meta header line must be restored after in-place truncation"
+        );
+        assert!(
+            !disk_after_truncate.contains("debug.pre.truncate.buffered"),
+            "stale pre-truncate buffered bytes must not be flushed back into truncated file"
+        );
+        assert!(disk_after_truncate.contains("after.inplace.truncate"));
+
+        // Explicit flush after an external truncation must also discard stale buffered bytes.
+        assert!(store.record(
+            LogLevel::Debug,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "debug.before.flush.truncate",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert_eq!(store.unflushed_debug_lines, 1);
+        fs::write(&active_path, b"").expect("truncate active log before explicit flush");
+        store.flush_active_file();
+        assert_eq!(store.unflushed_debug_lines, 0);
+        let disk_after_truncated_flush =
+            fs::read_to_string(&active_path).expect("read disk after truncated flush");
+        assert!(
+            disk_after_truncated_flush.is_empty(),
+            "flush_active_file must not flush stale bytes into an externally truncated file"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

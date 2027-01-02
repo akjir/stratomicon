@@ -29,9 +29,11 @@ const POLL_INTERVAL_MS = 2000;
  *   trimHiddenSurface?: () => void,
  * }} ViewerSyncHandle
  * @typedef {{
+ *   activeClearCount: number,
  *   alertCounts: LogAlertCounts,
  *   alertPillMounted: boolean,
  *   bridgeDiagnostics: Readonly<BridgeDiagnosticsSnapshot> | null,
+ *   clearRequestGeneration: number,
  *   configRequestGeneration: number,
  *   diagnosticsProbeErrors: { bridge: string | null, index: string | null, lock: string | null },
  *   diagnosticsRequestGeneration: number,
@@ -42,6 +44,7 @@ const POLL_INTERVAL_MS = 2000;
  *   historicalSnapshot: LogSnapshot | null,
  *   indexHealth: IndexHealthSnapshot | null,
  *   knownPlugins: Array<PluginDescriptor>,
+ *   latestObservedLogEventRevision: number,
  *   lockTelemetry: LockTelemetrySnapshot | null,
  *   loggingConfiguration: LoggingConfiguration,
  *   loggingEnabled: boolean,
@@ -55,6 +58,7 @@ const POLL_INTERVAL_MS = 2000;
  *   selectedFileName: string | null,
  *   snapshot: LogSnapshot | null,
  *   snapshotRequestGeneration: number,
+ *   untaggedUpdateDuringClear: boolean,
  *   viewerHidden: boolean,
  *   viewerPreferences: LogViewerPreferences,
  * }} AppLogRuntimeState
@@ -94,9 +98,11 @@ export function createAppLogRuntime(options) {
         shell: options.context.shell,
         signal: options.context.signal ?? null,
         state: {
+            activeClearCount: 0,
             alertCounts: { crashCount: 0, errorCount: 0, warningCount: 0 },
             alertPillMounted: false,
             bridgeDiagnostics: null,
+            clearRequestGeneration: 0,
             configRequestGeneration: 0,
             diagnosticsProbeErrors: { bridge: null, index: null, lock: null },
             diagnosticsRequestGeneration: 0,
@@ -107,6 +113,7 @@ export function createAppLogRuntime(options) {
             historicalSnapshot: null,
             indexHealth: null,
             knownPlugins: [],
+            latestObservedLogEventRevision: 0,
             lockTelemetry: null,
             loggingConfiguration: { enabled: false, includePlugins: true, level: "info" },
             loggingEnabled: false,
@@ -120,6 +127,7 @@ export function createAppLogRuntime(options) {
             selectedFileName: null,
             snapshot: null,
             snapshotRequestGeneration: 0,
+            untaggedUpdateDuringClear: false,
             viewerHidden: false,
             viewerPreferences: normalizeViewerPreferences(null),
         },
@@ -254,12 +262,15 @@ function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
         runtime.state.dirtyWhileHidden = false;
         clearLogRefreshTimer(runtime);
         stopPolling(runtime);
+        runtime.state.clearRequestGeneration += 1;
         runtime.state.snapshotRequestGeneration += 1;
         runtime.state.filesRequestGeneration += 1;
         runtime.state.snapshot = null;
         runtime.state.historicalSnapshot = null;
         runtime.state.selectedFileName = null;
         runtime.state.retainedFiles = [];
+        runtime.state.latestObservedLogEventRevision = 0;
+        runtime.state.untaggedUpdateDuringClear = false;
         runtime.state.alertCounts = { crashCount: 0, errorCount: 0, warningCount: 0 };
         runtime.viewerController?.clearSelection?.();
         runtime.settingsController?.sync();
@@ -450,12 +461,16 @@ function disposeRuntime(runtime) {
         return;
     }
     runtime.state.disposed = true;
+    runtime.state.clearRequestGeneration += 1;
     runtime.state.snapshotRequestGeneration += 1;
     runtime.state.configRequestGeneration += 1;
     runtime.state.preferencesRequestGeneration += 1;
     runtime.state.filesRequestGeneration += 1;
     runtime.state.diagnosticsRequestGeneration += 1;
+    runtime.state.activeClearCount = 0;
+    runtime.state.latestObservedLogEventRevision = 0;
     runtime.state.pendingSelfClearEvents = 0;
+    runtime.state.untaggedUpdateDuringClear = false;
     runtime.abortCleanup?.();
     runtime.abortCleanup = null;
     clearHiddenTileTrimTimer(runtime);
@@ -494,6 +509,19 @@ async function handleClearLogs(runtime) {
         return;
     }
     clearLogRefreshTimer(runtime);
+    if (runtime.state.activeClearCount === 0) {
+        runtime.state.latestObservedLogEventRevision = 0;
+        runtime.state.untaggedUpdateDuringClear = false;
+    }
+    runtime.state.activeClearCount += 1;
+    let clearReleased = false;
+    const releaseActiveClear = () => {
+        if (!clearReleased) {
+            clearReleased = true;
+            runtime.state.activeClearCount = Math.max(0, runtime.state.activeClearCount - 1);
+        }
+    };
+    const clearGeneration = ++runtime.state.clearRequestGeneration;
     runtime.state.snapshotRequestGeneration += 1;
     runtime.state.snapshot = null;
     runtime.state.historicalSnapshot = null;
@@ -505,25 +533,54 @@ async function handleClearLogs(runtime) {
     runtime.onAlertsChanged?.();
     try {
         const clearedSnapshot = await runtime.transport.pluginClearLogs(runtime.pluginId);
-        if (isRuntimeDisposed(runtime)) {
+        releaseActiveClear();
+        if (
+            isRuntimeDisposed(runtime) ||
+            clearGeneration !== runtime.state.clearRequestGeneration
+        ) {
             return;
         }
         runtime.state.snapshotRequestGeneration += 1;
+        const clearedRevision = Number(clearedSnapshot?.revision);
+        const hasNewerObservedRevision =
+            Number.isFinite(clearedRevision) &&
+            runtime.state.latestObservedLogEventRevision > clearedRevision;
+        const needsCatchUpRefresh =
+            runtime.state.untaggedUpdateDuringClear || hasNewerObservedRevision;
+        if (runtime.state.activeClearCount === 0) {
+            runtime.state.latestObservedLogEventRevision = 0;
+            runtime.state.untaggedUpdateDuringClear = false;
+        }
         runtime.state.snapshot = clearedSnapshot;
-        updateAlertCountsFromSnapshot(runtime, clearedSnapshot);
+        if (!hasNewerObservedRevision) {
+            updateAlertCountsFromSnapshot(runtime, clearedSnapshot);
+        }
         runtime.viewerController?.clearSelection?.();
         runtime.viewerController?.render();
         runtime.settingsController?.sync();
         void loadRetainedFiles(runtime);
+        if (needsCatchUpRefresh && runtime.state.selectedFileName === null) {
+            scheduleLogRefresh(runtime);
+        }
         runtime.shell.notify("Cleared diagnostic log buffer and local log files.", "success");
     } catch (error) {
+        releaseActiveClear();
         runtime.state.pendingSelfClearEvents = Math.max(
             0,
             runtime.state.pendingSelfClearEvents - 1
         );
+        if (runtime.state.activeClearCount === 0) {
+            runtime.state.latestObservedLogEventRevision = 0;
+            runtime.state.untaggedUpdateDuringClear = false;
+        }
         if (!isRuntimeDisposed(runtime)) {
             runtime.shell.notify(formatLogError(error), "error");
+            if (runtime.state.loggingEnabled && runtime.state.selectedFileName === null) {
+                scheduleLogRefresh(runtime);
+            }
         }
+    } finally {
+        releaseActiveClear();
     }
 }
 
@@ -1062,10 +1119,13 @@ function registerCoreEventListeners(runtime) {
             return;
         }
         clearLogRefreshTimer(runtime);
+        runtime.state.clearRequestGeneration += 1;
         runtime.state.snapshotRequestGeneration += 1;
         runtime.state.snapshot = null;
         runtime.state.historicalSnapshot = null;
         runtime.state.selectedFileName = null;
+        runtime.state.latestObservedLogEventRevision = 0;
+        runtime.state.untaggedUpdateDuringClear = false;
         runtime.state.alertCounts = { crashCount: 0, errorCount: 0, warningCount: 0 };
         runtime.viewerController?.clearSelection?.();
         runtime.settingsController?.sync();
@@ -1113,6 +1173,7 @@ function registerCoreEventListeners(runtime) {
                 return;
             }
             const eventPayload = envelope?.event ?? null;
+            let eventRevision = Number.NaN;
             if (eventPayload && typeof eventPayload === "object") {
                 const nextError = Number(eventPayload.errorCount ?? eventPayload.error_count);
                 const nextWarn = Number(eventPayload.warningCount ?? eventPayload.warning_count);
@@ -1135,7 +1196,14 @@ function registerCoreEventListeners(runtime) {
                     };
                     runtime.onAlertsChanged?.();
                 }
-                const eventRevision = Number(eventPayload.revision);
+                eventRevision = Number(eventPayload.revision);
+                if (
+                    runtime.state.activeClearCount > 0 &&
+                    Number.isFinite(eventRevision) &&
+                    eventRevision > runtime.state.latestObservedLogEventRevision
+                ) {
+                    runtime.state.latestObservedLogEventRevision = eventRevision;
+                }
                 if (
                     Number.isFinite(eventRevision) &&
                     runtime.state.snapshot !== null &&
@@ -1143,6 +1211,12 @@ function registerCoreEventListeners(runtime) {
                 ) {
                     return;
                 }
+            }
+            if (runtime.state.activeClearCount > 0) {
+                if (!Number.isFinite(eventRevision)) {
+                    runtime.state.untaggedUpdateDuringClear = true;
+                }
+                return;
             }
             if (runtime.state.selectedFileName === null) {
                 scheduleLogRefresh(runtime);
@@ -1537,10 +1611,9 @@ function mergeLogDelta(previousSnapshot, delta) {
         maxLines: delta.maxLines ?? previousSnapshot.maxLines,
         metadata: delta.metadata ?? previousSnapshot.metadata,
         minimumLevel: delta.minimumLevel || previousSnapshot.minimumLevel,
-        pluginSources:
-            Array.isArray(delta.pluginSources) && delta.pluginSources.length > 0
-                ? delta.pluginSources
-                : previousSnapshot.pluginSources,
+        pluginSources: Array.isArray(delta.pluginSources)
+            ? delta.pluginSources
+            : previousSnapshot.pluginSources,
         prunedCount: delta.prunedCount ?? previousSnapshot.prunedCount,
         rateLimitedPlugins: delta.rateLimitedPlugins ?? previousSnapshot.rateLimitedPlugins,
         revision: delta.revision ?? previousSnapshot.revision,

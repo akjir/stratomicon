@@ -3017,3 +3017,210 @@ fn trace_level_capture_gating_and_clean_disable_reset_level_and_files() {
 
     let _ = fs::remove_dir_all(&temp_root);
 }
+
+#[test]
+fn clear_logs_flushes_debug_on_inspection_and_recovers_after_external_delete_or_replace() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("clear-logs-post-write").expect("setup vault");
+    let logs_dir = vault_dir.join("custom-logs");
+    core.configure_log_directory(&logs_dir);
+
+    let logging_scope = SettingsScope::global("logging").expect("logging scope");
+    let device_options = SettingsWriteOptions::new(SettingsBucket::Device);
+    let _ = core
+        .plugin_settings_set(
+            "app-log",
+            &logging_scope,
+            "enabled",
+            SettingsValue::Bool(true),
+            device_options,
+        )
+        .expect("enable logging");
+    let _ = core
+        .plugin_settings_set(
+            "app-log",
+            &logging_scope,
+            "level",
+            SettingsValue::String("debug".to_owned()),
+            device_options,
+        )
+        .expect("set debug level");
+
+    assert!(core.log_event(
+        LogLevel::Info,
+        LogSubsystem::Core,
+        "pre.clear.entry",
+        &BTreeMap::new(),
+        None,
+    ));
+
+    let cleared = core
+        .plugin_clear_logs("app-log")
+        .expect("app-log clears logs");
+    assert_eq!(cleared.total_entries, 0);
+    let active_path = PathBuf::from(
+        cleared
+            .active_file_path
+            .as_deref()
+            .expect("active log path must exist after clear"),
+    );
+    assert!(active_path.is_file());
+
+    // 1. Single Debug line after Clear must flush immediately on plugin_read_log_file and appear in delta.
+    assert!(core.log_event(
+        LogLevel::Debug,
+        LogSubsystem::Core,
+        "post.clear.debug_read",
+        &BTreeMap::new(),
+        None,
+    ));
+    let delta = core
+        .plugin_get_logs_since("app-log", cleared.latest_seq)
+        .expect("delta after clear");
+    assert!(
+        !delta.reset,
+        "post-clear cursor must receive incremental delta"
+    );
+    assert_eq!(delta.lines.len(), 1);
+    assert_eq!(
+        delta.lines[0].event.as_deref(),
+        Some("post.clear.debug_read")
+    );
+
+    let read_after_debug = core
+        .plugin_read_log_file("app-log", &cleared.active_file_name)
+        .expect("read active log file");
+    assert!(
+        read_after_debug
+            .lines
+            .iter()
+            .any(|line| line.event.as_deref() == Some("post.clear.debug_read")),
+        "plugin_read_log_file must flush pending Debug lines before reading disk"
+    );
+
+    // 2. Pending Debug line must flush on plugin_list_log_files (updating on-disk size).
+    let size_before_list = fs::metadata(&active_path).expect("metadata").len();
+    assert!(core.log_event(
+        LogLevel::Debug,
+        LogSubsystem::Core,
+        "post.clear.debug_list",
+        &BTreeMap::new(),
+        None,
+    ));
+    let listed = core
+        .plugin_list_log_files("app-log")
+        .expect("list log files");
+    let active_summary = listed
+        .iter()
+        .find(|entry| entry.is_active)
+        .expect("active summary");
+    assert!(
+        active_summary.size_bytes > size_before_list,
+        "plugin_list_log_files must flush pending Debug lines so size_bytes reflects buffered writes"
+    );
+
+    // 3. Pending Debug line must flush on plugin_resolve_log_directory ("Open folder").
+    assert!(core.log_event(
+        LogLevel::Debug,
+        LogSubsystem::Core,
+        "post.clear.debug_reveal",
+        &BTreeMap::new(),
+        None,
+    ));
+    let resolved_dir = core
+        .plugin_resolve_log_directory("app-log")
+        .expect("resolve log directory");
+    assert_eq!(resolved_dir, logs_dir);
+    let disk_after_reveal = fs::read_to_string(&active_path).expect("read disk after reveal");
+    assert!(
+        disk_after_reveal.contains("post.clear.debug_reveal"),
+        "plugin_resolve_log_directory must flush pending Debug lines before revealing folder"
+    );
+
+    // 4. Pending Debug line must flush on get_log_snapshot.
+    assert!(core.log_event(
+        LogLevel::Debug,
+        LogSubsystem::Core,
+        "post.clear.debug_snapshot",
+        &BTreeMap::new(),
+        None,
+    ));
+    let _ = core.get_log_snapshot();
+    let disk_after_snapshot = fs::read_to_string(&active_path).expect("read disk after snapshot");
+    assert!(
+        disk_after_snapshot.contains("post.clear.debug_snapshot"),
+        "get_log_snapshot must flush pending Debug lines to disk"
+    );
+
+    // 5. External deletion of active .log file must recover cleanly with @meta headers on next write.
+    fs::remove_file(&active_path).expect("delete active log externally");
+    assert!(core.log_event(
+        LogLevel::Info,
+        LogSubsystem::Core,
+        "post.external.delete",
+        &BTreeMap::new(),
+        None,
+    ));
+    let disk_after_delete =
+        fs::read_to_string(&active_path).expect("recreated log file must exist on disk");
+    assert!(
+        disk_after_delete.contains("@meta format=1"),
+        "recreated log file after external delete must restore @meta headers"
+    );
+    assert!(
+        disk_after_delete.contains("post.external.delete"),
+        "next write after external delete must persist to disk"
+    );
+    assert_eq!(core.get_log_snapshot().disk_write_errors, 0);
+
+    // 6. External atomic replacement (e.g., clearing file via editor save) must reopen new inode.
+    let temp_empty = logs_dir.join(".editor-empty-swap.tmp");
+    fs::write(&temp_empty, b"").expect("create empty swap file");
+    fs::rename(&temp_empty, &active_path).expect("atomically replace active log with empty file");
+    assert!(core.log_event(
+        LogLevel::Info,
+        LogSubsystem::Core,
+        "post.external.atomic_clear",
+        &BTreeMap::new(),
+        None,
+    ));
+    let disk_after_atomic =
+        fs::read_to_string(&active_path).expect("atomically replaced log file must read");
+    assert!(
+        disk_after_atomic.contains("@meta format=1"),
+        "empty replaced log file must restore @meta headers before appending"
+    );
+    assert!(
+        disk_after_atomic.contains("post.external.atomic_clear"),
+        "next write after external atomic clear must persist to new inode"
+    );
+    assert_eq!(core.get_log_snapshot().disk_write_errors, 0);
+
+    // 7. External replacement with a symlink must be refused without writing to victim.
+    #[cfg(unix)]
+    {
+        let victim = vault_dir.join("victim.txt");
+        fs::write(&victim, "UNTOUCHED\n").expect("seed victim");
+        fs::remove_file(&active_path).expect("remove log before symlink");
+        std::os::unix::fs::symlink(&victim, &active_path).expect("create symlink at log path");
+
+        assert!(core.log_event(
+            LogLevel::Info,
+            LogSubsystem::Core,
+            "must.not.follow.symlink",
+            &BTreeMap::new(),
+            None,
+        ));
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "UNTOUCHED\n",
+            "reopen guard must never follow symlink swap"
+        );
+        assert!(
+            core.get_log_snapshot().disk_write_errors > 0,
+            "symlink refusal must increment disk_write_errors"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
