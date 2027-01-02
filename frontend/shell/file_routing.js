@@ -612,6 +612,19 @@ function buildSystemFileDescriptor(options) {
         }
         return activeTransport.readSystemFileGrantBase64(resolved.grantToken);
     };
+    const readSystemFileGrantCompanionSubtitle =
+        typeof activeTransport.readSystemFileGrantCompanionSubtitle === "function"
+            ? activeTransport.readSystemFileGrantCompanionSubtitle.bind(activeTransport)
+            : null;
+    const readCompanionSubtitle =
+        readSystemFileGrantCompanionSubtitle !== null
+            ? () => {
+                  if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
+                      return Promise.resolve(null);
+                  }
+                  return readSystemFileGrantCompanionSubtitle(resolved.grantToken);
+              }
+            : null;
     const readSystemFileRange =
         typeof activeTransport.readSystemFileRange === "function"
             ? activeTransport.readSystemFileRange.bind(activeTransport)
@@ -693,6 +706,7 @@ function buildSystemFileDescriptor(options) {
         probeMedia,
         readBase64,
         readByteRange,
+        readCompanionSubtitle,
         resolveMediaUrl,
         revoke,
         siblingCount,

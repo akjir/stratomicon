@@ -7530,6 +7530,52 @@
       }
     },
     {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "readSystemFileGrantCompanionSubtitle",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "read_system_file_grant_companion_subtitle",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ token: string }",
+      "responseType": "SystemFileBinaryDto | null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "read_system_file_grant_companion_subtitle",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,

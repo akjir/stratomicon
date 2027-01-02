@@ -4457,6 +4457,7 @@ interface ShellSystemFileDescriptor {
               options?: TransportByteRangeOptions | null
           ) => Promise<TransportByteRangeResult | null>)
         | null;
+    readCompanionSubtitle?: (() => Promise<SystemFileBinary | null>) | null;
     resolveMediaUrl?: (() => string | null | Promise<string | null>) | null;
     revoke: () => Promise<boolean>;
     siblingCount?: number;

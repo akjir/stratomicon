@@ -542,6 +542,32 @@ impl AppState {
         }
     }
 
+    /// Reads at most one adjacent regular `<stem>.srt` subtitle file (`<= 2 MiB`) for a live
+    /// host-brokered desktop video capability grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the grant token is invalid, revoked, unauthorized, oversized, or unreadable.
+    pub fn read_system_file_grant_companion_subtitle(
+        &self,
+        token: &str,
+    ) -> Result<Option<SystemFileBinaryDto>, IpcError> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = token;
+            Err(IpcError::SystemFsUnavailable)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let grant = self.resolve_verified_grant(token)?;
+            let outcome = system_fs::grants::read_grant_companion_subtitle(&grant);
+            if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
+                let _ = self.system_fs.revoke_grant_token(token);
+            }
+            outcome
+        }
+    }
+
     /// Reads conditional `GET` bytes for a host-brokered single-file system capability grant.
     ///
     /// # Errors

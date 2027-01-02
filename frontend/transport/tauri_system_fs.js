@@ -305,6 +305,13 @@ export function createTauriSystemFsMethods(invoke) {
             const payload = await invoke("read_system_file_grant_base64", { token });
             return normalizeSystemFileBinary(payload, "tauri");
         },
+        async readSystemFileGrantCompanionSubtitle(token) {
+            const payload = await invoke("read_system_file_grant_companion_subtitle", { token });
+            if (payload === null || payload === undefined) {
+                return null;
+            }
+            return normalizeSystemFileBinary(payload, "tauri");
+        },
         async revokeSystemFileGrant(token) {
             const payload = await invoke("revoke_system_file_grant", { token });
             return Boolean(payload);

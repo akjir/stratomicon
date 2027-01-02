@@ -88,6 +88,12 @@ import {
     stepZoomPercent,
 } from "../../plugins/core/app-media/ui/media_model.js";
 import { createMediaViewerWorkspaceController } from "../../plugins/core/app-media/ui/media_viewer_workspace.js";
+import {
+    MAX_SRT_CUES,
+    MAX_SUBTITLE_FILE_BYTES,
+    convertSrtToWebVtt,
+    decodeSubtitleBytes,
+} from "../../plugins/core/app-media/ui/srt_converter.js";
 import { createManagedVideoLoader } from "../../plugins/core/app-media/ui/video_source_loader.js";
 import { createVideoViewportController } from "../../plugins/core/app-media/ui/video_viewport.js";
 import { createMockDocument, MockElement } from "./helpers/mock_dom.mjs";
@@ -8889,4 +8895,499 @@ test("app-media and plugin_media_urls resolve WMV/ASF MIME types, labels, DRM, a
     const handle = await pool.acquire({ kind: "vault", relativePath: "clips/legacy.wmv" });
     assert.equal(handle?.mimeType, "video/x-ms-wmv");
     handle?.release();
+});
+
+test("video_subtitles and media_model enforce single exact-stem .srt matching, encodings, sanitization, and bounds", () => {
+    const makeVaultFile = (relativePath, extra = {}) => ({
+        createdAtMs: 1000,
+        entityDirective: null,
+        entityId: null,
+        fileName: relativePath.split("/").pop() ?? relativePath,
+        isHidden: false,
+        isNom: false,
+        isSidecar: false,
+        mimeType: "application/octet-stream",
+        modifiedAtMs: 1000,
+        relativePath,
+        sizeBytes: 128,
+        ...extra,
+    });
+
+    // 1. Exact stem .srt matches once; language-suffixed, hidden, and other-folder .srt are ignored.
+    const srtOnlyFiles = [
+        makeVaultFile("clips/Episode 01.mp4", { mimeType: "video/mp4" }),
+        makeVaultFile("clips/Episode 01.en.srt"),
+        makeVaultFile("clips/Episode 01.de.srt"),
+        makeVaultFile("clips/other.srt"),
+        makeVaultFile("other/Episode 01.srt"),
+        makeVaultFile("clips/Episode 01.SRT", { modifiedAtMs: 1100 }),
+        makeVaultFile("clips/episode 01.srt", { modifiedAtMs: 1200 }),
+        makeVaultFile("clips/Episode 01.srt", { modifiedAtMs: 1300 }),
+        makeVaultFile("clips/.Episode 01.srt", { isHidden: true }),
+    ];
+    const srtTracks = buildCompanionSubtitleTracks(srtOnlyFiles, "clips/Episode 01.mp4");
+    assert.equal(srtTracks.length, 1, "at most one exact-stem .srt track must be matched");
+    assert.equal(srtTracks[0].relativePath, "clips/Episode 01.srt");
+    assert.equal(srtTracks[0].format, "srt");
+    assert.equal(srtTracks[0].label, "Default");
+    assert.equal(srtTracks[0].isDefault, true);
+    assert.equal(collectVaultMediaFiles(srtOnlyFiles).length, 1, ".srt files must not appear as media siblings");
+
+    // 2. Only language-suffixed .srt -> zero tracks.
+    const langOnlySrt = [
+        makeVaultFile("clips/solo.mp4", { mimeType: "video/mp4" }),
+        makeVaultFile("clips/solo.de.srt"),
+    ];
+    assert.equal(buildCompanionSubtitleTracks(langOnlySrt, "clips/solo.mp4").length, 0);
+
+    // 3. Coexistence with exact-stem .vtt distinguishes labels while preserving both tracks.
+    const mixedFiles = [
+        makeVaultFile("clips/demo.mp4", { mimeType: "video/mp4" }),
+        makeVaultFile("clips/demo.vtt"),
+        makeVaultFile("clips/demo.srt"),
+        makeVaultFile("clips/demo.en.vtt"),
+    ];
+    const mixedTracks = buildCompanionSubtitleTracks(mixedFiles, "clips/demo.mp4");
+    assert.equal(mixedTracks.length, 3);
+    assert.equal(mixedTracks[0].label, "Default (VTT)");
+    assert.equal(mixedTracks[0].format, "vtt");
+    assert.equal(mixedTracks[1].label, "Default (SRT)");
+    assert.equal(mixedTracks[1].format, "srt");
+    assert.equal(mixedTracks[2].label, "EN");
+
+    // 4. UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM, Windows-1252 umlauts, binary NUL, and >2 MiB bounds.
+    const utf8BomBytes = new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from("1\r\n00:00:01,5 --> 00:00:02,50\r\nGrüße\r\n")]);
+    const decodedUtf8 = decodeSubtitleBytes(utf8BomBytes);
+    assert.equal(decodedUtf8.errorCode, null);
+    assert.equal(decodedUtf8.text?.includes("Grüße"), true);
+
+    const utf16LeBytes = new Uint8Array([0xff, 0xfe, ...Buffer.from("Hallo", "utf16le")]);
+    assert.equal(decodeSubtitleBytes(utf16LeBytes).text, "Hallo");
+
+    const utf16BeBytes = new Uint8Array([0xfe, 0xff, 0x00, 0x48, 0x00, 0x69]);
+    assert.equal(decodeSubtitleBytes(utf16BeBytes).text, "Hi");
+
+    // Windows-1252: ä (0xE4), ö (0xF6), ü (0xFC), ß (0xDF), € (0x80).
+    const win1252Bytes = new Uint8Array([0xe4, 0xf6, 0xfc, 0xdf, 0x20, 0x80]);
+    const decodedWin1252 = decodeSubtitleBytes(win1252Bytes);
+    assert.equal(decodedWin1252.errorCode, null);
+    assert.equal(decodedWin1252.text, "äöüß €");
+
+    const binaryNulBytes = new Uint8Array([0x31, 0x00, 0x0a, 0x41]);
+    assert.equal(decodeSubtitleBytes(binaryNulBytes).errorCode, "binary_nul");
+
+    const oversizedBytes = new Uint8Array(MAX_SUBTITLE_FILE_BYTES + 1);
+    assert.equal(decodeSubtitleBytes(oversizedBytes).errorCode, "too_large");
+
+    // 5. SRT -> WebVTT conversion, coordinate stripping, inverted timestamp rejection, and XSS/tag sanitization.
+    const rawSrt = [
+        "\uFEFF1",
+        "0:00:01,5 --> 00:00:03,250 X1:100 X2:400 Y1:50 Y2:80",
+        "{\\an8}<font color=\"#ffff00\"><i>Hallo</i> & <b>Welt</b></font>",
+        "Arrow --> safe &amp; <script>alert(1)</script> x < 5",
+        "",
+        "2",
+        "00:00:05,000 --> 00:00:04,000",
+        "Inverted cue must be skipped",
+        "",
+        "00:00:06.10 --> 00:00:08.000",
+        "Indexless <u>cue</u>",
+    ].join("\r\n");
+    const converted = convertSrtToWebVtt(rawSrt);
+    assert.equal(converted.cueCount, 2);
+    assert.equal(converted.truncated, false);
+    assert.equal(converted.vttText.startsWith("WEBVTT\n\n"), true);
+    assert.equal(converted.vttText.includes("00:00:01.500 --> 00:00:03.250\n"), true);
+    assert.equal(converted.vttText.includes("X1:100"), false);
+    assert.equal(converted.vttText.includes("{\\an8}"), false);
+    assert.equal(converted.vttText.includes("<font"), false);
+    assert.equal(converted.vttText.includes("<i>Hallo</i> &amp; <b>Welt</b>"), true);
+    assert.equal(converted.vttText.includes("Arrow --&gt; safe &amp; &lt;script&gt;alert(1)&lt;/script&gt; x &lt; 5"), true);
+    assert.equal(converted.vttText.includes("Inverted cue"), false);
+    assert.equal(converted.vttText.includes("00:00:06.100 --> 00:00:08.000\nIndexless <u>cue</u>"), true);
+
+    // 6. Cue cap bounds adversarial inputs.
+    const hugeLines = [];
+    for (let index = 0; index < MAX_SRT_CUES + 5; index += 1) {
+        hugeLines.push(`${index + 1}\n00:00:01,000 --> 00:00:02,000\nLine ${index}\n`);
+    }
+    const capped = convertSrtToWebVtt(hugeLines.join("\n"));
+    assert.equal(capped.cueCount, MAX_SRT_CUES);
+    assert.equal(capped.truncated, true);
+
+    // 7. Oversized raw string input rejected fast before line splitting.
+    const oversizedText = "A".repeat(MAX_SUBTITLE_FILE_BYTES + 1);
+    assert.equal(convertSrtToWebVtt(oversizedText).cueCount, 0);
+});
+
+test("video_viewport loads vault and system .srt tracks via Blob WebVTT URLs with revocation, trim/restore, reload, live updates, and redacted errors", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    const createdBlobs = [];
+    const revokedUrls = [];
+    let blobSequence = 0;
+    const mockUrlBridge = {
+        createObjectURL(blob) {
+            blobSequence += 1;
+            const url = `blob:tauri://localhost/srt-${blobSequence}`;
+            createdBlobs.push({ blob, url });
+            return url;
+        },
+        revokeObjectURL(url) {
+            revokedUrls.push(url);
+        },
+    };
+    const loggedEvents = [];
+    let rangeReadCalls = 0;
+    const sampleSrtV1 = "1\n00:00:01,000 --> 00:00:03,000\nErste Zeile\n";
+    const sampleSrtV2 = "1\n00:00:01,000 --> 00:00:03,000\nGeänderte Zeile\n";
+    let activeSrtText = sampleSrtV1;
+
+    const controller = createVideoViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "talk.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/talk.mp4",
+            sizeBytes: 100_000,
+        },
+        globalObject: { Blob, URL: mockUrlBridge, document: doc },
+        log: {
+            warn(event, fields, message) {
+                loggedEvents.push({ event, fields, message });
+            },
+        },
+        subtitleTracks: [
+            {
+                format: "srt",
+                isDefault: true,
+                label: "Default",
+                modifiedAtMs: 1000,
+                relativePath: "clips/talk.srt",
+                sizeBytes: sampleSrtV1.length,
+                srclang: "",
+            },
+        ],
+        transport: {
+            async readVaultFileRange(relativePath) {
+                rangeReadCalls += 1;
+                if (relativePath === "clips/talk.srt") {
+                    const bytes = new Uint8Array(Buffer.from(activeSrtText, "utf8"));
+                    return { bytes, totalBytes: bytes.byteLength };
+                }
+                return null;
+            },
+            resolveVaultFileUrl: (relativePath) => `http://127.0.0.1:41234/vault/${relativePath}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+    await flushMicrotasks();
+
+    const video = controller.elements.video;
+    assert.equal(video.querySelectorAll("track").length, 1, "converted .srt track must mount");
+    assert.equal(video.querySelector("track")?.getAttribute("src"), "blob:tauri://localhost/srt-1");
+    assert.equal(controller.elements.captionsButton.hidden, false);
+    assert.equal(controller.elements.captionsButton.disabled, false);
+    assert.equal(
+        video.getAttribute("crossorigin"),
+        null,
+        "Linux loopback video stream must not force crossOrigin when mounting same-origin blob: .srt track"
+    );
+    const firstVttText = await createdBlobs[0].blob.text();
+    assert.equal(firstVttText.includes("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nErste Zeile"), true);
+
+    // Toggle captions on with `C`.
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "c",
+        preventDefault() {},
+        target: video,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().captionsEnabled, true);
+    assert.equal(video.querySelector("track")?.getAttribute("data-active"), "true");
+
+    // Unchanged setSubtitleTracks signature must NOT re-read or revoke active .srt blob.
+    const callsBeforeUnchanged = rangeReadCalls;
+    controller.setSubtitleTracks([
+        {
+            format: "srt",
+            isDefault: true,
+            label: "Default",
+            modifiedAtMs: 1000,
+            relativePath: "clips/talk.srt",
+            sizeBytes: sampleSrtV1.length,
+            srclang: "",
+        },
+    ]);
+    await flushMicrotasks();
+    assert.equal(rangeReadCalls, callsBeforeUnchanged, "unchanged .srt metadata must skip redundant reloads");
+    assert.equal(revokedUrls.length, 0);
+
+    // Updated .srt metadata reloads cleanly, revoking prior blob and preserving captionsEnabled.
+    activeSrtText = sampleSrtV2;
+    controller.setSubtitleTracks([
+        {
+            format: "srt",
+            isDefault: true,
+            label: "Default",
+            modifiedAtMs: 2000,
+            relativePath: "clips/talk.srt",
+            sizeBytes: sampleSrtV2.length,
+            srclang: "",
+        },
+    ]);
+    await flushMicrotasks();
+    assert.equal(revokedUrls.includes("blob:tauri://localhost/srt-1"), true);
+    assert.equal(video.querySelector("track")?.getAttribute("src"), "blob:tauri://localhost/srt-2");
+    assert.equal(controller.getState().captionsEnabled, true);
+    assert.equal((await createdBlobs[1].blob.text()).includes("Geänderte Zeile"), true);
+
+    // trimMemory revokes blob and unmounts track; restoreIfTrimmed re-mounts and keeps captionsEnabled.
+    controller.trimMemory();
+    assert.equal(video.querySelectorAll("track").length, 0);
+    assert.equal(revokedUrls.includes("blob:tauri://localhost/srt-2"), true);
+    controller.restoreIfTrimmed();
+    await flushMicrotasks();
+    assert.equal(video.querySelectorAll("track").length, 1);
+    assert.equal(video.querySelector("track")?.getAttribute("src"), "blob:tauri://localhost/srt-3");
+    assert.equal(controller.getState().captionsEnabled, true);
+
+    // Explicit reload() revokes old blob, reloads .srt asynchronously, and preserves captionsEnabled.
+    controller.reload(42);
+    await flushMicrotasks();
+    assert.equal(revokedUrls.includes("blob:tauri://localhost/srt-3"), true);
+    assert.equal(video.querySelectorAll("track").length, 1);
+    assert.equal(video.querySelector("track")?.getAttribute("src"), "blob:tauri://localhost/srt-4");
+    assert.equal(controller.getState().captionsEnabled, true);
+    assert.equal(video.querySelector("track")?.getAttribute("data-active"), "true");
+
+    // Out-of-vault system video loads companion .srt via host-brokered readCompanionSubtitle and revokes on switch.
+    const systemSrtBase64 = Buffer.from("1\n00:00:02,000 --> 00:00:04,000\nSystem Subtitle\n").toString("base64");
+    controller.loadFile({
+        displayPath: "/home/stefan/Videos/desk.mp4",
+        fileName: "desk.mp4",
+        fileUrl: "stratomicon-plugin://localhost/system-file/" + "A".repeat(44),
+        grantToken: "A".repeat(44),
+        mimeType: "video/mp4",
+        readCompanionSubtitle: async () => ({
+            bytesBase64: systemSrtBase64,
+            fileName: "desk.srt",
+            mimeType: "application/x-subrip; charset=utf-8",
+            sizeBytes: 49,
+        }),
+        sizeBytes: 250_000,
+        sourceKind: "system",
+    });
+    await flushMicrotasks();
+    assert.equal(revokedUrls.includes("blob:tauri://localhost/srt-4"), true);
+    assert.equal(video.querySelectorAll("track").length, 1, "system video companion .srt must mount");
+    assert.equal((await createdBlobs[4].blob.text()).includes("System Subtitle"), true);
+
+    // Stale async .srt read interrupted by loadFile must not mount and must not leak blobs.
+    let resolveDelayedSubtitle = null;
+    controller.loadFile({
+        displayPath: "/home/stefan/Videos/slow.mp4",
+        fileName: "slow.mp4",
+        fileUrl: "stratomicon-plugin://localhost/system-file/" + "B".repeat(44),
+        grantToken: "B".repeat(44),
+        mimeType: "video/mp4",
+        readCompanionSubtitle: () =>
+            new Promise((resolve) => {
+                resolveDelayedSubtitle = resolve;
+            }),
+        sizeBytes: 250_000,
+        sourceKind: "system",
+    });
+    controller.loadFile({
+        fileName: "plain.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/plain.mp4",
+        sizeBytes: 100_000,
+    });
+    resolveDelayedSubtitle?.({
+        bytesBase64: systemSrtBase64,
+        fileName: "slow.srt",
+        mimeType: "application/x-subrip; charset=utf-8",
+        sizeBytes: 49,
+    });
+    await flushMicrotasks();
+    assert.equal(video.querySelectorAll("track").length, 0, "stale delayed .srt must never mount");
+
+    // Oversized .srt logs redacted warning without leaking filename or cue content.
+    controller.setSubtitleTracks([
+        {
+            format: "srt",
+            isDefault: true,
+            label: "Default",
+            modifiedAtMs: 3000,
+            relativePath: "clips/secret-movie.srt",
+            sizeBytes: MAX_SUBTITLE_FILE_BYTES + 10,
+            srclang: "",
+        },
+    ]);
+    await flushMicrotasks();
+    const oversizedLogs = loggedEvents.filter((entry) => entry.event === "media.video_subtitle_too_large");
+    assert.equal(oversizedLogs.length, 1);
+    assert.equal(JSON.stringify(oversizedLogs[0]).includes("secret-movie"), false);
+});
+
+test("media_viewer_workspace and embedded stratomicon-media-viewer reload live vault .srt changes and navigate video siblings with .srt", async (t) => {
+    let activeSrtBody = "1\n00:00:00,500 --> 00:00:01,500\nVersion One\n";
+    const secondSrtBody = "1\n00:00:00,500 --> 00:00:01,500\nSecond Clip\n";
+    const entries = [
+        {
+            createdAtMs: 1000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "01-intro.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 1000,
+            relativePath: "clips/01-intro.mp4",
+            sizeBytes: 90_000,
+        },
+        {
+            createdAtMs: 1000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "01-intro.srt",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "application/x-subrip; charset=utf-8",
+            modifiedAtMs: 1000,
+            relativePath: "clips/01-intro.srt",
+            sizeBytes: 46,
+        },
+        {
+            createdAtMs: 1001,
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-next.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 1001,
+            relativePath: "clips/02-next.mp4",
+            sizeBytes: 95_000,
+        },
+        {
+            createdAtMs: 1001,
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-next.srt",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "application/x-subrip; charset=utf-8",
+            modifiedAtMs: 1001,
+            relativePath: "clips/02-next.srt",
+            sizeBytes: 46,
+        },
+    ];
+
+    const createdBlobs = [];
+    const revokedUrls = [];
+    let blobIndex = 0;
+    const mockUrl = {
+        createObjectURL(blob) {
+            blobIndex += 1;
+            const url = `blob:tauri://localhost/ws-srt-${blobIndex}`;
+            createdBlobs.push({ blob, url });
+            return url;
+        },
+        revokeObjectURL(url) {
+            revokedUrls.push(url);
+        },
+    };
+
+    const harness = createFakeMediaShellHarness(entries);
+    harness.context.globalObject.URL = mockUrl;
+    harness.context.transport.readVaultFileBase64 = async (relativePath) => {
+        if (relativePath === "clips/01-intro.srt") {
+            return {
+                bytesBase64: Buffer.from(activeSrtBody, "utf8").toString("base64"),
+                fileName: "01-intro.srt",
+                mimeType: "application/x-subrip; charset=utf-8",
+                sizeBytes: activeSrtBody.length,
+            };
+        }
+        if (relativePath === "clips/02-next.srt") {
+            return {
+                bytesBase64: Buffer.from(secondSrtBody, "utf8").toString("base64"),
+                fileName: "02-next.srt",
+                mimeType: "application/x-subrip; charset=utf-8",
+                sizeBytes: secondSrtBody.length,
+            };
+        }
+        return { bytesBase64: "", fileName: "", mimeType: "application/octet-stream", sizeBytes: 0 };
+    };
+
+    const workspaceController = createMediaViewerWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        eventRefreshDebounceMs: 0,
+        getPreferences: () => normalizeMediaPreferences({}),
+        globalObject: harness.context.globalObject,
+        onStateChanged() {},
+    });
+    t.after(() => workspaceController.dispose());
+
+    const paneContainer = harness.doc.createElement("div");
+    harness.doc.body.appendChild(paneContainer);
+    const winShell = harness.createWindowShell();
+    const unmount = workspaceController.mount({
+        container: paneContainer,
+        launchParams: { relativePath: "clips/01-intro.mp4" },
+        restoredState: null,
+        windowId: "win-srt-live",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(paneContainer.querySelectorAll("track").length, 1);
+    assert.equal((await createdBlobs[0].blob.text()).includes("Version One"), true);
+
+    // Same-size, same-mtime live edit of .srt reloads cleanly via core:file:changed.
+    activeSrtBody = "1\n00:00:00,500 --> 00:00:01,500\nVersion Two\n";
+    workspaceController.handleVaultFileEvent({
+        relativePath: "clips/01-intro.srt",
+        type: "vault_file_changed",
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(revokedUrls.includes("blob:tauri://localhost/ws-srt-1"), true);
+    assert.equal(paneContainer.querySelector("track")?.getAttribute("src"), "blob:tauri://localhost/ws-srt-2");
+    assert.equal((await createdBlobs[1].blob.text()).includes("Version Two"), true);
+
+    // Embedded <stratomicon-media-viewer> loads .srt and preserves .srt discovery across sibling video nav.
+    const embedDoc = createMockDocument();
+    embedDoc.defaultView = { Blob, URL: mockUrl, document: embedDoc };
+    const { viewer: embedViewer } = mountMockViewer(embedDoc);
+    t.after(() => embedViewer.disconnectedCallback());
+    embedViewer.setPluginContext({
+        file: entries[0],
+        transport: harness.context.transport,
+        ui: STRATOMICON_UI,
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(embedViewer.querySelectorAll("track").length, 1);
+    assert.equal((await createdBlobs[2].blob.text()).includes("Version Two"), true);
+
+    embedViewer.querySelector('[data-action="next"]')?.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(embedViewer.querySelectorAll("track").length, 1);
+    assert.equal((await createdBlobs[3].blob.text()).includes("Second Clip"), true);
 });

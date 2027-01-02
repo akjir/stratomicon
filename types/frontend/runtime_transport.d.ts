@@ -769,6 +769,7 @@ interface StratomiconTransport {
     purgeVaultHistory?: () => Promise<PurgeHistoryResult>;
     queryVault: (query?: VaultQuery) => Promise<QueryResult>;
     readSystemFileGrantBase64?: (token: string) => Promise<SystemFileBinary>;
+    readSystemFileGrantCompanionSubtitle?: (token: string) => Promise<SystemFileBinary | null>;
     readSystemFileRange?: (
         token: string,
         start: number,

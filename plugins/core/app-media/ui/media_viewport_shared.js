@@ -27,6 +27,7 @@ const DEFAULT_OVERLAY_AUTOHIDE_MS = 2_600;
  *   probeMedia: (() => Promise<MediaProbeReport>) | null,
  *   readBase64: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
  *   readByteRange: ((start: number, end: number, options?: { signal?: AbortSignal | null } | null) => Promise<{ bytes: Uint8Array, totalBytes: number | null } | null>) | null,
+ *   readCompanionSubtitle: (() => Promise<SystemFileBinary | null>) | null,
  *   relativePath: string,
  *   resolveMediaUrl: (() => string | null | Promise<string | null>) | null,
  *   siblingCount: number,
@@ -871,6 +872,8 @@ export function normalizeMediaFileDescriptor(file) {
         probeMedia: typeof file?.probeMedia === "function" ? file.probeMedia : null,
         readBase64: typeof file?.readBase64 === "function" ? file.readBase64 : null,
         readByteRange: typeof file?.readByteRange === "function" ? file.readByteRange : null,
+        readCompanionSubtitle:
+            typeof file?.readCompanionSubtitle === "function" ? file.readCompanionSubtitle : null,
         relativePath,
         resolveMediaUrl:
             typeof file?.resolveMediaUrl === "function" ? file.resolveMediaUrl : null,

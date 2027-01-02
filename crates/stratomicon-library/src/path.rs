@@ -188,6 +188,7 @@ pub fn mime_type_for_path(relative_path: &str) -> &'static str {
         b".js" | b".mjs" => "text/javascript; charset=utf-8",
         b".json" => "application/json; charset=utf-8",
         b".md" | b".nom" | b".txt" => "text/plain; charset=utf-8",
+        b".srt" => "application/x-subrip; charset=utf-8",
         b".vtt" => "text/vtt; charset=utf-8",
         b".xhtml" => "application/xhtml+xml",
         b".xml" => "application/xml",
@@ -671,6 +672,14 @@ mod tests {
         assert_eq!(
             mime_type_for_path("notes/readme.nom"),
             "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path("subtitles/captions.srt"),
+            "application/x-subrip; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path("subtitles/CAPTIONS.SRT"),
+            "application/x-subrip; charset=utf-8"
         );
         assert_eq!(
             mime_type_for_path("subtitles/captions.vtt"),

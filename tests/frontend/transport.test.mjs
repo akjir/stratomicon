@@ -6096,6 +6096,31 @@ test("Tauri and HTTP transports normalize media probe reports across vault, plug
     assert.equal(tauriInvocations[2].command, "probe_system_file_grant_media");
     assert.equal(tauriInvocations[3].command, "probe_vault_media");
 
+    const subtitleCalls = [];
+    const subtitleTauri = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                subtitleCalls.push({ args, command });
+                if (args?.token === "S".repeat(44)) {
+                    return {
+                        bytesBase64: "MQowMDowMDowMSwwMDAgLS0+IDAwOjAwOjAyLDAwMApIZWxsbwo=",
+                        fileName: "clip.srt",
+                        mimeType: "application/x-subrip; charset=utf-8",
+                        sizeBytes: 38,
+                    };
+                }
+                return null;
+            },
+        },
+        event: { listen: async () => () => {} },
+    });
+    const presentSubtitle = await subtitleTauri.readSystemFileGrantCompanionSubtitle("S".repeat(44));
+    assert.equal(presentSubtitle?.fileName, "clip.srt");
+    assert.equal(presentSubtitle?.mimeType, "application/x-subrip; charset=utf-8");
+    const absentSubtitle = await subtitleTauri.readSystemFileGrantCompanionSubtitle("N".repeat(44));
+    assert.equal(absentSubtitle, null);
+    assert.equal(subtitleCalls[0].command, "read_system_file_grant_companion_subtitle");
+
     /** @type {Array<string>} */
     const httpPaths = [];
     const httpTransport = createHttpTransport({

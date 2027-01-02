@@ -13,6 +13,8 @@ use std::cmp::Ordering;
 #[cfg(not(target_os = "android"))]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_os = "android"))]
+use std::ffi::OsString;
+#[cfg(not(target_os = "android"))]
 use std::fs::{self, File, Metadata};
 #[cfg(not(target_os = "android"))]
 use std::io::{Read, Seek, SeekFrom};
@@ -59,6 +61,10 @@ use super::shared::{
 /// Leading sniff sample size matching `stratomicon-core` file classification (`8 KiB`).
 #[cfg(not(target_os = "android"))]
 const CLASSIFICATION_SAMPLE_BYTES: usize = 8 * 1024;
+
+/// Maximum byte size accepted when reading an adjacent single companion `.srt` subtitle file (`2 MiB`).
+#[cfg(not(target_os = "android"))]
+pub(crate) const MAX_COMPANION_SUBTITLE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum consecutive skipped sibling candidates during a single `step_system_file_grant_sibling`.
 #[cfg(not(target_os = "android"))]
@@ -886,6 +892,59 @@ pub(crate) fn read_grant_base64(grant: &SystemFileGrant) -> Result<SystemFileBin
     })
 }
 
+/// Reads at most one adjacent regular non-symlink `<stem>.srt` subtitle file (`<= 2 MiB`) sitting
+/// in the same verified directory as a live video capability grant.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsInvalidPath`] when the granted video itself vanished or changed
+/// identity, [`IpcError::Core`] with `BinaryFileTooLarge` when the matched `.srt` exceeds `2 MiB`,
+/// or [`IpcError`] on unexpected I/O errors.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn read_grant_companion_subtitle(
+    grant: &SystemFileGrant,
+) -> Result<Option<SystemFileBinaryDto>, IpcError> {
+    if !grant.content_type.starts_with("video/") {
+        return Ok(None);
+    }
+    let _verified_video = open_verified_grant_file(grant)?;
+    let (video_stem, _) = split_file_name_stem_extension(&grant.file_name);
+    if video_stem.is_empty() {
+        return Ok(None);
+    }
+    let Some(parent_dir) = grant.canonical_path.parent() else {
+        return Ok(None);
+    };
+    let Ok(verified_dir) = open_verified_directory(parent_dir) else {
+        return Ok(None);
+    };
+    let Some((matched_raw_name, matched_file_name)) =
+        find_companion_srt_in_directory(&verified_dir, video_stem)
+    else {
+        return Ok(None);
+    };
+    if verified_dir.verify_path_unchanged().is_err() {
+        return Ok(None);
+    }
+    let subtitle_io_path = verified_dir.child_io_path(&matched_raw_name);
+    let Ok(subtitle_file) = open_verified_regular_file(&subtitle_io_path) else {
+        return Ok(None);
+    };
+    let subtitle_metadata = subtitle_file.metadata().map_sysfs_io()?;
+    let bytes = read_bounded_file_bytes(
+        subtitle_file,
+        &subtitle_metadata,
+        MAX_COMPANION_SUBTITLE_BYTES,
+    )?;
+    let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Ok(Some(SystemFileBinaryDto {
+        bytes_base64: encode_base64(&bytes),
+        file_name: matched_file_name,
+        mime_type: "application/x-subrip; charset=utf-8".to_owned(),
+        size_bytes,
+    }))
+}
+
 /// Reads conditional `GET` bytes (`304`, `206`, `416`, `200`) from one verified grant, emitting
 /// `Last-Modified`, honoring HTTP-date `If-Range`, and tolerating short/empty range reads.
 ///
@@ -1184,27 +1243,102 @@ fn resolve_grant_effective_range<'a>(
 /// Reads an opened grant file into memory enforcing [`MAX_VAULT_BINARY_BYTES`].
 #[cfg(not(target_os = "android"))]
 fn read_bounded_grant_bytes(file: File, metadata: &Metadata) -> Result<Vec<u8>, IpcError> {
+    read_bounded_file_bytes(file, metadata, MAX_VAULT_BINARY_BYTES)
+}
+
+/// Reads an opened regular file into memory enforcing `max_bytes` before and after reading.
+#[cfg(not(target_os = "android"))]
+fn read_bounded_file_bytes(
+    file: File,
+    metadata: &Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, IpcError> {
     let declared_len = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-    if declared_len > MAX_VAULT_BINARY_BYTES {
+    if declared_len > max_bytes {
         return Err(IpcError::Core(CoreError::BinaryFileTooLarge {
             length: declared_len,
-            max_length: MAX_VAULT_BINARY_BYTES,
+            max_length: max_bytes,
         }));
     }
     let mut buffer = Vec::with_capacity(declared_len);
-    let read_limit = u64::try_from(MAX_VAULT_BINARY_BYTES)
+    let read_limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     file.take(read_limit)
         .read_to_end(&mut buffer)
         .map_sysfs_io()?;
-    if buffer.len() > MAX_VAULT_BINARY_BYTES {
+    if buffer.len() > max_bytes {
         return Err(IpcError::Core(CoreError::BinaryFileTooLarge {
             length: buffer.len(),
-            max_length: MAX_VAULT_BINARY_BYTES,
+            max_length: max_bytes,
         }));
     }
     Ok(buffer)
+}
+
+/// Finds at most one immediate regular non-symlink, non-hidden `<stem>.srt` file inside
+/// `verified_dir`, preferring exact-case stem + lowercase `.srt` deterministically.
+#[cfg(not(target_os = "android"))]
+fn find_companion_srt_in_directory(
+    verified_dir: &VerifiedDirectory,
+    video_stem: &str,
+) -> Option<(OsString, String)> {
+    let read_dir = verified_dir.read_dir().ok()?;
+    let video_stem_lower = video_stem.to_lowercase();
+    let mut best_candidate: Option<(u8, String, OsString)> = None;
+    let mut inspected_entries = 0_usize;
+
+    for item_result in read_dir {
+        if inspected_entries >= MAX_DIR_ENTRIES {
+            break;
+        }
+        inspected_entries = inspected_entries.saturating_add(1);
+        let Ok(item) = item_result else {
+            continue;
+        };
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+        let raw_name = item.file_name();
+        if is_hidden_entry_name(&raw_name) {
+            continue;
+        }
+        let Some(name_str) = raw_name.to_str().filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let (subtitle_stem, subtitle_extension) = split_file_name_stem_extension(name_str);
+        if !subtitle_extension.eq_ignore_ascii_case(".srt")
+            || subtitle_stem.to_lowercase() != video_stem_lower
+        {
+            continue;
+        }
+        let child_logical_path = verified_dir.child_logical_path(&raw_name);
+        if is_windows_hidden_sibling(&child_logical_path) {
+            continue;
+        }
+        let rank = if subtitle_stem == video_stem && subtitle_extension == ".srt" {
+            0_u8
+        } else if subtitle_stem == video_stem {
+            1_u8
+        } else {
+            2_u8
+        };
+        let is_better = match &best_candidate {
+            None => true,
+            Some((best_rank, best_name, _)) => (rank, name_str) < (*best_rank, best_name.as_str()),
+        };
+        if is_better {
+            best_candidate = Some((rank, name_str.to_owned(), raw_name));
+            if rank == 0 {
+                break;
+            }
+        }
+    }
+
+    best_candidate.map(|(_, file_name, raw_name)| (raw_name, file_name))
 }
 
 #[cfg(all(test, not(target_os = "android")))]
@@ -1572,6 +1706,125 @@ mod tests {
             ));
         }
         drop(verified);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn read_grant_companion_subtitle_loads_single_exact_stem_srt_and_enforces_security_bounds() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::UNIX_EPOCH;
+
+        static SUBTITLE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let sequence = SUBTITLE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_root = std::env::temp_dir().join(format!(
+            "stratomicon-grant-srt-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_root).expect("create temp root");
+
+        let make_video_grant = |video_path: &Path, content_type: &'static str| -> SystemFileGrant {
+            let meta = open_and_sample_system_file(video_path).expect("sample system file");
+            SystemFileGrant {
+                caller_plugin_id: "ext-files".to_owned(),
+                canonical_path: meta.canonical_path,
+                content_type,
+                #[cfg(unix)]
+                device: meta.device,
+                explicit_siblings: None,
+                file_name: meta.file_name,
+                #[cfg(unix)]
+                inode: meta.inode,
+                target_plugin_id: "app-media".to_owned(),
+                vault_epoch: 1,
+                window_slot: "viewer".to_owned(),
+            }
+        };
+
+        // 1. Exact stem match loads single .srt while ignoring language-suffixed and other files.
+        let video_path = temp_root.join("Episode 01.mp4");
+        fs::write(&video_path, b"\x00\x00\x00\x18ftypmp42").expect("write video");
+        fs::write(
+            temp_root.join("Episode 01.en.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nWrong lang suffix\n",
+        )
+        .expect("write lang-suffixed srt");
+        fs::write(
+            temp_root.join("other.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nOther\n",
+        )
+        .expect("write other srt");
+        let video_grant = make_video_grant(&video_path, "video/mp4");
+        assert!(
+            read_grant_companion_subtitle(&video_grant)
+                .expect("missing exact stem returns None")
+                .is_none(),
+            "language-suffixed .en.srt must not match single exact-stem .srt rule"
+        );
+
+        let exact_srt_text = "1\n00:00:01,000 --> 00:00:02,500\nHallo Welt\n";
+        fs::write(temp_root.join("Episode 01.srt"), exact_srt_text).expect("write exact srt");
+        let loaded = read_grant_companion_subtitle(&video_grant)
+            .expect("read exact companion srt")
+            .expect("exact companion srt present");
+        assert_eq!(loaded.file_name, "Episode 01.srt");
+        assert_eq!(loaded.mime_type, "application/x-subrip; charset=utf-8");
+        assert_eq!(
+            loaded.size_bytes,
+            u64::try_from(exact_srt_text.len()).expect("len fits")
+        );
+        assert_eq!(
+            loaded.bytes_base64,
+            encode_base64(exact_srt_text.as_bytes())
+        );
+
+        // 2. Non-video grants never read companion .srt files.
+        let image_path = temp_root.join("Episode 01.png");
+        fs::write(&image_path, b"\x89PNG\r\n\x1a\n").expect("write png");
+        let image_grant = make_video_grant(&image_path, "image/png");
+        assert!(
+            read_grant_companion_subtitle(&image_grant)
+                .expect("non-video grant returns None")
+                .is_none(),
+            "non-video grants must ignore adjacent .srt files"
+        );
+
+        // 3. Symlink .srt is skipped safely without following.
+        #[cfg(unix)]
+        {
+            let link_video = temp_root.join("SymlinkClip.mp4");
+            let secret_target = temp_root.join("secret.txt");
+            fs::write(&link_video, b"\x00\x00\x00\x18ftypmp42").expect("write symlink clip");
+            fs::write(&secret_target, "1\n00:00:00,000 --> 00:00:01,000\nSecret\n")
+                .expect("write secret target");
+            std::os::unix::fs::symlink(&secret_target, temp_root.join("SymlinkClip.srt"))
+                .expect("create srt symlink");
+            let link_grant = make_video_grant(&link_video, "video/mp4");
+            assert!(
+                read_grant_companion_subtitle(&link_grant)
+                    .expect("symlink srt must be ignored")
+                    .is_none(),
+                "symlinked companion .srt must never be read"
+            );
+        }
+
+        // 4. Oversized >2 MiB companion .srt returns BinaryFileTooLarge.
+        let big_video = temp_root.join("HugeSub.mp4");
+        fs::write(&big_video, b"\x00\x00\x00\x18ftypmp42").expect("write big video");
+        let big_srt_bytes = vec![b'A'; MAX_COMPANION_SUBTITLE_BYTES + 1];
+        fs::write(temp_root.join("HugeSub.srt"), &big_srt_bytes).expect("write oversized srt");
+        let big_grant = make_video_grant(&big_video, "video/mp4");
+        assert!(
+            matches!(
+                read_grant_companion_subtitle(&big_grant),
+                Err(IpcError::Core(CoreError::BinaryFileTooLarge { .. }))
+            ),
+            "companion .srt exceeding 2 MiB must fail with BinaryFileTooLarge"
+        );
 
         let _ = fs::remove_dir_all(&temp_root);
     }

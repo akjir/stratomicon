@@ -81,6 +81,7 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".rtf", "application/rtf"),
     (".sh", "text/plain"),
     (".sql", "text/plain"),
+    (".srt", "application/x-subrip"),
     (".tar", "application/x-tar"),
     (".tgz", "application/gzip"),
     (".toml", "text/plain"),
@@ -493,11 +494,20 @@ mod tests {
         }
         assert!(DESKTOP_MIME_TABLE.contains(&(".m4v", "video/x-m4v")));
         assert!(DESKTOP_MIME_TABLE.contains(&(".ogv", "video/ogg")));
+        assert!(DESKTOP_MIME_TABLE.contains(&(".srt", "application/x-subrip")));
         assert!(DESKTOP_MIME_TABLE.contains(&(".wmv", "video/x-ms-wmv")));
         assert!(DESKTOP_MIME_TABLE.contains(&(".vtt", "text/vtt")));
 
         assert_eq!(resolve_desktop_mime_essence("clip.m4v"), "video/x-m4v");
         assert_eq!(resolve_desktop_mime_essence("CLIP.OGV"), "video/ogg");
+        assert_eq!(
+            resolve_desktop_mime_essence("captions.srt"),
+            "application/x-subrip"
+        );
+        assert_eq!(
+            resolve_desktop_mime_essence("SUBTITLES.SRT"),
+            "application/x-subrip"
+        );
         assert_eq!(
             resolve_desktop_mime_essence("windows.wmv"),
             "video/x-ms-wmv"

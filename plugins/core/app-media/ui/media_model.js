@@ -60,7 +60,7 @@ export const IMAGE_EXTENSIONS = new Set([
     ".svg",
 ]);
 
-export const SUBTITLE_EXTENSIONS = new Set([".vtt"]);
+export const SUBTITLE_EXTENSIONS = new Set([".vtt", ".srt"]);
 
 export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv", ".wmv"]);
 
@@ -176,16 +176,19 @@ let fallbackBlockIdCounter = 0;
 
 /**
  * @typedef {{
- *   isDefault: boolean,
+ *   format?: "srt" | "vtt",
+ *   isDefault?: boolean,
  *   label: string,
+ *   modifiedAtMs?: number | null,
  *   relativePath: string,
+ *   sizeBytes?: number,
  *   srclang: string,
  * }} CompanionSubtitleTrack
  */
 
 /**
- * Discovers companion WebVTT (`<stem>.vtt` and `<stem>.<lang>.vtt`) subtitle files residing in
- * the same vault folder as `videoRelativePath`.
+ * Discovers companion WebVTT (`<stem>.vtt` and `<stem>.<lang>.vtt`) and at most one exact-stem
+ * SubRip (`<stem>.srt`) subtitle file residing in the same vault folder as `videoRelativePath`.
  * @param {Array<VaultFileEntry> | null | undefined} vaultFiles Complete vault file listing.
  * @param {string | null | undefined} videoRelativePath Active vault-relative video path.
  * @returns {Array<CompanionSubtitleTrack>}
@@ -206,49 +209,116 @@ export function buildCompanionSubtitleTracks(vaultFiles, videoRelativePath) {
     }
 
     /** @type {Array<CompanionSubtitleTrack>} */
-    const tracks = [];
+    const vttTracks = [];
+    /** @type {{ rank: number, track: CompanionSubtitleTrack } | null} */
+    let bestSrtMatch = null;
     for (const entry of vaultFiles) {
         if (
             !entry ||
             entry.isNom ||
             entry.isHidden ||
+            entry.isSidecar ||
             !isSafeVaultSubtitlePath(entry.relativePath) ||
             extractParentFolder(entry.relativePath) !== parentFolder
         ) {
             continue;
         }
         const fileName = extractFileName(entry.relativePath);
-        const { stem: subStem } = splitStemExtension(fileName);
-        const lowerSubStem = subStem.toLowerCase();
-        if (lowerSubStem === lowerStem) {
-            tracks.push({
+        const { extension: rawExtension, stem: subtitleStem } = splitStemExtension(fileName);
+        const lowerExtension = rawExtension.toLowerCase();
+        const lowerSubtitleStem = subtitleStem.toLowerCase();
+        const modifiedAtMs =
+            typeof entry.modifiedAtMs === "number" && Number.isFinite(entry.modifiedAtMs)
+                ? entry.modifiedAtMs
+                : null;
+        const sizeBytes =
+            typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes)
+                ? entry.sizeBytes
+                : undefined;
+
+        if (lowerExtension === ".srt") {
+            if (lowerSubtitleStem !== lowerStem) {
+                continue;
+            }
+            const rank =
+                subtitleStem === videoStem && rawExtension === ".srt"
+                    ? 0
+                    : subtitleStem === videoStem
+                      ? 1
+                      : 2;
+            const candidate = {
+                format: /** @type {"srt"} */ ("srt"),
                 isDefault: true,
                 label: "Default",
+                modifiedAtMs,
                 relativePath: entry.relativePath,
+                sizeBytes,
+                srclang: "",
+            };
+            if (
+                bestSrtMatch === null ||
+                rank < bestSrtMatch.rank ||
+                (rank === bestSrtMatch.rank &&
+                    candidate.relativePath < bestSrtMatch.track.relativePath)
+            ) {
+                bestSrtMatch = { rank, track: candidate };
+            }
+            continue;
+        }
+
+        if (lowerSubtitleStem === lowerStem) {
+            vttTracks.push({
+                format: "vtt",
+                isDefault: true,
+                label: "Default",
+                modifiedAtMs,
+                relativePath: entry.relativePath,
+                sizeBytes,
                 srclang: "",
             });
             continue;
         }
         const prefix = `${lowerStem}.`;
-        if (!lowerSubStem.startsWith(prefix)) {
+        if (!lowerSubtitleStem.startsWith(prefix)) {
             continue;
         }
-        const suffix = subStem.slice(prefix.length).trim();
+        const suffix = subtitleStem.slice(prefix.length).trim();
         if (suffix.length === 0 || suffix.includes(".")) {
             continue;
         }
         const srclang = SUBTITLE_LANGUAGE_PATTERN.test(suffix) ? suffix.toLowerCase() : "";
-        tracks.push({
+        vttTracks.push({
+            format: "vtt",
             isDefault: false,
             label: srclang.length > 0 ? srclang.toUpperCase() : suffix,
+            modifiedAtMs,
             relativePath: entry.relativePath,
+            sizeBytes,
             srclang,
         });
     }
 
+    const hasDefaultVtt = vttTracks.some((item) => item.isDefault);
+    /** @type {Array<CompanionSubtitleTrack>} */
+    const tracks = vttTracks.map((item) =>
+        hasDefaultVtt && bestSrtMatch !== null && item.isDefault
+            ? { ...item, label: "Default (VTT)" }
+            : item
+    );
+    if (bestSrtMatch !== null) {
+        tracks.push(
+            hasDefaultVtt
+                ? { ...bestSrtMatch.track, isDefault: false, label: "Default (SRT)" }
+                : bestSrtMatch.track
+        );
+    }
+
     tracks.sort((left, right) => {
-        if (left.isDefault !== right.isDefault) {
+        if (Boolean(left.isDefault) !== Boolean(right.isDefault)) {
             return left.isDefault ? -1 : 1;
+        }
+        if (left.format !== right.format && left.srclang === "" && right.srclang === "") {
+            return left.format === "vtt" ? -1 : 1;
         }
         return left.label.localeCompare(right.label, undefined, { sensitivity: "base" });
     });
@@ -850,7 +920,7 @@ export function isSafeVaultMediaPath(relativePath) {
 }
 
 /**
- * Returns true when `relativePath` is a safe, traversal-free vault-relative `.vtt` subtitle path.
+ * Returns true when `relativePath` is a safe, traversal-free vault-relative `.vtt` or `.srt` subtitle path.
  * @param {unknown} relativePath Candidate vault-relative subtitle path.
  * @returns {boolean}
  */
@@ -871,7 +941,7 @@ export function isSafeVaultVideoPath(relativePath) {
 }
 
 /**
- * Returns true when `relativePath` ends with a supported subtitle extension (`.vtt`).
+ * Returns true when `relativePath` ends with a supported subtitle extension (`.vtt` or `.srt`).
  * @param {string | null | undefined} relativePath Candidate relative path.
  * @returns {boolean}
  */

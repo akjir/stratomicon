@@ -41,12 +41,7 @@ import {
     measureMediaDurationMs,
     readMediaPerfNow,
 } from "./media_playback_diagnostics.js";
-import {
-    MAX_COMPANION_SUBTITLE_TRACKS,
-    canUseAnonymousCrossOriginForVideoUrl,
-    clampCanvasExportDimensions,
-    isSafeLocalMediaUrl,
-} from "./media_security.js";
+import { clampCanvasExportDimensions } from "./media_security.js";
 import {
     LONG_SEEK_STEP_SECONDS,
     RESUME_REPORT_INTERVAL_MS,
@@ -82,6 +77,7 @@ import {
     syncVideoHudDom,
 } from "./video_hud.js";
 import { createManagedVideoLoader } from "./video_source_loader.js";
+import { createVideoSubtitleTrackController } from "./video_subtitles.js";
 
 const DEFAULT_HUD_AUTOHIDE_MS = 2_600;
 
@@ -165,9 +161,9 @@ export function createVideoViewportController(options) {
     const disposers = [];
     let currentFile = normalizeMediaFileDescriptor(options.file);
     let siblings = Array.isArray(options.siblings) ? options.siblings : [];
-    /** @type {Array<import("./media_model.js").CompanionSubtitleTrack>} */
-    let subtitleTracks = Array.isArray(options.subtitleTracks) ? [...options.subtitleTracks] : [];
-    let activeSubtitleIndex = subtitleTracks.length > 0 ? 0 : -1;
+    const initialSubtitleTracks = Array.isArray(options.subtitleTracks)
+        ? [...options.subtitleTracks]
+        : [];
     let autoplayPendingOnLoad = false;
     let disposed = false;
     let isApplyingProgrammaticVolume = false;
@@ -181,8 +177,6 @@ export function createVideoViewportController(options) {
     let hudHideTimerId = null;
     /** @type {{ close: () => void } | null} */
     let activePopover = null;
-    /** @type {Array<{ element: HTMLTrackElement, onError: () => void }>} */
-    let mountedTrackElements = [];
 
     const overlayService =
         typeof ui?.overlays?.createOverlayService === "function"
@@ -363,15 +357,20 @@ export function createVideoViewportController(options) {
 
     let notifyPlaybackState = () => {};
 
+    /** @type {ReturnType<typeof createVideoSubtitleTrackController> | null} */
+    let subtitleController = null;
+
     const syncHud = () => {
         if (disposed) {
             return;
         }
+        const activeTracks = subtitleController?.getTracks() ?? [];
+        state.captionsEnabled = subtitleController?.isCaptionsEnabled() ?? false;
         syncVideoHudDom(
             dom,
             documentObject,
             {
-                activeSubtitleCount: subtitleTracks.length,
+                activeSubtitleCount: activeTracks.length,
                 bufferedEndSeconds: readMediaBufferedEndSeconds(dom.video),
                 captionsEnabled: state.captionsEnabled,
                 currentTimeSeconds: state.currentTimeSeconds,
@@ -394,6 +393,18 @@ export function createVideoViewportController(options) {
             ui
         );
     };
+
+    subtitleController = createVideoSubtitleTrackController({
+        documentObject,
+        globalObject,
+        log,
+        onStateChanged: () => {
+            state.captionsEnabled = subtitleController?.isCaptionsEnabled() ?? false;
+            syncHud();
+        },
+        transport: options.transport ?? null,
+        videoElement: dom.video,
+    });
 
     /** @type {ReturnType<typeof createMediaMetaBarController> | null} */
     let metaBarController = null;
@@ -492,127 +503,6 @@ export function createVideoViewportController(options) {
             subtitle: currentFile.displayPath,
             title: stem || fileName,
         });
-    };
-
-    const clearMountedTracks = () => {
-        for (const mounted of mountedTrackElements) {
-            mounted.element.removeEventListener?.("error", mounted.onError);
-            mounted.element.remove();
-        }
-        mountedTrackElements = [];
-    };
-
-    const syncSubtitleTrackModes = () => {
-        const textTracks = /** @type {any} */ (dom.video).textTracks;
-        if (textTracks && typeof textTracks.length === "number") {
-            for (let index = 0; index < textTracks.length; index += 1) {
-                const track = textTracks[index];
-                if (track) {
-                    track.mode =
-                        state.captionsEnabled && index === activeSubtitleIndex
-                            ? "showing"
-                            : "disabled";
-                }
-            }
-        }
-        for (let index = 0; index < mountedTrackElements.length; index += 1) {
-            const element = mountedTrackElements[index].element;
-            element.setAttribute(
-                "data-active",
-                state.captionsEnabled && index === activeSubtitleIndex ? "true" : "false"
-            );
-            if (element.track) {
-                element.track.mode =
-                    state.captionsEnabled && index === activeSubtitleIndex
-                        ? "showing"
-                        : "disabled";
-            }
-        }
-        syncHud();
-    };
-
-    const mountSubtitleTracks = (tracks) => {
-        clearMountedTracks();
-        const rawTracks = Array.isArray(tracks)
-            ? tracks.slice(0, MAX_COMPANION_SUBTITLE_TRACKS)
-            : [];
-        /** @type {Array<import("./media_model.js").CompanionSubtitleTrack>} */
-        const validTracks = [];
-        for (let index = 0; index < rawTracks.length; index += 1) {
-            const trackInfo = rawTracks[index];
-            const url =
-                typeof options.transport?.resolveVaultFileUrl === "function"
-                    ? options.transport.resolveVaultFileUrl(trackInfo.relativePath)
-                    : null;
-            if (typeof url !== "string" || url.length === 0) {
-                continue;
-            }
-            if (!isSafeLocalMediaUrl(url)) {
-                emitMediaLog(
-                    log,
-                    "warn",
-                    "media.video_subtitle_url_blocked",
-                    {
-                        extension: ".vtt",
-                        srclang: trackInfo.srclang || "und",
-                        trackIndex: index,
-                    },
-                    "Blocked unsafe companion WebVTT subtitle track URL."
-                );
-                continue;
-            }
-            const trackEl = documentObject.createElement("track");
-            trackEl.kind = "subtitles";
-            trackEl.setAttribute("kind", "subtitles");
-            trackEl.label = trackInfo.label;
-            trackEl.setAttribute("label", trackInfo.label);
-            if (trackInfo.srclang) {
-                trackEl.srclang = trackInfo.srclang;
-                trackEl.setAttribute("srclang", trackInfo.srclang);
-            }
-            trackEl.src = url;
-            trackEl.setAttribute("src", url);
-            const trackIndex = validTracks.length;
-            const srclang = trackInfo.srclang || "und";
-            const onError = () => {
-                if (disposed) {
-                    return;
-                }
-                emitMediaLog(
-                    log,
-                    "warn",
-                    "media.video_subtitle_load_failed",
-                    {
-                        extension: ".vtt",
-                        srclang,
-                        trackIndex,
-                    },
-                    `Could not load companion WebVTT subtitle track (${srclang}).`
-                );
-            };
-            trackEl.addEventListener?.("error", onError);
-            dom.video.appendChild(trackEl);
-            mountedTrackElements.push({ element: trackEl, onError });
-            validTracks.push(trackInfo);
-        }
-        subtitleTracks = validTracks;
-        if (subtitleTracks.length === 0) {
-            activeSubtitleIndex = -1;
-            state.captionsEnabled = false;
-            syncHud();
-            return;
-        }
-        const activeVideoSrc =
-            typeof dom.video.getAttribute === "function"
-                ? (dom.video.getAttribute("src") ?? dom.video.src)
-                : dom.video.src;
-        if (canUseAnonymousCrossOriginForVideoUrl(activeVideoSrc)) {
-            dom.video.crossOrigin = "anonymous";
-        }
-        if (activeSubtitleIndex < 0 || activeSubtitleIndex >= subtitleTracks.length) {
-            activeSubtitleIndex = 0;
-        }
-        syncSubtitleTrackModes();
     };
 
     const pausePlayback = () => {
@@ -1203,15 +1093,12 @@ export function createVideoViewportController(options) {
     };
 
     const toggleCaptionsOrOpenMenu = (forceToggleOnly = false) => {
-        if (subtitleTracks.length === 0) {
+        const availableTracks = subtitleController.getTracks();
+        if (availableTracks.length === 0) {
             return;
         }
-        if (forceToggleOnly || subtitleTracks.length === 1) {
-            state.captionsEnabled = !state.captionsEnabled;
-            if (state.captionsEnabled && activeSubtitleIndex < 0) {
-                activeSubtitleIndex = 0;
-            }
-            syncSubtitleTrackModes();
+        if (forceToggleOnly || availableTracks.length === 1) {
+            subtitleController.toggleCaptions();
             return;
         }
         metaBarController.closeOverlay();
@@ -1226,18 +1113,16 @@ export function createVideoViewportController(options) {
             documentObject,
             mount: (popoverContainer, close) => {
                 mountSubtitleTrackMenu(documentObject, popoverContainer, close, {
-                    activeTrackIndex: activeSubtitleIndex,
-                    captionsEnabled: state.captionsEnabled,
+                    activeTrackIndex: subtitleController.getActiveIndex(),
+                    captionsEnabled: subtitleController.isCaptionsEnabled(),
                     onSelectTrack: (index) => {
                         if (index < 0) {
-                            state.captionsEnabled = false;
+                            subtitleController.setSelection(subtitleController.getActiveIndex(), false);
                         } else {
-                            activeSubtitleIndex = index;
-                            state.captionsEnabled = true;
+                            subtitleController.setSelection(index, true);
                         }
-                        syncSubtitleTrackModes();
                     },
-                    tracks: subtitleTracks,
+                    tracks: availableTracks,
                 });
             },
             onClose: () => {
@@ -1415,10 +1300,7 @@ export function createVideoViewportController(options) {
         closeActivePopover();
         cancelActiveInteractions();
         pausePlayback();
-        clearMountedTracks();
-        subtitleTracks = [];
-        activeSubtitleIndex = -1;
-        state.captionsEnabled = false;
+        subtitleController.clear();
         siblingNav.resetPending();
         currentFile = normalizeMediaFileDescriptor(nextFile);
         state.currentTimeSeconds = 0;
@@ -1470,6 +1352,14 @@ export function createVideoViewportController(options) {
                 },
                 loaderOpts
             );
+            if (typeof currentFile.readCompanionSubtitle === "function") {
+                subtitleController.loadSystemSubtitle(currentFile.readCompanionSubtitle, {
+                    cacheBustToken: loadOptions?.cacheBustToken ?? null,
+                    forceReload: true,
+                    initialCaptionsEnabled: loadOptions?.preserveCaptionsEnabled,
+                    sourceKey: getMediaSourceKey(currentFile),
+                });
+            }
         } else {
             loader.load(
                 {
@@ -1480,7 +1370,12 @@ export function createVideoViewportController(options) {
                 loaderOpts
             );
             if (Array.isArray(loadOptions?.subtitleTracks)) {
-                mountSubtitleTracks(loadOptions.subtitleTracks);
+                subtitleController.setVaultTracks(loadOptions.subtitleTracks, {
+                    cacheBustToken: loadOptions?.cacheBustToken ?? null,
+                    forceReload: true,
+                    initialCaptionsEnabled: loadOptions?.preserveCaptionsEnabled,
+                    preferredRelativePath: loadOptions?.preferredSubtitlePath ?? null,
+                });
             }
         }
     };
@@ -1538,7 +1433,7 @@ export function createVideoViewportController(options) {
             options.initialResumeTimeSeconds > 0
                 ? options.initialResumeTimeSeconds
                 : 0,
-        subtitleTracks: [...subtitleTracks],
+        subtitleTracks: [...initialSubtitleTracks],
     });
 
     return {
@@ -1579,7 +1474,7 @@ export function createVideoViewportController(options) {
             closeActivePopover();
             cancelActiveInteractions();
             pausePlayback();
-            clearMountedTracks();
+            subtitleController.dispose();
             for (const dispose of disposers) {
                 dispose();
             }
@@ -1598,35 +1493,22 @@ export function createVideoViewportController(options) {
         pause: pausePlayback,
         play: startPlayback,
         reload(cacheBustToken = Date.now()) {
-            const preservedTracks = subtitleTracks.length > 0 ? [...subtitleTracks] : [];
-            const preservedIndex = activeSubtitleIndex;
-            const preservedCaptionsEnabled = state.captionsEnabled;
+            const preservedTracks = subtitleController.getPendingTracks();
+            const preferredSubtitlePath = subtitleController.getActiveRelativePath();
+            const preservedCaptionsEnabled = subtitleController.isCaptionsEnabled();
             loadFile(currentFile, {
                 cacheBustToken,
-                subtitleTracks: preservedTracks,
+                preferredSubtitlePath,
+                preserveCaptionsEnabled: preservedCaptionsEnabled,
+                subtitleTracks: currentFile.sourceKind === "vault" ? preservedTracks : undefined,
             });
-            if (
-                preservedTracks.length > 0 &&
-                preservedIndex >= 0 &&
-                preservedIndex < subtitleTracks.length
-            ) {
-                activeSubtitleIndex = preservedIndex;
-                state.captionsEnabled = preservedCaptionsEnabled;
-                syncSubtitleTrackModes();
-            }
         },
         restoreIfTrimmed() {
             if (disposed) {
                 return;
             }
             loader.restoreIfTrimmed();
-            if (
-                currentFile?.sourceKind === "vault" &&
-                subtitleTracks.length > 0 &&
-                mountedTrackElements.length === 0
-            ) {
-                mountSubtitleTracks(subtitleTracks);
-            }
+            subtitleController.restoreIfTrimmed();
         },
         seekBySeconds,
         seekToSeconds,
@@ -1647,9 +1529,9 @@ export function createVideoViewportController(options) {
             siblingNav.updateControls();
             notifyPlaybackState();
         },
-        setSubtitleTracks(nextTracks) {
+        setSubtitleTracks(nextTracks, subtitleOptions = undefined) {
             if (!disposed && currentFile.sourceKind === "vault") {
-                mountSubtitleTracks(nextTracks);
+                subtitleController.setVaultTracks(nextTracks, subtitleOptions);
             }
         },
         togglePlayback,
@@ -1658,7 +1540,7 @@ export function createVideoViewportController(options) {
             hideVideoFrame();
             cancelScheduledResize();
             pausePlayback();
-            clearMountedTracks();
+            subtitleController.trimMemory();
             loader.trimMemory();
         },
     };

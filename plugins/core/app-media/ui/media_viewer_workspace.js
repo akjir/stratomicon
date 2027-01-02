@@ -133,6 +133,8 @@ export function createMediaViewerWorkspaceController(options) {
     let tagSuggestionsRefreshTimerId = null;
     /** @type {Set<string>} */
     const pendingReloadPaths = new Set();
+    /** @type {Set<string>} */
+    const pendingReloadSubtitlePaths = new Set();
 
     const clearEventRefreshTimer = () => {
         if (eventRefreshTimerId !== null) {
@@ -872,6 +874,7 @@ export function createMediaViewerWorkspaceController(options) {
                 probeMedia: pane.systemFile.probeMedia ?? null,
                 readBase64: pane.systemFile.readBase64,
                 readByteRange: pane.systemFile.readByteRange ?? null,
+                readCompanionSubtitle: pane.systemFile.readCompanionSubtitle ?? null,
                 relativePath: pane.systemFile.displayPath,
                 resolveMediaUrl: pane.systemFile.resolveMediaUrl ?? null,
                 siblingCount: pane.systemFile.siblingCount,
@@ -959,10 +962,26 @@ export function createMediaViewerWorkspaceController(options) {
                     ).enterAnnotateMode?.();
                 }
                 if (targetMediaKind === "video") {
-                    /** @type {{ setSubtitleTracks?: (tracks: Array<any>) => void }} */ (
+                    const nextSubtitleTracks = buildCompanionSubtitleTracks(
+                        allVaultFiles,
+                        activeEntry.relativePath
+                    );
+                    const subtitleChanged =
+                        Boolean(syncOptions.forceReload) ||
+                        (Array.isArray(syncOptions.changedSubtitlePaths) &&
+                            nextSubtitleTracks.some((track) =>
+                                syncOptions.changedSubtitlePaths.includes(track.relativePath)
+                            ));
+                    /** @type {{ setSubtitleTracks?: (tracks: Array<any>, options?: { cacheBustToken?: string | number | null, forceReload?: boolean }) => void }} */ (
                         pane.viewportController
                     ).setSubtitleTracks?.(
-                        buildCompanionSubtitleTracks(allVaultFiles, activeEntry.relativePath)
+                        nextSubtitleTracks,
+                        subtitleChanged
+                            ? {
+                                  cacheBustToken: syncOptions.cacheBustToken ?? Date.now(),
+                                  forceReload: true,
+                              }
+                            : undefined
                     );
                 }
                 if (
@@ -1005,15 +1024,22 @@ export function createMediaViewerWorkspaceController(options) {
             hasLoadedVaultImages = true;
             const changedPaths = [...pendingReloadPaths];
             pendingReloadPaths.clear();
+            const changedSubtitlePaths = [...pendingReloadSubtitlePaths];
+            pendingReloadSubtitlePaths.clear();
             const forceReload = pendingForceReload;
             pendingForceReload = false;
             let cacheBustToken = null;
-            if (forceReload || changedPaths.length > 0) {
+            if (forceReload || changedPaths.length > 0 || changedSubtitlePaths.length > 0) {
                 cacheBustSequence += 1;
                 cacheBustToken = cacheBustSequence;
             }
             for (const pane of openWindows.values()) {
-                syncWindowView(pane, { cacheBustToken, changedPaths, forceReload });
+                syncWindowView(pane, {
+                    cacheBustToken,
+                    changedPaths,
+                    changedSubtitlePaths,
+                    forceReload,
+                });
             }
             void refreshTagSuggestions();
         } catch (error) {
@@ -1336,6 +1362,7 @@ export function createMediaViewerWorkspaceController(options) {
             clearTagSuggestionsTimer();
             pendingForceReload = false;
             pendingReloadPaths.clear();
+            pendingReloadSubtitlePaths.clear();
             for (const pane of openWindows.values()) {
                 cleanupPane(pane);
             }
@@ -1352,6 +1379,7 @@ export function createMediaViewerWorkspaceController(options) {
             clearTagSuggestionsTimer();
             pendingForceReload = false;
             pendingReloadPaths.clear();
+            pendingReloadSubtitlePaths.clear();
             allImages = [];
             allVaultFiles = [];
             allTagCounts = [];
@@ -1484,11 +1512,13 @@ export function createMediaViewerWorkspaceController(options) {
                 return;
             }
 
-            if (
-                [singlePath, oldPath, newPath].some(
-                    (path) => typeof path === "string" && isSubtitleRelativePath(path)
-                )
-            ) {
+            const changedSubtitleEventPaths = [singlePath, oldPath, newPath].filter(
+                (path) => typeof path === "string" && isSubtitleRelativePath(path)
+            );
+            if (changedSubtitleEventPaths.length > 0) {
+                for (const path of changedSubtitleEventPaths) {
+                    pendingReloadSubtitlePaths.add(path);
+                }
                 scheduleVaultRefresh();
                 return;
             }

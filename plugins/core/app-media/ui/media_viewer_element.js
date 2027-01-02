@@ -281,7 +281,17 @@ function mountViewerIntoHost(host, pluginContext) {
             fileDescriptor?.mimeType ?? ""
         );
         if (state.controller !== null && state.viewportKind === targetKind) {
-            state.controller.loadFile(fileDescriptor);
+            state.controller.loadFile(
+                fileDescriptor,
+                targetKind === "video"
+                    ? {
+                          subtitleTracks: buildCompanionSubtitleTracks(
+                              currentVaultFiles,
+                              fileDescriptor?.relativePath
+                          ),
+                      }
+                    : undefined
+            );
             return;
         }
         if (state.controller !== null) {

@@ -12,8 +12,8 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `226` |
-| Tauri IPC commands (`tauri.enabled`) | `226` |
+| Total public RPC commands | `227` |
+| Tauri IPC commands (`tauri.enabled`) | `227` |
 | HTTP RPC commands (`http.enabled`) | `154` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
@@ -208,6 +208,7 @@
 | `read_clipboard_fingerprint` | `platform` | `read` | `none` | `read_clipboard_fingerprint` | off | off | `readClipboardFingerprint` | `OsClipboardFingerprintDto` | `native_platform_ui` |
 | `read_clipboard_snapshot` | `platform` | `read` | `none` | `read_clipboard_snapshot` | off | off | `readClipboardSnapshot` | `OsClipboardSnapshotDto` | `native_platform_ui` |
 | `read_system_file_grant_base64` | `system_fs` | `read` | `none` | `read_system_file_grant_base64` | off | off | `readSystemFileGrantBase64` | `SystemFileBinaryDto` | `desktop_host_only` |
+| `read_system_file_grant_companion_subtitle` | `system_fs` | `read` | `none` | `read_system_file_grant_companion_subtitle` | off | off | `readSystemFileGrantCompanionSubtitle` | `SystemFileBinaryDto \| null` | `desktop_host_only` |
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |
 | `reload_external_plugins` | `plugins` | `write` | `none` | `reload_external_plugins` | `POST /api/plugins/reload` | off | `reloadExternalPlugins` | `PluginDescriptorDto[]` | `privileged_trust_mutation` |

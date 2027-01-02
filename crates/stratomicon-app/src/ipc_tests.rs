@@ -3599,3 +3599,137 @@ fn linux_media_stream_streams_over_32mib_video_with_200_206_304_416_head_and_sec
     state.shutdown_for_exit();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn read_system_file_grant_companion_subtitle_enforces_matching_bounds_and_revocation() {
+    let root = unique_temp_vault("system-grant-srt-ipc");
+    let vault_dir = root.join("vault");
+    let outside_dir = root.join("outside");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(&plugin_dir).expect("create files-host plugin dir");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsSr01 2026-12-31T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+    )
+    .expect("write files-host manifest");
+
+    let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
+    let _ = state
+        .core()
+        .configure_core_plugins_dir_verified(
+            &core_plugins_dir,
+            &build_core_plugin_whitelist().expect("core plugin whitelist"),
+            &[],
+        )
+        .expect("load core plugins");
+    state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open test vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+        .expect("approve system_fs:read");
+
+    let movie_path = outside_dir.join("Lecture 01.mp4");
+    let movie_srt = outside_dir.join("Lecture 01.srt");
+    let movie_lang_srt = outside_dir.join("Lecture 01.de.srt");
+    let photo_path = outside_dir.join("Lecture 01.png");
+    let srt_content = "1\n00:00:00,500 --> 00:00:03,000\nGrüße aus dem Systemordner\n";
+    fs::write(&movie_path, b"\x00\x00\x00\x18ftypmp42").expect("write movie");
+    fs::write(
+        &movie_lang_srt,
+        "1\n00:00:00,000 --> 00:00:01,000\nIgnored\n",
+    )
+    .expect("write lang srt");
+    fs::write(&photo_path, b"\x89PNG\r\n\x1a\n").expect("write photo");
+
+    let movie_token = match state
+        .plugin_resolve_system_file_open(
+            "files-host",
+            movie_path.to_str().expect("utf8 movie path"),
+            None,
+            None,
+        )
+        .expect("resolve movie")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => grant_token,
+        other => {
+            assert_eq!(format!("{other:?}"), "PluginHandled");
+            return;
+        }
+    };
+    let photo_token = match state
+        .plugin_resolve_system_file_open(
+            "files-host",
+            photo_path.to_str().expect("utf8 photo path"),
+            None,
+            None,
+        )
+        .expect("resolve photo")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => grant_token,
+        other => {
+            assert_eq!(format!("{other:?}"), "PluginHandled");
+            return;
+        }
+    };
+
+    // Only `.de.srt` exists -> returns None.
+    assert!(
+        state
+            .read_system_file_grant_companion_subtitle(&movie_token)
+            .expect("missing exact srt returns None")
+            .is_none(),
+        "language-suffixed .srt must not load for desktop video grant"
+    );
+
+    // Exact `<stem>.srt` next to movie loads cleanly.
+    fs::write(&movie_srt, srt_content).expect("write exact srt");
+    let loaded = state
+        .read_system_file_grant_companion_subtitle(&movie_token)
+        .expect("read companion srt")
+        .expect("companion srt present");
+    assert_eq!(loaded.file_name, "Lecture 01.srt");
+    assert_eq!(loaded.mime_type, "application/x-subrip; charset=utf-8");
+    assert_eq!(
+        loaded.bytes_base64,
+        stratomicon_library::encode_base64(srt_content.as_bytes())
+    );
+
+    // Image grant sharing the same stem returns None.
+    assert!(
+        state
+            .read_system_file_grant_companion_subtitle(&photo_token)
+            .expect("image grant returns None")
+            .is_none(),
+        "image grant must not read sibling .srt"
+    );
+
+    // Revoking grant blocks companion subtitle reads.
+    assert!(state
+        .revoke_system_file_grant(&movie_token)
+        .expect("revoke movie grant"));
+    assert!(matches!(
+        state.read_system_file_grant_companion_subtitle(&movie_token),
+        Err(IpcError::SystemFsNotFound)
+    ));
+
+    state.shutdown_for_exit();
+    let _ = fs::remove_dir_all(&root);
+}

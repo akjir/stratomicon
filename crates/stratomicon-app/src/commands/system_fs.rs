@@ -77,6 +77,21 @@ pub(crate) async fn read_system_file_grant_base64(
     .await
 }
 
+/// Handles the `read_system_file_grant_companion_subtitle` IPC command scoped strictly to a live
+/// video capability token, returning an adjacent `<stem>.srt` payload (`<= 2 MiB`) or `null`.
+#[tauri::command]
+pub(crate) async fn read_system_file_grant_companion_subtitle(
+    token: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled read_system_file_grant_companion_subtitle IPC request.",
+        move |app_state| app_state.read_system_file_grant_companion_subtitle(&token),
+    )
+    .await
+}
+
 /// Handles the `revoke_system_file_grant` IPC command revoking a single capability grant token.
 #[tauri::command]
 pub(crate) async fn revoke_system_file_grant(
