@@ -42,6 +42,7 @@ import {
     readMediaPerfNow,
 } from "./media_playback_diagnostics.js";
 import { clampCanvasExportDimensions } from "./media_security.js";
+import { createMediaStatusBannerController } from "./media_status_banner.js";
 import {
     LONG_SEEK_STEP_SECONDS,
     RESUME_REPORT_INTERVAL_MS,
@@ -334,24 +335,26 @@ export function createVideoViewportController(options) {
         scheduleHudAutoHide();
     };
 
+    const statusBannerController = createMediaStatusBannerController({
+        banner: dom.statusBanner,
+        documentObject,
+        globalObject,
+        log,
+        shell,
+        ui,
+    });
+    disposers.push(() => statusBannerController.dispose());
+
     let fatalStatusMessage = "";
     let probeWarningMessage = "";
 
     const syncStatusBanner = () => {
         if (fatalStatusMessage.length > 0) {
-            dom.statusBanner.textContent = fatalStatusMessage;
-            dom.statusBanner.setAttribute("data-tone", "error");
-            dom.statusBanner.setAttribute("role", "alert");
-            dom.statusBanner.hidden = false;
+            statusBannerController.update({ message: fatalStatusMessage, tone: "error" });
         } else if (probeWarningMessage.length > 0) {
-            dom.statusBanner.textContent = probeWarningMessage;
-            dom.statusBanner.setAttribute("data-tone", "warn");
-            dom.statusBanner.setAttribute("role", "status");
-            dom.statusBanner.hidden = false;
+            statusBannerController.update({ message: probeWarningMessage, tone: "warn" });
         } else {
-            dom.statusBanner.textContent = "";
-            dom.statusBanner.removeAttribute("data-tone");
-            dom.statusBanner.hidden = true;
+            statusBannerController.update({ message: "", tone: "error" });
         }
     };
 
@@ -416,7 +419,7 @@ export function createVideoViewportController(options) {
 
     const presentationOverlay = createPresentationOverlayController({
         autoHideMs: hudAutoHideMs,
-        chromeElements: [dom.toolbar, dom.hud, dom.metaBar],
+        chromeElements: [dom.toolbar, dom.statusBanner, dom.hud, dom.metaBar],
         documentObject,
         fullscreenButton: dom.fullscreenButton,
         isKeepVisible: () =>
@@ -1376,6 +1379,7 @@ export function createVideoViewportController(options) {
         isSourceLoadPending = true;
         hideVideoFrame();
         dom.video.setAttribute("aria-label", currentFile.fileName || "Video player");
+        statusBannerController.reset();
         probeWarningMessage = "";
         setStatusError("");
         setHudVisible(true);

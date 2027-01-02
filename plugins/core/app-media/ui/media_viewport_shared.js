@@ -1317,6 +1317,16 @@ export async function openVaultMediaExternally(options) {
         } else if (typeof options.transport?.call === "function") {
             await options.transport.call("open_file_externally", { relativePath });
         } else {
+            if (options.logEventName) {
+                void options.log?.warn?.(
+                    options.logEventName,
+                    {
+                        code: "external_open_unavailable",
+                        extension: extractLowercaseExtension(relativePath) || ".media",
+                    },
+                    "Opening media files externally is unavailable in this environment."
+                );
+            }
             options.setStatusError("Opening files externally is unavailable in this environment.");
             return;
         }

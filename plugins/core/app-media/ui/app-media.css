@@ -175,18 +175,74 @@
 }
 
 .media-viewer-status {
-    padding: 8px 12px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px 8px 12px;
     border: 1px solid var(--danger);
     border-radius: var(--radius-sm);
     background: var(--danger-soft);
     color: var(--danger);
     font-size: 12px;
+    line-height: 1.45;
+}
+
+.media-viewer-status[hidden] {
+    display: none;
 }
 
 .media-viewer-status[data-tone="warn"] {
     border-color: var(--warn);
     background: var(--warn-soft);
     color: var(--warn);
+}
+
+.media-viewer-status-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    user-select: text;
+}
+
+.media-viewer-status-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    margin-top: -2px;
+}
+
+.media-viewer-status-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: currentColor;
+    cursor: pointer;
+    opacity: 0.78;
+}
+
+.media-viewer-status-btn:hover {
+    opacity: 1;
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    border-color: color-mix(in srgb, currentColor 28%, transparent);
+}
+
+.media-viewer-status-btn:focus-visible {
+    opacity: 1;
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
+}
+
+.media-viewer-status-btn[data-copied="true"] {
+    opacity: 1;
+    background: color-mix(in srgb, currentColor 14%, transparent);
 }
 
 .media-viewer-stage {
@@ -1654,6 +1710,8 @@ html[data-theme="light"] .media-block-stage[data-backdrop="light"] .inline-place
     .media-annotator-text-editor,
     .media-meta-path-overlay,
     .media-meta-copy-btn,
+    .media-viewer-status,
+    .media-viewer-status-btn,
     .media-block-embedded-open-btn {
         forced-color-adjust: auto;
         border: 1px solid CanvasText;

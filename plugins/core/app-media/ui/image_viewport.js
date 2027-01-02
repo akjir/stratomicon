@@ -34,6 +34,7 @@ import {
     stepZoomPercent,
 } from "./media_model.js";
 import { clampCanvasExportDimensions } from "./media_security.js";
+import { createMediaStatusBannerController } from "./media_status_banner.js";
 import {
     buildDeleteFileMenuItems,
     buildOverflowMenu,
@@ -188,14 +189,21 @@ export function createImageViewportController(options) {
         }
     };
 
+    const statusBannerController = createMediaStatusBannerController({
+        banner: dom.statusBanner,
+        documentObject,
+        globalObject,
+        log,
+        shell,
+        ui,
+    });
+    disposers.push(() => statusBannerController.dispose());
+
     const setStatusError = (message) => {
-        if (typeof message === "string" && message.length > 0) {
-            dom.statusBanner.textContent = message;
-            dom.statusBanner.hidden = false;
-        } else {
-            dom.statusBanner.textContent = "";
-            dom.statusBanner.hidden = true;
-        }
+        statusBannerController.update({
+            message: typeof message === "string" ? message : "",
+            tone: "error",
+        });
     };
 
     const siblingNav = createSiblingNavigationHelper({
@@ -310,7 +318,7 @@ export function createImageViewportController(options) {
     let metaBarController = null;
 
     const presentationOverlay = createPresentationOverlayController({
-        chromeElements: [dom.toolbar, dom.annotatorToolbarHost, dom.metaBar],
+        chromeElements: [dom.toolbar, dom.annotatorToolbarHost, dom.statusBanner, dom.metaBar],
         documentObject,
         fullscreenButton: dom.fullscreenButton,
         isKeepVisible: () =>
@@ -984,6 +992,7 @@ export function createImageViewportController(options) {
         state.fitMode = prefs.defaultFitMode;
         state.zoomPercent = DEFAULT_ZOOM_PERCENT;
         dom.image.alt = currentFile.fileName;
+        statusBannerController.reset();
         setStatusError("");
         siblingNav.updateControls();
         updateMetadataBar();

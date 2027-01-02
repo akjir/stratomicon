@@ -62,6 +62,10 @@ const MEDIA_ICON_SHAPES = /** @type {any} */ (Object.freeze({
         Object.freeze(["circle", Object.freeze({ cx: "12", cy: "12", r: "9" })]),
         Object.freeze(["polyline", Object.freeze({ points: "12 7 12 12 15.5 14" })]),
     ]),
+    close: Object.freeze([
+        Object.freeze(["line", Object.freeze({ x1: "6", x2: "18", y1: "6", y2: "18" })]),
+        Object.freeze(["line", Object.freeze({ x1: "18", x2: "6", y1: "6", y2: "18" })]),
+    ]),
     copy: Object.freeze([
         Object.freeze(["rect", Object.freeze({ height: "13", rx: "2", width: "13", x: "9", y: "9" })]),
         Object.freeze([

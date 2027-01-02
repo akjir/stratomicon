@@ -11,6 +11,7 @@
  */
 
 import {
+    PLAYBACK_BREAKING_CONTAINER_ISSUES,
     describeMediaErrorCode,
     formatContainerIssueLogMessage,
     formatStreamErrorLogMessage,
@@ -25,13 +26,13 @@ import {
 import {
     attachProbeFieldsToError,
     buildTimedMediaDebugLogPayload,
-    createAudioDecodeWatchdog,
     emitMediaLog,
     evaluateMediaCapabilities,
     measureMediaDurationMs,
     probeMediaSource,
     readMediaPerfNow,
 } from "./media_playback_diagnostics.js";
+import { createPlaybackDiagnosticsWatchdog } from "./media_playback_watchdog.js";
 import {
     MAX_MEDIA_BASE64_BYTES,
     canUseAnonymousCrossOriginForVideoUrl,
@@ -86,6 +87,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  *   canRestore?: (() => boolean) | null,
  *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
+ *   loadStallTimeoutMs?: number | null,
  *   log?: Readonly<PluginLogApi> | null,
  *   mediaElement: HTMLMediaElement,
  *   mediaKind: StreamMediaKind,
@@ -93,6 +95,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  *   onError?: (message: string) => void,
  *   onLoaded?: (metrics: { durationSeconds: number, naturalHeight: number, naturalWidth: number }) => void,
  *   onProbeReport?: (state: import("./media_playback_diagnostics.js").MediaProbeDiagnosticState) => void,
+ *   playbackStallTimeoutMs?: number | null,
  *   scope?: MediaStreamLoaderScope,
  *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
@@ -153,16 +156,26 @@ export function createManagedMediaStreamLoader(options) {
         });
     };
 
-    const audioWatchdog = createAudioDecodeWatchdog({
+    const playbackWatchdog = createPlaybackDiagnosticsWatchdog({
+        globalObject,
+        loadStallTimeoutMs: options.loadStallTimeoutMs,
         log,
         mediaElement,
         mediaKind,
+        onClearWarning: (code) => {
+            const nextDiagnostics = probeState.diagnostics.filter((item) => item.code !== code);
+            if (nextDiagnostics.length !== probeState.diagnostics.length) {
+                probeState.diagnostics = nextDiagnostics;
+                emitProbeState();
+            }
+        },
         onWarning: (warning) => {
             if (!probeState.diagnostics.some((item) => item.code === warning.code)) {
                 probeState.diagnostics.push(warning);
                 emitProbeState();
             }
         },
+        playbackStallTimeoutMs: options.playbackStallTimeoutMs,
     });
 
     const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | null | undefined} */ (
@@ -193,6 +206,7 @@ export function createManagedMediaStreamLoader(options) {
 
     const clearMediaSrc = () => {
         expectedSrc = null;
+        playbackWatchdog.onUnload();
         pauseMediaSafely(mediaElement);
         mediaElement.removeAttribute("src");
         loadMediaSafely(mediaElement);
@@ -231,6 +245,7 @@ export function createManagedMediaStreamLoader(options) {
         expectedSrc = nextSrc;
         mediaElement.src = nextSrc;
         loadMediaSafely(mediaElement);
+        playbackWatchdog.onSourceSet(extractSafeUrlScheme(nextSrc));
     };
 
     const matchesExpectedSrc = () => {
@@ -324,6 +339,7 @@ export function createManagedMediaStreamLoader(options) {
 
     const reportPlaybackError = (source, errorCode, fallbackBlockedReason) => {
         loadFailedForGeneration = true;
+        playbackWatchdog.onFatalError();
         if (source !== null) {
             maybeLogPlaybackInfo(source);
         }
@@ -393,7 +409,7 @@ export function createManagedMediaStreamLoader(options) {
 
     const startHeaderProbe = (source, loadGeneration) => {
         const meta = describeSourceMetadata(source);
-        audioWatchdog.reset({
+        playbackWatchdog.reset({
             extension: meta.extension,
             sourceKind: meta.sourceKind,
             urlScheme: extractSafeUrlScheme(expectedSrc),
@@ -456,15 +472,37 @@ export function createManagedMediaStreamLoader(options) {
                 if (report.detectedMime) {
                     issueFields.detectedMime = report.detectedMime;
                 }
+                const containerIssueMessage = formatContainerIssueLogMessage(
+                    mediaKindLabel,
+                    report,
+                    meta.extension
+                );
                 emitMediaLog(
                     log,
                     "warn",
                     `media.${mediaKind}_container_issue`,
                     issueFields,
-                    formatContainerIssueLogMessage(mediaKindLabel, report, meta.extension)
+                    containerIssueMessage
                 );
+                const hasPlaybackBreakingIssue = report.issues.some((issue) =>
+                    PLAYBACK_BREAKING_CONTAINER_ISSUES.has(issue)
+                );
+                if (
+                    hasPlaybackBreakingIssue &&
+                    !probeState.diagnostics.some((item) => item.code === "container_issue")
+                ) {
+                    probeState.diagnostics.push({
+                        code: "container_issue",
+                        message: containerIssueMessage,
+                        severity: "warn",
+                    });
+                }
             }
-            audioWatchdog.setProbeResult(report, capabilities, extractSafeUrlScheme(expectedSrc));
+            playbackWatchdog.setProbeResult(
+                report,
+                capabilities,
+                extractSafeUrlScheme(expectedSrc)
+            );
             emitProbeState();
             maybeLogPlaybackInfo(source);
             if (loadFailedForGeneration && lastErrorForGeneration !== null) {
@@ -653,6 +691,7 @@ export function createManagedMediaStreamLoader(options) {
             naturalWidth: mediaKind === "video" ? Number(videoElement.videoWidth ?? 0) : 0,
         };
         metadataLoadedForGeneration = true;
+        playbackWatchdog.onMetadataLoaded();
         if (currentSource !== null) {
             maybeLogPlaybackInfo(currentSource);
         }
@@ -804,7 +843,7 @@ export function createManagedMediaStreamLoader(options) {
         revokeActiveBlobUrl();
 
         if (normalizedSource === null) {
-            audioWatchdog.reset(null);
+            playbackWatchdog.reset(null);
             emitProbeState();
             clearMediaSrc();
             return;
@@ -896,7 +935,7 @@ export function createManagedMediaStreamLoader(options) {
         ownedMediaPool?.dispose();
         revokeActiveBlobUrl();
         clearMediaSrc();
-        audioWatchdog.dispose();
+        playbackWatchdog.dispose();
         mediaElement.removeEventListener("loadedmetadata", handleLoadedMetadata);
         mediaElement.removeEventListener("error", handleError);
         ACTIVE_MANAGED_STREAM_LOADERS.delete(entry);

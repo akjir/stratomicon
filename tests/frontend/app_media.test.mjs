@@ -19,6 +19,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createPluginLogApi } from "../../frontend/plugin-host/helpers.js";
 import { VaultFilesClipboardData } from "../../frontend/shared/clipboard_model.js";
 import { createPluginSettingsWatcher } from "../../frontend/shared/plugin_config_watch.js";
 import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_urls.js";
@@ -10577,4 +10578,931 @@ test("video_exit_fullscreen_on_end preference normalizes safely and exits fullsc
         "stale exitFullscreen loop must stop after concurrent setMode supersedes it"
     );
     assert.equal(raceViewport.getPresentationMode(), "app-fullscreen");
+});
+
+test("app-media status banner supports copy and dismiss across video, audio, and image viewports without clearing Inspector diagnostics", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string, message: string | null }>} */
+    const logs = [];
+    const log = {
+        debug: (event, fields, message = null) => logs.push({ event, fields, level: "debug", message }),
+        error: (event, fields, message = null) => logs.push({ event, fields, level: "error", message }),
+        info: (event, fields, message = null) => logs.push({ event, fields, level: "info", message }),
+        warn: (event, fields, message = null) => logs.push({ event, fields, level: "warn", message }),
+    };
+
+    const mp4VorbisReport = {
+        audioTracks: [
+            {
+                bitDepth: null,
+                bitrateKbps: 122,
+                channels: 2,
+                codecId: "mp4a.DD",
+                codecName: "Vorbis",
+                codecRfc6381: "vorbis",
+                sampleRateHz: 44100,
+            },
+        ],
+        bitrateKbps: 1450,
+        container: "mp4",
+        containerBrand: "isom",
+        declaredMime: "video/mp4",
+        detectedMime: "video/mp4",
+        durationMs: 208_000,
+        extension: ".mp4",
+        extensionMismatch: false,
+        image: null,
+        issues: [],
+        mediaKind: "video",
+        moovPlacement: "faststart",
+        sizeBytes: 37_500_000,
+        subtitleTrackCount: 0,
+        videoTracks: [
+            {
+                codecId: "avc1.640028",
+                codecName: "H.264",
+                codecRfc6381: "avc1.640028",
+                fpsX100: 2500,
+                height: 1080,
+                width: 1920,
+            },
+        ],
+    };
+
+    // 1. Video viewport: copy button copies exact warning text, dismiss hides banner without losing Inspector probe state.
+    /** @type {Array<string>} */
+    const copiedTexts = [];
+    /** @type {Array<{ message: string, tone: string }>} */
+    const notifications = [];
+    let latestVideoProbeEvent = null;
+    const videoHost = doc.createElement("div");
+    doc.body.appendChild(videoHost);
+    let copyShouldFail = false;
+    let copyUseNumericDomException = false;
+    const videoShell = {
+        async copyText(text) {
+            if (copyShouldFail) {
+                const err = copyUseNumericDomException
+                    ? Object.assign(new Error("Security error"), { code: 18, name: "SecurityError" })
+                    : Object.assign(new Error("Clipboard denied"), { name: "NotAllowedError" });
+                throw err;
+            }
+            copiedTexts.push(text);
+            return true;
+        },
+        getVaultEpoch: () => 1,
+        notify: (message, tone = "info") => notifications.push({ message, tone }),
+    };
+    const videoViewport = createVideoViewportController({
+        container: videoHost,
+        documentObject: doc,
+        file: {
+            displayPath: "/home/stefan/Videos/secret-vorbis.mp4",
+            fileName: "secret-vorbis.mp4",
+            fileUrl: "stratomicon-plugin://localhost/system-file/token-copy-01",
+            mimeType: "video/mp4",
+            probeMedia: async () => mp4VorbisReport,
+            sizeBytes: mp4VorbisReport.sizeBytes,
+            sourceKind: "system",
+        },
+        globalObject: {
+            document: doc,
+            navigator: {
+                mediaCapabilities: {
+                    async decodingInfo(config) {
+                        return { supported: !config.audio };
+                    },
+                },
+            },
+        },
+        log,
+        onProbeReport: (event) => {
+            latestVideoProbeEvent = event;
+        },
+        preferences: normalizeMediaPreferences({}),
+        shell: videoShell,
+        transport: {},
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => videoViewport.dispose());
+    videoViewport.elements.video.canPlayType = (mime) => (mime.includes("vorbis") ? "" : "probably");
+    videoViewport.reload(1);
+    await flushMicrotasks();
+
+    const videoBanner = videoHost.querySelector(".media-viewer-status");
+    assert.equal(videoBanner !== null, true);
+    assert.equal(videoBanner.hidden, false);
+    const copyBtn = videoBanner.querySelector('[data-action="copy-status"]');
+    const dismissBtn = videoBanner.querySelector('[data-action="dismiss-status"]');
+    assert.equal(copyBtn !== null, true, "video status banner must render a copy button");
+    assert.equal(dismissBtn !== null, true, "video status banner must render a dismiss button");
+    assert.equal(copyBtn.getAttribute("aria-label"), "Copy message");
+    assert.equal(dismissBtn.getAttribute("aria-label"), "Dismiss message");
+
+    copyBtn.click();
+    await flushMicrotasks();
+    assert.equal(copiedTexts.length, 1);
+    assert.equal(
+        copiedTexts[0].includes("Audio codec Vorbis (vorbis, tag mp4a.DD)"),
+        true,
+        "copy button must copy the exact diagnostic warning text"
+    );
+    assert.equal(copyBtn.getAttribute("data-copied"), "true");
+    assert.equal(
+        notifications.some((item) => item.tone === "info"),
+        true,
+        "successful copy must notify via shell.notify"
+    );
+
+    // Clipboard failure logs redacted media.status_copy_failed warning without leaking message or path,
+    // and ignores legacy numeric DOMException.code in favor of error.name.
+    copyShouldFail = true;
+    copyUseNumericDomException = true;
+    copyBtn.click();
+    await flushMicrotasks();
+    const copyFailLogs = logs.filter((entry) => entry.event === "media.status_copy_failed");
+    assert.equal(copyFailLogs.length, 1, "clipboard rejection must log media.status_copy_failed");
+    assert.equal(copyFailLogs[0].level, "warn");
+    assert.equal(copyFailLogs[0].fields.code, "SecurityError");
+    assert.equal(JSON.stringify(copyFailLogs[0]).includes("secret-vorbis.mp4"), false);
+    copyShouldFail = false;
+    copyUseNumericDomException = false;
+
+    // Dismiss hides banner, restores keyboard focus to parent shell when focused, survives loadedmetadata,
+    // and preserves probeState.diagnostics for Inspector.
+    dismissBtn.focus();
+    dismissBtn.click();
+    assert.equal(videoBanner.hidden, true, "dismiss button must hide active warning banner");
+    assert.equal(
+        doc.activeElement === videoHost.querySelector(".media-viewer-shell"),
+        true,
+        "dismissing focused banner button must restore focus to parent viewer shell"
+    );
+    videoViewport.elements.video.videoWidth = 1920;
+    videoViewport.elements.video.videoHeight = 1080;
+    videoViewport.elements.video.duration = 208;
+    videoViewport.elements.video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(videoBanner.hidden, true, "loadedmetadata must not resurrect dismissed identical warning");
+    assert.equal(
+        latestVideoProbeEvent?.state?.diagnostics?.some((d) => d.code === "audio_codec_unsupported"),
+        true,
+        "dismissing banner must keep probe diagnostics intact for Inspector"
+    );
+
+    // Subsequent fatal error overrides dismissed warning and re-opens banner with error tone.
+    videoViewport.elements.video.paused = true;
+    videoViewport.elements.video.play = () =>
+        Promise.reject(Object.assign(new Error("The media resource is not suitable"), { name: "NotSupportedError" }));
+    videoViewport.play();
+    await flushMicrotasks();
+    assert.equal(videoBanner.hidden, false, "fatal error must re-open dismissed warning banner");
+    assert.equal(videoBanner.getAttribute("data-tone"), "error");
+
+    // Reloading resets dismiss state so warning re-appears cleanly.
+    videoViewport.reload(2);
+    await flushMicrotasks();
+    assert.equal(videoBanner.hidden, false, "reloading file must clear dismissed banner state");
+    assert.equal(videoBanner.getAttribute("data-tone"), "warn");
+
+    // 2. Audio viewport: copy falls back to navigator.clipboard.writeText and dismiss hides banner.
+    /** @type {Array<string>} */
+    const navigatorCopied = [];
+    const audioHost = doc.createElement("div");
+    doc.body.appendChild(audioHost);
+    const audioViewport = createAudioViewportController({
+        container: audioHost,
+        documentObject: doc,
+        file: {
+            displayPath: "audio/non-pcm.wav",
+            fileName: "non-pcm.wav",
+            relativePath: "audio/non-pcm.wav",
+            sizeBytes: 120_000,
+            sourceKind: "vault",
+        },
+        files: {
+            async probeVaultMedia() {
+                return {
+                    audioTracks: [
+                        {
+                            bitDepth: 16,
+                            bitrateKbps: 128,
+                            channels: 2,
+                            codecId: "wma2_0x0161",
+                            codecName: "WMA v2",
+                            codecRfc6381: null,
+                            sampleRateHz: 44100,
+                        },
+                    ],
+                    bitrateKbps: 128,
+                    container: "wav",
+                    containerBrand: null,
+                    declaredMime: "audio/wav",
+                    detectedMime: "audio/wav",
+                    durationMs: 12_000,
+                    extension: ".wav",
+                    extensionMismatch: false,
+                    image: null,
+                    issues: ["unsupported_wav_format_tag"],
+                    mediaKind: "audio",
+                    moovPlacement: null,
+                    sizeBytes: 120_000,
+                    subtitleTrackCount: 0,
+                    videoTracks: [],
+                };
+            },
+        },
+        globalObject: {
+            document: doc,
+            navigator: {
+                clipboard: {
+                    async writeText(text) {
+                        navigatorCopied.push(text);
+                    },
+                },
+            },
+        },
+        log,
+        preferences: normalizeMediaPreferences({}),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => audioViewport.dispose());
+    await flushMicrotasks();
+
+    const audioBanner = audioHost.querySelector(".media-viewer-status");
+    assert.equal(audioBanner !== null, true);
+    assert.equal(audioBanner.hidden, false);
+    const audioCopyBtn = audioBanner.querySelector('[data-action="copy-status"]');
+    const audioDismissBtn = audioBanner.querySelector('[data-action="dismiss-status"]');
+    assert.equal(audioCopyBtn !== null, true);
+    assert.equal(audioDismissBtn !== null, true);
+    audioCopyBtn.click();
+    await flushMicrotasks();
+    assert.equal(navigatorCopied.length, 1);
+    assert.equal(navigatorCopied[0].includes("WMA v2"), true);
+    audioDismissBtn.click();
+    assert.equal(audioBanner.hidden, true);
+
+    // 3. Image viewport: fatal image error banner also exposes copy and dismiss controls.
+    /** @type {Array<string>} */
+    const imageCopied = [];
+    const imageHost = doc.createElement("div");
+    doc.body.appendChild(imageHost);
+    const imageViewport = createImageViewportController({
+        container: imageHost,
+        documentObject: doc,
+        file: {
+            displayPath: "images/corrupt.png",
+            fileName: "corrupt.png",
+            relativePath: "images/corrupt.png",
+            sizeBytes: 128,
+            sourceKind: "vault",
+        },
+        globalObject: { document: doc },
+        log,
+        preferences: normalizeMediaPreferences({}),
+        shell: {
+            async copyText(text) {
+                imageCopied.push(text);
+                return true;
+            },
+            getVaultEpoch: () => 1,
+            notify: () => {},
+        },
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => imageViewport.dispose());
+    imageViewport.elements.image.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+
+    const imageBanner = imageHost.querySelector(".media-viewer-status");
+    assert.equal(imageBanner !== null, true);
+    assert.equal(imageBanner.hidden, false);
+    assert.equal(imageBanner.getAttribute("data-tone"), "error");
+    const imageCopyBtn = imageBanner.querySelector('[data-action="copy-status"]');
+    const imageDismissBtn = imageBanner.querySelector('[data-action="dismiss-status"]');
+    assert.equal(imageCopyBtn !== null, true);
+    assert.equal(imageDismissBtn !== null, true);
+    imageCopyBtn.click();
+    await flushMicrotasks();
+    assert.equal(imageCopied.length, 1);
+    assert.equal(imageCopied[0].includes("Could not load"), true);
+    imageDismissBtn.click();
+    assert.equal(imageBanner.hidden, true);
+});
+
+test("app-media extended playback diagnostics detect silent/black no-error media failures and log every warning via context.log", async (t) => {
+    const doc = createMockDocument();
+    /** @type {Array<{ event: string, fields: Record<string, any>, level: string, message: string | null, pluginId: string }>} */
+    const recordedPluginLogs = [];
+    const scopedTransportForLog = {
+        async pluginLogEvent(pluginId, level, event, fields, message) {
+            recordedPluginLogs.push({ event, fields, level, message, pluginId });
+            return { recorded: true };
+        },
+    };
+    const pluginLog = createPluginLogApi(scopedTransportForLog, "app-media");
+
+    // 1. Unsupported container (AVI with XVID/PCM where codecRfc6381 is null) without native <video> error
+    //    must log media.video_container_unsupported, surface warning in banner, and flag Inspector Container row.
+    const aviReport = {
+        audioTracks: [
+            {
+                bitDepth: 16,
+                bitrateKbps: 1411,
+                channels: 2,
+                codecId: "pcm_0x0001",
+                codecName: "PCM",
+                codecRfc6381: null,
+                sampleRateHz: 44100,
+            },
+        ],
+        bitrateKbps: 2200,
+        container: "avi",
+        containerBrand: null,
+        declaredMime: "video/x-msvideo",
+        detectedMime: "video/x-msvideo",
+        durationMs: 45_000,
+        extension: ".avi",
+        extensionMismatch: false,
+        image: null,
+        issues: [],
+        mediaKind: "video",
+        moovPlacement: null,
+        sizeBytes: 12_300_000,
+        subtitleTrackCount: 0,
+        videoTracks: [
+            {
+                codecId: "XVID",
+                codecName: "MPEG-4",
+                codecRfc6381: null,
+                fpsX100: 2500,
+                height: 480,
+                width: 640,
+            },
+        ],
+    };
+    let latestAviProbeState = null;
+    const aviHost = doc.createElement("div");
+    doc.body.appendChild(aviHost);
+    const aviViewport = createVideoViewportController({
+        container: aviHost,
+        documentObject: doc,
+        file: {
+            displayPath: "/home/stefan/Videos/legacy-xvid.avi",
+            fileName: "legacy-xvid.avi",
+            fileUrl: "stratomicon-plugin://localhost/system-file/token-avi-01",
+            mimeType: "video/x-msvideo",
+            probeMedia: async () => aviReport,
+            sizeBytes: aviReport.sizeBytes,
+            sourceKind: "system",
+        },
+        globalObject: { document: doc },
+        log: pluginLog,
+        onProbeReport: (event) => {
+            latestAviProbeState = event.state;
+        },
+        preferences: normalizeMediaPreferences({}),
+        transport: {},
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => aviViewport.dispose());
+    aviViewport.elements.video.canPlayType = () => "";
+    aviViewport.reload(1);
+    await flushMicrotasks();
+
+    const containerWarnLogs = recordedPluginLogs.filter(
+        (entry) => entry.event === "media.video_container_unsupported"
+    );
+    assert.equal(containerWarnLogs.length >= 1, true, "must log media.video_container_unsupported");
+    const aviWarnLog = containerWarnLogs[containerWarnLogs.length - 1];
+    assert.equal(aviWarnLog.pluginId, "app-media");
+    assert.equal(aviWarnLog.level, "warn");
+    assert.equal(aviWarnLog.fields.container, "avi");
+    assert.equal(aviWarnLog.fields.containerCanPlay, "unsupported");
+    assert.equal(JSON.stringify(aviWarnLog).includes("legacy-xvid.avi"), false);
+    assert.equal(JSON.stringify(aviWarnLog).includes("token-avi-01"), false);
+
+    const aviBanner = aviHost.querySelector(".media-viewer-status");
+    assert.equal(aviBanner.hidden, false, "unsupported AVI container must show warning banner");
+    assert.equal(aviBanner.getAttribute("data-tone"), "warn");
+    assert.equal(aviBanner.textContent.includes("AVI container"), true);
+    assert.equal(aviBanner.textContent.includes("MPEG-4"), true);
+
+    const inspectorHost = doc.createElement("div");
+    renderMediaInspectorDrawer({
+        container: inspectorHost,
+        documentObject: doc,
+        fileName: "legacy-xvid.avi",
+        isSystemFile: true,
+        mimeType: "video/x-msvideo",
+        pathLabel: "/home/stefan/Videos/legacy-xvid.avi",
+        probeState: latestAviProbeState,
+        sizeBytes: aviReport.sizeBytes,
+        tagDetail: null,
+        ui: STRATOMICON_UI,
+    });
+    assert.equal(
+        inspectorHost.textContent.includes("AVI · unsupported"),
+        true,
+        "Inspector container row must flag unsupported container"
+    );
+
+    // 2. Playback-breaking container issue (drm_encrypted_stream) surfaces in banner and logs warn;
+    //    pure container_extension_mismatch logs warn without flashing a blocking warning banner.
+    recordedPluginLogs.length = 0;
+    const drmHost = doc.createElement("div");
+    doc.body.appendChild(drmHost);
+    const drmViewport = createVideoViewportController({
+        container: drmHost,
+        documentObject: doc,
+        file: {
+            displayPath: "movies/protected.wmv",
+            fileName: "protected.wmv",
+            relativePath: "movies/protected.wmv",
+            sizeBytes: 5_000_000,
+            sourceKind: "vault",
+        },
+        files: {
+            async probeVaultMedia() {
+                return {
+                    ...aviReport,
+                    audioTracks: [],
+                    container: "asf",
+                    declaredMime: "video/x-ms-wmv",
+                    detectedMime: "video/x-ms-wmv",
+                    extension: ".wmv",
+                    issues: ["drm_encrypted_stream"],
+                    videoTracks: [],
+                };
+            },
+        },
+        globalObject: { document: doc },
+        log: pluginLog,
+        preferences: normalizeMediaPreferences({}),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => drmViewport.dispose());
+    drmViewport.elements.video.canPlayType = () => "maybe";
+    drmViewport.reload(1);
+    await flushMicrotasks();
+
+    const drmLogs = recordedPluginLogs.filter((entry) => entry.event === "media.video_container_issue");
+    assert.equal(drmLogs.length >= 1, true, "must log media.video_container_issue");
+    assert.equal(drmLogs[drmLogs.length - 1].level, "warn");
+    const drmBanner = drmHost.querySelector(".media-viewer-status");
+    assert.equal(drmBanner.hidden, false, "DRM container issue must display warning banner");
+    assert.equal(drmBanner.textContent.includes("DRM-encrypted"), true);
+
+    const mismatchHost = doc.createElement("div");
+    doc.body.appendChild(mismatchHost);
+    const mismatchViewport = createVideoViewportController({
+        container: mismatchHost,
+        documentObject: doc,
+        file: {
+            displayPath: "movies/renamed.mp4",
+            fileName: "renamed.mp4",
+            relativePath: "movies/renamed.mp4",
+            sizeBytes: 2_000_000,
+            sourceKind: "vault",
+        },
+        files: {
+            async probeVaultMedia() {
+                return {
+                    audioTracks: [],
+                    bitrateKbps: 1000,
+                    container: "webm",
+                    containerBrand: "webm",
+                    declaredMime: "video/mp4",
+                    detectedMime: "video/webm",
+                    durationMs: 10_000,
+                    extension: ".mp4",
+                    extensionMismatch: true,
+                    image: null,
+                    issues: ["container_extension_mismatch"],
+                    mediaKind: "video",
+                    moovPlacement: null,
+                    sizeBytes: 2_000_000,
+                    subtitleTrackCount: 0,
+                    videoTracks: [
+                        {
+                            codecId: "V_VP9",
+                            codecName: "VP9",
+                            codecRfc6381: "vp09",
+                            fpsX100: 3000,
+                            height: 720,
+                            width: 1280,
+                        },
+                    ],
+                };
+            },
+        },
+        globalObject: { document: doc },
+        log: pluginLog,
+        preferences: normalizeMediaPreferences({}),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => mismatchViewport.dispose());
+    mismatchViewport.elements.video.canPlayType = () => "probably";
+    mismatchViewport.reload(1);
+    await flushMicrotasks();
+    assert.equal(
+        mismatchHost.querySelector(".media-viewer-status").hidden,
+        true,
+        "pure extension mismatch must not flash false-positive banner when playable"
+    );
+
+    // 3. Combined video + audio unsupported codecs surface BOTH causes in banner and log both warnings.
+    recordedPluginLogs.length = 0;
+    const bothHost = doc.createElement("div");
+    doc.body.appendChild(bothHost);
+    const bothViewport = createVideoViewportController({
+        container: bothHost,
+        documentObject: doc,
+        file: {
+            displayPath: "movies/hevc-vorbis.mp4",
+            fileName: "hevc-vorbis.mp4",
+            relativePath: "movies/hevc-vorbis.mp4",
+            sizeBytes: 9_000_000,
+            sourceKind: "vault",
+        },
+        files: {
+            async probeVaultMedia() {
+                return {
+                    audioTracks: [
+                        {
+                            bitDepth: null,
+                            bitrateKbps: 122,
+                            channels: 2,
+                            codecId: "mp4a.DD",
+                            codecName: "Vorbis",
+                            codecRfc6381: "vorbis",
+                            sampleRateHz: 44100,
+                        },
+                    ],
+                    bitrateKbps: 4200,
+                    container: "mp4",
+                    containerBrand: "isom",
+                    declaredMime: "video/mp4",
+                    detectedMime: "video/mp4",
+                    durationMs: 30_000,
+                    extension: ".mp4",
+                    extensionMismatch: false,
+                    image: null,
+                    issues: [],
+                    mediaKind: "video",
+                    moovPlacement: "faststart",
+                    sizeBytes: 9_000_000,
+                    subtitleTrackCount: 0,
+                    videoTracks: [
+                        {
+                            codecId: "hvc1.1.6.L120.B0",
+                            codecName: "HEVC",
+                            codecRfc6381: "hvc1.1.6.L120.B0",
+                            fpsX100: 2400,
+                            height: 2160,
+                            width: 3840,
+                        },
+                    ],
+                };
+            },
+        },
+        globalObject: {
+            document: doc,
+            navigator: {
+                mediaCapabilities: {
+                    async decodingInfo() {
+                        return { supported: false };
+                    },
+                },
+            },
+        },
+        log: pluginLog,
+        preferences: normalizeMediaPreferences({}),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => bothViewport.dispose());
+    bothViewport.elements.video.canPlayType = (mime) =>
+        mime.includes("hvc1") || mime.includes("vorbis") ? "" : "probably";
+    bothViewport.reload(1);
+    await flushMicrotasks();
+
+    const bothBanner = bothHost.querySelector(".media-viewer-status");
+    assert.equal(bothBanner.hidden, false);
+    assert.equal(bothBanner.textContent.includes("Video codec HEVC"), true);
+    assert.equal(bothBanner.textContent.includes("Audio codec Vorbis"), true);
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_codec_unsupported"),
+        true
+    );
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_audio_codec_unsupported"),
+        true
+    );
+
+    // 4. Runtime zero video dimensions (loadeddata with 0x0) emits media.video_track_unavailable and
+    //    auto-clears when lazy resize reports real dimensions; zero decoded frames emits media.video_decode_stalled.
+    recordedPluginLogs.length = 0;
+    const runtimeVideoEl = doc.createElement("video");
+    runtimeVideoEl.canPlayType = () => "maybe";
+    runtimeVideoEl.videoWidth = 0;
+    runtimeVideoEl.videoHeight = 0;
+    runtimeVideoEl.readyState = 2;
+    runtimeVideoEl.networkState = 2;
+    runtimeVideoEl.paused = false;
+    runtimeVideoEl.ended = false;
+    runtimeVideoEl.currentTime = 0.1;
+    runtimeVideoEl.getVideoPlaybackQuality = () => ({ droppedVideoFrames: 0, totalVideoFrames: 0 });
+    /** @type {Array<any>} */
+    const runtimeProbeStates = [];
+    const runtimeLoader = createManagedVideoLoader({
+        files: {
+            async probeVaultMedia() {
+                return {
+                    audioTracks: [],
+                    bitrateKbps: 1500,
+                    container: "matroska",
+                    containerBrand: "matroska",
+                    declaredMime: "video/x-matroska",
+                    detectedMime: "video/x-matroska",
+                    durationMs: 25_000,
+                    extension: ".mkv",
+                    extensionMismatch: false,
+                    image: null,
+                    issues: [],
+                    mediaKind: "video",
+                    moovPlacement: null,
+                    sizeBytes: 4_500_000,
+                    subtitleTrackCount: 0,
+                    videoTracks: [
+                        {
+                            codecId: "V_MPEG2",
+                            codecName: "MPEG-2",
+                            codecRfc6381: null,
+                            fpsX100: 2500,
+                            height: 576,
+                            width: 720,
+                        },
+                    ],
+                };
+            },
+        },
+        globalObject: { document: doc },
+        log: pluginLog,
+        onProbeReport: (state) => runtimeProbeStates.push(state),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: runtimeVideoEl,
+    });
+    t.after(() => runtimeLoader.dispose());
+
+    runtimeLoader.load({ kind: "vault", relativePath: "movies/mpeg2.mkv" });
+    await flushMicrotasks();
+    runtimeVideoEl.dispatchEvent({ type: "loadeddata" });
+
+    const videoTrackLogs = recordedPluginLogs.filter(
+        (entry) => entry.event === "media.video_track_unavailable"
+    );
+    assert.equal(videoTrackLogs.length, 1, "0x0 loadeddata must log media.video_track_unavailable");
+    assert.equal(videoTrackLogs[0].level, "warn");
+    assert.equal(videoTrackLogs[0].fields.reason, "zero_video_dimensions");
+    assert.equal(
+        runtimeProbeStates[runtimeProbeStates.length - 1].diagnostics.some(
+            (item) => item.code === "video_track_unavailable"
+        ),
+        true
+    );
+
+    // Lazy resize delivering real dimensions must clear video_track_unavailable automatically.
+    runtimeVideoEl.videoWidth = 720;
+    runtimeVideoEl.videoHeight = 576;
+    runtimeVideoEl.dispatchEvent({ type: "resize" });
+    assert.equal(
+        runtimeProbeStates[runtimeProbeStates.length - 1].diagnostics.some(
+            (item) => item.code === "video_track_unavailable"
+        ),
+        false,
+        "positive resize dimensions must clear video_track_unavailable"
+    );
+
+    // Active playback advancing >= 1.5s with totalVideoFrames === 0 logs media.video_decode_stalled.
+    runtimeVideoEl.currentTime = 0.2;
+    runtimeVideoEl.dispatchEvent({ type: "timeupdate" });
+    runtimeVideoEl.currentTime = 2.0;
+    runtimeVideoEl.dispatchEvent({ type: "timeupdate" });
+    const videoDecodeLogs = recordedPluginLogs.filter(
+        (entry) => entry.event === "media.video_decode_stalled"
+    );
+    assert.equal(videoDecodeLogs.length, 1, "0 decoded frames must log media.video_decode_stalled");
+    assert.equal(videoDecodeLogs[0].level, "warn");
+    assert.equal(videoDecodeLogs[0].fields.totalVideoFrames, "0");
+
+    // 5. Audio runtime check works even when probe bridge is absent (report === null).
+    recordedPluginLogs.length = 0;
+    const noProbeAudioEl = doc.createElement("audio");
+    noProbeAudioEl.audioTracks = { length: 0 };
+    noProbeAudioEl.readyState = 1;
+    /** @type {Array<any>} */
+    const noProbeAudioStates = [];
+    const noProbeAudioLoader = createManagedAudioLoader({
+        audioElement: noProbeAudioEl,
+        globalObject: { document: doc },
+        log: pluginLog,
+        onProbeReport: (state) => noProbeAudioStates.push(state),
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+    });
+    t.after(() => noProbeAudioLoader.dispose());
+    noProbeAudioLoader.load({ kind: "vault", relativePath: "audio/unknown.opus" });
+    noProbeAudioEl.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.audio_audio_track_unavailable"),
+        true,
+        "audio player with 0 runtime tracks must warn even without probe report"
+    );
+    assert.equal(
+        noProbeAudioStates[noProbeAudioStates.length - 1].diagnostics.some(
+            (item) => item.code === "audio_track_unavailable"
+        ),
+        true
+    );
+
+    // 6. Silent NETWORK_NO_SOURCE (no native error), load_stalled (auto-clearing on late loadedmetadata),
+    //    and playback_stalled (frozen currentTime while playing) all warn and log; unload() does not false-trigger.
+    recordedPluginLogs.length = 0;
+    const noSourceVideoEl = doc.createElement("video");
+    noSourceVideoEl.readyState = 0;
+    noSourceVideoEl.networkState = 3;
+    const noSourceLoader = createManagedVideoLoader({
+        globalObject: { document: doc },
+        log: pluginLog,
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: noSourceVideoEl,
+    });
+    t.after(() => noSourceLoader.dispose());
+    noSourceLoader.load({ kind: "vault", relativePath: "movies/silent-fail.rm" });
+    noSourceVideoEl.dispatchEvent({ type: "suspend" });
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_no_playable_source"),
+        true,
+        "NETWORK_NO_SOURCE at HAVE_NOTHING must log media.video_no_playable_source"
+    );
+    assert.equal(
+        noSourceLoader.getProbeState().diagnostics.some((d) => d.code === "no_playable_source"),
+        true
+    );
+
+    // Unload firing emptied at NETWORK_NO_SOURCE must NOT trigger no_playable_source.
+    recordedPluginLogs.length = 0;
+    const unloadVideoEl = doc.createElement("video");
+    unloadVideoEl.readyState = 0;
+    unloadVideoEl.networkState = 3;
+    const unloadLoader = createManagedVideoLoader({
+        globalObject: { document: doc },
+        log: pluginLog,
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: unloadVideoEl,
+    });
+    t.after(() => unloadLoader.dispose());
+    unloadLoader.load({ kind: "vault", relativePath: "movies/normal.mp4" });
+    unloadLoader.unload();
+    unloadVideoEl.dispatchEvent({ type: "emptied" });
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_no_playable_source"),
+        false,
+        "unloaded video firing emptied must never emit no_playable_source"
+    );
+
+    // Bounded load_stalled and playback_stalled timers fire and auto-clear on recovery.
+    recordedPluginLogs.length = 0;
+    const stallVideoEl = doc.createElement("video");
+    stallVideoEl.readyState = 0;
+    stallVideoEl.networkState = 2;
+    stallVideoEl.paused = true;
+    stallVideoEl.ended = false;
+    stallVideoEl.currentTime = 0;
+    const stallLoader = createManagedVideoLoader({
+        globalObject: { document: doc },
+        loadStallTimeoutMs: 20,
+        log: pluginLog,
+        playbackStallTimeoutMs: 20,
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: stallVideoEl,
+    });
+    t.after(() => stallLoader.dispose());
+    stallLoader.load({ kind: "vault", relativePath: "movies/stalled-load.mkv" });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_load_stalled"),
+        true,
+        "stuck HAVE_NOTHING load must emit media.video_load_stalled"
+    );
+    assert.equal(
+        stallLoader.getProbeState().diagnostics.some((d) => d.code === "load_stalled"),
+        true
+    );
+
+    // Late loadedmetadata clears load_stalled automatically.
+    stallVideoEl.readyState = 1;
+    stallVideoEl.videoWidth = 1280;
+    stallVideoEl.videoHeight = 720;
+    stallVideoEl.duration = 12;
+    stallVideoEl.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(
+        stallLoader.getProbeState().diagnostics.some((d) => d.code === "load_stalled"),
+        false,
+        "late loadedmetadata must clear load_stalled warning"
+    );
+
+    // Frozen playback timer emits media.video_playback_stalled and clears on timeupdate progress.
+    stallVideoEl.paused = false;
+    stallVideoEl.dispatchEvent({ type: "play" });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_playback_stalled"),
+        true,
+        "frozen active playback must emit media.video_playback_stalled"
+    );
+    assert.equal(
+        stallLoader.getProbeState().diagnostics.some((d) => d.code === "playback_stalled"),
+        true
+    );
+    stallVideoEl.currentTime = 0.5;
+    stallVideoEl.dispatchEvent({ type: "timeupdate" });
+    assert.equal(
+        stallLoader.getProbeState().diagnostics.some((d) => d.code === "playback_stalled"),
+        false,
+        "advancing playback time must clear playback_stalled warning"
+    );
+
+    // 7. Playback-breaking container_issue suppresses redundant load_stalled timeout warnings.
+    recordedPluginLogs.length = 0;
+    const drmStallEl = doc.createElement("video");
+    drmStallEl.canPlayType = () => "maybe";
+    drmStallEl.readyState = 0;
+    drmStallEl.networkState = 2;
+    const drmStallLoader = createManagedVideoLoader({
+        files: {
+            async probeVaultMedia() {
+                return {
+                    ...aviReport,
+                    audioTracks: [],
+                    container: "asf",
+                    declaredMime: "video/x-ms-wmv",
+                    detectedMime: "video/x-ms-wmv",
+                    extension: ".wmv",
+                    issues: ["drm_encrypted_stream"],
+                    videoTracks: [],
+                };
+            },
+        },
+        globalObject: { document: doc },
+        loadStallTimeoutMs: 20,
+        log: pluginLog,
+        scope: "workspace",
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: drmStallEl,
+    });
+    t.after(() => drmStallLoader.dispose());
+    drmStallLoader.load({ kind: "vault", relativePath: "movies/protected-stall.wmv" });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_container_issue"),
+        true,
+        "DRM issue must emit media.video_container_issue"
+    );
+    assert.equal(
+        recordedPluginLogs.some((entry) => entry.event === "media.video_load_stalled"),
+        false,
+        "playback-breaking container_issue must suppress redundant load_stalled warning"
+    );
 });

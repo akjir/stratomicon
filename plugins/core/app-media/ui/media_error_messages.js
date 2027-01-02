@@ -52,6 +52,18 @@ export const ISSUE_DIAGNOSTIC_LABELS = new Map([
     ["unsupported_wav_format_tag", "WAV uses an unsupported non-PCM audio format tag"],
 ]);
 
+const AUDIO_WARNING_PRIORITY = Object.freeze([
+    "audio_codec_unsupported",
+    "audio_track_unavailable",
+    "audio_decode_stalled",
+]);
+
+const CONTAINER_WARNING_PRIORITY = Object.freeze([
+    "container_issue",
+    "container_unsupported",
+    "no_playable_source",
+]);
+
 const MEDIA_ERROR_CODE_NAMES = Object.freeze({
     1: "MEDIA_ERR_ABORTED",
     2: "MEDIA_ERR_NETWORK",
@@ -59,11 +71,24 @@ const MEDIA_ERROR_CODE_NAMES = Object.freeze({
     4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
 });
 
-const PROBE_WARNING_PRIORITY = Object.freeze([
+export const PLAYBACK_BREAKING_CONTAINER_ISSUES = new Set([
+    "box_limit_exceeded",
+    "corrupt_container_structure",
+    "drm_encrypted_stream",
+    "empty_file",
+    "missing_moov",
+    "moov_too_large",
+    "no_media_tracks",
+    "truncated_header",
+    "unrecognized_container",
+]);
+
+const STALL_WARNING_PRIORITY = Object.freeze(["load_stalled", "playback_stalled"]);
+
+const VIDEO_WARNING_PRIORITY = Object.freeze([
     "video_codec_unsupported",
-    "audio_codec_unsupported",
-    "audio_track_unavailable",
-    "audio_decode_stalled",
+    "video_track_unavailable",
+    "video_decode_stalled",
 ]);
 
 /**
@@ -210,6 +235,90 @@ export function buildCodecUnsupportedDiagnostic(input) {
         fields,
         message: `Audio codec ${audioLabel}${containerClause} is unsupported by this WebView engine (${evidence}).`,
         reason,
+    };
+}
+
+/**
+ * Builds structured fields, machine reason code, and a factual Sentence-case diagnostic message
+ * when the media container MIME itself is reported unsupported by `HTMLMediaElement.canPlayType`
+ * (`media.<kind>_container_unsupported`).
+ * @param {{
+ *   capabilities: import("./media_playback_diagnostics.js").MediaCapabilitySnapshot | null,
+ *   extension: string,
+ *   mediaKind: "audio" | "video",
+ *   report: MediaProbeReport,
+ *   sourceKind: string,
+ * }} input Unsupported container context.
+ * @returns {{
+ *   fields: Record<string, boolean | number | string>,
+ *   message: string,
+ *   reason: string,
+ * }}
+ */
+export function buildContainerUnsupportedDiagnostic(input) {
+    const { capabilities, extension, mediaKind, report, sourceKind } = input;
+    const containerLabel = formatContainerDisplayLabel(report.container);
+    const containerMime = report.detectedMime || report.declaredMime || "";
+    const primaryVideo = report.videoTracks[0] ?? null;
+    const primaryAudio = report.audioTracks[0] ?? null;
+    /** @type {Record<string, boolean | number | string>} */
+    const fields = {
+        container: report.container,
+        containerCanPlay: capabilities?.containerCanPlay ?? "unsupported",
+        extension: report.extension || extension,
+        reason: "container_can_play_unsupported",
+        sourceKind,
+    };
+    if (report.containerBrand) {
+        fields.containerBrand = report.containerBrand;
+    }
+    if (containerMime.length > 0) {
+        fields.detectedMime = containerMime;
+    }
+    if (report.issues.length > 0) {
+        fields.issues = report.issues.join(",");
+    }
+
+    const trackParts = [];
+    if (primaryVideo !== null) {
+        fields.videoCodec = primaryVideo.codecName;
+        if (primaryVideo.codecId) {
+            fields.videoCodecId = primaryVideo.codecId;
+        }
+        if (primaryVideo.codecRfc6381) {
+            fields.videoCodecRfc6381 = primaryVideo.codecRfc6381;
+        }
+        trackParts.push(
+            `video ${formatVideoTrackSummary(primaryVideo, report.videoTracks.length, {
+                includeContainerTag: true,
+            })}`
+        );
+    }
+    if (primaryAudio !== null) {
+        fields.audioCodec = primaryAudio.codecName;
+        if (primaryAudio.codecId) {
+            fields.audioCodecId = primaryAudio.codecId;
+        }
+        if (primaryAudio.codecRfc6381) {
+            fields.audioCodecRfc6381 = primaryAudio.codecRfc6381;
+        }
+        trackParts.push(
+            `audio ${formatAudioTrackSummary(primaryAudio, report.audioTracks.length, {
+                includeContainerTag: true,
+            })}`
+        );
+    }
+
+    const trackClause = trackParts.length > 0 ? ` (${trackParts.join(", ")})` : "";
+    const mimeSuffix = containerMime.length > 0 ? ` for ${containerMime}` : "";
+    const impactHint =
+        mediaKind === "video"
+            ? "playback may show no picture or sound due to an unsupported container format"
+            : "playback may produce no sound due to an unsupported container format";
+    return {
+        fields,
+        message: `${containerLabel} container${trackClause} is unsupported by this WebView engine (canPlayType=unsupported${mimeSuffix}; ${impactHint}).`,
+        reason: "container_can_play_unsupported",
     };
 }
 
@@ -562,8 +671,8 @@ export function formatVideoTrackSummary(track, totalTracks, options = {}) {
 
 /**
  * Selects the highest-priority non-fatal playback warning message from `probeState.diagnostics`
- * to display in the media viewer status banner when playback is partially degraded (such as
- * video playing silently due to an unsupported audio codec).
+ * to display in the media viewer status banner when playback is degraded or silent/black.
+ * Combines active video and audio warnings when both streams fail simultaneously.
  * @param {import("./media_playback_diagnostics.js").MediaProbeDiagnosticState | null | undefined} probeState Current probe state.
  * @returns {string}
  */
@@ -583,7 +692,38 @@ export function selectPrimaryProbeWarningMessage(probeState) {
             messageByCode.set(item.code, item.message);
         }
     }
-    for (const code of PROBE_WARNING_PRIORITY) {
+    for (const code of CONTAINER_WARNING_PRIORITY) {
+        const message = messageByCode.get(code);
+        if (typeof message === "string") {
+            return message;
+        }
+    }
+    let videoMessage = "";
+    for (const code of VIDEO_WARNING_PRIORITY) {
+        const message = messageByCode.get(code);
+        if (typeof message === "string") {
+            videoMessage = message;
+            break;
+        }
+    }
+    let audioMessage = "";
+    for (const code of AUDIO_WARNING_PRIORITY) {
+        const message = messageByCode.get(code);
+        if (typeof message === "string") {
+            audioMessage = message;
+            break;
+        }
+    }
+    if (videoMessage.length > 0 && audioMessage.length > 0) {
+        return `${videoMessage} ${audioMessage}`;
+    }
+    if (videoMessage.length > 0) {
+        return videoMessage;
+    }
+    if (audioMessage.length > 0) {
+        return audioMessage;
+    }
+    for (const code of STALL_WARNING_PRIORITY) {
         const message = messageByCode.get(code);
         if (typeof message === "string") {
             return message;
