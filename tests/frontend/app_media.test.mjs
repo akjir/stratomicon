@@ -8310,3 +8310,451 @@ test("app-media enforces image/video URL & Base64 cap security, subtitle caps, c
         "overwriting an existing windowId must clean up the prior pane and revoke its grant"
     );
 });
+
+test("video_viewport gates data-video-ready across initial load, rAF reveal, sibling switch, reload, trim/restore, emptied, lazy resize, audio-only, error, and disposal", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let nextRafId = 1;
+    /** @type {Map<number, () => void>} */
+    const pendingRafs = new Map();
+    /** @type {Array<number>} */
+    const cancelledRafIds = [];
+    const globalStub = {
+        Blob,
+        URL,
+        cancelAnimationFrame(id) {
+            cancelledRafIds.push(id);
+            pendingRafs.delete(id);
+        },
+        document: doc,
+        requestAnimationFrame(callback) {
+            const id = nextRafId;
+            nextRafId += 1;
+            pendingRafs.set(id, callback);
+            return id;
+        },
+    };
+    const flushAllRafs = () => {
+        const queued = [...pendingRafs.entries()];
+        pendingRafs.clear();
+        for (const [, callback] of queued) {
+            callback();
+        }
+    };
+
+    const controller = createVideoViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "portrait.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/portrait.mp4",
+            sizeBytes: 512_000,
+        },
+        globalObject: /** @type {any} */ (globalStub),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => controller.dispose());
+
+    const video = controller.elements.video;
+    // Flushing initial layout/meta-bar rAFs before metadata arrives must never reveal <video>.
+    flushAllRafs();
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "video must start unready before loadedmetadata to prevent pre-layout 2:1 flash"
+    );
+    assert.equal(pendingRafs.size, 0, "no reveal rAF may be queued before metadata arrives");
+
+    // 1. Initial loadedmetadata schedules rAF reveal instead of flashing before layout commit.
+    video.duration = 12;
+    video.videoWidth = 1080;
+    video.videoHeight = 1920;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "video must wait one animation frame after loadedmetadata when rAF is available"
+    );
+    assert.equal(pendingRafs.size >= 1, true, "loadedmetadata must schedule a reveal rAF");
+    flushAllRafs();
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "true",
+        "video must reveal after scheduled rAF commits"
+    );
+
+    // 2. Sibling switch hides immediately and cancels superseded pending reveal rAFs.
+    controller.loadFile({
+        fileName: "clip-4k.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/clip-4k.mp4",
+        sizeBytes: 2_000_000,
+    });
+    flushAllRafs();
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "loadFile must immediately hide video until next metadata arrives"
+    );
+    video.duration = 20;
+    video.videoWidth = 3840;
+    video.videoHeight = 2160;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    const pendingBeforeSwitch = [...pendingRafs.entries()];
+    assert.equal(pendingBeforeSwitch.length >= 1, true);
+
+    controller.loadFile({
+        fileName: "clip-1080p.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/clip-1080p.mp4",
+        sizeBytes: 1_000_000,
+    });
+    assert.equal(
+        pendingBeforeSwitch.some(([id]) => cancelledRafIds.includes(id)),
+        true,
+        "switching files must cancel any pending reveal rAF from the prior source"
+    );
+    for (const [, callback] of pendingBeforeSwitch) {
+        callback();
+    }
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "stale rAF callback must never reveal a superseded source"
+    );
+
+    video.duration = 10;
+    video.videoWidth = 1920;
+    video.videoHeight = 1080;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "true");
+
+    // 3. reload() hides and re-reveals cleanly.
+    controller.reload(42);
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+    video.duration = 10;
+    video.videoWidth = 1920;
+    video.videoHeight = 1080;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "true");
+
+    // 4. trimMemory() hides and restoreIfTrimmed() re-reveals after metadata + rAF.
+    controller.trimMemory();
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+    controller.restoreIfTrimmed();
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+    video.duration = 10;
+    video.videoWidth = 1920;
+    video.videoHeight = 1080;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "true");
+
+    // 5. Out-of-order emptied on an already-loaded video does not hide; empty-state emptied does.
+    video.dispatchEvent({ type: "emptied" });
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "true",
+        "emptied while readyState > 0 and dimensions > 0 must not falsely hide a loaded video"
+    );
+    video.readyState = 0;
+    video.videoWidth = 0;
+    video.videoHeight = 0;
+    video.dispatchEvent({ type: "emptied" });
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "emptied with zero readyState/dimensions (e.g. external memory trim) must hide video"
+    );
+
+    // 6. Pre-loadedmetadata resize must not reveal prematurely; non-finite dimensions are ignored;
+    //    audio-only / zero-dimension loadedmetadata stays hidden until lazy video resize reports dimensions.
+    controller.loadFile({
+        fileName: "delayed-dims.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/delayed-dims.mp4",
+        sizeBytes: 256_000,
+    });
+    flushAllRafs();
+    video.videoWidth = 1280;
+    video.videoHeight = 720;
+    video.dispatchEvent({ type: "resize" });
+    flushAllRafs();
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "resize firing before loadedmetadata must not reveal video prematurely"
+    );
+
+    video.duration = 15;
+    video.videoWidth = 0;
+    video.videoHeight = 0;
+    video.readyState = 1;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    flushAllRafs();
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "zero-dimension video tracks must keep <video> hidden while custom HUD remains usable"
+    );
+    assert.equal(controller.elements.hud.hidden, false);
+
+    video.videoWidth = Number.NaN;
+    video.videoHeight = Number.POSITIVE_INFINITY;
+    video.dispatchEvent({ type: "resize" });
+    flushAllRafs();
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "non-finite resize dimensions must be ignored"
+    );
+
+    video.videoWidth = 1280;
+    video.videoHeight = 720;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "resize" });
+    assert.equal(controller.getState().naturalWidth, 1280);
+    assert.equal(controller.getState().naturalHeight, 720);
+    flushAllRafs();
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "true",
+        "lazy video resize event with positive dimensions must reveal video after rAF"
+    );
+
+    // 7. Playback decode error (code 3) cancels pending rAF synchronously and hides <video>;
+    //    late resize after error cannot reveal; async fallback error (code 4) also keeps <video> hidden.
+    controller.loadFile({
+        fileName: "broken.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/broken.mp4",
+        sizeBytes: 128_000,
+    });
+    flushAllRafs();
+    video.duration = 4;
+    video.videoWidth = 640;
+    video.videoHeight = 480;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    const errorRaceRafIds = [...pendingRafs.keys()];
+    assert.equal(errorRaceRafIds.length >= 1, true);
+    video.error = { code: 3, message: "Decode error" };
+    video.dispatchEvent({ type: "error" });
+    assert.equal(
+        errorRaceRafIds.some((id) => cancelledRafIds.includes(id)),
+        true
+    );
+    video.dispatchEvent({ type: "resize" });
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+
+    controller.loadFile({
+        fileName: "broken-fallback.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/broken-fallback.mp4",
+        sizeBytes: 128_000,
+    });
+    flushAllRafs();
+    video.error = { code: 4, message: "Format error" };
+    video.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+
+    // 8. dispose() cancels any pending reveal rAF cleanly.
+    controller.loadFile({
+        fileName: "dispose-race.mp4",
+        mimeType: "video/mp4",
+        relativePath: "clips/dispose-race.mp4",
+        sizeBytes: 128_000,
+    });
+    flushAllRafs();
+    video.error = null;
+    video.duration = 4;
+    video.videoWidth = 640;
+    video.videoHeight = 480;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    const disposeRaceRafIds = [...pendingRafs.keys()];
+    assert.equal(disposeRaceRafIds.length >= 1, true);
+    controller.dispose();
+    assert.equal(
+        disposeRaceRafIds.some((id) => cancelledRafIds.includes(id)),
+        true
+    );
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+
+    // 9. Minimal DOM environments without requestAnimationFrame reveal synchronously on loadedmetadata.
+    const syncContainer = doc.createElement("div");
+    doc.body.appendChild(syncContainer);
+    const syncController = createVideoViewportController({
+        container: syncContainer,
+        documentObject: doc,
+        file: {
+            fileName: "sync.mp4",
+            mimeType: "video/mp4",
+            relativePath: "clips/sync.mp4",
+            sizeBytes: 100_000,
+        },
+        globalObject: /** @type {any} */ ({ Blob, URL, document: doc }),
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        ui: STRATOMICON_UI,
+    });
+    t.after(() => syncController.dispose());
+    const syncVideo = syncController.elements.video;
+    assert.equal(syncVideo.getAttribute("data-video-ready"), "false");
+    syncVideo.duration = 5;
+    syncVideo.videoWidth = 1920;
+    syncVideo.videoHeight = 1080;
+    syncVideo.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(syncVideo.getAttribute("data-video-ready"), "true");
+});
+
+test("video_block_element gates data-video-ready until loadedmetadata + rAF, preserves audio-only controls, and cancels rAF on trim/dispose", async (t) => {
+    const harness = createFakeMediaShellHarness([]);
+    const handle = await activateAppMedia(harness.context);
+    t.after(() => handle.dispose());
+    const VideoBlockCtor = harness.context.globalObject.customElements.get("stratomicon-video-block");
+    assert.equal(typeof VideoBlockCtor, "function");
+
+    let nextRafId = 1;
+    /** @type {Map<number, () => void>} */
+    const pendingRafs = new Map();
+    /** @type {Array<number>} */
+    const cancelledRafIds = [];
+    const blockGlobal = {
+        ...harness.context.globalObject,
+        cancelAnimationFrame(id) {
+            cancelledRafIds.push(id);
+            pendingRafs.delete(id);
+        },
+        requestAnimationFrame(callback) {
+            const id = nextRafId;
+            nextRafId += 1;
+            pendingRafs.set(id, callback);
+            return id;
+        },
+    };
+    const flushAllRafs = () => {
+        const queued = [...pendingRafs.entries()];
+        pendingRafs.clear();
+        for (const [, callback] of queued) {
+            callback();
+        }
+    };
+
+    const makeVideoBlockAst = (srcPath) => ({
+        children: [
+            { arguments: [{ kind: "quoted", value: srcPath }], kind: "field", name: "src" },
+        ],
+        directive: "app-media::video",
+        id: "vidBlock10",
+        kind: "block",
+    });
+
+    const blockEl = new VideoBlockCtor();
+    blockEl.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(blockEl);
+    blockEl.setPluginContext({
+        nom: {
+            block: makeVideoBlockAst("clips/portrait.mp4"),
+            globalObject: blockGlobal,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: {
+            ...harness.context.transport,
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+    });
+    t.after(() => blockEl.disconnectedCallback());
+
+    blockEl.querySelector('[data-action="play-video-block"]').click();
+    const video = blockEl.querySelector("video.video-block-video");
+    assert.equal(video !== null, true);
+    assert.equal(
+        video.getAttribute("data-video-ready"),
+        "false",
+        "inline video block must start hidden before loadedmetadata"
+    );
+
+    // loadedmetadata reveals after 1 rAF.
+    video.duration = 8;
+    video.videoWidth = 1080;
+    video.videoHeight = 1920;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+    assert.equal(pendingRafs.size, 1);
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "true");
+
+    // trimMemory hides and restores cleanly on tile visibility restore.
+    blockEl.trimMemory();
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+    blockEl.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.equal(video.getAttribute("data-video-ready"), "false");
+    video.duration = 8;
+    video.videoWidth = 1080;
+    video.videoHeight = 1920;
+    video.readyState = 4;
+    video.dispatchEvent({ type: "loadedmetadata" });
+    flushAllRafs();
+    assert.equal(video.getAttribute("data-video-ready"), "true");
+
+    // Audio-only inline video (0x0) still reveals after loadedmetadata + rAF so native controls stay visible.
+    const audioOnlyBlock = new VideoBlockCtor();
+    audioOnlyBlock.ownerDocument = harness.doc;
+    harness.doc.body.appendChild(audioOnlyBlock);
+    audioOnlyBlock.setPluginContext({
+        nom: {
+            block: makeVideoBlockAst("clips/audio-only.mp4"),
+            globalObject: blockGlobal,
+            isEditing: false,
+            readOnly: false,
+        },
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+    });
+    t.after(() => audioOnlyBlock.disconnectedCallback());
+    audioOnlyBlock.querySelector('[data-action="play-video-block"]').click();
+    const audioOnlyVideo = audioOnlyBlock.querySelector("video.video-block-video");
+    assert.equal(audioOnlyVideo.getAttribute("data-video-ready"), "false");
+    audioOnlyVideo.duration = 6;
+    audioOnlyVideo.videoWidth = 0;
+    audioOnlyVideo.videoHeight = 0;
+    audioOnlyVideo.readyState = 2;
+    audioOnlyVideo.dispatchEvent({ type: "loadedmetadata" });
+    flushAllRafs();
+    assert.equal(
+        audioOnlyVideo.getAttribute("data-video-ready"),
+        "true",
+        "audio-only inline video block must reveal after loadedmetadata so native controls remain accessible"
+    );
+
+    // Disconnecting while reveal rAF is pending cancels the rAF cleanly.
+    audioOnlyBlock.trimMemory();
+    audioOnlyBlock.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    audioOnlyVideo.dispatchEvent({ type: "loadedmetadata" });
+    const pendingId = [...pendingRafs.keys()][0];
+    assert.equal(typeof pendingId, "number");
+    audioOnlyBlock.disconnectedCallback();
+    assert.equal(cancelledRafIds.includes(pendingId), true);
+});

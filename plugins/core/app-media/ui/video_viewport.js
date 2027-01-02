@@ -174,6 +174,9 @@ export function createVideoViewportController(options) {
     let isHudPointerHovered = false;
     let isSourceLoadPending = false;
     let lastReportedPositionMs = 0;
+    let revealGeneration = 0;
+    /** @type {number | null} */
+    let revealRafId = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let hudHideTimerId = null;
     /** @type {{ close: () => void } | null} */
@@ -236,6 +239,58 @@ export function createVideoViewportController(options) {
         ui,
     });
     options.container.replaceChildren(dom.shell);
+
+    const cancelScheduledReveal = () => {
+        if (revealRafId !== null) {
+            const pendingId = revealRafId;
+            revealRafId = null;
+            if (typeof globalObject?.cancelAnimationFrame === "function") {
+                globalObject.cancelAnimationFrame(pendingId);
+            }
+        }
+    };
+
+    const hideVideoFrame = () => {
+        revealGeneration += 1;
+        cancelScheduledReveal();
+        dom.video.setAttribute("data-video-ready", "false");
+    };
+
+    const scheduleVideoFrameReveal = () => {
+        if (
+            disposed ||
+            isSourceLoadPending ||
+            fatalStatusMessage.length > 0 ||
+            state.naturalWidth <= 0 ||
+            state.naturalHeight <= 0
+        ) {
+            return;
+        }
+        if (dom.video.getAttribute?.("data-video-ready") === "true") {
+            return;
+        }
+        const targetGeneration = ++revealGeneration;
+        cancelScheduledReveal();
+        const commitReveal = () => {
+            revealRafId = null;
+            if (
+                disposed ||
+                revealGeneration !== targetGeneration ||
+                isSourceLoadPending ||
+                fatalStatusMessage.length > 0 ||
+                state.naturalWidth <= 0 ||
+                state.naturalHeight <= 0
+            ) {
+                return;
+            }
+            dom.video.setAttribute("data-video-ready", "true");
+        };
+        if (typeof globalObject?.requestAnimationFrame === "function") {
+            revealRafId = globalObject.requestAnimationFrame(commitReveal);
+            return;
+        }
+        commitReveal();
+    };
 
     const closeActivePopover = () => {
         if (activePopover !== null) {
@@ -675,6 +730,7 @@ export function createVideoViewportController(options) {
         onError: (message) => {
             isSourceLoadPending = false;
             state.playing = false;
+            hideVideoFrame();
             setStatusError(message);
             setHudVisible(true);
             clearHudHideTimer();
@@ -692,6 +748,7 @@ export function createVideoViewportController(options) {
             applyProgrammaticAudioState();
             applyVideoPresentation();
             updateMetadataBar();
+            scheduleVideoFrameReveal();
             options.onDimensionsLoaded?.({
                 durationSeconds,
                 naturalHeight,
@@ -1237,6 +1294,22 @@ export function createVideoViewportController(options) {
             presentationOverlay.revealOverlay();
             notifyPlaybackState();
         },
+        onVideoEmptied: () => {
+            if (disposed) {
+                return;
+            }
+            const readyState = Number(dom.video.readyState ?? 0);
+            const currentVideoWidth = Number(dom.video.videoWidth ?? 0);
+            if (
+                !Number.isFinite(readyState) ||
+                readyState <= 0 ||
+                !Number.isFinite(currentVideoWidth) ||
+                currentVideoWidth <= 0
+            ) {
+                isSourceLoadPending = true;
+                hideVideoFrame();
+            }
+        },
         onVideoPlay: () => {
             scheduleHudAutoHide();
             presentationOverlay.scheduleAutoHide();
@@ -1244,6 +1317,30 @@ export function createVideoViewportController(options) {
         },
         onVideoRateChange: () => {
             notifyPlaybackState();
+        },
+        onVideoResize: () => {
+            if (disposed || isSourceLoadPending || fatalStatusMessage.length > 0) {
+                return;
+            }
+            const rawWidth = Number(dom.video.videoWidth ?? 0);
+            const rawHeight = Number(dom.video.videoHeight ?? 0);
+            if (!Number.isFinite(rawWidth) || !Number.isFinite(rawHeight)) {
+                return;
+            }
+            const nextWidth = Math.round(rawWidth);
+            const nextHeight = Math.round(rawHeight);
+            if (nextWidth <= 0 || nextHeight <= 0) {
+                return;
+            }
+            const dimensionsChanged =
+                state.naturalWidth !== nextWidth || state.naturalHeight !== nextHeight;
+            state.naturalWidth = nextWidth;
+            state.naturalHeight = nextHeight;
+            if (dimensionsChanged) {
+                applyVideoPresentation();
+                updateMetadataBar();
+            }
+            scheduleVideoFrameReveal();
         },
         onVideoTimeUpdate: () => {
             notifyPlaybackState();
@@ -1338,6 +1435,7 @@ export function createVideoViewportController(options) {
         state.zoomPercent = DEFAULT_ZOOM_PERCENT;
         autoplayPendingOnLoad = prefs.videoAutoplay;
         isSourceLoadPending = true;
+        hideVideoFrame();
         dom.video.setAttribute("aria-label", currentFile.fileName || "Video player");
         probeWarningMessage = "";
         setStatusError("");
@@ -1475,6 +1573,7 @@ export function createVideoViewportController(options) {
             }
             reportPlaybackPosition(true);
             disposed = true;
+            cancelScheduledReveal();
             cancelScheduledResize();
             clearHudHideTimer();
             closeActivePopover();
@@ -1555,6 +1654,8 @@ export function createVideoViewportController(options) {
         },
         togglePlayback,
         trimMemory() {
+            isSourceLoadPending = true;
+            hideVideoFrame();
             cancelScheduledResize();
             pausePlayback();
             clearMountedTracks();
@@ -1640,6 +1741,9 @@ function bindVideoInteractions(config) {
         reportPlaybackPosition: config.reportPlaybackPosition,
         state,
     });
+
+    on(dom.video, "emptied", () => config.onVideoEmptied?.());
+    on(dom.video, "resize", () => config.onVideoResize?.());
 
     const releaseScrub = bindScrubBarPointerDrag(dom.scrubBar, {
         disposers,

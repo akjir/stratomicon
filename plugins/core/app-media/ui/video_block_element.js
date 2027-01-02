@@ -73,6 +73,8 @@ let activePreferencesGetter = null;
  *   playCoordinationCleanup: (() => void) | null,
  *   pluginContext: NomPluginContext | null,
  *   posterLoader: { dispose: () => void, restoreIfTrimmed?: () => void, trimMemory?: () => void } | null,
+ *   revealRafGlobal: StratomiconGlobalObject | null,
+ *   revealRafId: number | null,
  *   shouldAutoPlayOnLoad: boolean,
  *   visibilityCleanup: (() => void) | null,
  * }} VideoBlockHostState
@@ -652,10 +654,48 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             video.muted = fields.muted;
             video.setAttribute("controls", "");
             video.setAttribute("playsinline", "");
+            video.setAttribute("data-video-ready", "false");
             video.setAttribute("aria-label", extractFileName(sourcePath));
             video.addEventListener("click", (event) => {
                 event.stopPropagation();
             });
+
+            const blockGlobal = nom.globalObject ?? globalThis;
+            const hideVideoFrame = () => {
+                clearRevealRaf(state);
+                video.setAttribute("data-video-ready", "false");
+            };
+            const scheduleVideoFrameReveal = () => {
+                if (
+                    state.disposed ||
+                    state.generation !== renderGeneration ||
+                    state.activeVideoElement !== video
+                ) {
+                    return;
+                }
+                if (video.getAttribute?.("data-video-ready") === "true") {
+                    return;
+                }
+                clearRevealRaf(state);
+                const commitReveal = () => {
+                    state.revealRafId = null;
+                    state.revealRafGlobal = null;
+                    if (
+                        state.disposed ||
+                        state.generation !== renderGeneration ||
+                        state.activeVideoElement !== video
+                    ) {
+                        return;
+                    }
+                    video.setAttribute("data-video-ready", "true");
+                };
+                if (typeof blockGlobal?.requestAnimationFrame === "function") {
+                    state.revealRafGlobal = blockGlobal;
+                    state.revealRafId = blockGlobal.requestAnimationFrame(commitReveal);
+                    return;
+                }
+                commitReveal();
+            };
 
             const startOffset = fields.start !== null && fields.start > 0 ? fields.start : 0;
             const endOffset =
@@ -767,6 +807,25 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
             video.addEventListener("ended", () => {
                 syncVideoMediaLink(false);
             });
+            video.addEventListener("emptied", () => {
+                if (
+                    state.disposed ||
+                    state.generation !== renderGeneration ||
+                    state.activeVideoElement !== video
+                ) {
+                    return;
+                }
+                const readyState = Number(video.readyState ?? 0);
+                const currentVideoWidth = Number(video.videoWidth ?? 0);
+                if (
+                    !Number.isFinite(readyState) ||
+                    readyState <= 0 ||
+                    !Number.isFinite(currentVideoWidth) ||
+                    currentVideoWidth <= 0
+                ) {
+                    hideVideoFrame();
+                }
+            });
             video.addEventListener("loadedmetadata", () => {
                 syncVideoMediaLink();
             });
@@ -827,11 +886,11 @@ function buildBlockRestingView(host, documentObject, block, state, renderGenerat
                     stage.replaceChildren(notice);
                 },
                 onLoaded: () => {
-                    if (
-                        state.disposed ||
-                        state.generation !== renderGeneration ||
-                        !state.shouldAutoPlayOnLoad
-                    ) {
+                    if (state.disposed || state.generation !== renderGeneration) {
+                        return;
+                    }
+                    scheduleVideoFrameReveal();
+                    if (!state.shouldAutoPlayOnLoad) {
                         return;
                     }
                     state.shouldAutoPlayOnLoad = false;
@@ -972,6 +1031,22 @@ function clearPickerTimer(state) {
 }
 
 /**
+ * Cancels any pending video ready-state reveal animation frame on `state`.
+ * @param {VideoBlockHostState} state Per-host state.
+ */
+function clearRevealRaf(state) {
+    if (state.revealRafId !== null) {
+        const pendingId = state.revealRafId;
+        const rafGlobal = state.revealRafGlobal;
+        state.revealRafId = null;
+        state.revealRafGlobal = null;
+        if (typeof rafGlobal?.cancelAnimationFrame === "function") {
+            rafGlobal.cancelAnimationFrame(pendingId);
+        }
+    }
+}
+
+/**
  * Creates a small monospace format badge for the fallback poster card.
  * @param {Document} documentObject DOM factory.
  * @param {string} label Format badge text.
@@ -990,6 +1065,7 @@ function createBadgeElement(documentObject, label) {
  */
 function disposeActiveVideoPlayer(state) {
     state.shouldAutoPlayOnLoad = false;
+    clearRevealRaf(state);
     if (state.mediaLinkSession !== null) {
         state.mediaLinkSession.unregister();
         state.mediaLinkSession = null;
@@ -1083,6 +1159,8 @@ function getOrCreateBlockState(host) {
             playCoordinationCleanup: null,
             pluginContext: null,
             posterLoader: null,
+            revealRafGlobal: null,
+            revealRafId: null,
             shouldAutoPlayOnLoad: false,
             visibilityCleanup: null,
         };
@@ -1197,6 +1275,8 @@ function trimBlockHostMemory(host) {
         return;
     }
     state.shouldAutoPlayOnLoad = false;
+    clearRevealRaf(state);
+    state.activeVideoElement?.setAttribute?.("data-video-ready", "false");
     try {
         state.activeVideoElement?.pause?.();
     } catch {

@@ -187,6 +187,7 @@ export function buildVideoViewportDom(documentObject, options) {
     video.playsInline = true;
     video.preload = "metadata";
     video.setAttribute("playsinline", "");
+    video.setAttribute("data-video-ready", "false");
     canvas.appendChild(video);
     stage.appendChild(canvas);
 

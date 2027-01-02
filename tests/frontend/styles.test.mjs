@@ -3321,3 +3321,53 @@ test("Settings modal widens dialog, scrolls .settings-nav cleanly, removes dead 
     assert.equal(viewsCss.includes(".vault-storage-settings-scroll"), true);
     assert.equal(viewsCss.includes("backdrop-filter"), false);
 });
+
+test("app-media.css hides unready video frames with compositor-only opacity and keeps fitted video backdrop transparent", () => {
+    const mediaCss = readFileSync(APP_MEDIA_CSS_URL, "utf8");
+
+    const unreadyBody = extractRuleBody(
+        mediaCss,
+        /(?:^|\n)\.video-viewer-video\[data-video-ready="false"\],\s*\n\.video-block-video\[data-video-ready="false"\]\s*\{([^}]*)\}/,
+        '.video-viewer-video[data-video-ready="false"], .video-block-video[data-video-ready="false"]'
+    );
+    assert.equal(
+        unreadyBody.includes("opacity: 0;"),
+        true,
+        "unready video elements must use opacity: 0 so WebKitGTK/GStreamer continues decoding"
+    );
+    assert.equal(
+        unreadyBody.includes("visibility: hidden"),
+        false,
+        "unready video rule must not use visibility: hidden"
+    );
+    assert.equal(
+        unreadyBody.includes("display: none"),
+        false,
+        "unready video rule must not use display: none"
+    );
+
+    const videoBody = extractRuleBody(
+        mediaCss,
+        /(?:^|\n)\.video-viewer-video\s*\{([^}]*)\}/,
+        ".video-viewer-video"
+    );
+    assert.equal(
+        videoBody.includes("opacity"),
+        false,
+        ".video-viewer-video must not transition opacity so ready frames reveal instantly"
+    );
+
+    const videoFitBody = extractRuleBody(
+        mediaCss,
+        /(?:^|\n)\.video-viewer-video-fit\s*\{([^}]*)\}/,
+        ".video-viewer-video-fit"
+    );
+    assert.equal(videoFitBody.includes("width: 100%;"), true);
+    assert.equal(videoFitBody.includes("height: 100%;"), true);
+    assert.equal(videoFitBody.includes("object-fit: contain;"), true);
+    assert.equal(
+        videoFitBody.includes("background: transparent;"),
+        true,
+        ".video-viewer-video-fit must keep background transparent so stage backdrop does not flash on reveal"
+    );
+});
