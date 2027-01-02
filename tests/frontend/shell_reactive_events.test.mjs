@@ -3004,3 +3004,307 @@ test("logShellDiagnosticLazy gates debug/trace with zero RPCs, isolates 64/s tra
         windowId: null,
     });
 });
+
+test("rapid titlebar title change within 100 ms emits error shell.topbar.rapid_title_change with sanitized caller frames and zero title or path leaks", async (t) => {
+    const { captureDiagnosticCallerFrames, formatDiagnosticElement } = await import(
+        "../../frontend/shell/diagnostics.js"
+    );
+
+    // 1. Caller frame sanitizer strips OS paths, URLs, credentials, query strings, and non-JS paths.
+    const syntheticStack = [
+        "Error",
+        "    at captureDiagnosticCallerFrames (file:///home/alice/private-vault/frontend/shell/diagnostics.js:120:15)",
+        "    at onRapidTitleChange (tauri://localhost/shell/host.js?token=secret123:345:11)",
+        "    at syncActiveWindowFocus@http://user:pass@127.0.0.1:4200/tiling/top_bar.js?v=1:356:9",
+        "    at C:\\Users\\alice\\Documents\\stratomicon\\frontend\\shell\\host_observers.js:664:22",
+        "    at /var/private/secret-vault/MyDiary.nom:1:1",
+        "    at onFocusWindow (tauri://localhost/shell/host.js:475:17)",
+        "    at workspace_store.js:504:5",
+    ].join("\n");
+    const sanitizedFrames = captureDiagnosticCallerFrames(
+        ["diagnostics.js", "host.js", "top_bar.js"],
+        syntheticStack
+    );
+    assert.equal(
+        sanitizedFrames,
+        "host_observers.js:664 <- host.js:475 <- workspace_store.js:504"
+    );
+    assert.equal(sanitizedFrames.includes("alice"), false);
+    assert.equal(sanitizedFrames.includes("secret123"), false);
+    assert.equal(sanitizedFrames.includes("user:pass"), false);
+    assert.equal(sanitizedFrames.includes("MyDiary"), false);
+    assert.equal(sanitizedFrames.includes("/"), false);
+    assert.equal(sanitizedFrames.includes("\\"), false);
+
+    assert.equal(
+        formatDiagnosticElement({
+            className: "video-viewport-el active",
+            closest: () => ({ dataset: { windowId: "win-2" } }),
+            tagName: "VIDEO",
+        }),
+        "video.video-viewport-el@win-2"
+    );
+
+    // 2. End-to-end mountApp emits [ERROR] [UI] shell.topbar.rapid_title_change at default info level.
+    const shellDoc = createMockDocumentFromIndexHtml();
+    /** @type {Array<{ event: string, fields: Record<string, unknown>, level: string, message: string | null, tag: string }>} */
+    const shellLogs = [];
+    const settingsState = {
+        app: { window_frame: "custom", window_header_mode: "pinned", window_hover_focus: true },
+        global: { theme: "dark" },
+        logging: { enabled: true, include_plugins: true, level: "info" },
+    };
+    const transport = {
+        kind: "tauri",
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.98.0",
+                health: "ready",
+                mode: "local_vault",
+                vaultPath: "/home/alice/private-vault-secret",
+                vaultState: "open",
+            };
+        },
+        async getServerStatus() {
+            return {
+                autoStart: false,
+                bindAddress: "127.0.0.1:3847",
+                listenAddress: null,
+                mcpEnabled: true,
+                mcpUrl: null,
+                mode: "unavailable",
+                state: "stopped",
+            };
+        },
+        async getSettings() {
+            return {
+                device: { global: structuredClone(settingsState), plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: structuredClone(settingsState), plugins: {} },
+                vaultLocal: { global: {}, plugins: {} },
+                vaultLocalPath: null,
+                vaultShared: { global: {}, plugins: {} },
+                vaultSharedPath: null,
+                vaultSharedWarning: null,
+            };
+        },
+        async getVaultSnapshot() {
+            return {
+                entities: [],
+                files: [],
+                folders: [],
+                stats: { blockCount: 0, brokenLinkCount: 0, documentCount: 0, linkCount: 0, templateCount: 0 },
+                vaultPath: "/home/alice/private-vault-secret",
+            };
+        },
+        async getWindowState() {
+            return {
+                available: false,
+                decorated: true,
+                frameMode: "native",
+                fullscreen: false,
+                maximized: false,
+                platform: "linux",
+            };
+        },
+        async listFileHandlers() {
+            return [];
+        },
+        async listLinkHandlers() {
+            return [];
+        },
+        async listPlugins() {
+            return [
+                {
+                    id: "app-docs",
+                    name: "Documents",
+                    origin: "core",
+                    permissions: [],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            icon: "file-text",
+                            id: "docs",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Private Secret Document Title",
+                            windowMode: "multi",
+                        },
+                    ],
+                },
+                {
+                    id: "app-media",
+                    name: "Media viewer",
+                    origin: "core",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-media.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: false,
+                            icon: "video",
+                            id: "viewer",
+                            order: 20,
+                            placement: "top",
+                            region: "window",
+                            title: "Private Video Clip.mp4",
+                            windowMode: "multi",
+                        },
+                    ],
+                },
+            ];
+        },
+        async listVaults() {
+            return { activeVaultId: null, vaults: [] };
+        },
+        async logEvent(level, tag, event, fields, message) {
+            shellLogs.push({ event, fields, level, message: message ?? null, tag });
+            return { recorded: Boolean(settingsState.logging.enabled) };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    /** @type {any} */
+    let shellBus = null;
+    /** @type {any} */
+    let mediaWindowShell = null;
+    const pluginModules = new Map([
+        [
+            "mock-plugin://app-docs/ui/app-docs.js",
+            {
+                activate(context) {
+                    shellBus = context.shell;
+                    const dispose = context.shell.mountWindowSlot("app-docs:docs", ({ container }) => {
+                        const button = container.ownerDocument.createElement("button");
+                        button.className = "doc-editor-btn";
+                        container.replaceChildren(button);
+                    });
+                    return { dispose };
+                },
+            },
+        ],
+        [
+            "mock-plugin://app-media/ui/app-media.js",
+            {
+                activate(context) {
+                    const dispose = context.shell.mountWindowSlot(
+                        "app-media:viewer",
+                        ({ container, windowShell }) => {
+                            mediaWindowShell = windowShell;
+                            const video = container.ownerDocument.createElement("video");
+                            video.className = "video-viewport-el";
+                            container.replaceChildren(video);
+                        }
+                    );
+                    return { dispose };
+                },
+            },
+        ],
+    ]);
+
+    const app = mountApp({
+        documentObject: shellDoc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        importPluginModule: async (url) => pluginModules.get(url),
+        transport,
+    });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks();
+
+    const docsWindowId = shellBus.spawnWindow("app-docs:docs");
+    const mediaWindowId = shellBus.spawnWindow("app-media:viewer");
+    assert.equal(typeof docsWindowId, "string");
+    assert.equal(typeof mediaWindowId, "string");
+
+    const docsTile = shellDoc.querySelector(`.tile-window[data-window-id="${docsWindowId}"]`);
+    const mediaTile = shellDoc.querySelector(`.tile-window[data-window-id="${mediaWindowId}"]`);
+    assert.equal(docsTile !== null && mediaTile !== null, true);
+
+    shellLogs.length = 0;
+
+    // Rapid focus ping-pong between docs and media within < 100 ms at default info capture level.
+    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
+
+    const rapidFocusErrors = shellLogs.filter(
+        (entry) => entry.level === "error" && entry.event === "shell.topbar.rapid_title_change"
+    );
+    assert.equal(
+        rapidFocusErrors.length >= 1,
+        true,
+        "rapid Top Bar title switch within 100 ms must emit error shell.topbar.rapid_title_change at info level"
+    );
+    const focusError = rapidFocusErrors.at(-1);
+    assert.equal(focusError?.tag, "ui");
+    assert.equal(focusError?.fields.threshold_ms, 100);
+    assert.equal(Number(focusError?.fields.delta_ms) <= 100, true);
+    assert.equal(focusError?.fields.window_id, mediaWindowId);
+    assert.equal(focusError?.fields.previous_window_id, docsWindowId);
+    assert.equal(focusError?.fields.plugin_id, "app-media");
+    assert.equal(focusError?.fields.previous_plugin_id, "app-docs");
+    assert.equal(focusError?.fields.trigger, "pointerdown");
+    assert.equal(focusError?.fields.previous_trigger, "pointerdown");
+    assert.equal(focusError?.fields.store_reason, "focus");
+    assert.equal(focusError?.fields.render_path, "focus_fast_path");
+    assert.equal(focusError?.fields.change_kind, "window_bounceback");
+    assert.equal(focusError?.fields.is_title_bounceback, true);
+    assert.equal(Object.keys(focusError?.fields ?? {}).length <= 16, true);
+    assert.equal(
+        typeof focusError?.fields.caller_frames === "string" &&
+            focusError.fields.caller_frames.includes(".js:"),
+        true,
+        "error diagnostic must include sanitized basename.js:line caller_frames"
+    );
+
+    // Rapid same-window setTitle mutation on the focused window also emits rapid_title_change.
+    shellLogs.length = 0;
+    mediaWindowShell.setTitle("Another Private Clip 02.mp4");
+    const sameWindowErrors = shellLogs.filter(
+        (entry) => entry.level === "error" && entry.event === "shell.topbar.rapid_title_change"
+    );
+    assert.equal(
+        sameWindowErrors.length >= 1,
+        true,
+        "rapid same-window setTitle update within 100 ms must emit shell.topbar.rapid_title_change"
+    );
+    assert.equal(sameWindowErrors[0].fields.change_kind, "same_window_title_update");
+    assert.equal(sameWindowErrors[0].fields.store_reason, "window-meta");
+    assert.equal(sameWindowErrors[0].fields.trigger, "window-meta");
+
+    // Verify zero title, filename, or vault path leakage across all emitted error logs.
+    for (const entry of [...rapidFocusErrors, ...sameWindowErrors]) {
+        const serialized = JSON.stringify(entry);
+        assert.equal(serialized.includes("Private Secret Document Title"), false);
+        assert.equal(serialized.includes("Private Video Clip"), false);
+        assert.equal(serialized.includes("Another Private Clip"), false);
+        assert.equal(serialized.includes("private-vault-secret"), false);
+        assert.equal(serialized.includes("/home/alice"), false);
+    }
+
+    // Disabling logging immediately silences shell.topbar.rapid_title_change.
+    settingsState.logging.enabled = false;
+    shellBus.emit("logging:changed", { enabled: false, includePlugins: true, level: "info" });
+    shellLogs.length = 0;
+    docsTile.dispatchEvent({ altKey: false, button: 0, target: docsTile, type: "pointerdown" });
+    mediaTile.dispatchEvent({ altKey: false, button: 0, target: mediaTile, type: "pointerdown" });
+    assert.equal(
+        shellLogs.length,
+        0,
+        "disabling logging must immediately stop shell.topbar.rapid_title_change emissions"
+    );
+});

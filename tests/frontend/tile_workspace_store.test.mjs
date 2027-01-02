@@ -6972,3 +6972,149 @@ test("workspaceStore memoizes getMinSizeMap across focus changes and trimMemory 
         `workspaceStore.trimMemory() must strip capturedState from undo entries older than 4 (saw ${retainedCapturedCount})`
     );
 });
+
+test("createTopBar detects rapid titlebar title changes within 100 ms, tracks streak/bounceback/same-window updates, and isolates callback failures", async (t) => {
+    const { RAPID_TITLE_CHANGE_WINDOW_MS } = await import("../../frontend/tiling/top_bar.js");
+    assert.equal(RAPID_TITLE_CHANGE_WINDOW_MS, 100);
+
+    const documentObject = createMockDocument();
+    const topBarContainer = documentObject.createElement("header");
+    const activePill = documentObject.createElement("div");
+    activePill.id = "tile-active-window-pill";
+    topBarContainer.appendChild(activePill);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const winNotes = store.spawnWindow("mock-notes:doc");
+    const winBoard = store.spawnWindow("mock-board:kanban");
+    assert.ok(winNotes && winBoard);
+
+    let clockMs = 1000;
+    let currentTrigger = "init";
+    let shouldThrowInCallback = false;
+    /** @type {Array<Record<string, unknown>>} */
+    const rapidEvents = [];
+
+    const topBar = createTopBar({
+        container: topBarContainer,
+        documentObject,
+        nowMs: () => clockMs,
+        onExpandWorkspaces: () => {},
+        onOpenShortcuts: () => {},
+        onRapidTitleChange: (detail) => {
+            rapidEvents.push(detail);
+            if (shouldThrowInCallback) {
+                throw new Error("Diagnostic callback boom");
+            }
+        },
+        onRenameWorkspace: () => {},
+        onSwitchWorkspace: (id) => store.switchWorkspace(id),
+        onToggleHeaderVisibility: () => {},
+        onToggleMaximizeMode: () => {},
+        onToggleTheme: () => {},
+        resolveTitleChangeTrigger: () => currentTrigger,
+        store,
+    });
+    t.after(() => topBar.dispose());
+
+    const policy = { autoMaximizeReason: null, effectiveMode: "tiled" };
+
+    // 1. Initial mount establishes baseline without firing.
+    topBar.render({ policy, renderPath: "reconcile", theme: "dark" });
+    assert.equal(activePill.querySelector(".tile-active-window-title")?.textContent, "Task board");
+    assert.equal(rapidEvents.length, 0, "initial titlebar mount must not fire rapid change error");
+
+    // 2. Identical title re-render must not fire or record a change timestamp.
+    clockMs = 1010;
+    topBar.syncActiveWindowFocus(store.getWindow(winBoard.windowId), { renderPath: "focus_fast_path" });
+    assert.equal(rapidEvents.length, 0, "unchanged titlebar text must not fire");
+
+    // 3. First change after mount records baseline change timestamp without firing.
+    clockMs = 1020;
+    currentTrigger = "pointerdown";
+    store.focusWindow(winNotes.windowId, { switchWorkspace: false });
+    topBar.syncActiveWindowFocus(store.getWindow(winNotes.windowId), { renderPath: "focus_fast_path" });
+    assert.equal(activePill.querySelector(".tile-active-window-title")?.textContent, "Notes");
+    assert.equal(rapidEvents.length, 0, "single title change must not fire");
+
+    // 4. Bounceback within 50 ms fires with window_bounceback + streak=1 + previousTrigger.
+    clockMs = 1070;
+    currentTrigger = "focusin";
+    store.focusWindow(winBoard.windowId, { switchWorkspace: false });
+    topBar.syncActiveWindowFocus(store.getWindow(winBoard.windowId), { renderPath: "focus_fast_path" });
+    assert.equal(activePill.querySelector(".tile-active-window-title")?.textContent, "Task board");
+    assert.equal(rapidEvents.length, 1, "title change after 50 ms must fire rapid change error");
+    assert.equal(rapidEvents[0].deltaMs, 50);
+    assert.equal(rapidEvents[0].thresholdMs, 100);
+    assert.equal(rapidEvents[0].rapidStreak, 1);
+    assert.equal(rapidEvents[0].changeKind, "window_bounceback");
+    assert.equal(rapidEvents[0].isTitleBounceback, true);
+    assert.equal(rapidEvents[0].isWindowBounceback, true);
+    assert.equal(rapidEvents[0].previousTrigger, "pointerdown");
+    assert.equal(rapidEvents[0].trigger, "focusin");
+    assert.equal(rapidEvents[0].previousWindowId, winNotes.windowId);
+    assert.equal(rapidEvents[0].nextWindowId, winBoard.windowId);
+    assert.equal(rapidEvents[0].renderPath, "focus_fast_path");
+
+    // 5. Boundary delta === 100 ms still triggers and increments streak to 2.
+    clockMs = 1170;
+    currentTrigger = "hover-pointermove";
+    store.focusWindow(winNotes.windowId, { switchWorkspace: false });
+    topBar.syncActiveWindowFocus(store.getWindow(winNotes.windowId), { renderPath: "focus_fast_path" });
+    assert.equal(rapidEvents.length, 2, "boundary delta === 100 ms must fire");
+    assert.equal(rapidEvents[1].deltaMs, 100);
+    assert.equal(rapidEvents[1].rapidStreak, 2);
+
+    // 6. Change at 101 ms (> 100 ms) resets streak and does not fire.
+    clockMs = 1271;
+    currentTrigger = "pointerdown";
+    store.focusWindow(winBoard.windowId, { switchWorkspace: false });
+    topBar.syncActiveWindowFocus(store.getWindow(winBoard.windowId), { renderPath: "focus_fast_path" });
+    assert.equal(rapidEvents.length, 2, "delta === 101 ms must not fire");
+
+    // 7. Same-window title updates within 40 ms fire same_window_title_update with streak reset to 1.
+    clockMs = 1311;
+    currentTrigger = "window-meta";
+    store.updateWindowMeta(winBoard.windowId, { title: "Sprint Board" });
+    topBar.render({ policy, renderPath: "reconcile", theme: "dark" });
+    assert.equal(activePill.querySelector(".tile-active-window-title")?.textContent, "Sprint Board");
+    assert.equal(rapidEvents.length, 3, "same-window title update within 40 ms must fire");
+    assert.equal(rapidEvents[2].changeKind, "same_window_title_update");
+    assert.equal(rapidEvents[2].sameWindow, true);
+    assert.equal(rapidEvents[2].isTitleBounceback, false);
+    assert.equal(rapidEvents[2].rapidStreak, 1);
+    assert.equal(rapidEvents[2].deltaMs, 40);
+    assert.equal(rapidEvents[2].renderPath, "reconcile");
+
+    // 8. Switching between two same-titled windows updates tracked window metadata without firing,
+    // so a subsequent title update on the second window classifies as same_window_title_update.
+    const winBoardCopy = store.spawnWindow("mock-board:kanban");
+    assert.ok(winBoardCopy);
+    store.updateWindowMeta(winBoardCopy.windowId, { title: "Sprint Board" });
+    clockMs = 1500;
+    currentTrigger = "pointerdown";
+    store.focusWindow(winBoardCopy.windowId, { switchWorkspace: false });
+    topBar.syncActiveWindowFocus(store.getWindow(winBoardCopy.windowId), { renderPath: "focus_fast_path" });
+    assert.equal(rapidEvents.length, 3, "switching to a window with identical title must not fire");
+
+    clockMs = 1540;
+    currentTrigger = "window-meta";
+    store.updateWindowMeta(winBoardCopy.windowId, { title: "Sprint Board Renamed" });
+    topBar.render({ policy, renderPath: "reconcile", theme: "dark" });
+    assert.equal(rapidEvents.length, 3, "first title change after >100 ms idle must not fire");
+
+    clockMs = 1570;
+    store.updateWindowMeta(winBoardCopy.windowId, { title: "Sprint Board Renamed 2" });
+    topBar.render({ policy, renderPath: "reconcile", theme: "dark" });
+    assert.equal(rapidEvents.length, 4);
+    assert.equal(rapidEvents[3].changeKind, "same_window_title_update");
+    assert.equal(rapidEvents[3].previousWindowId, winBoardCopy.windowId);
+    assert.equal(rapidEvents[3].nextWindowId, winBoardCopy.windowId);
+
+    // 9. Throwing inside callback must not break Top Bar title update.
+    shouldThrowInCallback = true;
+    clockMs = 1585;
+    store.updateWindowMeta(winBoardCopy.windowId, { title: "Sprint Board v2" });
+    assert.doesNotThrow(() => topBar.render({ policy, renderPath: "reconcile", theme: "dark" }));
+    assert.equal(activePill.querySelector(".tile-active-window-title")?.textContent, "Sprint Board v2");
+    assert.equal(rapidEvents.length, 5);
+});

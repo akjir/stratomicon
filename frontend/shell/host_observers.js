@@ -620,6 +620,7 @@ export function createShellViewportController(context) {
             tilingStage.reconcile(stageRect, policy, liveSplitOverride);
             topBar.render({
                 policy,
+                renderPath: "reconcile",
                 theme: state.theme,
                 windowState: state.windowState,
             });
@@ -661,10 +662,11 @@ export function createShellViewportController(context) {
             }
             const focusedRecord = nextWindowId ? workspaceStore.getWindow(nextWindowId) : null;
             if (typeof topBar.syncActiveWindowFocus === "function") {
-                topBar.syncActiveWindowFocus(focusedRecord);
+                topBar.syncActiveWindowFocus(focusedRecord, { renderPath: "focus_fast_path" });
             } else {
                 topBar.render({
                     policy: latestPolicy,
+                    renderPath: "focus_fast_path",
                     theme: state.theme,
                     windowState: state.windowState,
                 });
@@ -726,12 +728,14 @@ export function createShellViewportController(context) {
             includeTopBarItems
                 ? {
                       policy: latestPolicy,
+                      renderPath: "render_top_bar",
                       theme: state.theme,
                       topBarItems: state.topBarItems,
                       windowState: state.windowState,
                   }
                 : {
                       policy: latestPolicy,
+                      renderPath: "render_top_bar",
                       theme: state.theme,
                       windowState: state.windowState,
                   }
@@ -1050,127 +1054,139 @@ export function subscribeWorkspaceStore(context) {
         const focusChanged =
             nextWorkspaceId !== lastEmittedFocusedWorkspaceId ||
             nextFocusedWindowId !== lastEmittedFocusedWindowId;
-
-        if (!focusChanged) {
-            reconcileShellView();
-            if (DIRTY_SESSION_REASONS.has(reason)) {
-                getSessionStateController()?.markShellDirty();
+        const previousStoreReason = state ? state.activeStoreReason : null;
+        if (state) {
+            state.activeStoreReason =
+                typeof reason === "string" && reason.length > 0 ? reason : "store";
+        }
+        try {
+            if (!focusChanged) {
+                reconcileShellView();
+                if (DIRTY_SESSION_REASONS.has(reason)) {
+                    getSessionStateController()?.markShellDirty();
+                }
+                if (state) {
+                    state.pendingFocusTrigger = null;
+                    state.pendingFocusTraceMeta = null;
+                }
+                return;
             }
+
+            const previousWorkspaceId = lastEmittedFocusedWorkspaceId;
+            const previousFocusedWindowId = lastEmittedFocusedWindowId;
+            const pendingTraceMeta = state?.pendingFocusTraceMeta ?? null;
+            const focusTrigger =
+                state?.pendingFocusTrigger ?? pendingTraceMeta?.trigger ?? "store";
             if (state) {
+                state.lastFocusTrigger = focusTrigger;
                 state.pendingFocusTrigger = null;
                 state.pendingFocusTraceMeta = null;
             }
-            return;
-        }
+            // Update tracked focus BEFORE reconcile/focusTile so synchronous observers never read stale IDs.
+            lastEmittedFocusedWorkspaceId = nextWorkspaceId;
+            lastEmittedFocusedWindowId = nextFocusedWindowId;
 
-        const previousWorkspaceId = lastEmittedFocusedWorkspaceId;
-        const previousFocusedWindowId = lastEmittedFocusedWindowId;
-        const pendingTraceMeta = state?.pendingFocusTraceMeta ?? null;
-        const focusTrigger =
-            state?.pendingFocusTrigger ?? pendingTraceMeta?.trigger ?? "store";
-        if (state) {
-            state.pendingFocusTrigger = null;
-            state.pendingFocusTraceMeta = null;
-        }
-        // Update tracked focus BEFORE reconcile/focusTile so synchronous observers never read stale IDs.
-        lastEmittedFocusedWorkspaceId = nextWorkspaceId;
-        lastEmittedFocusedWindowId = nextFocusedWindowId;
-
-        const { deltaMs, oscillationStreak } = focusBreaker.observeCommittedFocusChange({
-            nextWindowId: nextFocusedWindowId,
-            previousWindowId: previousFocusedWindowId,
-            trigger: focusTrigger,
-        });
-
-        const shouldFocusNewTile = nextFocusedWindowId !== null && !isModalOpen();
-        const usedFocusFastPath =
-            reason === "focus" &&
-            nextWorkspaceId === previousWorkspaceId &&
-            typeof reconcileFocusOnly === "function" &&
-            reconcileFocusOnly(previousFocusedWindowId, nextFocusedWindowId, {
-                focusNewTile: shouldFocusNewTile,
+            const { deltaMs, oscillationStreak } = focusBreaker.observeCommittedFocusChange({
+                nextWindowId: nextFocusedWindowId,
+                previousWindowId: previousFocusedWindowId,
+                trigger: focusTrigger,
             });
 
-        if (!usedFocusFastPath) {
-            // Move DOM focus to the NEW window B BEFORE blurring old window A during reconcile when B is already visible.
-            if (shouldFocusNewTile) {
-                getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
-            }
-            reconcileShellView();
-            if (shouldFocusNewTile) {
-                getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
-            }
-            if (
-                previousFocusedWindowId !== null &&
-                previousFocusedWindowId !== nextFocusedWindowId
-            ) {
-                getTilingStage()?.getWindowShell(previousFocusedWindowId)?.blurIfFocusedInside?.();
-            }
-        }
+            const shouldFocusNewTile = nextFocusedWindowId !== null && !isModalOpen();
+            const usedFocusFastPath =
+                reason === "focus" &&
+                nextWorkspaceId === previousWorkspaceId &&
+                typeof reconcileFocusOnly === "function" &&
+                reconcileFocusOnly(previousFocusedWindowId, nextFocusedWindowId, {
+                    focusNewTile: shouldFocusNewTile,
+                });
 
-        if (DIRTY_SESSION_REASONS.has(reason)) {
-            getSessionStateController()?.markShellDirty();
-        }
+            if (!usedFocusFastPath) {
+                // Move DOM focus to the NEW window B BEFORE blurring old window A during reconcile when B is already visible.
+                if (shouldFocusNewTile) {
+                    getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
+                }
+                reconcileShellView();
+                if (shouldFocusNewTile) {
+                    getTilingStage()?.getWindowShell(nextFocusedWindowId)?.focusTile?.();
+                }
+                if (
+                    previousFocusedWindowId !== null &&
+                    previousFocusedWindowId !== nextFocusedWindowId
+                ) {
+                    getTilingStage()?.getWindowShell(previousFocusedWindowId)?.blurIfFocusedInside?.();
+                }
+            }
 
-        if (state && shouldEmitShellDiagnostic(state, "trace")) {
-            logShellDiagnosticLazy(state, "trace", "ui", "shell.window.focus_changed", () => {
-                const nextRecord = nextFocusedWindowId
-                    ? workspaceStore.getWindow(nextFocusedWindowId)
-                    : null;
-                const previousMeta = previousFocusedWindowId
-                    ? (previousWindowsById.get(previousFocusedWindowId) ?? null)
-                    : null;
-                const nextShell = nextFocusedWindowId
-                    ? getTilingStage()?.getWindowShell(nextFocusedWindowId)
-                    : null;
-                const activeInfo = describeDiagnosticElement(
-                    documentObject?.activeElement ?? null
-                );
-                /** @type {Record<string, boolean | number | string>} */
-                const fields = {
-                    focused_marked: Boolean(
-                        nextFocusedWindowId !== null && nextShell?.root?.dataset?.focused === "true"
-                    ),
-                    hover_focus: Boolean(state.windowHoverFocus),
-                    plugin_id: nextRecord?.pluginId ?? "none",
-                    previous_plugin_id: previousMeta?.pluginId ?? "none",
-                    previous_window_id: previousFocusedWindowId ?? "none",
-                    reason: typeof reason === "string" && reason.length > 0 ? reason : "unknown",
-                    trigger: focusTrigger,
-                    type_id: nextRecord?.typeId ?? "none",
-                    window_id: nextFocusedWindowId ?? "none",
-                    workspace_id: nextWorkspaceId,
-                };
-                if (nextWorkspaceId !== previousWorkspaceId) {
-                    fields.previous_workspace_id = previousWorkspaceId;
-                }
-                if (pendingTraceMeta?.targetTag) {
-                    fields.target_tag = pendingTraceMeta.targetTag;
-                }
-                if (pendingTraceMeta?.targetClass) {
-                    fields.target_class = pendingTraceMeta.targetClass;
-                }
-                if (activeInfo.tag) {
-                    fields.active_tag = activeInfo.tag;
-                }
-                if (activeInfo.windowId) {
-                    fields.active_window_id = activeInfo.windowId;
-                }
-                if (deltaMs >= 0) {
-                    fields.delta_ms = deltaMs;
-                }
-                if (oscillationStreak > 0) {
-                    fields.oscillation_streak = oscillationStreak;
-                }
-                return fields;
+            if (DIRTY_SESSION_REASONS.has(reason)) {
+                getSessionStateController()?.markShellDirty();
+            }
+
+            if (state && shouldEmitShellDiagnostic(state, "trace")) {
+                logShellDiagnosticLazy(state, "trace", "ui", "shell.window.focus_changed", () => {
+                    const nextRecord = nextFocusedWindowId
+                        ? workspaceStore.getWindow(nextFocusedWindowId)
+                        : null;
+                    const previousMeta = previousFocusedWindowId
+                        ? (previousWindowsById.get(previousFocusedWindowId) ?? null)
+                        : null;
+                    const nextShell = nextFocusedWindowId
+                        ? getTilingStage()?.getWindowShell(nextFocusedWindowId)
+                        : null;
+                    const activeInfo = describeDiagnosticElement(
+                        documentObject?.activeElement ?? null
+                    );
+                    /** @type {Record<string, boolean | number | string>} */
+                    const fields = {
+                        focused_marked: Boolean(
+                            nextFocusedWindowId !== null &&
+                                nextShell?.root?.dataset?.focused === "true"
+                        ),
+                        hover_focus: Boolean(state.windowHoverFocus),
+                        plugin_id: nextRecord?.pluginId ?? "none",
+                        previous_plugin_id: previousMeta?.pluginId ?? "none",
+                        previous_window_id: previousFocusedWindowId ?? "none",
+                        reason: typeof reason === "string" && reason.length > 0 ? reason : "unknown",
+                        trigger: focusTrigger,
+                        type_id: nextRecord?.typeId ?? "none",
+                        window_id: nextFocusedWindowId ?? "none",
+                        workspace_id: nextWorkspaceId,
+                    };
+                    if (nextWorkspaceId !== previousWorkspaceId) {
+                        fields.previous_workspace_id = previousWorkspaceId;
+                    }
+                    if (pendingTraceMeta?.targetTag) {
+                        fields.target_tag = pendingTraceMeta.targetTag;
+                    }
+                    if (pendingTraceMeta?.targetClass) {
+                        fields.target_class = pendingTraceMeta.targetClass;
+                    }
+                    if (activeInfo.tag) {
+                        fields.active_tag = activeInfo.tag;
+                    }
+                    if (activeInfo.windowId) {
+                        fields.active_window_id = activeInfo.windowId;
+                    }
+                    if (deltaMs >= 0) {
+                        fields.delta_ms = deltaMs;
+                    }
+                    if (oscillationStreak > 0) {
+                        fields.oscillation_streak = oscillationStreak;
+                    }
+                    return fields;
+                });
+            }
+
+            emit("window:focused", {
+                windowId: nextFocusedWindowId,
+                workspaceId: nextWorkspaceId,
             });
+            syncActiveEntityForFocusedWindow?.(nextFocusedWindowId);
+        } finally {
+            if (state) {
+                state.activeStoreReason = previousStoreReason;
+            }
         }
-
-        emit("window:focused", {
-            windowId: nextFocusedWindowId,
-            workspaceId: nextWorkspaceId,
-        });
-        syncActiveEntityForFocusedWindow?.(nextFocusedWindowId);
     });
 }
 

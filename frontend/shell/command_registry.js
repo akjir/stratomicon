@@ -109,7 +109,10 @@ export function buildShellShortcutActions(deps) {
         splitFocused: splitFocusedWindow,
         swapNeighbor: (direction) =>
             workspaceStore.swapSpatialNeighbor(direction, getStageRect()),
-        switchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
+        switchWorkspace: (workspaceId) => {
+            recordPendingFocusTrace(state, "keyboard-workspace");
+            return workspaceStore.switchWorkspace(workspaceId);
+        },
         toggleAppFullscreenMode: () => toggleAppFullscreenMode?.(),
         toggleFocusedDrawer: (side) => {
             const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;

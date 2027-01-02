@@ -7,6 +7,7 @@
  */
 
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const CALLER_FRAME_PATTERN = /([A-Za-z0-9._-]+\.(?:m?js|cjs|ts))(?:\?[^:\s)\r\n]*)?:(\d+)/g;
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f-\u009f]+/g;
 const DIAGNOSTIC_BACKOFF_MS = 2_000;
 const DIAGNOSTIC_LEVEL_RANK = new Map([
@@ -19,6 +20,8 @@ const DIAGNOSTIC_LEVEL_RANK = new Map([
 /** @type {WeakMap<object, { backoffUntilMs: number, consecutiveFailures: number, count: number, reentrant: boolean, traceCount: number, traceWarnedInWindow: boolean, traceWindowSecond: number, windowSecond: number }>} */
 const DIAGNOSTIC_STATE_BY_HOST = new WeakMap();
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_CALLER_BASENAME_CHARS = 48;
+const MAX_CALLER_FRAMES = 8;
 const MAX_CONSECUTIVE_LOG_FAILURES = 3;
 const MAX_DIAGNOSTIC_CLASS_CHARS = 48;
 const MAX_DIAGNOSTIC_EVENT_NAME_CHARS = 96;
@@ -28,6 +31,7 @@ const MAX_DIAGNOSTIC_MESSAGE_CHARS = 320;
 const MAX_DIAGNOSTIC_TAG_CHARS = 24;
 const MAX_EXTENSION_CHARS = 16;
 const MAX_RAW_CLASS_SCAN_CHARS = 512;
+const MAX_RAW_STACK_SCAN_CHARS = 4096;
 const MAX_SHELL_DIAGNOSTICS_PER_SECOND = 12;
 const MAX_SHELL_TRACE_DIAGNOSTICS_PER_SECOND = 64;
 const NOOP_PERF_SPAN = Object.freeze({
@@ -51,6 +55,61 @@ const VALID_SUBSYSTEMS = new Set([
     "transport",
     "ui",
 ]);
+
+/**
+ * Captures up to `MAX_CALLER_FRAMES` privacy-safe `basename.js:line` call-stack frames,
+ * stripping all OS directories, schemes, hosts, credentials, query strings, and non-JS paths.
+ * @param {ReadonlyArray<string> | ReadonlySet<string> | null} [skipBasenames] Optional leading internal script basenames to omit.
+ * @param {string | null} [rawStackOverride] Optional stack string override for deterministic testing.
+ * @returns {string}
+ */
+export function captureDiagnosticCallerFrames(skipBasenames = null, rawStackOverride = null) {
+    const rawStack =
+        typeof rawStackOverride === "string"
+            ? rawStackOverride
+            : String(new Error().stack ?? "");
+    if (rawStack.length === 0) {
+        return "";
+    }
+    const skipSet =
+        skipBasenames instanceof Set
+            ? skipBasenames
+            : Array.isArray(skipBasenames)
+              ? new Set(skipBasenames)
+              : null;
+    const boundedStack = rawStack.slice(0, MAX_RAW_STACK_SCAN_CHARS);
+    const lines = boundedStack.split(/\r?\n/);
+    /** @type {Array<string>} */
+    const frames = [];
+    for (const line of lines) {
+        if (frames.length >= MAX_CALLER_FRAMES) {
+            break;
+        }
+        CALLER_FRAME_PATTERN.lastIndex = 0;
+        /** @type {RegExpExecArray | null} */
+        let matched = null;
+        /** @type {RegExpExecArray | null} */
+        let nextMatch = CALLER_FRAME_PATTERN.exec(line);
+        while (nextMatch !== null) {
+            matched = nextMatch;
+            nextMatch = CALLER_FRAME_PATTERN.exec(line);
+        }
+        if (matched === null) {
+            continue;
+        }
+        const rawBasename = matched[1];
+        const lineNumber = matched[2];
+        if (frames.length === 0 && skipSet !== null && skipSet.has(rawBasename)) {
+            continue;
+        }
+        const basename =
+            rawBasename.length > MAX_CALLER_BASENAME_CHARS
+                ? rawBasename.slice(-MAX_CALLER_BASENAME_CHARS)
+                : rawBasename;
+        frames.push(`${basename}:${lineNumber}`);
+    }
+    return frames.join(" <- ").slice(0, MAX_DIAGNOSTIC_FIELD_CHARS);
+}
 
 /**
  * Extracts privacy-safe structural metadata (lowercase HTML tag, first safe CSS class token, and
@@ -137,6 +196,23 @@ export function extractSafeFileExtension(rawPath) {
         .replace(/[^a-z0-9.+-]/g, "")
         .slice(0, MAX_EXTENSION_CHARS);
     return extension.length > 1 ? extension : "";
+}
+
+/**
+ * Formats a privacy-safe compact element descriptor (`tag.class@windowId`) for diagnostic fields.
+ * @param {unknown} element Candidate DOM element or event target.
+ * @returns {string}
+ */
+export function formatDiagnosticElement(element) {
+    const described = describeDiagnosticElement(element);
+    let summary = described.tag;
+    if (described.className.length > 0) {
+        summary = summary.length > 0 ? `${summary}.${described.className}` : `.${described.className}`;
+    }
+    if (described.windowId !== null) {
+        summary = summary.length > 0 ? `${summary}@${described.windowId}` : `@${described.windowId}`;
+    }
+    return summary.slice(0, MAX_DIAGNOSTIC_FIELD_CHARS);
 }
 
 /**

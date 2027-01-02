@@ -186,6 +186,9 @@ export function createShellHostActions(context) {
     const spawnWindowByType = (typeId, spawnOptions = {}) => {
         const stageRect = getStageRect();
         const splitWidthMultiplier = getLatestPolicy()?.splitWidthMultiplier ?? 1.0;
+        if (!state.pendingFocusTrigger) {
+            recordPendingFocusTrace(state, "spawn-window");
+        }
         const record = workspaceStore.spawnWindow(typeId, {
             ...spawnOptions,
             splitWidthMultiplier,
@@ -201,6 +204,7 @@ export function createShellHostActions(context) {
     const launchWindowFromRibbon = (typeId) => {
         const stageRect = getStageRect();
         const splitWidthMultiplier = getLatestPolicy()?.splitWidthMultiplier ?? 1.0;
+        recordPendingFocusTrace(state, "ribbon-launch");
         const record = workspaceStore.launchFromRibbon(typeId, {
             splitWidthMultiplier,
             stageRect,

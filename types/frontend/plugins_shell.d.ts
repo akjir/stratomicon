@@ -3197,6 +3197,7 @@ interface ShellLoadedPluginHandle {
 /** Monomorphic mutable state object owned by `createShellHost`. */
 interface ShellHostState {
     activeEntity: Readonly<ShellActiveEntityInfo> | null;
+    activeStoreReason: string | null;
     activeVaultEpoch: number;
     contextMenuMode: "classic" | "radial_default" | "radial_trigger";
     coreEventUnsubscribe: CoreEventSubscriptionDispose | null;
@@ -3207,6 +3208,7 @@ interface ShellHostState {
     externalPluginSessionGeneration: number;
     language: "de" | "en" | "en-GB";
     lastCoreEventSeq: number;
+    lastFocusTrigger: string | null;
     linkHandlers: LinkHandlerPreference[];
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
     loadingPlugins: Set<string>;

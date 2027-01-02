@@ -43,7 +43,9 @@ import { createShellCommandRegistry } from "./command_registry.js";
 import { createShellContextMenuHost } from "./context_menu_host.js";
 import { createShellDataTransferController } from "./data_transfer.js";
 import {
+    captureDiagnosticCallerFrames,
     describeDiagnosticElement,
+    formatDiagnosticElement,
     logShellDiagnostic,
     recordPendingFocusTrace,
     shouldEmitShellDiagnostic,
@@ -78,6 +80,7 @@ import { createShellPresentationController } from "./presentation_modes.js";
 import { createShellSessionStateController } from "./session_state.js";
 import { createShellVaultLifecycle, resolveStartupVaultTarget } from "./vault_lifecycle.js";
 
+const RAPID_TITLE_SKIP_FRAMES = Object.freeze(new Set(["diagnostics.js", "host.js", "top_bar.js"]));
 const TRANSPORT_UNSUBSCRIBE_KEYS = Object.freeze([
     "coreEventUnsubscribe",
     "externalFileDropUnsubscribe",
@@ -339,12 +342,68 @@ export function createShellHost(options) {
             mediaLinkController?.togglePlayback();
         },
         onOpenShortcuts: openShortcutsModal,
+        onRapidTitleChange: (detail) => {
+            if (state.disposed || !shouldEmitShellDiagnostic(state, "error")) {
+                return;
+            }
+            const activeElement = formatDiagnosticElement(documentObject.activeElement ?? null);
+            const callerFrames = captureDiagnosticCallerFrames(RAPID_TITLE_SKIP_FRAMES);
+            const storeReason =
+                typeof state.activeStoreReason === "string" && state.activeStoreReason.length > 0
+                    ? state.activeStoreReason
+                    : "direct";
+            /** @type {Record<string, boolean | number | string>} */
+            const fields = {
+                change_kind: detail.changeKind,
+                delta_ms: detail.deltaMs,
+                hover_focus: Boolean(state.windowHoverFocus),
+                is_title_bounceback: detail.isTitleBounceback,
+                plugin_id: detail.nextPluginId ?? "none",
+                previous_plugin_id: detail.previousPluginId ?? "none",
+                previous_trigger: detail.previousTrigger || "none",
+                previous_window_id: detail.previousWindowId ?? "none",
+                rapid_streak: detail.rapidStreak,
+                render_path: detail.renderPath,
+                store_reason: storeReason,
+                threshold_ms: detail.thresholdMs,
+                trigger: detail.trigger || "none",
+                window_id: detail.nextWindowId ?? "none",
+            };
+            if (activeElement.length > 0) {
+                fields.active_element = activeElement;
+            }
+            if (callerFrames.length > 0) {
+                fields.caller_frames = callerFrames;
+            }
+            logShellDiagnostic(
+                state,
+                "error",
+                "ui",
+                "shell.topbar.rapid_title_change",
+                fields,
+                `Titlebar title changed again after ${detail.deltaMs} ms (threshold ${detail.thresholdMs} ms).`
+            );
+        },
         onRenameWorkspace: actions.handleRenameWorkspace,
-        onSwitchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
+        onSwitchWorkspace: (workspaceId) => {
+            recordPendingFocusTrace(state, "topbar-workspace");
+            workspaceStore.switchWorkspace(workspaceId);
+        },
         onToggleHeaderVisibility: actions.toggleHeaderVisibility,
         onToggleMaximizeMode: () => workspaceStore.toggleMaximizeMode(),
         onToggleTheme: actions.toggleTheme,
         onWorkspaceContextMenu: actions.handleWorkspaceContextMenu,
+        resolveTitleChangeTrigger: () => {
+            if (state.activeStoreReason === "window-meta") {
+                return "window-meta";
+            }
+            if (typeof state.lastFocusTrigger === "string" && state.lastFocusTrigger.length > 0) {
+                return state.lastFocusTrigger;
+            }
+            return typeof state.activeStoreReason === "string" && state.activeStoreReason.length > 0
+                ? state.activeStoreReason
+                : "direct";
+        },
         store: workspaceStore,
     });
 
